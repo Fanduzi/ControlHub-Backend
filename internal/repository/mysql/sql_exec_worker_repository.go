@@ -37,7 +37,8 @@ func (r *SQLExecRepository) ClaimNextQueuedExecution(
 		select id, execution_key, change_request_id, plan_id, target_resource_id,
 		       exec_credential_id, exec_credential_policy_version, engine, execution_mode, attempt_epoch
 		from change_sql_executions
-		where status = 'queued' and execution_mode = 'dml_single_tx'
+		where status = 'queued'
+		  and execution_mode in ('dml_single_tx','dml_batched','mysql_instant','mysql_inplace','tidb_native_ddl','pg_safe_ddl')
 		order by created_at asc, id asc
 		limit 1
 		for update skip locked
@@ -78,7 +79,7 @@ func (r *SQLExecRepository) ClaimNextQueuedExecution(
 	if _, err := tx.ExecContext(ctx, `
 		update change_sql_execution_steps
 		set status = 'running', started_at = coalesce(started_at, utc_timestamp(6)), updated_at = utc_timestamp(6)
-		where execution_id = ? and step_ordinal = 1 and attempt_number = 1
+		where execution_id = ? and step_ordinal = 1 and attempt_number = 1 and status in ('pending','running')
 	`, run.ExecutionID); err != nil {
 		return nil, fmt.Errorf("mark step running for execution %d: %w", run.ExecutionID, err)
 	}
@@ -95,17 +96,17 @@ func (r *SQLExecRepository) ClaimNextQueuedExecution(
 // credential, live CMDB resource/profile, and active change freezes strictly
 // BEFORE the worker opens the isolated target write connection.
 func (r *SQLExecRepository) LoadDispatchContext(ctx context.Context, execID uint64) (*service.SQLExecDispatchContext, error) {
-	var changeID, planID, credID, targetResID uint64
-	if err := r.db.QueryRowContext(ctx, `
-		select change_request_id, plan_id, exec_credential_id, target_resource_id
-		from change_sql_executions
-		where id = ?
-	`, execID).Scan(&changeID, &planID, &credID, &targetResID); err != nil {
+	execItem, err := scanSQLExec(r.db.QueryRowContext(ctx, `select `+sqlExecSelectCols+` from change_sql_executions e where e.id = ?`, execID))
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, service.ErrSQLExecNotFound
 		}
 		return nil, err
 	}
+	changeID := execItem.ChangeRequestID
+	planID := execItem.PlanID
+	credID := execItem.ExecCredentialID
+	targetResID := execItem.TargetResourceID
 
 	changeItem, storedHash, err := scanChangeRequest(r.db.QueryRowContext(ctx, `select `+changeRequestSelectCols+changeRequestBaseFrom+` where c.id = ?`, changeID))
 	if err != nil {
@@ -149,13 +150,25 @@ func (r *SQLExecRepository) LoadDispatchContext(ctx context.Context, execID uint
 		findBlockingChangeFreezes(activeFreezes, targetScope),
 	)
 
+	var ctrlParamsRaw []byte
+	_ = r.db.QueryRowContext(ctx, `select control_params_json from change_sql_executions where id = ?`, execID).Scan(&ctrlParamsRaw)
+	var opaqueCursor string
+	if len(ctrlParamsRaw) > 0 && string(ctrlParamsRaw) != "null" {
+		var p model.SQLExecControlParams
+		if json.Unmarshal(ctrlParamsRaw, &p) == nil {
+			opaqueCursor = p.OpaqueCursor
+		}
+	}
+
 	return &service.SQLExecDispatchContext{
+		Execution:       execItem,
 		Change:          changeItem,
 		ChangeSpecValid: verifyChangeSpecHash(changeItem, storedHash),
 		Plan:            plan,
 		Credential:      cred,
 		LiveResource:    *liveRes,
 		BlockingFreezes: blocking,
+		OpaqueCursor:    opaqueCursor,
 	}, nil
 }
 
@@ -205,6 +218,13 @@ func (r *SQLExecRepository) FinalizeExecutionWithAudit(ctx context.Context, in s
 	}
 	dbNowStr := formatMySQLUTC(dbNow)
 
+	// Enforce consistent InnoDB lock order across all SQL execution TXs:
+	// ALWAYS lock change_requests FIRST, then change_sql_executions SECOND.
+	curChange, _, err := scanChangeRequest(tx.QueryRowContext(ctx, `select `+changeRequestSelectCols+changeRequestBaseFrom+` where c.id = ? for update of c`, in.ChangeRequestID))
+	if err != nil {
+		return err
+	}
+
 	var (
 		curStatus      string
 		curLease       sql.NullString
@@ -219,9 +239,9 @@ func (r *SQLExecRepository) FinalizeExecutionWithAudit(ctx context.Context, in s
 		       date_format(lease_expires_at, '%Y-%m-%d %H:%i:%s.%f'),
 		       initiated_by_user_id, target_resource_id, execution_key
 		from change_sql_executions
-		where id = ?
+		where id = ? and change_request_id = ?
 		for update
-	`, in.ExecutionID).Scan(&curStatus, &curLease, &curEpoch, &curLeaseExpRaw, &initiatedBy, &targetResID, &execKey); err != nil {
+	`, in.ExecutionID, in.ChangeRequestID).Scan(&curStatus, &curLease, &curEpoch, &curLeaseExpRaw, &initiatedBy, &targetResID, &execKey); err != nil {
 		return err
 	}
 	if curStatus != model.SQLExecStatusRunning || !curLease.Valid || curLease.String != in.LeaseToken || curEpoch != in.AttemptEpoch || !curLeaseExpRaw.Valid {
@@ -235,17 +255,21 @@ func (r *SQLExecRepository) FinalizeExecutionWithAudit(ctx context.Context, in s
 		return service.ErrSQLExecInvalidState
 	}
 
-	curChange, _, err := scanChangeRequest(tx.QueryRowContext(ctx, `select `+changeRequestSelectCols+changeRequestBaseFrom+` where c.id = ? for update of c`, in.ChangeRequestID))
-	if err != nil {
-		return err
-	}
-
-	var coordsArg, telemetryArg, errCodeArg, errSummaryArg, finishedAtArg any
+	var coordsArg, throttleArg, telemetryArg, errCodeArg, errSummaryArg, finishedAtArg, extRefArg, cursorArg any
 	if len(in.RecoveryCoordsJSON) > 0 {
 		coordsArg = string(in.RecoveryCoordsJSON)
 	}
+	if len(in.ThrottleStateJSON) > 0 {
+		throttleArg = string(in.ThrottleStateJSON)
+	}
 	if len(in.TelemetryJSON) > 0 {
 		telemetryArg = string(in.TelemetryJSON)
+	}
+	if in.ExternalJobRef != "" {
+		extRefArg = in.ExternalJobRef
+	}
+	if in.OpaqueCursor != "" {
+		cursorArg = in.OpaqueCursor
 	}
 	if in.ErrorCode != "" {
 		errCodeArg = in.ErrorCode
@@ -254,21 +278,26 @@ func (r *SQLExecRepository) FinalizeExecutionWithAudit(ctx context.Context, in s
 		errSummaryArg = truncateUTF8Runes(in.ErrorSummary, 1000)
 	}
 	progress := 0.0
-	if in.Outcome == model.SQLExecStatusSucceeded {
+	switch in.Outcome {
+	case model.SQLExecStatusSucceeded:
 		progress = 100.0
 		finishedAtArg = dbNowStr
-	} else if in.Outcome == model.SQLExecStatusFailed {
+	case model.SQLExecStatusFailed, model.SQLExecStatusCancelled:
 		finishedAtArg = dbNowStr
 	}
 
 	finRes, err := tx.ExecContext(ctx, `
 		update change_sql_executions
 		set status = ?,
-		    progress_percent = ?,
-		    rows_matched = ?,
-		    rows_affected = ?,
-		    current_batch = ?,
+		    progress_percent = case when ? = 'succeeded' then 100.00 else progress_percent end,
+		    rows_matched = greatest(rows_matched, ?),
+		    rows_affected = greatest(rows_affected, ?),
+		    current_batch = greatest(current_batch, ?),
+		    acked_signal_seq = greatest(acked_signal_seq, ?),
+		    external_job_ref = coalesce(?, external_job_ref),
+		    control_params_json = case when ? is not null then json_set(coalesce(control_params_json, json_object()), '$.opaqueCursor', ?) else control_params_json end,
 		    recovery_coords_json = coalesce(?, recovery_coords_json),
+		    throttle_state_json = coalesce(?, throttle_state_json),
 		    error_code = ?,
 		    error_summary = ?,
 		    lease_token = null,
@@ -282,8 +311,8 @@ func (r *SQLExecRepository) FinalizeExecutionWithAudit(ctx context.Context, in s
 		  and attempt_epoch = ?
 		  and lease_expires_at is not null
 		  and lease_expires_at > utc_timestamp(6)
-	`, in.Outcome, progress, in.RowsMatched, in.RowsAffected, in.BatchCount,
-		coordsArg, errCodeArg, errSummaryArg, finishedAtArg, dbNowStr,
+	`, in.Outcome, in.Outcome, in.RowsMatched, in.RowsAffected, in.BatchCount,
+		in.AckedSignalSeq, extRefArg, cursorArg, cursorArg, coordsArg, throttleArg, errCodeArg, errSummaryArg, finishedAtArg, dbNowStr,
 		in.ExecutionID, in.LeaseToken, in.AttemptEpoch)
 	if err != nil {
 		return fmt.Errorf("finalize change_sql_executions: %w", err)
@@ -294,24 +323,71 @@ func (r *SQLExecRepository) FinalizeExecutionWithAudit(ctx context.Context, in s
 		return service.ErrSQLExecInvalidState
 	}
 
-	stepErrSummary := truncateUTF8Runes(in.ErrorSummary, 500)
-	var stepErrArg any
-	if stepErrSummary != "" {
-		stepErrArg = stepErrSummary
+	if len(in.StepResults) > 0 {
+		for _, sr := range in.StepResults {
+			var sTel, sCode, sSum, sFin any
+			if len(sr.TelemetryJSON) > 0 {
+				sTel = string(sr.TelemetryJSON)
+			}
+			if sr.ErrorCode != "" {
+				sCode = sr.ErrorCode
+			}
+			if sr.ErrorSummary != "" {
+				sSum = truncateUTF8Runes(sr.ErrorSummary, 500)
+			}
+			if sr.Status != model.SQLExecStepRunning && sr.Status != model.SQLExecStepPending && sr.Status != model.SQLExecStepUnknown {
+				sFin = dbNowStr
+			}
+			if _, err := tx.ExecContext(ctx, `
+				update change_sql_execution_steps
+				set status = ?,
+				    rows_matched = greatest(rows_matched, ?),
+				    rows_affected = greatest(rows_affected, ?),
+				    telemetry_json = coalesce(?, telemetry_json),
+				    error_code = ?,
+				    error_summary = ?,
+				    finished_at = coalesce(?, finished_at),
+				    updated_at = ?
+				where execution_id = ? and step_ordinal = ? and attempt_number = 1
+			`, sr.Status, sr.RowsMatched, sr.RowsAffected, sTel, sCode, sSum, sFin, dbNowStr, in.ExecutionID, sr.StepOrdinal); err != nil {
+				return fmt.Errorf("finalize sql execution step %d: %w", sr.StepOrdinal, err)
+			}
+		}
+	} else if in.Outcome != model.SQLExecStatusPaused {
+		stepErrSummary := truncateUTF8Runes(in.ErrorSummary, 500)
+		var stepErrArg any
+		if stepErrSummary != "" {
+			stepErrArg = stepErrSummary
+		}
+		if _, err := tx.ExecContext(ctx, `
+			update change_sql_execution_steps
+			set status = ?,
+			    rows_matched = ?,
+			    rows_affected = ?,
+			    telemetry_json = coalesce(?, telemetry_json),
+			    error_code = ?,
+			    error_summary = ?,
+			    finished_at = ?,
+			    updated_at = ?
+			where execution_id = ? and step_ordinal = 1 and attempt_number = 1
+		`, in.Outcome, in.RowsMatched, in.RowsAffected, telemetryArg, errCodeArg, stepErrArg, finishedAtArg, dbNowStr, in.ExecutionID); err != nil {
+			return fmt.Errorf("finalize change_sql_execution_steps: %w", err)
+		}
 	}
-	if _, err := tx.ExecContext(ctx, `
-		update change_sql_execution_steps
-		set status = ?,
-		    rows_matched = ?,
-		    rows_affected = ?,
-		    telemetry_json = coalesce(?, telemetry_json),
-		    error_code = ?,
-		    error_summary = ?,
-		    finished_at = ?,
-		    updated_at = ?
-		where execution_id = ? and step_ordinal = 1 and attempt_number = 1
-	`, in.Outcome, in.RowsMatched, in.RowsAffected, telemetryArg, errCodeArg, stepErrArg, finishedAtArg, dbNowStr, in.ExecutionID); err != nil {
-		return fmt.Errorf("finalize change_sql_execution_steps: %w", err)
+	_ = progress
+
+	if in.Outcome == model.SQLExecStatusPaused {
+		changes := []model.AuditChange{
+			{Field: "change.id", Operation: model.AuditChangeUpdate, After: curChange.ID},
+			{Field: "execution.id", Operation: model.AuditChangeUpdate, After: in.ExecutionID},
+			{Field: "execution.key", Operation: model.AuditChangeUpdate, After: execKey},
+			{Field: "execution.status", Operation: model.AuditChangeUpdate, Before: curStatus, After: model.SQLExecStatusPaused},
+			{Field: "execution.rowsAffected", Operation: model.AuditChangeUpdate, After: in.RowsAffected},
+		}
+		if err := insertOperationalAuditTx(ctx, tx, initiatedBy, &targetResID, "change.sql_execution.paused", changes); err != nil {
+			return err
+		}
+		return tx.Commit()
 	}
 
 	if in.Outcome == model.SQLExecStatusUnknown {
@@ -334,6 +410,12 @@ func (r *SQLExecRepository) FinalizeExecutionWithAudit(ctx context.Context, in s
 		parentOutcome = model.ChangeStatusFailed
 		outcomeSummary = truncateUTF8Runes(
 			fmt.Sprintf("Managed SQL execution %s failed (%s): %s", execKey, in.ErrorCode, in.ErrorSummary),
+			model.MaxChangeOutcomeSummaryRunes,
+		)
+	} else if in.Outcome == model.SQLExecStatusCancelled {
+		parentOutcome = model.ChangeStatusFailed
+		outcomeSummary = truncateUTF8Runes(
+			fmt.Sprintf("Managed SQL execution %s cancelled (%d rows affected): %s", execKey, in.RowsAffected, in.ErrorSummary),
 			model.MaxChangeOutcomeSummaryRunes,
 		)
 	}
@@ -515,6 +597,7 @@ func scanSQLExec(s alertRowScanner) (model.ChangeSQLExecution, error) {
 		workerID     sql.NullString
 		extRef       sql.NullString
 		coordsRaw    []byte
+		throttleRaw  []byte
 		reconciledBy sql.Null[uint64]
 		reconciledAt sql.NullTime
 		recNote      sql.NullString
@@ -529,14 +612,14 @@ func scanSQLExec(s alertRowScanner) (model.ChangeSQLExecution, error) {
 		&e.ExecCredentialID, &e.ExecCredentialPolicyVersion, &e.Engine, &e.ExecutionMode,
 		&e.InitiatedByUserID, &workerID, &e.AttemptEpoch, &e.ProgressPercent,
 		&e.RowsMatched, &e.RowsAffected, &e.CurrentBatch, &extRef,
-		&coordsRaw, &e.ControlSignal, &e.SignalSeq, &e.AckedSignalSeq,
+		&coordsRaw, &throttleRaw, &e.ControlSignal, &e.SignalSeq, &e.AckedSignalSeq,
 		&reconciledBy, &reconciledAt, &recNote,
 		&errCode, &errSum, &startedAt, &finishedAt,
 		&e.Version, &e.CreatedAt, &e.UpdatedAt,
 	); err != nil {
 		return model.ChangeSQLExecution{}, err
 	}
-	populateSQLExec(&e, workerID, extRef, coordsRaw, reconciledBy, reconciledAt, recNote, errCode, errSum, startedAt, finishedAt)
+	populateSQLExec(&e, workerID, extRef, coordsRaw, throttleRaw, reconciledBy, reconciledAt, recNote, errCode, errSum, startedAt, finishedAt)
 	return e, nil
 }
 
@@ -546,6 +629,7 @@ func scanSQLExecWithTiers(s alertRowScanner) (model.ChangeSQLExecution, *string,
 		workerID     sql.NullString
 		extRef       sql.NullString
 		coordsRaw    []byte
+		throttleRaw  []byte
 		reconciledBy sql.Null[uint64]
 		reconciledAt sql.NullTime
 		recNote      sql.NullString
@@ -562,7 +646,7 @@ func scanSQLExecWithTiers(s alertRowScanner) (model.ChangeSQLExecution, *string,
 		&e.ExecCredentialID, &e.ExecCredentialPolicyVersion, &e.Engine, &e.ExecutionMode,
 		&e.InitiatedByUserID, &workerID, &e.AttemptEpoch, &e.ProgressPercent,
 		&e.RowsMatched, &e.RowsAffected, &e.CurrentBatch, &extRef,
-		&coordsRaw, &e.ControlSignal, &e.SignalSeq, &e.AckedSignalSeq,
+		&coordsRaw, &throttleRaw, &e.ControlSignal, &e.SignalSeq, &e.AckedSignalSeq,
 		&reconciledBy, &reconciledAt, &recNote,
 		&errCode, &errSum, &startedAt, &finishedAt,
 		&e.Version, &e.CreatedAt, &e.UpdatedAt,
@@ -570,14 +654,14 @@ func scanSQLExecWithTiers(s alertRowScanner) (model.ChangeSQLExecution, *string,
 	); err != nil {
 		return model.ChangeSQLExecution{}, nil, "", err
 	}
-	populateSQLExec(&e, workerID, extRef, coordsRaw, reconciledBy, reconciledAt, recNote, errCode, errSum, startedAt, finishedAt)
+	populateSQLExec(&e, workerID, extRef, coordsRaw, throttleRaw, reconciledBy, reconciledAt, recNote, errCode, errSum, startedAt, finishedAt)
 	return e, nullStringToPtr(parentTier), targetTier, nil
 }
 
 func populateSQLExec(
 	e *model.ChangeSQLExecution,
 	workerID, extRef sql.NullString,
-	coordsRaw []byte,
+	coordsRaw, throttleRaw []byte,
 	reconciledBy sql.Null[uint64],
 	reconciledAt sql.NullTime,
 	recNote, errCode, errSum sql.NullString,
@@ -589,6 +673,12 @@ func populateSQLExec(
 		var rc model.SQLExecRecoveryCoords
 		if json.Unmarshal(coordsRaw, &rc) == nil {
 			e.RecoveryCoords = &rc
+		}
+	}
+	if len(throttleRaw) > 0 && string(throttleRaw) != "null" {
+		var ts model.SQLExecThrottleState
+		if json.Unmarshal(throttleRaw, &ts) == nil {
+			e.ThrottleState = &ts
 		}
 	}
 	e.ReconciledByUserID = nullUint64ToPtr(reconciledBy)

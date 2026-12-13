@@ -42,7 +42,7 @@ func buildSQLExecSubsystems(
 
 	credSvc := service.NewDBExecCredentialService(credRepo, keyring, cfg.SQLExec, RealClock{})
 	planSvc := service.NewSQLExecPlanService(planRepo, credRepo, keyring, cfg.SQLExec, dsClient, RealClock{})
-	execSvc := service.NewSQLExecService(execRepo, stepUp, RealClock{})
+	execSvc := service.NewSQLExecService(execRepo, stepUp, RealClock{}).WithRollbackSupport(keyring, cfg.SQLExec)
 
 	var worker *service.SQLExecWorker
 	if cfg.SQLExec.WorkerEnabled {

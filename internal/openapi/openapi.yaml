@@ -17170,6 +17170,151 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /changes/{id}/execution/control:
+    post:
+      summary: Send an operator control signal to a managed SQL execution
+      description: >
+        Fresh operator-session-only endpoint (Cache-Control: no-store; machine
+        credentials denied with 403 machine_scope_denied) allowing pause, resume
+        (re-checking active freezes, credential policyVersion, and live CMDB
+        endpoint drift), cancel, or live throttle_update (batchSize, sleepMs,
+        maxLagMs) on managed SQL executions.
+      operationId: controlChangeSQLExecution
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangeSQLExecutionControlRequest"
+      responses:
+        "200":
+          description: Control signal recorded or applied on the managed SQL execution
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeSQLExecution"
+        "400":
+          description: Invalid control action or throttle parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden by role or production MFA enrollment (mfa_enrollment_required)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Change request or execution record not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Execution state invalid (sql_exec_invalid_state), active freeze blocks resume (change_freeze_active), or credential/endpoint drift (sql_exec_plan_mismatch)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /changes/{id}/execution/rollback:
+    post:
+      summary: Execute CAS drift-safe target-local rollback for a PostgreSQL batched DML execution
+      description: >
+        Fresh operator-session-only endpoint (Cache-Control: no-store; machine
+        credentials denied with 403 machine_scope_denied) requiring fresh
+        Step-Up TOTP on production targets and live freeze checks to restore
+        unmodified rows from target-local _controlhub_rollback.rb_<exec_key>
+        using atomic CAS checks while skipping rows mutated externally since
+        execution. Zero target row data ever leaves PostgreSQL.
+      operationId: rollbackChangeSQLExecution
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangeSQLExecutionRollbackRequest"
+      responses:
+        "200":
+          description: PostgreSQL target-local CAS rollback completed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeSQLExecutionRollbackResponse"
+        "400":
+          description: Invalid rollback reason or payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing/invalid operator Bearer token or invalid Step-Up TOTP code (invalid_mfa_code)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden by role, production MFA enrollment (mfa_enrollment_required), or missing Step-Up TOTP (sql_exec_step_up_required)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Change request or execution record not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Execution state invalid (sql_exec_invalid_state), target DB locked by active/unknown execution (sql_exec_target_busy), local rollback unavailable or expired (sql_exec_rollback_unavailable), active freeze (change_freeze_active), or credential/endpoint drift (sql_exec_plan_mismatch)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Target PostgreSQL database unreachable (db_exec_credential_unreachable) or rollback commit outcome uncertain and settled to unknown requiring reconciliation (sql_exec_commit_ambiguous)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /changes/{id}/execution/reconcile:
     post:
       summary: Reconcile an ambiguous (unknown) managed SQL execution
@@ -19959,11 +20104,15 @@ components:
             - service_unavailable
             - slo_conflict
             - slo_not_found
+            - sql_exec_commit_ambiguous
+            - sql_exec_ddl_algorithm_unsupported
             - sql_exec_invalid_state
+            - sql_exec_lag_timeout
             - sql_exec_not_found
             - sql_exec_plan_mismatch
             - sql_exec_plan_not_found
             - sql_exec_plan_rejected
+            - sql_exec_rollback_unavailable
             - sql_exec_step_up_required
             - sql_exec_target_busy
             - sql_precheck_not_found
@@ -30048,7 +30197,7 @@ components:
       properties:
         maxAffectedRows:
           type: integer
-          minimum: 1
+          minimum: 0
           maximum: 500000
         statementTimeoutSec:
           type: integer
@@ -30057,15 +30206,42 @@ components:
         batchSize:
           type: integer
           minimum: 0
+          maximum: 5000
         maxLagMs:
           type: integer
           minimum: 0
+          maximum: 60000
         cutoverRequired:
           type: boolean
+        sleepMs:
+          type: integer
+          minimum: 0
+          maximum: 10000
+        lagCheckMode:
+          type: string
+          enum: [auto, required, off]
+        lagHoldTimeoutSec:
+          type: integer
+          minimum: 1
+          maximum: 3600
+        lockTimeoutSec:
+          type: integer
+          minimum: 1
+          maximum: 30
+        maxLockRetries:
+          type: integer
+          minimum: 0
+          maximum: 20
+        enableLocalRollback:
+          type: boolean
+        rollbackTtlHours:
+          type: integer
+          minimum: 1
+          maximum: 168
     SQLExecPlanStep:
       type: object
       additionalProperties: false
-      required: [ordinal, kind, databaseName, tableName, pkColumn, pkType, lockSelectSql, applySqlTemplate, renderedSql]
+      required: [ordinal, kind, databaseName, tableName, renderedSql]
       properties:
         ordinal:
           type: integer
@@ -30075,11 +30251,15 @@ components:
         dmlKind:
           type: string
           enum: [update, delete]
+        ddlSubKind:
+          type: string
         databaseName:
           type: string
         schemaName:
           type: string
         tableName:
+          type: string
+        objectName:
           type: string
         storageEngine:
           type: string
@@ -30092,6 +30272,18 @@ components:
           type: array
           items:
             type: string
+        modifiedColumnTypes:
+          type: object
+          additionalProperties:
+            type: string
+        wherePredicate:
+          type: string
+        setClause:
+          type: string
+        algorithmClause:
+          type: string
+        lockClause:
+          type: string
         lockSelectSql:
           type: string
         applySqlTemplate:
@@ -30257,6 +30449,39 @@ components:
           type: integer
           minimum: 1
           maximum: 300
+        batchSize:
+          type: integer
+          minimum: 100
+          maximum: 5000
+        sleepMs:
+          type: integer
+          minimum: 0
+          maximum: 10000
+        maxLagMs:
+          type: integer
+          minimum: 0
+          maximum: 60000
+        lagCheckMode:
+          type: string
+          enum: [auto, required, off]
+        lagHoldTimeoutSec:
+          type: integer
+          minimum: 1
+          maximum: 3600
+        lockTimeoutSec:
+          type: integer
+          minimum: 1
+          maximum: 30
+        maxLockRetries:
+          type: integer
+          minimum: 0
+          maximum: 20
+        enableLocalRollback:
+          type: boolean
+        rollbackTtlHours:
+          type: integer
+          minimum: 1
+          maximum: 168
     ChangeSQLExecutionPlanListResponse:
       type: object
       additionalProperties: false
@@ -30275,21 +30500,93 @@ components:
       properties:
         engine:
           $ref: "#/components/schemas/DBExecEngine"
+        serverFlavor:
+          type: string
+        preMysqlGtidExecuted:
+          type: string
         mysqlGtidExecuted:
           type: string
+        gtidScope:
+          type: string
+        gtidTruncated:
+          type: boolean
+        preBinlogFile:
+          type: string
+        preBinlogPosition:
+          type: integer
+          format: int64
+          minimum: 0
         binlogFile:
           type: string
         binlogPosition:
           type: integer
           format: int64
           minimum: 0
+        binlogFormat:
+          type: string
+        binlogRowImage:
+          type: string
+        preSchemaDdl:
+          type: string
         tidbStartTso:
+          type: string
+        tidbStartTimeUtc:
+          type: string
+        tidbGcLifeTime:
+          type: string
+        tidbRecoveryHint:
+          type: string
+        coordinatesIncomplete:
+          type: boolean
+        prePgWalLsn:
           type: string
         pgWalLsn:
           type: string
         pgTxId:
           type: string
+        pgRollbackSchema:
+          type: string
+        pgRollbackTable:
+          type: string
+        pgRollbackExpiresAt:
+          type: string
+        pgRollbackOp:
+          type: string
+          enum: [update, delete]
         capturedAtUtc:
+          type: string
+    SQLExecThrottleState:
+      type: object
+      additionalProperties: false
+      required: [batchNo, rowsProcessed, batchSize, sleepMs, maxLagMs, throttled]
+      properties:
+        batchNo:
+          type: integer
+          minimum: 0
+        rowsProcessed:
+          type: integer
+          format: int64
+          minimum: 0
+        batchSize:
+          type: integer
+          minimum: 0
+        sleepMs:
+          type: integer
+          minimum: 0
+        maxLagMs:
+          type: integer
+          minimum: 0
+        observedLagMs:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        throttled:
+          type: boolean
+        throttleReason:
+          type: string
+        updatedAtUtc:
           type: string
     ChangeSQLExecutionStep:
       type: object
@@ -30427,6 +30724,10 @@ components:
           oneOf:
             - $ref: "#/components/schemas/SQLExecRecoveryCoords"
             - $ref: "#/components/schemas/QueryAccessNullableValue"
+        throttleState:
+          oneOf:
+            - $ref: "#/components/schemas/SQLExecThrottleState"
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
         controlSignal:
           $ref: "#/components/schemas/SQLExecControlSignal"
         signalSeq:
@@ -30510,7 +30811,7 @@ components:
       properties:
         finalOutcome:
           type: string
-          enum: [succeeded, failed]
+          enum: [succeeded, failed, rolled_back]
         note:
           type: string
           minLength: 10
@@ -30520,3 +30821,67 @@ components:
           minLength: 6
           maxLength: 8
           writeOnly: true
+    ChangeSQLExecutionControlRequest:
+      type: object
+      additionalProperties: false
+      required: [action]
+      properties:
+        action:
+          type: string
+          enum: [pause, resume, cancel, throttle_update]
+        batchSize:
+          type: integer
+          minimum: 100
+          maximum: 5000
+        sleepMs:
+          type: integer
+          minimum: 0
+          maximum: 10000
+        maxLagMs:
+          type: integer
+          minimum: 0
+          maximum: 60000
+    ChangeSQLExecutionRollbackRequest:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          minLength: 5
+          maxLength: 500
+        totpCode:
+          type: string
+          minLength: 6
+          maxLength: 8
+          writeOnly: true
+    SQLExecRollbackTelemetry:
+      type: object
+      additionalProperties: false
+      required: [restoredRows, skippedDriftedRows, failedRows, rollbackTable, rolledBackAtUtc]
+      properties:
+        restoredRows:
+          type: integer
+          format: int64
+          minimum: 0
+        skippedDriftedRows:
+          type: integer
+          format: int64
+          minimum: 0
+        failedRows:
+          type: integer
+          format: int64
+          minimum: 0
+        rollbackTable:
+          type: string
+        rolledBackAtUtc:
+          type: string
+    ChangeSQLExecutionRollbackResponse:
+      type: object
+      additionalProperties: false
+      required: [execution, rollback]
+      properties:
+        execution:
+          $ref: "#/components/schemas/ChangeSQLExecution"
+        rollback:
+          $ref: "#/components/schemas/SQLExecRollbackTelemetry"

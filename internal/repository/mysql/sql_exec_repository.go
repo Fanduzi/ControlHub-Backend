@@ -32,7 +32,7 @@ const sqlExecSelectCols = `
 	e.exec_credential_id, e.exec_credential_policy_version, e.engine, e.execution_mode,
 	e.initiated_by_user_id, e.worker_id, e.attempt_epoch, e.progress_percent,
 	e.rows_matched, e.rows_affected, e.current_batch, e.external_job_ref,
-	e.recovery_coords_json, e.control_signal, e.signal_seq, e.acked_signal_seq,
+	e.recovery_coords_json, e.throttle_state_json, e.control_signal, e.signal_seq, e.acked_signal_seq,
 	e.reconciled_by_user_id, e.reconciled_at, e.reconciliation_note,
 	e.error_code, e.error_summary, e.started_at, e.finished_at,
 	e.version, e.created_at, e.updated_at
@@ -174,52 +174,10 @@ func (r *SQLExecRepository) AdmitExecutionWithAudit(
 		return model.ChangeSQLExecution{}, service.ErrSQLExecPlanMismatch
 	}
 
-	// Verify live target CI under AccessScope + FOR SHARE.
-	targetQuery := `
-		select r.id, r.name, r.resource_type, r.archived_at,
-		       r.environment_id, e.name, e.tier, r.owner_id,
-		       (select t.id from teams t where t.owner_id = r.owner_id and t.archived_at is null order by t.id asc limit 1),
-		       p.engine, p.host, p.port
-		from resources r
-		join environments e on e.id = r.environment_id
-		left join resource_profiles_database_instance p on p.resource_id = r.id
-		where r.id = ?
-	`
-	targetArgs := []any{plan.TargetResourceID}
-	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
-		targetQuery += " and (" + pred + ")"
-		targetArgs = append(targetArgs, predArgs...)
-	}
-	targetQuery += " for share of r"
-	var (
-		liveRes    service.DBExecLiveResourceInfo
-		archivedAt sql.NullTime
-		tOwnerID   sql.Null[uint64]
-		tTeamID    sql.Null[uint64]
-		profEng    sql.NullString
-		profHost   sql.NullString
-		profPort   sql.NullInt64
-	)
-	if err := tx.QueryRowContext(ctx, targetQuery, targetArgs...).Scan(
-		&liveRes.ResourceID, &liveRes.ResourceName, &liveRes.ResourceType, &archivedAt,
-		&liveRes.EnvironmentID, &liveRes.EnvironmentName, &liveRes.EnvironmentTier, &tOwnerID, &tTeamID,
-		&profEng, &profHost, &profPort,
-	); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return model.ChangeSQLExecution{}, service.ErrResourceNotFound
-		}
+	// Verify live scoped target CI and pinned execution credential under AccessScope + FOR SHARE.
+	liveRes, _, err := verifyScopedLiveTargetAndCredTx(ctx, tx, plan, plan.ExecCredentialPolicyVersion, true)
+	if err != nil {
 		return model.ChangeSQLExecution{}, err
-	}
-	liveRes.Archived = archivedAt.Valid
-	liveRes.OwnerID = nullUint64ToPtr(tOwnerID)
-	liveRes.OwningTeamID = nullUint64ToPtr(tTeamID)
-	liveRes.ProfileEngine = profEng.String
-	liveRes.ProfileHost = profHost.String
-	liveRes.ProfilePort = int(profPort.Int64)
-
-	if liveRes.Archived || liveRes.ResourceType != "database_instance" ||
-		liveRes.EnvironmentTier != plan.TargetEnvironmentTier {
-		return model.ChangeSQLExecution{}, service.ErrSQLExecPlanMismatch
 	}
 
 	if err := service.RequireMFAForProductionTier(ctx, cur.EnvironmentTier); err != nil {
@@ -231,24 +189,6 @@ func (r *SQLExecRepository) AdmitExecutionWithAudit(
 	touchesProd := isProdOrGlobalTier(cur.EnvironmentTier) || isProdOrGlobalTier(&liveRes.EnvironmentTier)
 	if (touchesProd || req.FreezeOverride) && strings.TrimSpace(stepUpProofRef) == "" {
 		return model.ChangeSQLExecution{}, service.ErrSQLExecStepUpRequired
-	}
-
-	cred, err := scanDBExecCredRecord(tx.QueryRowContext(ctx, `select `+dbExecCredSelectCols+dbExecCredFrom+` where c.id = ? for share of c`, plan.ExecCredentialID))
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return model.ChangeSQLExecution{}, service.ErrDBExecCredentialNotFound
-		}
-		return model.ChangeSQLExecution{}, err
-	}
-	if !cred.Enabled ||
-		cred.ResourceID != plan.TargetResourceID ||
-		cred.Engine != plan.PhysicalEngine ||
-		cred.PolicyVersion != plan.ExecCredentialPolicyVersion ||
-		!strings.EqualFold(cred.BoundHost, strings.TrimSpace(liveRes.ProfileHost)) ||
-		cred.BoundPort != liveRes.ProfilePort ||
-		!stringSliceContainsFold(cred.AllowedDatabases, plan.DatabaseName) ||
-		!slices.Contains(cred.AllowedModes, plan.ExecutionMode) {
-		return model.ChangeSQLExecution{}, service.ErrSQLExecPlanMismatch
 	}
 
 	freezes, err := listActiveChangeFreezesForShareTx(ctx, tx)
@@ -356,16 +296,38 @@ func (r *SQLExecRepository) AdmitExecutionWithAudit(
 		return model.ChangeSQLExecution{}, err
 	}
 
-	stepKind := plan.ExecutionMode
-	if len(plan.RenderedSteps) > 0 && plan.RenderedSteps[0].Kind != "" {
-		stepKind = plan.RenderedSteps[0].Kind
-	}
-	if _, err := tx.ExecContext(ctx, `
-		insert into change_sql_execution_steps (
-			execution_id, step_ordinal, attempt_number, step_kind, status, created_at, updated_at
-		) values (?, 1, 1, ?, 'pending', ?, ?)
-	`, execID, stepKind, dbNowStr, dbNowStr); err != nil {
-		return model.ChangeSQLExecution{}, fmt.Errorf("insert initial sql execution step: %w", err)
+	if len(plan.RenderedSteps) == 0 {
+		if _, err := tx.ExecContext(ctx, `
+			insert into change_sql_execution_steps (
+				execution_id, step_ordinal, attempt_number, step_kind, status, created_at, updated_at
+			) values (?, 1, 1, ?, 'pending', ?, ?)
+		`, execID, plan.ExecutionMode, dbNowStr, dbNowStr); err != nil {
+			return model.ChangeSQLExecution{}, fmt.Errorf("insert initial sql execution step: %w", err)
+		}
+	} else {
+		for i, st := range plan.RenderedSteps {
+			ord := st.Ordinal
+			if ord <= 0 {
+				ord = i + 1
+			}
+			stepKind := st.DDLSubKind
+			if stepKind == "" {
+				stepKind = st.Kind
+			}
+			if stepKind == "" {
+				stepKind = plan.ExecutionMode
+			}
+			if len(stepKind) > 32 {
+				stepKind = stepKind[:32]
+			}
+			if _, err := tx.ExecContext(ctx, `
+				insert into change_sql_execution_steps (
+					execution_id, step_ordinal, attempt_number, step_kind, status, created_at, updated_at
+				) values (?, ?, 1, ?, 'pending', ?, ?)
+			`, execID, ord, stepKind, dbNowStr, dbNowStr); err != nil {
+				return model.ChangeSQLExecution{}, fmt.Errorf("insert sql execution step %d: %w", ord, err)
+			}
+		}
 	}
 
 	actorID := actor.ID
@@ -502,13 +464,25 @@ func (r *SQLExecRepository) ReconcileUnknownExecutionWithAudit(
 		return model.ChangeSQLExecution{}, service.ErrSQLExecStepUpRequired
 	}
 
-	progress := 0.0
-	rowsAffected := uint64(0)
+	progress := curExec.ProgressPercent
+	rowsAffected := curExec.RowsAffected
 	parentStatus := model.ChangeStatusFailed
-	if finalOutcome == model.SQLExecStatusSucceeded {
+	switch finalOutcome {
+	case model.SQLExecStatusSucceeded:
 		progress = 100.0
 		rowsAffected = curExec.RowsAffected
 		parentStatus = model.ChangeStatusCompleted
+	case model.SQLExecStatusFailed:
+		parentStatus = model.ChangeStatusFailed
+		// Only single-tx DML guarantees 0 committed rows on failure; batched DML
+		// must preserve already-committed earlier batches' rows_affected.
+		if curExec.ExecutionMode == model.SQLExecModeDMLSingleTX {
+			progress = 0.0
+			rowsAffected = 0
+		}
+	case model.SQLExecStatusRolledBack:
+		parentStatus = model.ChangeStatusRolledBack
+		rowsAffected = curExec.RowsAffected
 	}
 	if _, err := tx.ExecContext(ctx, `
 		update change_sql_executions
@@ -525,15 +499,36 @@ func (r *SQLExecRepository) ReconcileUnknownExecutionWithAudit(
 	`, finalOutcome, progress, rowsAffected, actor.ID, dbNowStr, note, dbNowStr, dbNowStr, curExec.ID); err != nil {
 		return model.ChangeSQLExecution{}, fmt.Errorf("reconcile change_sql_executions: %w", err)
 	}
-	if finalOutcome == model.SQLExecStatusFailed {
+	switch finalOutcome {
+	case model.SQLExecStatusFailed:
+		if curExec.ExecutionMode == model.SQLExecModeDMLSingleTX {
+			if _, err := tx.ExecContext(ctx, `
+				update change_sql_execution_steps
+				set status = 'failed', rows_affected = 0, finished_at = ?, updated_at = ?
+				where execution_id = ? and status = 'unknown'
+			`, dbNowStr, dbNowStr, curExec.ID); err != nil {
+				return model.ChangeSQLExecution{}, fmt.Errorf("reconcile change_sql_execution_steps: %w", err)
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, `
+				update change_sql_execution_steps
+				set status = 'failed', finished_at = ?, updated_at = ?
+				where execution_id = ? and status = 'unknown'
+			`, dbNowStr, dbNowStr, curExec.ID); err != nil {
+				return model.ChangeSQLExecution{}, fmt.Errorf("reconcile change_sql_execution_steps: %w", err)
+			}
+		}
+	case model.SQLExecStatusRolledBack:
 		if _, err := tx.ExecContext(ctx, `
 			update change_sql_execution_steps
-			set status = ?, rows_affected = 0, finished_at = ?, updated_at = ?
+			set status = case when step_kind = 'pg_local_rollback' then 'succeeded' else 'failed' end,
+			    finished_at = ?,
+			    updated_at = ?
 			where execution_id = ? and status = 'unknown'
-		`, finalOutcome, dbNowStr, dbNowStr, curExec.ID); err != nil {
+		`, dbNowStr, dbNowStr, curExec.ID); err != nil {
 			return model.ChangeSQLExecution{}, fmt.Errorf("reconcile change_sql_execution_steps: %w", err)
 		}
-	} else {
+	default:
 		if _, err := tx.ExecContext(ctx, `
 			update change_sql_execution_steps
 			set status = ?, finished_at = ?, updated_at = ?
@@ -610,6 +605,89 @@ func (r *SQLExecRepository) ReconcileUnknownExecutionWithAudit(
 		return model.ChangeSQLExecution{}, fmt.Errorf("commit reconcile sql execution tx: %w", err)
 	}
 	return updated, nil
+}
+
+// verifyScopedLiveTargetAndCredTx executes the exact live scoped CMDB resource
+// lookup (under AccessScope) and pinned execution credential validation shared
+// identically across admission, resume, and rollback.
+func verifyScopedLiveTargetAndCredTx(
+	ctx context.Context,
+	q sqlQuerier,
+	plan model.ChangeSQLExecutionPlan,
+	expectedPolicyVersion uint64,
+	forShare bool,
+) (service.DBExecLiveResourceInfo, model.DBExecCredentialRecord, error) {
+	targetQuery := `
+		select r.id, r.name, r.resource_type, r.archived_at,
+		       r.environment_id, e.name, e.tier, r.owner_id,
+		       (select t.id from teams t where t.owner_id = r.owner_id and t.archived_at is null order by t.id asc limit 1),
+		       p.engine, p.host, p.port
+		from resources r
+		join environments e on e.id = r.environment_id
+		left join resource_profiles_database_instance p on p.resource_id = r.id
+		where r.id = ?
+	`
+	targetArgs := []any{plan.TargetResourceID}
+	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
+		targetQuery += " and (" + pred + ")"
+		targetArgs = append(targetArgs, predArgs...)
+	}
+	if forShare {
+		targetQuery += " for share of r"
+	}
+	var (
+		liveRes    service.DBExecLiveResourceInfo
+		archivedAt sql.NullTime
+		tOwnerID   sql.Null[uint64]
+		tTeamID    sql.Null[uint64]
+		profEng    sql.NullString
+		profHost   sql.NullString
+		profPort   sql.NullInt64
+	)
+	if err := q.QueryRowContext(ctx, targetQuery, targetArgs...).Scan(
+		&liveRes.ResourceID, &liveRes.ResourceName, &liveRes.ResourceType, &archivedAt,
+		&liveRes.EnvironmentID, &liveRes.EnvironmentName, &liveRes.EnvironmentTier, &tOwnerID, &tTeamID,
+		&profEng, &profHost, &profPort,
+	); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return service.DBExecLiveResourceInfo{}, model.DBExecCredentialRecord{}, service.ErrResourceNotFound
+		}
+		return service.DBExecLiveResourceInfo{}, model.DBExecCredentialRecord{}, err
+	}
+	liveRes.Archived = archivedAt.Valid
+	liveRes.OwnerID = nullUint64ToPtr(tOwnerID)
+	liveRes.OwningTeamID = nullUint64ToPtr(tTeamID)
+	liveRes.ProfileEngine = profEng.String
+	liveRes.ProfileHost = profHost.String
+	liveRes.ProfilePort = int(profPort.Int64)
+
+	if liveRes.Archived || liveRes.ResourceType != "database_instance" ||
+		liveRes.EnvironmentTier != plan.TargetEnvironmentTier {
+		return service.DBExecLiveResourceInfo{}, model.DBExecCredentialRecord{}, service.ErrSQLExecPlanMismatch
+	}
+
+	credQuery := `select ` + dbExecCredSelectCols + dbExecCredFrom + ` where c.id = ?`
+	if forShare {
+		credQuery += ` for share of c`
+	}
+	cred, err := scanDBExecCredRecord(q.QueryRowContext(ctx, credQuery, plan.ExecCredentialID))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return service.DBExecLiveResourceInfo{}, model.DBExecCredentialRecord{}, service.ErrDBExecCredentialNotFound
+		}
+		return service.DBExecLiveResourceInfo{}, model.DBExecCredentialRecord{}, err
+	}
+	if !cred.Enabled ||
+		cred.ResourceID != plan.TargetResourceID ||
+		cred.Engine != plan.PhysicalEngine ||
+		cred.PolicyVersion != expectedPolicyVersion ||
+		!strings.EqualFold(cred.BoundHost, strings.TrimSpace(liveRes.ProfileHost)) ||
+		cred.BoundPort != liveRes.ProfilePort ||
+		!stringSliceContainsFold(cred.AllowedDatabases, plan.DatabaseName) ||
+		!slices.Contains(cred.AllowedModes, plan.ExecutionMode) {
+		return service.DBExecLiveResourceInfo{}, model.DBExecCredentialRecord{}, service.ErrSQLExecPlanMismatch
+	}
+	return liveRes, cred, nil
 }
 
 var _ service.SQLExecRepository = (*SQLExecRepository)(nil)

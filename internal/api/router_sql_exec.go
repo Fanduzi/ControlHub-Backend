@@ -46,6 +46,8 @@ func registerSQLExecRoutes(
 			r.Use(fresh)
 			r.Use(requireNonViewerActor(emitter))
 			r.Post("/changes/{id}/execution", handleAdmitChangeSQLExecution(deps.SQLExecService))
+			r.Post("/changes/{id}/execution/control", handleControlChangeSQLExecution(deps.SQLExecService))
+			r.Post("/changes/{id}/execution/rollback", handleRollbackChangeSQLExecution(deps.SQLExecService))
 		})
 		router.Group(func(r chi.Router) {
 			r.Use(fresh)

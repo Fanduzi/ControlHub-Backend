@@ -17,7 +17,9 @@ import (
 // dedicated, isolated write connection strictly outside control-plane DB
 // transactions.
 type Executor struct {
-	BeforeCommit BeforeCommitHook
+	BeforeCommit     BeforeCommitHook
+	BeforeBatch      func(ctx context.Context, batchNo uint32) error
+	LagProbeOverride func(ctx context.Context) (ReplicaLagProbe, error)
 }
 
 // NewExecutor constructs a bounded single-transaction DML executor.
@@ -525,13 +527,22 @@ func captureMySQLRecoveryCoords(ctx context.Context, tx *sql.Tx, engine string) 
 	if strings.EqualFold(engine, model.DBExecEngineTiDB) {
 		var tso sql.NullString
 		if err := tx.QueryRowContext(ctx, `SELECT @@tidb_current_ts`).Scan(&tso); err == nil && tso.Valid {
-			coords.TiDBStartTSO = sanitizeBoundedASCII(tso.String, 64)
+			if v, ok := parsePositiveTiDBTSO(tso.String); ok {
+				coords.TiDBStartTSO = strconv.FormatUint(v, 10)
+			} else {
+				coords.CoordinatesIncomplete = true
+			}
+		} else {
+			coords.CoordinatesIncomplete = true
 		}
 		return coords
 	}
 	var gtid sql.NullString
-	if err := tx.QueryRowContext(ctx, `SELECT @@gtid_executed`).Scan(&gtid); err == nil && gtid.Valid {
-		coords.MySQLGTID = sanitizeBoundedASCII(gtid.String, 512)
+	if err := tx.QueryRowContext(ctx, `SELECT @@gtid_executed`).Scan(&gtid); err == nil && gtid.Valid && strings.TrimSpace(gtid.String) != "" {
+		val, trunc := sanitizeBoundedASCIIWithFlag(gtid.String, maxMySQLGTIDBytes)
+		coords.MySQLGTID = val
+		coords.GTIDScope = "server_global"
+		coords.GTIDTruncated = trunc
 	}
 	return coords
 }
@@ -547,8 +558,11 @@ func captureMySQLPostCommitCoords(conn *sql.Conn, engine string) *model.SQLExecR
 		CapturedAtUTC: nowUTCISO(),
 	}
 	var gtid sql.NullString
-	if err := conn.QueryRowContext(cCtx, `SELECT @@gtid_executed`).Scan(&gtid); err == nil && gtid.Valid {
-		coords.MySQLGTID = sanitizeBoundedASCII(gtid.String, 512)
+	if err := conn.QueryRowContext(cCtx, `SELECT @@gtid_executed`).Scan(&gtid); err == nil && gtid.Valid && strings.TrimSpace(gtid.String) != "" {
+		val, trunc := sanitizeBoundedASCIIWithFlag(gtid.String, maxMySQLGTIDBytes)
+		coords.MySQLGTID = val
+		coords.GTIDScope = "server_global"
+		coords.GTIDTruncated = trunc
 	}
 	// Try SHOW MASTER STATUS / SHOW BINARY LOG STATUS best-effort for binlog file+pos.
 	for _, stmt := range []string{`SHOW MASTER STATUS`, `SHOW BINARY LOG STATUS`} {

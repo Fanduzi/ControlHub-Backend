@@ -300,6 +300,8 @@ func All() []Operation {
 		{FreshAnyRole, "POST", "/changes/{id}/execution-plans", "/changes/1/execution-plans"},
 		{AuthenticatedRead, "GET", "/changes/{id}/execution", "/changes/1/execution"},
 		{FreshAnyRole, "POST", "/changes/{id}/execution", "/changes/1/execution"},
+		{FreshAnyRole, "POST", "/changes/{id}/execution/control", "/changes/1/execution/control"},
+		{FreshAnyRole, "POST", "/changes/{id}/execution/rollback", "/changes/1/execution/rollback"},
 		{RouterAdmin, "POST", "/changes/{id}/execution/reconcile", "/changes/1/execution/reconcile"},
 		{RouterAdmin, "GET", "/admin/query-credential-secrets", "/admin/query-credential-secrets"},
 		{RouterAdmin, "POST", "/admin/query-credential-secrets/rewrap", "/admin/query-credential-secrets/rewrap"},

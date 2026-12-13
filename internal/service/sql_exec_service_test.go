@@ -216,15 +216,22 @@ func (v *stubStepUpVerifier) IsUserMFAEnabled(context.Context, uint64) (bool, er
 }
 
 type stubSQLExecRepo struct {
-	preflight      SQLExecAdmitPreflight
-	admitProof     string
-	reconcileProof string
-	claimed        *SQLExecClaimedRun
-	dispatchCtx    *SQLExecDispatchContext
-	loadDispatchFn func(context.Context, uint64) (*SQLExecDispatchContext, error)
-	renewFn        func(context.Context, uint64, string, uint64, time.Duration) (bool, error)
-	finalized      *SQLExecFinalizeInput
-	sweptCount     int
+	preflight         SQLExecAdmitPreflight
+	admitProof        string
+	reconcileProof    string
+	claimed           *SQLExecClaimedRun
+	dispatchCtx       *SQLExecDispatchContext
+	loadDispatchFn    func(context.Context, uint64) (*SQLExecDispatchContext, error)
+	renewFn           func(context.Context, uint64, string, uint64, time.Duration) (bool, error)
+	finalized         *SQLExecFinalizeInput
+	sweptCount        int
+	controlReq        *model.ChangeSQLExecutionControlRequest
+	rollbackCtx       *SQLExecRollbackContext
+	rollbackBeginErr  error
+	rollbackBeginCnt  int
+	rollbackFin       *SQLExecRollbackFinalizeInput
+	rollbackFinCtxErr error
+	pollResult        SQLExecControlPollResult
 }
 
 func (r *stubSQLExecRepo) GetAdmitPreflight(context.Context, uint64) (SQLExecAdmitPreflight, error) {
@@ -273,6 +280,66 @@ func (r *stubSQLExecRepo) FinalizeExecutionWithAudit(_ context.Context, in SQLEx
 
 func (r *stubSQLExecRepo) SweepExpiredRunningExecutions(context.Context) (int, error) {
 	return r.sweptCount, nil
+}
+
+func (r *stubSQLExecRepo) ControlExecutionWithAudit(_ context.Context, _ AuthenticatedUser, changeID uint64, req model.ChangeSQLExecutionControlRequest) (model.ChangeSQLExecution, error) {
+	cp := req
+	r.controlReq = &cp
+	return model.ChangeSQLExecution{ID: 1, ChangeRequestID: changeID, Status: model.SQLExecStatusPaused, ControlSignal: req.Action, SignalSeq: 1}, nil
+}
+
+func (r *stubSQLExecRepo) GetRollbackContext(context.Context, uint64) (*SQLExecRollbackContext, error) {
+	if r.rollbackCtx == nil {
+		return nil, ErrSQLExecNotFound
+	}
+	return r.rollbackCtx, nil
+}
+
+func (r *stubSQLExecRepo) BeginRollbackWithAudit(_ context.Context, _ AuthenticatedUser, changeID uint64, _, _ string, _ time.Duration) (*SQLExecRollbackLock, error) {
+	r.rollbackBeginCnt++
+	if r.rollbackBeginErr != nil {
+		return nil, r.rollbackBeginErr
+	}
+	if r.rollbackCtx == nil {
+		return nil, ErrSQLExecNotFound
+	}
+	return &SQLExecRollbackLock{
+		ExecutionID:     r.rollbackCtx.Execution.ID,
+		ChangeRequestID: changeID,
+		ExecutionKey:    r.rollbackCtx.Execution.ExecutionKey,
+		PreviousStatus:  r.rollbackCtx.Execution.Status,
+		LeaseToken:      "0123456789abcdef0123456789abcdef",
+		AttemptEpoch:    r.rollbackCtx.Execution.AttemptEpoch + 1,
+		StepOrdinal:     2,
+		Plan:            r.rollbackCtx.Plan,
+		Credential:      r.rollbackCtx.Credential,
+		RecoveryCoords:  *r.rollbackCtx.Execution.RecoveryCoords,
+	}, nil
+}
+
+func (r *stubSQLExecRepo) FinalizeRollbackWithAudit(ctx context.Context, _ AuthenticatedUser, in SQLExecRollbackFinalizeInput) (model.ChangeSQLExecution, error) {
+	cp := in
+	r.rollbackFin = &cp
+	r.rollbackFinCtxErr = ctx.Err()
+	st := model.SQLExecStatusRolledBack
+	if in.Outcome == model.SQLExecStatusUnknown {
+		st = model.SQLExecStatusUnknown
+	} else if in.Outcome == model.SQLExecStatusFailed {
+		st = in.PreviousStatus
+	}
+	return model.ChangeSQLExecution{ID: in.ExecutionID, ChangeRequestID: in.ChangeRequestID, Status: st}, nil
+}
+
+func (r *stubSQLExecRepo) PollExecutionControlAndFreeze(context.Context, uint64, string, uint64) (SQLExecControlPollResult, error) {
+	return r.pollResult, nil
+}
+
+func (r *stubSQLExecRepo) UpdateExecutionProgress(context.Context, SQLExecProgressInput) error {
+	return nil
+}
+
+func (r *stubSQLExecRepo) UpdateStepStatus(context.Context, SQLExecStepUpdateInput) error {
+	return nil
 }
 
 func TestDBExecCredentialServiceLifecycleAndPolicyVersion(t *testing.T) {

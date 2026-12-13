@@ -23,6 +23,10 @@ var (
 	ErrSQLExecInvalidState             = errors.New("SQL execution is not in a valid state for this operation")
 	ErrSQLExecTargetBusy               = errors.New("another active or unreconciled SQL execution holds the target database lock")
 	ErrSQLExecStepUpRequired           = errors.New("fresh TOTP step-up verification is required for production SQL execution")
+	ErrSQLExecDDLAlgorithmUnsupported  = errors.New("requested online DDL algorithm is not supported by target server")
+	ErrSQLExecLagTimeout               = errors.New("replica lag hold timeout exceeded")
+	ErrSQLExecRollbackUnavailable      = errors.New("PostgreSQL local rollback is unavailable or expired")
+	ErrSQLExecCommitAmbiguous          = errors.New("SQL execution or rollback commit outcome is ambiguous and requires manual reconciliation")
 )
 
 // DBExecCredentialAAD returns the immutable Vault AES-256-GCM AAD binding for
@@ -159,12 +163,97 @@ type SQLExecClaimedRun struct {
 // SQLExecDispatchContext holds all live control-plane facts loaded by the
 // worker immediately prior to opening the isolated target write connection.
 type SQLExecDispatchContext struct {
+	Execution       model.ChangeSQLExecution
 	Change          model.ChangeRequest
 	ChangeSpecValid bool
 	Plan            model.ChangeSQLExecutionPlan
 	Credential      model.DBExecCredentialRecord
 	LiveResource    DBExecLiveResourceInfo
 	BlockingFreezes []model.GovernanceWindow
+	OpaqueCursor    string
+}
+
+// SQLExecControlPollResult holds live operator control signal, freeze posture,
+// and lease ownership polled by a running worker between batches or DDL retries.
+type SQLExecControlPollResult struct {
+	SignalSeq     uint64
+	ControlSignal string
+	Params        *model.SQLExecControlParams
+	FreezeActive  bool
+	LeaseLost     bool
+}
+
+// SQLExecProgressInput updates live progress and throttle/cursor telemetry under lease fencing.
+type SQLExecProgressInput struct {
+	ExecutionID        uint64
+	LeaseToken         string
+	AttemptEpoch       uint64
+	CurrentBatch       uint32
+	RowsMatched        uint64
+	RowsAffected       uint64
+	ProgressPercent    float64
+	AckedSignalSeq     uint64
+	ExternalJobRef     string
+	OpaqueCursor       string
+	ThrottleStateJSON  json.RawMessage
+	RecoveryCoordsJSON json.RawMessage
+}
+
+// SQLExecStepUpdateInput updates one step ordinal row during multi-step execution.
+type SQLExecStepUpdateInput struct {
+	ExecutionID   uint64
+	StepOrdinal   int
+	Status        string
+	RowsMatched   uint64
+	RowsAffected  uint64
+	TelemetryJSON json.RawMessage
+	ErrorCode     string
+	ErrorSummary  string
+}
+
+// SQLExecRollbackContext carries live verified state needed for governed
+// PostgreSQL target-local CAS rollback outside the control-plane TX.
+type SQLExecRollbackContext struct {
+	Change                model.ChangeRequest
+	Execution             model.ChangeSQLExecution
+	Plan                  model.ChangeSQLExecutionPlan
+	Credential            model.DBExecCredentialRecord
+	LiveResource          DBExecLiveResourceInfo
+	ParentEnvironmentTier *string
+	TargetEnvironmentTier string
+	BlockingFreezes       []model.GovernanceWindow
+}
+
+// SQLExecRollbackLock holds the acquired lock-holding rollback lease and live
+// verified execution/plan/credential metadata before touching PostgreSQL.
+type SQLExecRollbackLock struct {
+	ExecutionID     uint64
+	ChangeRequestID uint64
+	ExecutionKey    string
+	PreviousStatus  string
+	LeaseToken      string
+	AttemptEpoch    uint64
+	StepOrdinal     int
+	Plan            model.ChangeSQLExecutionPlan
+	Credential      model.DBExecCredentialRecord
+	RecoveryCoords  model.SQLExecRecoveryCoords
+}
+
+// SQLExecRollbackFinalizeInput settles a lease-fenced PostgreSQL local rollback outcome atomically.
+type SQLExecRollbackFinalizeInput struct {
+	ExecutionID     uint64
+	ChangeRequestID uint64
+	LeaseToken      string
+	AttemptEpoch    uint64
+	StepOrdinal     int
+	PreviousStatus  string
+	Outcome         string // succeeded, failed, unknown
+	Telemetry       model.SQLExecRollbackTelemetry
+	ErrorCode       string
+	ErrorSummary    string
+	Reason          string
+	StepUpProofRef  string
+	Now             time.Time
 }
 
 // SQLExecFinalizeInput carries the worker's lease-fenced outcome update.
@@ -173,28 +262,41 @@ type SQLExecFinalizeInput struct {
 	ChangeRequestID    uint64
 	LeaseToken         string
 	AttemptEpoch       uint64
-	Outcome            string // succeeded, failed, unknown
+	Outcome            string // succeeded, failed, unknown, paused, cancelled
 	RowsMatched        uint64
 	RowsAffected       uint64
 	BatchCount         uint32
+	AckedSignalSeq     uint64
+	ExternalJobRef     string
+	OpaqueCursor       string
 	RecoveryCoordsJSON json.RawMessage
+	ThrottleStateJSON  json.RawMessage
 	TelemetryJSON      json.RawMessage
+	StepResults        []SQLExecStepUpdateInput
 	ErrorCode          string
 	ErrorSummary       string
 	Now                time.Time
 }
 
 // SQLExecRepository persists managed SQL execution admission, HA worker leasing,
-// finalization, expired-lease unknown sweeps, and admin reconciliation.
+// progress/control signals, finalization, expired-lease unknown sweeps,
+// PostgreSQL local rollback, and admin reconciliation.
 type SQLExecRepository interface {
 	GetAdmitPreflight(ctx context.Context, changeID uint64) (SQLExecAdmitPreflight, error)
 	GetExecutionByChangeID(ctx context.Context, changeID uint64) (model.ChangeSQLExecution, *string, string, error)
 	AdmitExecutionWithAudit(ctx context.Context, actor AuthenticatedUser, changeID uint64, req model.ChangeSQLExecutionAdmitRequest, stepUpProofRef string) (model.ChangeSQLExecution, error)
 	ReconcileUnknownExecutionWithAudit(ctx context.Context, actor AuthenticatedUser, changeID uint64, finalOutcome, note, stepUpProofRef string) (model.ChangeSQLExecution, error)
+	ControlExecutionWithAudit(ctx context.Context, actor AuthenticatedUser, changeID uint64, req model.ChangeSQLExecutionControlRequest) (model.ChangeSQLExecution, error)
+	GetRollbackContext(ctx context.Context, changeID uint64) (*SQLExecRollbackContext, error)
+	BeginRollbackWithAudit(ctx context.Context, actor AuthenticatedUser, changeID uint64, reason, stepUpProofRef string, leaseTTL time.Duration) (*SQLExecRollbackLock, error)
+	FinalizeRollbackWithAudit(ctx context.Context, actor AuthenticatedUser, in SQLExecRollbackFinalizeInput) (model.ChangeSQLExecution, error)
 
 	ClaimNextQueuedExecution(ctx context.Context, workerID string, leaseTTL time.Duration) (*SQLExecClaimedRun, error)
 	LoadDispatchContext(ctx context.Context, execID uint64) (*SQLExecDispatchContext, error)
 	RenewExecutionLease(ctx context.Context, execID uint64, leaseToken string, attemptEpoch uint64, leaseTTL time.Duration) (bool, error)
+	PollExecutionControlAndFreeze(ctx context.Context, execID uint64, leaseToken string, attemptEpoch uint64) (SQLExecControlPollResult, error)
+	UpdateExecutionProgress(ctx context.Context, in SQLExecProgressInput) error
+	UpdateStepStatus(ctx context.Context, in SQLExecStepUpdateInput) error
 	FinalizeExecutionWithAudit(ctx context.Context, in SQLExecFinalizeInput) error
 	SweepExpiredRunningExecutions(ctx context.Context) (int, error)
 }

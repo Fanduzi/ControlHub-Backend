@@ -40,10 +40,13 @@ func TestCredential(ctx context.Context, engine, rawDSN, sampleDB string, policy
 		if err := db.QueryRowContext(probeCtx, `SELECT VERSION()`).Scan(&ver); err != nil {
 			return CredentialProbeResult{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
 		}
+		var verComment sql.NullString
+		_ = db.QueryRowContext(probeCtx, `SELECT @@version_comment`).Scan(&verComment)
+		ident := ParseServerIdentity(engine, ver, verComment.String)
 		return CredentialProbeResult{
 			Engine:        strings.ToLower(strings.TrimSpace(engine)),
-			ServerFlavor:  detectMySQLFlavor(ver, engine),
-			EngineVersion: sanitizeBoundedText(ver, 128),
+			ServerFlavor:  ident.Flavor,
+			EngineVersion: ident.RawVersion,
 		}, nil
 
 	case model.DBExecEnginePostgreSQL:
@@ -122,8 +125,12 @@ func inspectMySQLTableSafetyOn(
 	if err := q.QueryRowContext(ctx, `SELECT VERSION()`).Scan(&ver); err != nil {
 		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
 	}
-	meta.ServerFlavor = detectMySQLFlavor(ver, engine)
-	meta.EngineVersion = sanitizeBoundedText(ver, 128)
+	var verComment sql.NullString
+	_ = q.QueryRowContext(ctx, `SELECT @@version_comment`).Scan(&verComment)
+	ident := ParseServerIdentity(engine, ver, verComment.String)
+	meta.ServerFlavor = ident.Flavor
+	meta.EngineVersion = ident.RawVersion
+	meta.VersionComment = ident.RawComment
 
 	// 1. Table existence, type, and storage engine.
 	var tblType sql.NullString
@@ -217,14 +224,39 @@ func inspectMySQLTableSafetyOn(
 		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
 	}
 
-	// 5. Inbound FK ON DELETE / ON UPDATE CASCADE children.
+	// 5. Inbound FK children with mutating referential actions (CASCADE, SET NULL, SET DEFAULT).
 	if err := q.QueryRowContext(ctx, `
 		SELECT COUNT(*)
 		FROM information_schema.REFERENTIAL_CONSTRAINTS
 		WHERE UNIQUE_CONSTRAINT_SCHEMA = ? AND REFERENCED_TABLE_NAME = ?
-		  AND (UPPER(DELETE_RULE) = 'CASCADE' OR UPPER(UPDATE_RULE) = 'CASCADE')
+		  AND (
+		      UPPER(DELETE_RULE) IN ('CASCADE', 'SET NULL', 'SET DEFAULT')
+		      OR UPPER(UPDATE_RULE) IN ('CASCADE', 'SET NULL', 'SET DEFAULT')
+		  )
 	`, databaseName, meta.TableName).Scan(&meta.CascadeChildFKCount); err != nil {
 		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
+	}
+
+	// 6. MySQL/Percona 8.0.29+ / 8.4+ InnoDB INSTANT row version counter.
+	// Strictly gated off MariaDB, TiDB, and MySQL 5.7 where this column does not exist.
+	// If unreadable or NULL on >= 8.0.29, leave InnoDBTotalRowVers nil and record
+	// InnoDBTotalRowVersErr so mysql_instant fails closed while non-INSTANT modes remain unaffected.
+	if ident.SupportsInnoDBRowVersionCounter() && strings.EqualFold(meta.StorageEngine, "InnoDB") {
+		var totalRowVers sql.NullInt64
+		innodbName := databaseName + "/" + meta.TableName
+		rvErr := q.QueryRowContext(ctx, `
+			SELECT TOTAL_ROW_VERSIONS
+			FROM information_schema.INNODB_TABLES
+			WHERE NAME = ?
+		`, innodbName).Scan(&totalRowVers)
+		if rvErr != nil {
+			meta.InnoDBTotalRowVersErr = sanitizeDriverError(rvErr)
+		} else if !totalRowVers.Valid {
+			meta.InnoDBTotalRowVersErr = "TOTAL_ROW_VERSIONS returned NULL"
+		} else {
+			v := totalRowVers.Int64
+			meta.InnoDBTotalRowVers = &v
+		}
 	}
 
 	return meta, nil
@@ -270,6 +302,12 @@ func inspectPGTableSafetyOn(
 		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
 	}
 	meta.EngineVersion = sanitizeBoundedText(ver, 128)
+
+	// When tableName is empty (e.g. DROP INDEX CONCURRENTLY without explicit table),
+	// return server version metadata cleanly without querying pg_class.
+	if strings.TrimSpace(tableName) == "" {
+		return meta, nil
+	}
 
 	// 1. Relation OID, relkind, relpersistence.
 	var (
@@ -371,11 +409,12 @@ func inspectPGTableSafetyOn(
 		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
 	}
 
-	// 5. Inbound FK ON DELETE / ON UPDATE CASCADE children.
+	// 5. Inbound FK children with mutating referential actions (CASCADE='c', SET NULL='n', SET DEFAULT='d').
 	if err := q.QueryRow(ctx, `
 		SELECT COUNT(*)
 		FROM pg_catalog.pg_constraint
-		WHERE confrelid = $1 AND contype = 'f' AND (confdeltype = 'c' OR confupdtype = 'c')
+		WHERE confrelid = $1 AND contype = 'f'
+		  AND (confdeltype IN ('c', 'n', 'd') OR confupdtype IN ('c', 'n', 'd'))
 	`, relOID).Scan(&meta.CascadeChildFKCount); err != nil {
 		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
 	}
@@ -416,6 +455,9 @@ func verifyPreMutationTableDrift(engine string, step model.SQLExecPlanStep, meta
 		if cm.Generated {
 			return fmt.Errorf("modified column %q is now a generated column", col)
 		}
+		if expectedType, hasType := step.ModifiedColumnTypes[col]; hasType && expectedType != "" && !strings.EqualFold(cm.DataType, expectedType) {
+			return fmt.Errorf("modified column %q type drifted from %q to %q", col, expectedType, cm.DataType)
+		}
 	}
 	return nil
 }
@@ -445,21 +487,7 @@ func isMySQLIntegerType(dataType string) bool {
 }
 
 func detectMySQLFlavor(version, engine string) string {
-	lower := strings.ToLower(version)
-	switch {
-	case strings.Contains(lower, "tidb") || strings.EqualFold(engine, model.DBExecEngineTiDB):
-		return "tidb"
-	case strings.Contains(lower, "mariadb"):
-		return "mariadb"
-	case strings.Contains(lower, "percona"):
-		return "percona"
-	case strings.HasPrefix(lower, "8.4"):
-		return "mysql_84"
-	case strings.HasPrefix(lower, "8.0"):
-		return "mysql_80"
-	default:
-		return "mysql"
-	}
+	return ParseServerIdentity(engine, version, "").Flavor
 }
 
 func nowUTCISO() string {

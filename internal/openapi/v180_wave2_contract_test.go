@@ -105,10 +105,10 @@ func TestOpenAPIV180Wave2RemediationAndMultiEngineContract(t *testing.T) {
 		}
 	}
 
-	// Verify all 5 Wave 2 controlled error codes exist with unique length 179 (167 + 12 v1.9.0 Wave 1 codes).
+	// Verify all 5 Wave 2 controlled error codes exist with unique length 183 (167 + 12 v1.9.0 Wave 1 + 4 Wave 2 codes).
 	errEnum := doc.Components.Schemas["ErrorResponse"].Value.Properties["error"].Value.Enum
-	if len(errEnum) != 179 {
-		t.Fatalf("ErrorResponse.error enum count = %d, want 179", len(errEnum))
+	if len(errEnum) != 183 {
+		t.Fatalf("ErrorResponse.error enum count = %d, want 183", len(errEnum))
 	}
 	seenErr := make(map[string]struct{}, len(errEnum))
 	var errStrings []string

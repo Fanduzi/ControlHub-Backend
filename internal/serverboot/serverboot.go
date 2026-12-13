@@ -76,6 +76,8 @@ type Parts struct {
 	UserMFAService *service.UserMFAService
 	// DBDiagnosticsService exposes the concrete database diagnostics & remediation service.
 	DBDiagnosticsService *service.DBDiagnosticsService
+	// SQLExecService exposes the concrete managed SQL execution & rollback service.
+	SQLExecService *service.SQLExecService
 	// SQLExecWorker runs the background HA managed SQL change execution loop.
 	// Closed STRICTLY FIRST before ActiveQueryRegistry, OutboxWorker,
 	// WebhookDispatcher, AuditGroupCommitter, ControlPlaneStore, TargetPools,
@@ -542,6 +544,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			LoginRateLimiter:      loginRateLimiter,
 			UserMFAService:        userMFASvc,
 			DBDiagnosticsService:  dbDiagnosticsSvc,
+			SQLExecService:        sqlExec.execSvc,
 			SQLExecWorker:         sqlExec.worker,
 			CHPreview:             preview,
 			VaultKeyring:          credKeyring,

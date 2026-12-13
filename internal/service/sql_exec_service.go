@@ -7,23 +7,41 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
+	"github.com/fan/controlhub/internal/config"
+	"github.com/fan/controlhub/internal/credvault"
 	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/sqlexec"
 )
 
 // SQLExecStepUpVerifier verifies single-use RFC 6238 step-up TOTP codes for
-// production SQL change execution admission and reconciliation.
+// production SQL change execution admission, rollback, and reconciliation.
 type SQLExecStepUpVerifier interface {
 	VerifyStepUpTOTP(ctx context.Context, userID uint64, code string) (string, error)
 	IsUserMFAEnabled(ctx context.Context, userID uint64) (bool, error)
 }
 
+type pgLocalRollbackExecFunc func(
+	ctx context.Context,
+	rawDSN string,
+	policy sqlexec.DSNPolicy,
+	pin sqlexec.TargetPin,
+	step model.SQLExecPlanStep,
+	coords model.SQLExecRecoveryCoords,
+	bounds model.SQLExecPlanBounds,
+) sqlexec.PGRollbackResult
+
 // SQLExecService orchestrates governed managed SQL execution admission, status
-// inspection, and audited admin reconciliation of ambiguous ('unknown') runs.
+// inspection, operator control signals, PostgreSQL CAS local rollback, and
+// audited admin reconciliation of ambiguous ('unknown') runs.
 type SQLExecService struct {
-	repo   SQLExecRepository
-	stepUp SQLExecStepUpVerifier
-	clock  Clock
+	repo       SQLExecRepository
+	stepUp     SQLExecStepUpVerifier
+	clock      Clock
+	keyring    *credvault.Keyring
+	cfg        config.SQLExecConfig
+	rollbackFn pgLocalRollbackExecFunc
 }
 
 // NewSQLExecService constructs a SQLExecService.
@@ -31,11 +49,31 @@ func NewSQLExecService(repo SQLExecRepository, stepUp SQLExecStepUpVerifier, clo
 	if clock == nil {
 		clock = realSystemClock{}
 	}
+	exec := sqlexec.NewExecutor()
 	return &SQLExecService{
-		repo:   repo,
-		stepUp: stepUp,
-		clock:  clock,
+		repo:       repo,
+		stepUp:     stepUp,
+		clock:      clock,
+		rollbackFn: exec.ExecutePGLocalRollback,
 	}
+}
+
+// WithRollbackSupport wires Vault decryption and DSN policy required to execute
+// governed PostgreSQL target-local CAS rollback.
+func (s *SQLExecService) WithRollbackSupport(keyring *credvault.Keyring, cfg config.SQLExecConfig) *SQLExecService {
+	if s != nil {
+		s.keyring = keyring
+		s.cfg = cfg
+	}
+	return s
+}
+
+// WithPGRollbackExecutor overrides PostgreSQL local rollback execution for tests.
+func (s *SQLExecService) WithPGRollbackExecutor(fn pgLocalRollbackExecFunc) *SQLExecService {
+	if s != nil && fn != nil {
+		s.rollbackFn = fn
+	}
+	return s
 }
 
 // GetExecution returns the 1:1 managed execution record and its steps for
@@ -179,6 +217,285 @@ func (s *SQLExecService) ReconcileExecution(
 	}
 
 	return s.repo.ReconcileUnknownExecutionWithAudit(ctx, actor, changeID, finalOutcome, note, stepUpProof)
+}
+
+// ControlExecution issues pause, resume, cancel, or throttle_update control
+// signals on an active or paused managed SQL execution under live AccessScope
+// and production MFA enforcement. Resume re-verifies freezes, credential
+// policy_version, and CMDB endpoint drift before re-queueing.
+func (s *SQLExecService) ControlExecution(
+	ctx context.Context,
+	actor AuthenticatedUser,
+	changeID uint64,
+	req model.ChangeSQLExecutionControlRequest,
+) (model.ChangeSQLExecution, error) {
+	if actor.ID == 0 || actor.Role == "viewer" {
+		return model.ChangeSQLExecution{}, ErrQueryCredentialForbidden
+	}
+	if changeID == 0 {
+		return model.ChangeSQLExecution{}, fmt.Errorf("%w: change id must be positive", ErrValidationFailed)
+	}
+	action, err := model.ValidateSQLExecControlAction(req.Action)
+	if err != nil {
+		return model.ChangeSQLExecution{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
+	}
+	req.Action = action
+
+	if action == model.SQLExecSignalThrottleUpdate {
+		if req.BatchSize == nil && req.SleepMs == nil && req.MaxLagMs == nil {
+			return model.ChangeSQLExecution{}, fmt.Errorf("%w: throttle_update requires at least one of batchSize, sleepMs, or maxLagMs", ErrValidationFailed)
+		}
+		if req.BatchSize != nil && (*req.BatchSize < model.MinSQLExecBatchSize || *req.BatchSize > model.MaxSQLExecBatchSize) {
+			return model.ChangeSQLExecution{}, fmt.Errorf("%w: batchSize must be between %d and %d", ErrValidationFailed, model.MinSQLExecBatchSize, model.MaxSQLExecBatchSize)
+		}
+		if req.SleepMs != nil && *req.SleepMs > model.MaxSQLExecSleepMs {
+			return model.ChangeSQLExecution{}, fmt.Errorf("%w: sleepMs must be between 0 and %d", ErrValidationFailed, model.MaxSQLExecSleepMs)
+		}
+		if req.MaxLagMs != nil && *req.MaxLagMs > model.MaxSQLExecMaxLagMs {
+			return model.ChangeSQLExecution{}, fmt.Errorf("%w: maxLagMs must be between 0 and %d", ErrValidationFailed, model.MaxSQLExecMaxLagMs)
+		}
+	} else if req.BatchSize != nil || req.SleepMs != nil || req.MaxLagMs != nil {
+		return model.ChangeSQLExecution{}, fmt.Errorf("%w: batchSize, sleepMs, and maxLagMs are only permitted for action=throttle_update", ErrValidationFailed)
+	}
+
+	return s.repo.ControlExecutionWithAudit(ctx, actor, changeID, req)
+}
+
+// RollbackExecution executes governed CAS drift-safe target-local rollback for
+// a PostgreSQL dml_batched execution that captured _controlhub_rollback.rb_<key>.
+// Enforces fresh non-viewer operator session, live AccessScope, production
+// Step-Up TOTP, and live freeze checks before touching the target database.
+func (s *SQLExecService) RollbackExecution(
+	ctx context.Context,
+	actor AuthenticatedUser,
+	changeID uint64,
+	req model.ChangeSQLExecutionRollbackRequest,
+) (model.ChangeSQLExecutionRollbackResponse, error) {
+	if actor.ID == 0 || actor.Role == "viewer" {
+		return model.ChangeSQLExecutionRollbackResponse{}, ErrQueryCredentialForbidden
+	}
+	if changeID == 0 {
+		return model.ChangeSQLExecutionRollbackResponse{}, fmt.Errorf("%w: change id must be positive", ErrValidationFailed)
+	}
+	reason, err := model.ValidateGovernanceText("reason", req.Reason, model.MinSQLExecRollbackReasonRune, model.MaxSQLExecRollbackReasonRune, true)
+	if err != nil {
+		return model.ChangeSQLExecutionRollbackResponse{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
+	}
+	if s.keyring == nil {
+		return model.ChangeSQLExecutionRollbackResponse{}, errors.New("credential vault keyring is not configured for rollback")
+	}
+
+	rbCtx, err := s.repo.GetRollbackContext(ctx, changeID)
+	if err != nil {
+		return model.ChangeSQLExecutionRollbackResponse{}, err
+	}
+	if err := RequireMFAForProductionTier(ctx, rbCtx.ParentEnvironmentTier); err != nil {
+		return model.ChangeSQLExecutionRollbackResponse{}, err
+	}
+	if rbCtx.TargetEnvironmentTier != "" {
+		tTier := rbCtx.TargetEnvironmentTier
+		if err := RequireMFAForProductionTier(ctx, &tTier); err != nil {
+			return model.ChangeSQLExecutionRollbackResponse{}, err
+		}
+	}
+
+	switch rbCtx.Execution.Status {
+	case model.SQLExecStatusSucceeded, model.SQLExecStatusCancelled, model.SQLExecStatusFailed:
+	default:
+		return model.ChangeSQLExecutionRollbackResponse{}, ErrSQLExecInvalidState
+	}
+	if rbCtx.Execution.Engine != model.DBExecEnginePostgreSQL ||
+		rbCtx.Execution.ExecutionMode != model.SQLExecModeDMLBatched ||
+		rbCtx.Execution.RecoveryCoords == nil ||
+		rbCtx.Execution.RecoveryCoords.PGRollbackSchema != model.PGRollbackSchemaName ||
+		!model.IsValidPGRollbackTableName(rbCtx.Execution.RecoveryCoords.PGRollbackTable) ||
+		len(rbCtx.Plan.RenderedSteps) == 0 {
+		return model.ChangeSQLExecutionRollbackResponse{}, ErrSQLExecRollbackUnavailable
+	}
+
+	if rbCtx.LiveResource.EnvironmentTier != "" {
+		liveTier := rbCtx.LiveResource.EnvironmentTier
+		if err := RequireMFAForProductionTier(ctx, &liveTier); err != nil {
+			return model.ChangeSQLExecutionRollbackResponse{}, err
+		}
+	}
+	if !rbCtx.Credential.Enabled ||
+		rbCtx.LiveResource.Archived ||
+		rbCtx.LiveResource.ResourceType != "database_instance" ||
+		!strings.EqualFold(strings.TrimSpace(rbCtx.LiveResource.ProfileHost), strings.TrimSpace(rbCtx.Credential.BoundHost)) ||
+		rbCtx.LiveResource.ProfilePort != rbCtx.Credential.BoundPort ||
+		(rbCtx.Execution.ExecCredentialPolicyVersion > 0 && rbCtx.Credential.PolicyVersion != rbCtx.Execution.ExecCredentialPolicyVersion) ||
+		(rbCtx.LiveResource.EnvironmentTier != "" && rbCtx.Plan.TargetEnvironmentTier != "" && !strings.EqualFold(rbCtx.LiveResource.EnvironmentTier, rbCtx.Plan.TargetEnvironmentTier)) ||
+		(rbCtx.Credential.ResourceID > 0 && rbCtx.Plan.TargetResourceID > 0 && rbCtx.Credential.ResourceID != rbCtx.Plan.TargetResourceID) ||
+		(len(rbCtx.Credential.AllowedDatabases) > 0 && rbCtx.Plan.DatabaseName != "" && !containsFold(rbCtx.Credential.AllowedDatabases, rbCtx.Plan.DatabaseName)) ||
+		(len(rbCtx.Credential.AllowedModes) > 0 && rbCtx.Plan.ExecutionMode != "" && !containsFold(rbCtx.Credential.AllowedModes, rbCtx.Plan.ExecutionMode)) {
+		return model.ChangeSQLExecutionRollbackResponse{}, ErrSQLExecPlanMismatch
+	}
+	if len(rbCtx.BlockingFreezes) > 0 {
+		return model.ChangeSQLExecutionRollbackResponse{}, ErrChangeFreezeActive
+	}
+
+	stepUpProof, err := s.verifyStepUpIfRequired(ctx, actor.ID, rbCtx.ParentEnvironmentTier, rbCtx.TargetEnvironmentTier, req.TOTPCode)
+	if err != nil {
+		return model.ChangeSQLExecutionRollbackResponse{}, err
+	}
+
+	// Atomically acquire the lock-holding rollback lease (status='running',
+	// uk_cse_active_target_db held) strictly BEFORE opening PostgreSQL!
+	rollbackLeaseTTL := defaultSQLExecLeaseTTL
+	lock, err := s.repo.BeginRollbackWithAudit(ctx, actor, changeID, reason, stepUpProof, rollbackLeaseTTL)
+	if err != nil {
+		return model.ChangeSQLExecutionRollbackResponse{}, err
+	}
+	lockAcquiredAt := s.clock.Now()
+
+	// Always settle using a bounded detached context.Background() (15s) fenced on
+	// (id, lease_token, attempt_epoch) so an HTTP client disconnect after PG commit
+	// never loses settlement!
+	settleRollback := func(outcome string, tel model.SQLExecRollbackTelemetry, errCode, errSummary string) (model.ChangeSQLExecution, error) {
+		settleCtx, settleCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer settleCancel()
+		return s.repo.FinalizeRollbackWithAudit(settleCtx, actor, SQLExecRollbackFinalizeInput{
+			ExecutionID:     lock.ExecutionID,
+			ChangeRequestID: lock.ChangeRequestID,
+			LeaseToken:      lock.LeaseToken,
+			AttemptEpoch:    lock.AttemptEpoch,
+			StepOrdinal:     lock.StepOrdinal,
+			PreviousStatus:  lock.PreviousStatus,
+			Outcome:         outcome,
+			Telemetry:       tel,
+			ErrorCode:       errCode,
+			ErrorSummary:    errSummary,
+			Reason:          reason,
+			StepUpProofRef:  stepUpProof,
+			Now:             s.clock.Now().UTC().Truncate(time.Microsecond),
+		})
+	}
+
+	rawDSN, err := s.keyring.DecryptContext(ctx, DBExecCredentialAAD(lock.Credential.SecretRef), lock.Credential.DSNCiphertext)
+	if err != nil {
+		_, _ = settleRollback(model.SQLExecStatusFailed, model.SQLExecRollbackTelemetry{RollbackTable: lock.RecoveryCoords.PGRollbackTable}, model.SQLExecErrTargetError, "failed to decrypt execution credential")
+		return model.ChangeSQLExecutionRollbackResponse{}, errors.New("failed to decrypt execution credential")
+	}
+
+	policy := sqlexec.DSNPolicy{
+		IsProduction:    s.cfg.IsProduction,
+		SSRF:            s.cfg.SSRFPolicy(),
+		AllowUnixSocket: s.cfg.AllowUnixSocket,
+		ConnectTimeout:  5 * time.Second,
+	}
+	pin := sqlexec.TargetPin{
+		Host: strings.TrimSpace(lock.Credential.BoundHost),
+		Port: lock.Credential.BoundPort,
+	}
+
+	// Renew rollback lease while PostgreSQL CAS rollback runs so long rollbacks
+	// stay leased and lost leases cancel cleanly before opening the next batch.
+	rbRunCtx, cancelRB := context.WithCancel(ctx)
+	renewDone := make(chan struct{})
+	go s.renewRollbackLeaseLoop(rbRunCtx, lock, lockAcquiredAt.Add(rollbackLeaseTTL), rollbackLeaseTTL, cancelRB, renewDone)
+
+	res := s.rollbackFn(rbRunCtx, rawDSN, policy, pin, lock.Plan.RenderedSteps[0], lock.RecoveryCoords, lock.Plan.Bounds)
+	cancelRB()
+	<-renewDone
+
+	updatedExec, settleErr := settleRollback(string(res.Outcome), res.Telemetry, res.ErrorCode, res.ErrorSummary)
+	if settleErr != nil {
+		return model.ChangeSQLExecutionRollbackResponse{}, settleErr
+	}
+
+	switch res.Outcome {
+	case sqlexec.ExecOutcomeSucceeded:
+		return model.ChangeSQLExecutionRollbackResponse{
+			Execution: updatedExec,
+			Rollback:  res.Telemetry,
+		}, nil
+	case sqlexec.ExecOutcomeUnknown:
+		return model.ChangeSQLExecutionRollbackResponse{
+			Execution: updatedExec,
+			Rollback:  res.Telemetry,
+		}, fmt.Errorf("%w: %s", ErrSQLExecCommitAmbiguous, res.ErrorSummary)
+	default:
+		if res.ErrorCode == model.SQLExecErrRollbackUnavailable {
+			return model.ChangeSQLExecutionRollbackResponse{}, fmt.Errorf("%w: %s", ErrSQLExecRollbackUnavailable, res.ErrorSummary)
+		}
+		if res.ErrorCode == model.SQLExecErrPlanMismatch {
+			return model.ChangeSQLExecutionRollbackResponse{}, fmt.Errorf("%w: %s", ErrSQLExecPlanMismatch, res.ErrorSummary)
+		}
+		return model.ChangeSQLExecutionRollbackResponse{}, fmt.Errorf("%w: %s", ErrDBExecCredentialUnreachable, res.ErrorSummary)
+	}
+}
+
+func (s *SQLExecService) renewRollbackLeaseLoop(
+	ctx context.Context,
+	lock *SQLExecRollbackLock,
+	confirmedExpiresAt time.Time,
+	leaseTTL time.Duration,
+	cancelRun context.CancelFunc,
+	done chan struct{},
+) {
+	defer close(done)
+	safetyMargin := defaultSQLExecLeaseSafetyMargin
+	if safetyMargin >= leaseTTL/2 {
+		safetyMargin = leaseTTL / 4
+	}
+	interval := leaseTTL / 3
+	if interval < 50*time.Millisecond {
+		interval = 50 * time.Millisecond
+	}
+	safetyDeadline := confirmedExpiresAt.Add(-safetyMargin)
+	rem := safetyDeadline.Sub(s.clock.Now())
+	if rem <= 0 {
+		cancelRun()
+		return
+	}
+	safetyTimer := time.NewTimer(rem)
+	defer safetyTimer.Stop()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-safetyTimer.C:
+			cancelRun()
+			return
+		case <-ticker.C:
+			attemptStart := s.clock.Now()
+			renewCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ok, err := s.repo.RenewExecutionLease(renewCtx, lock.ExecutionID, lock.LeaseToken, lock.AttemptEpoch, leaseTTL)
+			cancel()
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				if !s.clock.Now().Before(safetyDeadline) {
+					cancelRun()
+					return
+				}
+				continue
+			}
+			if !ok {
+				cancelRun()
+				return
+			}
+			confirmedExpiresAt = attemptStart.Add(leaseTTL)
+			safetyDeadline = confirmedExpiresAt.Add(-safetyMargin)
+			nextRem := safetyDeadline.Sub(s.clock.Now())
+			if nextRem <= 0 {
+				cancelRun()
+				return
+			}
+			if !safetyTimer.Stop() {
+				select {
+				case <-safetyTimer.C:
+				default:
+				}
+			}
+			safetyTimer.Reset(nextRem)
+		}
+	}
 }
 
 func (s *SQLExecService) verifyStepUpIfRequired(

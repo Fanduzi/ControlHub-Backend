@@ -65,6 +65,101 @@ func CompileDMLSingleTX(in CompileInput) ([]model.SQLExecPlanStep, error) {
 	}
 }
 
+// CompileDMLBatched validates the SQL AST, live read-only table safety
+// metadata, and batched throttling bounds, emitting an immutable compiled
+// ascending-PK cursor batched DML plan step.
+func CompileDMLBatched(in CompileInput) ([]model.SQLExecPlanStep, error) {
+	normEngine := strings.ToLower(strings.TrimSpace(in.Engine))
+	cleanSQL, err := preValidateSQLText(normEngine, in.SQL)
+	if err != nil {
+		return nil, err
+	}
+	if in.Bounds.MaxAffectedRows == 0 || in.Bounds.MaxAffectedRows > model.MaxDBExecDMLRowsCeiling {
+		return nil, fmt.Errorf("%w: maxAffectedRows out of bounds", ErrPlanRejected)
+	}
+	if in.Bounds.BatchSize < model.MinSQLExecBatchSize || in.Bounds.BatchSize > model.MaxSQLExecBatchSize {
+		return nil, fmt.Errorf("%w: batchSize must be between %d and %d", ErrPlanRejected, model.MinSQLExecBatchSize, model.MaxSQLExecBatchSize)
+	}
+	if in.Bounds.SleepMs > model.MaxSQLExecSleepMs {
+		return nil, fmt.Errorf("%w: sleepMs must be between 0 and %d", ErrPlanRejected, model.MaxSQLExecSleepMs)
+	}
+	if in.Bounds.MaxLagMs > model.MaxSQLExecMaxLagMs {
+		return nil, fmt.Errorf("%w: maxLagMs must be between 0 and %d", ErrPlanRejected, model.MaxSQLExecMaxLagMs)
+	}
+	if in.Bounds.LagCheckMode == model.SQLExecLagCheckRequired && in.Bounds.MaxLagMs == 0 {
+		return nil, fmt.Errorf("%w: lagCheckMode=required requires maxLagMs > 0", ErrPlanRejected)
+	}
+	if in.Bounds.EnableLocalRollback {
+		if normEngine != model.DBExecEnginePostgreSQL {
+			return nil, fmt.Errorf("%w: enableLocalRollback is only supported on PostgreSQL", ErrPlanRejected)
+		}
+		if in.Bounds.RollbackTTLHours < 1 || in.Bounds.RollbackTTLHours > model.MaxSQLExecRollbackTTLHours {
+			return nil, fmt.Errorf("%w: rollbackTtlHours must be between 1 and %d", ErrPlanRejected, model.MaxSQLExecRollbackTTLHours)
+		}
+	}
+	if err := verifyTableSafety(in.Engine, in.TableMeta); err != nil {
+		return nil, err
+	}
+
+	pkCol := in.TableMeta.PrimaryKeyColumns[0]
+	pkType := in.TableMeta.PrimaryKeyDataType
+
+	switch normEngine {
+	case model.DBExecEngineMySQL, model.DBExecEngineTiDB:
+		step, err := compileMySQLBatched(in, cleanSQL, pkCol, pkType)
+		if err != nil {
+			return nil, err
+		}
+		return []model.SQLExecPlanStep{step}, nil
+	case model.DBExecEnginePostgreSQL:
+		step, err := compilePGBatched(in, cleanSQL, pkCol, pkType)
+		if err != nil {
+			return nil, err
+		}
+		return []model.SQLExecPlanStep{step}, nil
+	default:
+		return nil, fmt.Errorf("%w: unsupported engine %q", ErrPlanRejected, in.Engine)
+	}
+}
+
+// ParseDDLTarget extracts target table and optional object name from a single
+// native DDL statement prior to live metadata inspection.
+func ParseDDLTarget(engine, mode, databaseName, schemaName, rawSQL string) (ParsedDDLTarget, error) {
+	normEngine := strings.ToLower(strings.TrimSpace(engine))
+	cleanSQL, err := preValidateSQLText(normEngine, rawSQL)
+	if err != nil {
+		return ParsedDDLTarget{}, err
+	}
+	switch mode {
+	case model.SQLExecModeMySQLInstant, model.SQLExecModeMySQLInplace:
+		return parseMySQLDDLTarget(databaseName, cleanSQL)
+	case model.SQLExecModeTiDBNative:
+		return parseTiDBDDLTarget(databaseName, cleanSQL)
+	case model.SQLExecModePGSafeDDL:
+		return parsePGDDLTarget(databaseName, schemaName, cleanSQL)
+	default:
+		return ParsedDDLTarget{}, fmt.Errorf("%w: unsupported DDL execution mode %q", ErrPlanRejected, mode)
+	}
+}
+
+// CompilePlan dispatches closed-grammar plan compilation across all Wave 1 & Wave 2 modes.
+func CompilePlan(mode string, in CompileInput) ([]model.SQLExecPlanStep, error) {
+	switch mode {
+	case model.SQLExecModeDMLSingleTX:
+		return CompileDMLSingleTX(in)
+	case model.SQLExecModeDMLBatched:
+		return CompileDMLBatched(in)
+	case model.SQLExecModeMySQLInstant, model.SQLExecModeMySQLInplace:
+		return CompileMySQLDDL(mode, in)
+	case model.SQLExecModeTiDBNative:
+		return CompileTiDBDDL(in)
+	case model.SQLExecModePGSafeDDL:
+		return CompilePGDDL(in)
+	default:
+		return nil, fmt.Errorf("%w: unsupported execution mode %q", ErrPlanRejected, mode)
+	}
+}
+
 func verifyTableSafety(engine string, meta TableSafetyMetadata) error {
 	if !meta.Exists {
 		return fmt.Errorf("%w: target table %q does not exist in %q", ErrPlanRejected, meta.TableName, meta.DatabaseName)
@@ -92,7 +187,7 @@ func verifyTableSafety(engine string, meta TableSafetyMetadata) error {
 		return fmt.Errorf("%w: target table %q has %d trigger(s); triggers are forbidden for managed DML", ErrPlanRejected, meta.TableName, meta.TriggerCount)
 	}
 	if meta.CascadeChildFKCount > 0 {
-		return fmt.Errorf("%w: target table %q has %d child foreign key(s) with ON DELETE/UPDATE CASCADE", ErrPlanRejected, meta.TableName, meta.CascadeChildFKCount)
+		return fmt.Errorf("%w: target table %q has %d child foreign key(s) with mutating referential actions (CASCADE, SET NULL, or SET DEFAULT)", ErrPlanRejected, meta.TableName, meta.CascadeChildFKCount)
 	}
 	if meta.InheritanceCount > 0 {
 		return fmt.Errorf("%w: target table %q participates in table inheritance or partitioning (%d link(s)); unsupported in dml_single_tx", ErrPlanRejected, meta.TableName, meta.InheritanceCount)
@@ -291,4 +386,20 @@ func validateTargetColumns(meta TableSafetyMetadata, modified, referenced []stri
 		}
 	}
 	return nil
+}
+
+func buildModifiedColumnTypes(meta TableSafetyMetadata, modified []string, caseInsensitive bool) map[string]string {
+	if len(modified) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(modified))
+	for _, col := range modified {
+		if cm, ok := lookupColumnMeta(meta.Columns, col, caseInsensitive); ok && cm.DataType != "" {
+			out[col] = cm.DataType
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
