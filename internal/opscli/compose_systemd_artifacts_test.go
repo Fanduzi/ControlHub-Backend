@@ -51,7 +51,7 @@ func TestComposeAndSystemdDeploymentArtifacts(t *testing.T) {
 		t.Fatalf("parse deploy/compose/docker-compose.yml: %v", err)
 	}
 
-	requiredServices := []string{"mysql", "migrate", "controlhub", "caddy", "prometheus", "alertmanager", "grafana", "vault"}
+	requiredServices := []string{"mysql", "migrate", "controlhub", "caddy", "prometheus", "alertmanager", "grafana", "vault", "deltascope", "binlog-server", "ddl-runner"}
 	for _, name := range requiredServices {
 		if _, ok := composeDoc.Services[name]; !ok {
 			t.Fatalf("docker-compose.yml missing required service %q", name)
@@ -81,10 +81,10 @@ func TestComposeAndSystemdDeploymentArtifacts(t *testing.T) {
 		}
 	}
 
-	// One-shot migrate service: v1.8.0, restart: "no", hardened non-root read-only.
+	// One-shot migrate service: v1.9.0, restart: "no", hardened non-root read-only.
 	migSvc := composeDoc.Services["migrate"]
-	if !strings.Contains(migSvc.Image, "ghcr.io/fanduzi/controlhub:v1.8.0") {
-		t.Fatalf("migrate image = %q, must pin ghcr.io/fanduzi/controlhub:v1.8.0", migSvc.Image)
+	if !strings.Contains(migSvc.Image, "ghcr.io/fanduzi/controlhub:v1.9.0") {
+		t.Fatalf("migrate image = %q, must pin ghcr.io/fanduzi/controlhub:v1.9.0", migSvc.Image)
 	}
 	if migSvc.Restart != "no" {
 		t.Fatalf("migrate restart = %q, want \"no\"", migSvc.Restart)
@@ -94,10 +94,10 @@ func TestComposeAndSystemdDeploymentArtifacts(t *testing.T) {
 	}
 	assertComposeContainerHardened(t, "migrate", migSvc)
 
-	// ControlHub API/Console service: v1.8.0, depends_on migrate completed, hardened, healthcheck /readyz, zero hardcoded secrets.
+	// ControlHub API/Console service: v1.9.0, depends_on migrate completed, hardened, healthcheck /readyz, zero hardcoded secrets.
 	chSvc := composeDoc.Services["controlhub"]
-	if !strings.Contains(chSvc.Image, "ghcr.io/fanduzi/controlhub:v1.8.0") {
-		t.Fatalf("controlhub image = %q, must pin ghcr.io/fanduzi/controlhub:v1.8.0", chSvc.Image)
+	if !strings.Contains(chSvc.Image, "ghcr.io/fanduzi/controlhub:v1.9.0") {
+		t.Fatalf("controlhub image = %q, must pin ghcr.io/fanduzi/controlhub:v1.9.0", chSvc.Image)
 	}
 	if len(chSvc.Ports) != 0 {
 		t.Fatalf("controlhub should stay internal behind caddy TLS (no public host ports), got %v", chSvc.Ports)
@@ -138,6 +138,13 @@ func TestComposeAndSystemdDeploymentArtifacts(t *testing.T) {
 		"CONTROLHUB_DB_DIAG_ALLOW_PRIVATE",
 		"CONTROLHUB_DB_DIAG_ALLOW_HARD_TERMINATE",
 		"CONTROLHUB_DB_DIAG_ALLOW_CIDRS",
+		"CONTROLHUB_SQL_EXEC_WORKER",
+		"CONTROLHUB_SQL_EXEC_ALLOW_PRIVATE",
+		"CONTROLHUB_SQL_EXEC_ALLOW_CIDRS",
+		"CONTROLHUB_DELTASCOPE_BASE_URL",
+		"CONTROLHUB_DELTASCOPE_PRESET",
+		"CONTROLHUB_DELTASCOPE_TIMEOUT",
+		"CONTROLHUB_DELTASCOPE_API_TOKEN",
 	} {
 		val := chSvc.Environment[schedEnv]
 		if !strings.HasPrefix(val, "${"+schedEnv+":") {
@@ -227,6 +234,46 @@ func TestComposeAndSystemdDeploymentArtifacts(t *testing.T) {
 		if !strings.HasPrefix(p, "127.0.0.1:") {
 			t.Fatalf("vault port %q must bind strictly to loopback 127.0.0.1", p)
 		}
+	}
+
+	// Optional v1.9.0 companion profiles: deltascope, binlog-server, ddl-runner.
+	dsSvc := composeDoc.Services["deltascope"]
+	if !slices.Contains(dsSvc.Profiles, "deltascope") {
+		t.Fatalf("deltascope must belong to profiles: [deltascope], got %v", dsSvc.Profiles)
+	}
+	assertComposeContainerHardened(t, "deltascope", dsSvc)
+	for _, p := range dsSvc.Ports {
+		if !strings.HasPrefix(p, "127.0.0.1:") {
+			t.Fatalf("deltascope port %q must bind strictly to loopback 127.0.0.1", p)
+		}
+	}
+
+	bsSvc := composeDoc.Services["binlog-server"]
+	if !slices.Contains(bsSvc.Profiles, "binlog-server") {
+		t.Fatalf("binlog-server must belong to profiles: [binlog-server], got %v", bsSvc.Profiles)
+	}
+	if !slices.Contains(bsSvc.CapDrop, "ALL") || !slices.Contains(bsSvc.SecurityOpt, "no-new-privileges:true") {
+		t.Fatalf("binlog-server missing cap_drop/no-new-privileges hardening")
+	}
+	for _, p := range bsSvc.Ports {
+		if !strings.HasPrefix(p, "127.0.0.1:") {
+			t.Fatalf("binlog-server port %q must bind strictly to loopback 127.0.0.1", p)
+		}
+	}
+
+	runnerSvc := composeDoc.Services["ddl-runner"]
+	if !slices.Contains(runnerSvc.Profiles, "ddl-runner") {
+		t.Fatalf("ddl-runner must belong to profiles: [ddl-runner], got %v", runnerSvc.Profiles)
+	}
+	if !strings.Contains(runnerSvc.Image, "ghcr.io/fanduzi/controlhub-ddl-runner:v1.9.0") {
+		t.Fatalf("ddl-runner image = %q, must pin ghcr.io/fanduzi/controlhub-ddl-runner:v1.9.0", runnerSvc.Image)
+	}
+	if len(runnerSvc.Ports) != 0 {
+		t.Fatalf("ddl-runner must NOT expose host ports (pull-only), got %v", runnerSvc.Ports)
+	}
+	assertComposeContainerHardened(t, "ddl-runner", runnerSvc)
+	if !strings.HasPrefix(runnerSvc.Environment["CONTROLHUB_DDL_RUNNER_TOKEN"], "${CONTROLHUB_DDL_RUNNER_TOKEN:") {
+		t.Fatalf("ddl-runner token must come from env interpolation (zero hardcoded secrets), got %q", runnerSvc.Environment["CONTROLHUB_DDL_RUNNER_TOKEN"])
 	}
 
 	// 2. Validate Prometheus, Alertmanager, Grafana provisioning YAML & exact rule parity with deploy/observability/prometheus-alerts.yaml.
@@ -351,8 +398,8 @@ func TestComposeAndSystemdDeploymentArtifacts(t *testing.T) {
 	composeEnvExamplePath := filepath.Join(composeDir, ".env.example")
 	composeEnvExample := parseEnvFile(t, composeEnvExamplePath)
 	assertEnvFileSourcesInPOSIXShell(t, composeEnvExamplePath, composeEnvExample["DATABASE_DSN"])
-	if composeEnvExample["CONTROLHUB_IMAGE"] != "ghcr.io/fanduzi/controlhub:v1.8.0" {
-		t.Fatalf("deploy/compose/.env.example CONTROLHUB_IMAGE = %q, want ghcr.io/fanduzi/controlhub:v1.8.0", composeEnvExample["CONTROLHUB_IMAGE"])
+	if composeEnvExample["CONTROLHUB_IMAGE"] != "ghcr.io/fanduzi/controlhub:v1.9.0" {
+		t.Fatalf("deploy/compose/.env.example CONTROLHUB_IMAGE = %q, want ghcr.io/fanduzi/controlhub:v1.9.0", composeEnvExample["CONTROLHUB_IMAGE"])
 	}
 	for _, k := range []string{"MYSQL_PASSWORD", "MYSQL_ROOT_PASSWORD", "JWT_SECRET", "CONTROLHUB_BFF_SESSION_KEY", "CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY", "CONTROLHUB_METRICS_TOKEN", "GRAFANA_ADMIN_PASSWORD"} {
 		if !strings.HasPrefix(composeEnvExample[k], "REPLACE_ME") {

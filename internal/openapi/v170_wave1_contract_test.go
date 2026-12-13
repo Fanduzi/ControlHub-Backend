@@ -16,8 +16,8 @@ func TestOpenAPIV170Wave1SQLPrecheckAndTeamSnippetsContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load openapi.yaml: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.8.0" {
-		t.Fatalf("info.version = %v, want 1.8.0", doc.Info)
+	if doc.Info == nil || doc.Info.Version != "1.9.0" {
+		t.Fatalf("info.version = %v, want 1.9.0", doc.Info)
 	}
 
 	// All 9 Phase 3 routes must exist and require strictly bearerAuth (operator session only).

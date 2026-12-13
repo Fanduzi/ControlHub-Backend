@@ -121,6 +121,8 @@ migrationJob:
 #   CONTROLHUB_OIDC_CLIENT_SECRET
 #   CONTROLHUB_COLLECTOR_TOKEN
 #   CONTROLHUB_INVESTIGATION_PROMETHEUS_TOKEN
+#   CONTROLHUB_DELTASCOPE_API_TOKEN
+#   CONTROLHUB_DDL_RUNNER_TOKEN
 existingSecret: ""
 
 env:
@@ -236,6 +238,52 @@ dbDiagnostics:
   # Optional comma-separated CIDR allowlist restricting reachable DB targets
   # (still never overriding always-denied loopback/metadata/link-local ranges).
   allowCidrs: ""
+
+# Managed SQL change execution policy & optional DeltaScope Server HTTP audit integration.
+# All secrets (CONTROLHUB_DELTASCOPE_API_TOKEN) stay strictly in existingSecret
+# (or a dedicated Kubernetes Secret referenced by apiTokenSecretName).
+sqlExecution:
+  workerEnabled: true
+  allowPrivate: true
+  allowCidrs: ""
+  deltascope:
+    enabled: false
+    baseUrl: ""
+    preset: "safety"
+    timeout: "3s"
+    # Optional Kubernetes Secret name; defaults to existingSecret when empty.
+    apiTokenSecretName: ""
+    # Optional key inside apiTokenSecretName/existingSecret injected as CONTROLHUB_DELTASCOPE_API_TOKEN.
+    apiTokenSecretKey: "CONTROLHUB_DELTASCOPE_API_TOKEN"
+
+# Optional pull-mode companion Deployment (`controlhub-ddl-runner`) for governed
+# MySQL `gh-ost v1.1.11` online DDL and `binlogviz flashback` rollback jobs.
+# Disabled by default so base ControlHub remains a single-binary deployment.
+ddlRunner:
+  enabled: false
+  replicas: 1
+  image:
+    repository: ghcr.io/fanduzi/controlhub-ddl-runner
+    pullPolicy: IfNotPresent
+    # Overrides the image tag whose default is the chart appVersion.
+    tag: ""
+  # Optional explicit ControlHub HTTPS URL; defaults to CONTROLHUB_BFF_CONSOLE_ORIGIN
+  # (or in-cluster HTTP Service URL ONLY when allowInsecureLocalDev=true).
+  controlhubUrl: ""
+  # Defaults to existingSecret when empty.
+  tokenSecretName: ""
+  tokenSecretKey: "CONTROLHUB_DDL_RUNNER_TOKEN"
+  # Optional pinned container digest presented via X-ControlHub-Runner-Image-Digest.
+  imageDigest: ""
+  # Allow plain http:// ControlHub URLs for local dev / in-cluster non-TLS evaluation ONLY.
+  allowInsecureLocalDev: false
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
 
 healthCollector:
   enabled: false

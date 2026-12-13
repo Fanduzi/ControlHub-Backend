@@ -1,10 +1,10 @@
 {
   "uid": "controlhub-ops",
   "title": "ControlHub Operations, SRE & Compliance",
-  "description": "End-to-end operational telemetry for ControlHub HTTP API, MySQL pool, durable outbox, governance webhooks, SRE incident/change/runbook pipelines, zero-trust integrations, external envelope KMS, compliance exports, built-in HA scheduler, active health probes, TLS scans, expiry radar, SQL change prechecks, team SQL snippets, and database diagnostics & controlled remediation.",
-  "tags": ["controlhub", "governance", "sre", "kms", "scheduler", "sql-precheck", "db-diagnostics", "prometheus"],
+  "description": "End-to-end operational telemetry for ControlHub HTTP API, MySQL pool, durable outbox, governance webhooks, SRE incident/change/runbook pipelines, zero-trust integrations, external envelope KMS, compliance exports, built-in HA scheduler, active health probes, TLS scans, expiry radar, SQL change prechecks, team SQL snippets, database diagnostics & controlled remediation, and the v1.9.0 SQL Change Execution Engine & pull-mode DDL runners.",
+  "tags": ["controlhub", "governance", "sre", "kms", "scheduler", "sql-precheck", "db-diagnostics", "sql-execution", "prometheus"],
   "schemaVersion": 39,
-  "version": 5,
+  "version": 6,
   "refresh": "30s",
   "time": {
     "from": "now-1h",
@@ -697,6 +697,107 @@
           "refId": "A",
           "expr": "sum by (engine, action_kind, outcome) (increase(controlhub_db_remediations_total[1h]))",
           "legendFormat": "{{engine}} / {{action_kind}} / {{outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 900,
+      "type": "row",
+      "title": "SQL Change Execution Engine (v1.9.0)",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 116 },
+      "panels": []
+    },
+    {
+      "id": 32,
+      "type": "timeseries",
+      "title": "SQL Executions Admitted & Completed by Engine, Mode & Outcome",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 117 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (engine, execution_mode, environment_tier) (increase(controlhub_sql_exec_admitted_total[15m]))",
+          "legendFormat": "admitted {{engine}} / {{execution_mode}} ({{environment_tier}})"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (engine, execution_mode, outcome) (increase(controlhub_sql_exec_completed_total[15m]))",
+          "legendFormat": "completed {{engine}} / {{execution_mode}} ({{outcome}})"
+        }
+      ]
+    },
+    {
+      "id": 33,
+      "type": "timeseries",
+      "title": "SQL Execution Duration P95 by Engine, Mode & Outcome",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 117 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le, engine, execution_mode, outcome) (rate(controlhub_sql_exec_duration_seconds_bucket[15m])))",
+          "legendFormat": "P95 {{engine}} / {{execution_mode}} ({{outcome}})"
+        }
+      ]
+    },
+    {
+      "id": 34,
+      "type": "timeseries",
+      "title": "SQL Cut-Overs, Rollbacks & Unknown Reconciliations",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 125 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (outcome) (increase(controlhub_sql_exec_cutover_total[1h]))",
+          "legendFormat": "cutover {{outcome}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (engine, outcome) (increase(controlhub_sql_exec_rollback_total[1h]))",
+          "legendFormat": "rollback {{engine}} / {{outcome}}"
+        },
+        {
+          "refId": "C",
+          "expr": "sum by (final_outcome) (increase(controlhub_sql_exec_reconcile_total[1h]))",
+          "legendFormat": "reconcile {{final_outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 35,
+      "type": "timeseries",
+      "title": "Pull-Mode DDL Runner Heartbeats & Job Claims",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 125 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (outcome) (increase(controlhub_ddl_runner_heartbeats_total[15m]))",
+          "legendFormat": "heartbeat {{outcome}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (job_kind, outcome) (increase(controlhub_ddl_runner_claims_total[15m]))",
+          "legendFormat": "claim {{job_kind}} / {{outcome}}"
         }
       ]
     }

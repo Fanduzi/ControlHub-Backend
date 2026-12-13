@@ -18,12 +18,28 @@ import (
 // leasing, lease renewal, lease-fenced finalization, expired-lease unknown
 // sweeping, and audited admin reconciliation for change_sql_executions.
 type SQLExecRepository struct {
-	db *sql.DB
+	db             *sql.DB
+	onSweptUnknown func(engine, executionMode string)
 }
 
 // NewSQLExecRepository constructs a MySQL-backed SQLExecRepository.
 func NewSQLExecRepository(db *sql.DB) *SQLExecRepository {
 	return &SQLExecRepository{db: db}
+}
+
+// WithSweptUnknownObserver registers a zero-DB-scrape callback invoked when
+// SweepExpiredRunningExecutions reaps an expired lease strictly to 'unknown'.
+func (r *SQLExecRepository) WithSweptUnknownObserver(fn func(engine, executionMode string)) *SQLExecRepository {
+	if r != nil {
+		r.onSweptUnknown = fn
+	}
+	return r
+}
+
+func (r *SQLExecRepository) notifySweptUnknown(engine, executionMode string) {
+	if r != nil && r.onSweptUnknown != nil {
+		r.onSweptUnknown(engine, executionMode)
+	}
 }
 
 const sqlExecSelectCols = `

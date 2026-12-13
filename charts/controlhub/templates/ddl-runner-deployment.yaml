@@ -1,0 +1,109 @@
+{{- if .Values.ddlRunner.enabled }}
+{{- $tokenSecretName := default .Values.existingSecret .Values.ddlRunner.tokenSecretName }}
+{{- if not $tokenSecretName }}
+{{- fail "ddlRunner.enabled=true requires ddlRunner.tokenSecretName or existingSecret" }}
+{{- end }}
+{{- $controlhubUrl := .Values.ddlRunner.controlhubUrl }}
+{{- if not $controlhubUrl }}
+{{- if .Values.ddlRunner.allowInsecureLocalDev }}
+{{- $controlhubUrl = printf "http://%s:%v" (include "controlhub.fullname" .) .Values.service.port }}
+{{- else }}
+{{- $controlhubUrl = default (printf "https://%s:%v" (include "controlhub.fullname" .) .Values.service.port) .Values.env.CONTROLHUB_BFF_CONSOLE_ORIGIN }}
+{{- end }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "controlhub.fullname" . }}-ddl-runner
+  labels:
+    {{- include "controlhub.labels" . | nindent 4 }}
+    app.kubernetes.io/component: ddl-runner
+spec:
+  replicas: {{ .Values.ddlRunner.replicas | default 1 }}
+  selector:
+    matchLabels:
+      {{- include "controlhub.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: ddl-runner
+  template:
+    metadata:
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "controlhub.labels" . | nindent 8 }}
+        app.kubernetes.io/component: ddl-runner
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "controlhub.serviceAccountName" . }}
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: controlhub-ddl-runner
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop:
+                - ALL
+          {{- if kindIs "string" .Values.ddlRunner.image }}
+          image: {{ .Values.ddlRunner.image | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- else }}
+          image: "{{ .Values.ddlRunner.image.repository }}:{{ default .Chart.AppVersion .Values.ddlRunner.image.tag }}"
+          imagePullPolicy: {{ .Values.ddlRunner.image.pullPolicy | default .Values.image.pullPolicy }}
+          {{- end }}
+          {{- if .Values.ddlRunner.allowInsecureLocalDev }}
+          args:
+            - "--allow-insecure-local-dev"
+          {{- end }}
+          env:
+            - name: CONTROLHUB_URL
+              value: {{ $controlhubUrl | quote }}
+            - name: CONTROLHUB_DDL_RUNNER_WORK_DIR
+              value: "/tmp/ddl-runner-work"
+            - name: CONTROLHUB_DDL_RUNNER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $tokenSecretName | quote }}
+                  key: {{ .Values.ddlRunner.tokenSecretKey | default "CONTROLHUB_DDL_RUNNER_TOKEN" | quote }}
+            {{- if .Values.ddlRunner.imageDigest }}
+            - name: CONTROLHUB_DDL_RUNNER_IMAGE_DIGEST
+              value: {{ .Values.ddlRunner.imageDigest | quote }}
+            {{- end }}
+          {{- with .Values.ddlRunner.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

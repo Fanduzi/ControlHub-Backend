@@ -6,6 +6,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/fan/controlhub/internal/metrics"
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/service"
 )
@@ -31,9 +32,9 @@ func registerDDLRunnerProtocolRoutes(router *chi.Mux, deps Dependencies) {
 		return
 	}
 	router.Group(func(r chi.Router) {
-		r.Use(requireDDLRunnerAuth(deps.DBDDLRunnerService))
-		r.Post("/ddl-runner/heartbeat", handleDDLRunnerHeartbeat(deps.DBDDLRunnerService))
-		r.Post("/ddl-runner/claim", handleDDLRunnerClaim(deps.DBDDLRunnerService))
+		r.Use(requireDDLRunnerAuth(deps.DBDDLRunnerService, deps.MetricsRegistry))
+		r.Post("/ddl-runner/heartbeat", handleDDLRunnerHeartbeat(deps.DBDDLRunnerService, deps.MetricsRegistry))
+		r.Post("/ddl-runner/claim", handleDDLRunnerClaim(deps.DBDDLRunnerService, deps.MetricsRegistry))
 		r.Post("/ddl-runner/executions/{id}/lease", handleDDLRunnerLease(deps.DBDDLRunnerService))
 		r.Post("/ddl-runner/executions/{id}/complete", handleDDLRunnerComplete(deps.DBDDLRunnerService))
 	})
@@ -151,16 +152,22 @@ func handleDeleteDBDDLRunner(svc dbDDLRunnerAPI) http.HandlerFunc {
 	}
 }
 
-func handleDDLRunnerHeartbeat(svc dbDDLRunnerAPI) http.HandlerFunc {
+func handleDDLRunnerHeartbeat(svc dbDDLRunnerAPI, reg *metrics.Registry) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		runner, ok := ddlRunnerFromContext(r.Context())
 		if !ok {
+			if reg != nil {
+				reg.RecordDDLRunnerHeartbeat("rejected")
+			}
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized", "DDL runner authentication required")
 			return
 		}
 		var req model.DDLRunnerHeartbeatRequest
 		if status, code, msg, ok := decodeGovernanceJSONBody(r, sqlExecMaxBodyBytes, true, &req); !ok {
+			if reg != nil {
+				reg.RecordDDLRunnerHeartbeat("rejected")
+			}
 			writeJSONError(w, status, code, msg)
 			return
 		}
@@ -173,16 +180,22 @@ func handleDDLRunnerHeartbeat(svc dbDDLRunnerAPI) http.HandlerFunc {
 	}
 }
 
-func handleDDLRunnerClaim(svc dbDDLRunnerAPI) http.HandlerFunc {
+func handleDDLRunnerClaim(svc dbDDLRunnerAPI, reg *metrics.Registry) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		runner, ok := ddlRunnerFromContext(r.Context())
 		if !ok {
+			if reg != nil {
+				reg.RecordDDLRunnerClaim("none", "rejected")
+			}
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized", "DDL runner authentication required")
 			return
 		}
 		var empty struct{}
 		if status, code, msg, ok := decodeGovernanceJSONBody(r, sqlExecMaxBodyBytes, true, &empty); !ok {
+			if reg != nil {
+				reg.RecordDDLRunnerClaim("none", "rejected")
+			}
 			writeJSONError(w, status, code, msg)
 			return
 		}

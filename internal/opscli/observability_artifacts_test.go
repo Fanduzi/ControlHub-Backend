@@ -17,6 +17,9 @@ import (
 
 var forbiddenHighCardinalityLabels = []string{
 	"resource_id",
+	"database_name",
+	"execution_key",
+	"runner_key",
 	"user_id",
 	"team_id",
 	"environment_id",
@@ -33,7 +36,7 @@ var forbiddenHighCardinalityLabels = []string{
 func exportedControlHubMetricSchemas(t *testing.T) (string, map[string]map[string]struct{}) {
 	t.Helper()
 	zero := func() int64 { return 0 }
-	reg := metrics.NewRegistry("1.8.0").
+	reg := metrics.NewRegistry("1.9.0").
 		WithDBStats(stubDeployDBStats{}).
 		WithAuditCounters(zero, zero, zero).
 		WithWebhookCounters(zero, zero, zero)
@@ -208,6 +211,16 @@ func TestObservabilityRegistry_V12ToV15FamiliesAndCardinalityGuard(t *testing.T)
 		"controlhub_db_diagnostics_poll_duration_seconds_count":  {"engine"},
 		"controlhub_db_remediations_total":                       {"engine", "action_kind", "outcome"},
 		"controlhub_db_remediation_finalization_failures_total":  {"engine", "phase"},
+		"controlhub_sql_exec_admitted_total":                     {"engine", "execution_mode", "environment_tier"},
+		"controlhub_sql_exec_completed_total":                    {"engine", "execution_mode", "outcome"},
+		"controlhub_sql_exec_duration_seconds_bucket":            {"engine", "execution_mode", "outcome", "le"},
+		"controlhub_sql_exec_duration_seconds_sum":               {"engine", "execution_mode", "outcome"},
+		"controlhub_sql_exec_duration_seconds_count":             {"engine", "execution_mode", "outcome"},
+		"controlhub_sql_exec_cutover_total":                      {"outcome"},
+		"controlhub_sql_exec_rollback_total":                     {"engine", "outcome"},
+		"controlhub_sql_exec_reconcile_total":                    {"final_outcome"},
+		"controlhub_ddl_runner_heartbeats_total":                 {"outcome"},
+		"controlhub_ddl_runner_claims_total":                     {"job_kind", "outcome"},
 	}
 
 	for metricName, wantLabels := range requiredFamilies {
@@ -277,6 +290,7 @@ func TestPrometheusAlerts_StrictSchemaPromQLAndLabelParity(t *testing.T) {
 		"controlhub.scheduler":      false,
 		"controlhub.sql_precheck":   false,
 		"controlhub.db_diagnostics": false,
+		"controlhub.sql_execution":  false,
 	}
 	durationRe := regexp.MustCompile(`^\d+[smhd]$`)
 	validSeverity := map[string]bool{"critical": true, "warning": true, "info": true}
@@ -334,13 +348,17 @@ func TestPrometheusAlerts_StrictSchemaPromQLAndLabelParity(t *testing.T) {
 		"ControlHubDBDiagnosticsPollFailures",
 		"ControlHubDBDiagnosticsPollSlow",
 		"ControlHubDBRemediationUnknownOutcome",
+		"ControlHubSQLExecUnknownOutcome",
+		"ControlHubSQLExecRollbackUnknown",
+		"ControlHubSQLExecHighFailureRate",
+		"ControlHubDDLRunnerHeartbeatAuthFailures",
 	} {
 		if _, ok := seenAlerts[wantAlert]; !ok {
 			t.Fatalf("prometheus-alerts.yaml missing required alert %q", wantAlert)
 		}
 	}
-	if totalRules < 28 {
-		t.Fatalf("expected >= 28 alert rules across 9 groups, got %d", totalRules)
+	if totalRules < 32 {
+		t.Fatalf("expected >= 32 alert rules across 10 groups, got %d", totalRules)
 	}
 }
 
@@ -379,7 +397,7 @@ func TestGrafanaDashboard_StrictVersionRowsPanelsAndPromQLParity(t *testing.T) {
 	if err := json.Unmarshal(raw, &dash); err != nil {
 		t.Fatalf("parse grafana-dashboard.json: %v", err)
 	}
-	if dash.UID != "controlhub-ops" || dash.Version < 5 || dash.Title == "" {
+	if dash.UID != "controlhub-ops" || dash.Version < 6 || dash.Title == "" {
 		t.Fatalf("unexpected dashboard metadata: uid=%q version=%d title=%q", dash.UID, dash.Version, dash.Title)
 	}
 
@@ -427,11 +445,11 @@ func TestGrafanaDashboard_StrictVersionRowsPanelsAndPromQLParity(t *testing.T) {
 	}
 	inspect(dash.Panels)
 
-	if rowCount < 8 {
-		t.Fatalf("expected >= 8 collapsible rows in grafana-dashboard.json, got %d", rowCount)
+	if rowCount < 9 {
+		t.Fatalf("expected >= 9 collapsible rows in grafana-dashboard.json, got %d", rowCount)
 	}
-	if vizCount < 31 {
-		t.Fatalf("expected >= 31 visualization panels in grafana-dashboard.json, got %d", vizCount)
+	if vizCount < 35 {
+		t.Fatalf("expected >= 35 visualization panels in grafana-dashboard.json, got %d", vizCount)
 	}
 
 	// Confirm every v1.2–v1.7 operational metric family is visualized on the dashboard.
@@ -459,6 +477,14 @@ func TestGrafanaDashboard_StrictVersionRowsPanelsAndPromQLParity(t *testing.T) {
 		"controlhub_db_diagnostics_polls_total",
 		"controlhub_db_diagnostics_poll_duration_seconds_bucket",
 		"controlhub_db_remediations_total",
+		"controlhub_sql_exec_admitted_total",
+		"controlhub_sql_exec_completed_total",
+		"controlhub_sql_exec_duration_seconds_bucket",
+		"controlhub_sql_exec_cutover_total",
+		"controlhub_sql_exec_rollback_total",
+		"controlhub_sql_exec_reconcile_total",
+		"controlhub_ddl_runner_heartbeats_total",
+		"controlhub_ddl_runner_claims_total",
 	} {
 		if _, ok := referencedMetrics[mustVisualize]; !ok {
 			t.Fatalf("grafana-dashboard.json must visualize metric %q", mustVisualize)

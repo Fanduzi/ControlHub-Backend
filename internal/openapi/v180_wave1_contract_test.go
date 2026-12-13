@@ -16,9 +16,9 @@ func TestOpenAPIV180Wave1DatabaseDiagnosticsContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load openapi.yaml: %v", err)
 	}
-	// v1.8.0 Wave 2 advances OpenAPI info.version to 1.8.0.
-	if doc.Info == nil || doc.Info.Version != "1.8.0" {
-		t.Fatalf("info.version = %v, want 1.8.0", doc.Info)
+	// v1.9.0 Wave 4 advances OpenAPI info.version to 1.9.0.
+	if doc.Info == nil || doc.Info.Version != "1.9.0" {
+		t.Fatalf("info.version = %v, want 1.9.0", doc.Info)
 	}
 
 	expectedRoutes := []struct {

@@ -16,9 +16,9 @@ func TestOpenAPIV190Wave1SQLExecutionFoundationContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load openapi.yaml: %v", err)
 	}
-	// info.version stays 1.8.0 during Wave 1-3 (advances to 1.9.0 in Wave 4).
-	if doc.Info == nil || doc.Info.Version != "1.8.0" {
-		t.Fatalf("info.version = %v, want 1.8.0", doc.Info)
+	// v1.9.0 Wave 4 advances OpenAPI info.version to 1.9.0.
+	if doc.Info == nil || doc.Info.Version != "1.9.0" {
+		t.Fatalf("info.version = %v, want 1.9.0", doc.Info)
 	}
 
 	routes := []struct {

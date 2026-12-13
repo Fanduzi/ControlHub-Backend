@@ -1,4 +1,4 @@
-# Turnkey Zero-K8s Production Stack for ControlHub (`v1.8.0`).
+# Turnkey Zero-K8s Production Stack for ControlHub (`v1.9.0`).
 #
 # Quick start:
 #   1. Generate 0600 CSPRNG secrets (NEVER prints secrets to stdout):
@@ -44,7 +44,7 @@ services:
 
   # Explicit one-shot migration service; ControlHub server NEVER auto-migrates on boot.
   migrate:
-    image: "${CONTROLHUB_IMAGE:-ghcr.io/fanduzi/controlhub:v1.8.0}"
+    image: "${CONTROLHUB_IMAGE:-ghcr.io/fanduzi/controlhub:v1.9.0}"
     restart: "no"
     depends_on:
       mysql:
@@ -62,7 +62,7 @@ services:
       - controlhub_internal
 
   controlhub:
-    image: "${CONTROLHUB_IMAGE:-ghcr.io/fanduzi/controlhub:v1.8.0}"
+    image: "${CONTROLHUB_IMAGE:-ghcr.io/fanduzi/controlhub:v1.9.0}"
     restart: unless-stopped
     depends_on:
       migrate:
@@ -122,6 +122,13 @@ services:
       CONTROLHUB_BINLOG_SERVER_AUTH_HEADER: "${CONTROLHUB_BINLOG_SERVER_AUTH_HEADER:-}"
       CONTROLHUB_BINLOG_SERVER_AUTH_TOKEN: "${CONTROLHUB_BINLOG_SERVER_AUTH_TOKEN:-}"
       CONTROLHUB_TICDC_BEARER_TOKEN: "${CONTROLHUB_TICDC_BEARER_TOKEN:-}"
+      CONTROLHUB_SQL_EXEC_WORKER: "${CONTROLHUB_SQL_EXEC_WORKER:-on}"
+      CONTROLHUB_SQL_EXEC_ALLOW_PRIVATE: "${CONTROLHUB_SQL_EXEC_ALLOW_PRIVATE:-on}"
+      CONTROLHUB_SQL_EXEC_ALLOW_CIDRS: "${CONTROLHUB_SQL_EXEC_ALLOW_CIDRS:-}"
+      CONTROLHUB_DELTASCOPE_BASE_URL: "${CONTROLHUB_DELTASCOPE_BASE_URL:-}"
+      CONTROLHUB_DELTASCOPE_PRESET: "${CONTROLHUB_DELTASCOPE_PRESET:-safety}"
+      CONTROLHUB_DELTASCOPE_TIMEOUT: "${CONTROLHUB_DELTASCOPE_TIMEOUT:-3s}"
+      CONTROLHUB_DELTASCOPE_API_TOKEN: "${CONTROLHUB_DELTASCOPE_API_TOKEN:-}"
     healthcheck:
       test: ["CMD", "/controlhub", "healthcheck", "--url", "http://127.0.0.1:8080/readyz"]
       interval: 10s
@@ -259,6 +266,69 @@ services:
     networks:
       - controlhub_internal
 
+  # Optional DeltaScope Server companion (`--profile deltascope`) providing
+  # external HTTP SQL audit (`POST /v1/audit`) during execution plan compilation.
+  deltascope:
+    image: "${DELTASCOPE_IMAGE:-ghcr.io/fanduzi/deltascope:latest}"
+    profiles: ["deltascope"]
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    user: "65532:65532"
+    ports:
+      - "127.0.0.1:${DELTASCOPE_PORT:-8090}:8090"
+    environment:
+      DELTASCOPE_LISTEN_ADDR: ":8090"
+      DELTASCOPE_API_TOKEN: "${CONTROLHUB_DELTASCOPE_API_TOKEN:-}"
+    networks:
+      - controlhub_internal
+
+  # Optional BinlogServer companion (`--profile binlog-server`) providing MySQL
+  # continuous binlog archiving for DB Diagnostics backup health & purged-binlog
+  # flashback rollback fallback.
+  binlog-server:
+    image: "${BINLOG_SERVER_IMAGE:-ghcr.io/fanduzi/binlogserver:v1.0.1}"
+    profiles: ["binlog-server"]
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:${BINLOG_SERVER_PORT:-8081}:8080"
+    volumes:
+      - controlhub_binlog_server_data:/app/data
+    networks:
+      - controlhub_internal
+
+  # Optional pull-mode DDL runner companion (`--profile ddl-runner`) for governed
+  # MySQL `gh-ost v1.1.11` online DDL and `binlogviz flashback` rollback jobs.
+  ddl-runner:
+    image: "${CONTROLHUB_DDL_RUNNER_IMAGE:-ghcr.io/fanduzi/controlhub-ddl-runner:v1.9.0}"
+    profiles: ["ddl-runner"]
+    restart: unless-stopped
+    depends_on:
+      controlhub:
+        condition: service_healthy
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    user: "65532:65532"
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=256m
+    environment:
+      CONTROLHUB_URL: "${CONTROLHUB_DDL_RUNNER_URL:-https://controlhub.example.com}"
+      CONTROLHUB_DDL_RUNNER_TOKEN: "${CONTROLHUB_DDL_RUNNER_TOKEN:-}"
+      CONTROLHUB_DDL_RUNNER_IMAGE_DIGEST: "${CONTROLHUB_DDL_RUNNER_IMAGE_DIGEST:-}"
+      CONTROLHUB_DDL_RUNNER_WORK_DIR: "/tmp/ddl-runner-work"
+    networks:
+      - controlhub_internal
+
 networks:
   controlhub_internal:
     driver: bridge
@@ -270,3 +340,4 @@ volumes:
   controlhub_prometheus_data:
   controlhub_alertmanager_data:
   controlhub_grafana_data:
+  controlhub_binlog_server_data:

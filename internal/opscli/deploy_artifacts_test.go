@@ -68,7 +68,7 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 	root := repoRootDir(t)
 	chartDir := filepath.Join(root, "charts", "controlhub")
 
-	// 1. Chart.yaml must be valid YAML v2 matching version 1.8.0.
+	// 1. Chart.yaml must be valid YAML v2 matching version 1.9.0.
 	chartBytes, err := os.ReadFile(filepath.Join(chartDir, "Chart.yaml"))
 	if err != nil {
 		t.Fatalf("read Chart.yaml: %v", err)
@@ -84,7 +84,7 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 		t.Fatalf("parse Chart.yaml: %v", err)
 	}
 	if chartMeta.APIVersion != "v2" || chartMeta.Name != "controlhub" || chartMeta.Type != "application" ||
-		chartMeta.Version != "1.8.0" || chartMeta.AppVersion != "1.8.0" {
+		chartMeta.Version != "1.9.0" || chartMeta.AppVersion != "1.9.0" {
 		t.Fatalf("unexpected Chart.yaml metadata: %+v", chartMeta)
 	}
 
@@ -163,6 +163,33 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 			AllowHardTerminate *bool  `yaml:"allowHardTerminate"`
 			AllowCidrs         string `yaml:"allowCidrs"`
 		} `yaml:"dbDiagnostics"`
+		SQLExecution struct {
+			WorkerEnabled *bool  `yaml:"workerEnabled"`
+			AllowPrivate  *bool  `yaml:"allowPrivate"`
+			AllowCidrs    string `yaml:"allowCidrs"`
+			DeltaScope    struct {
+				Enabled            *bool  `yaml:"enabled"`
+				BaseURL            string `yaml:"baseUrl"`
+				Preset             string `yaml:"preset"`
+				Timeout            string `yaml:"timeout"`
+				APITokenSecretName string `yaml:"apiTokenSecretName"`
+				APITokenSecretKey  string `yaml:"apiTokenSecretKey"`
+			} `yaml:"deltascope"`
+		} `yaml:"sqlExecution"`
+		DDLRunner struct {
+			Enabled  *bool `yaml:"enabled"`
+			Replicas int   `yaml:"replicas"`
+			Image    struct {
+				Repository string `yaml:"repository"`
+				PullPolicy string `yaml:"pullPolicy"`
+				Tag        string `yaml:"tag"`
+			} `yaml:"image"`
+			ControlHubURL         string `yaml:"controlhubUrl"`
+			TokenSecretName       string `yaml:"tokenSecretName"`
+			TokenSecretKey        string `yaml:"tokenSecretKey"`
+			ImageDigest           string `yaml:"imageDigest"`
+			AllowInsecureLocalDev *bool  `yaml:"allowInsecureLocalDev"`
+		} `yaml:"ddlRunner"`
 		KMS struct {
 			Provider       string `yaml:"provider"`
 			LegacyProvider string `yaml:"legacyProvider"`
@@ -269,6 +296,24 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 		values.DBDiagnostics.AllowCidrs != "" {
 		t.Fatalf("unexpected dbDiagnostics defaults in values.yaml: %+v", values.DBDiagnostics)
 	}
+	if values.SQLExecution.WorkerEnabled == nil || !*values.SQLExecution.WorkerEnabled ||
+		values.SQLExecution.AllowPrivate == nil || !*values.SQLExecution.AllowPrivate ||
+		values.SQLExecution.AllowCidrs != "" ||
+		values.SQLExecution.DeltaScope.Enabled == nil || *values.SQLExecution.DeltaScope.Enabled ||
+		values.SQLExecution.DeltaScope.BaseURL != "" ||
+		values.SQLExecution.DeltaScope.Preset != "safety" ||
+		values.SQLExecution.DeltaScope.Timeout != "3s" ||
+		values.SQLExecution.DeltaScope.APITokenSecretKey != "CONTROLHUB_DELTASCOPE_API_TOKEN" {
+		t.Fatalf("unexpected sqlExecution defaults in values.yaml: %+v", values.SQLExecution)
+	}
+	if values.DDLRunner.Enabled == nil || *values.DDLRunner.Enabled ||
+		values.DDLRunner.Replicas != 1 ||
+		values.DDLRunner.Image.Repository != "ghcr.io/fanduzi/controlhub-ddl-runner" ||
+		values.DDLRunner.TokenSecretKey != "CONTROLHUB_DDL_RUNNER_TOKEN" ||
+		values.DDLRunner.ImageDigest != "" ||
+		values.DDLRunner.AllowInsecureLocalDev == nil || *values.DDLRunner.AllowInsecureLocalDev {
+		t.Fatalf("unexpected ddlRunner defaults in values.yaml: %+v", values.DDLRunner)
+	}
 	if values.KMS.Provider != "env" || values.KMS.LegacyProvider != "" || values.KMS.KeyID != "" ||
 		values.KMS.UnwrapCacheTTL != "60s" || values.KMS.CAFile != "" ||
 		values.KMS.AllowLoopback == nil || *values.KMS.AllowLoopback ||
@@ -308,6 +353,7 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 	requiredTemplates := []string{
 		"_helpers.tpl",
 		"collector-cronjob.yaml",
+		"ddl-runner-deployment.yaml",
 		"k8s-discovery-cronjob.yaml",
 		"deployment.yaml",
 		"migration-job.yaml",
@@ -354,6 +400,11 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 		"CONTROLHUB_DB_DIAG_ALLOW_PRIVATE",
 		"CONTROLHUB_DB_DIAG_ALLOW_HARD_TERMINATE",
 		"CONTROLHUB_DB_DIAG_ALLOW_CIDRS",
+		"CONTROLHUB_SQL_EXEC_WORKER",
+		"CONTROLHUB_SQL_EXEC_ALLOW_PRIVATE",
+		"CONTROLHUB_SQL_EXEC_ALLOW_CIDRS",
+		"CONTROLHUB_DELTASCOPE_BASE_URL",
+		"CONTROLHUB_DELTASCOPE_API_TOKEN",
 		"CONTROLHUB_KMS_PROVIDER",
 		"CONTROLHUB_KMS_KEY_ID",
 		"CONTROLHUB_KMS_UNWRAP_CACHE_TTL",
@@ -448,6 +499,28 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 	for _, forbidden := range []string{`"secrets"`, `"configmaps"`, `"pods"`, `"delete"`, `"patch"`, `"create"`} {
 		if strings.Contains(k8sText, forbidden) {
 			t.Fatalf("k8s-discovery-cronjob.yaml must NEVER grant forbidden RBAC resource/verb %s", forbidden)
+		}
+	}
+
+	ddlBytes, _ := os.ReadFile(filepath.Join(chartDir, "templates", "ddl-runner-deployment.yaml"))
+	ddlText := string(ddlBytes)
+	for _, want := range []string{
+		"apiVersion: apps/v1",
+		"kind: Deployment",
+		"runAsUser: 65532",
+		"runAsGroup: 65532",
+		"readOnlyRootFilesystem: true",
+		"allowPrivilegeEscalation: false",
+		"runAsNonRoot: true",
+		"emptyDir: {}",
+		"mountPath: /tmp",
+		"CONTROLHUB_DDL_RUNNER_TOKEN",
+		"CONTROLHUB_DDL_RUNNER_WORK_DIR",
+		"CONTROLHUB_DDL_RUNNER_IMAGE_DIGEST",
+		"secretKeyRef",
+	} {
+		if !strings.Contains(ddlText, want) {
+			t.Fatalf("ddl-runner-deployment.yaml missing required clause %q", want)
 		}
 	}
 }

@@ -5,6 +5,8 @@ import (
 
 	"github.com/fan/controlhub/internal/config"
 	"github.com/fan/controlhub/internal/credvault"
+	"github.com/fan/controlhub/internal/metrics"
+	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/repository/mysql"
 	"github.com/fan/controlhub/internal/service"
 	"github.com/fan/controlhub/internal/sqlexec"
@@ -24,6 +26,7 @@ func buildSQLExecSubsystems(
 	keyring *credvault.Keyring,
 	stepUp service.SQLExecStepUpVerifier,
 	replicaID string,
+	metricsRegistry *metrics.Registry,
 ) sqlExecSubsystems {
 	if db == nil || keyring == nil {
 		return sqlExecSubsystems{}
@@ -32,6 +35,11 @@ func buildSQLExecSubsystems(
 	runnerRepo := mysql.NewDBDDLRunnerRepository(db)
 	planRepo := mysql.NewSQLExecPlanRepository(db)
 	execRepo := mysql.NewSQLExecRepository(db)
+	if metricsRegistry != nil {
+		execRepo.WithSweptUnknownObserver(func(engine, executionMode string) {
+			metricsRegistry.RecordSQLExecCompleted(engine, executionMode, model.SQLExecStatusUnknown, -1)
+		})
+	}
 
 	dsClient := sqlexec.NewDeltaScopeClient(sqlexec.DeltaScopeClientConfig{
 		BaseURL:      cfg.SQLExec.DeltaScopeBaseURL,
@@ -47,12 +55,19 @@ func buildSQLExecSubsystems(
 		WithBinlogServerAuth(cfg.DBDiagnostics.BinlogServerAuthToken, cfg.DBDiagnostics.BinlogServerAuthHeader)
 	planSvc := service.NewSQLExecPlanService(planRepo, credRepo, keyring, cfg.SQLExec, dsClient, RealClock{})
 	execSvc := service.NewSQLExecService(execRepo, stepUp, RealClock{}).WithRollbackSupport(keyring, cfg.SQLExec)
+	if metricsRegistry != nil {
+		runnerSvc.WithMetricsObserver(metricsRegistry)
+		execSvc.WithMetricsObserver(metricsRegistry)
+	}
 
 	var worker *service.SQLExecWorker
 	if cfg.SQLExec.WorkerEnabled {
 		worker = service.NewSQLExecWorker(execRepo, keyring, cfg.SQLExec, RealClock{}, service.SQLExecWorkerOptions{
 			WorkerID: "sqlexec-" + replicaID,
 		})
+		if metricsRegistry != nil {
+			worker.WithMetricsObserver(metricsRegistry)
+		}
 		worker.Start()
 	}
 

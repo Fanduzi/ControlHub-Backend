@@ -473,7 +473,7 @@ func (r *SQLExecRepository) SweepExpiredRunningExecutions(ctx context.Context) (
 	defer func() { _ = tx.Rollback() }()
 
 	rows, err := tx.QueryContext(ctx, `
-		select id, change_request_id, plan_id, execution_key, target_resource_id, initiated_by_user_id, status, execution_mode, recovery_coords_json
+		select id, change_request_id, plan_id, execution_key, target_resource_id, initiated_by_user_id, engine, status, execution_mode, recovery_coords_json
 		from change_sql_executions
 		where (
 		    status in ('running', 'awaiting_cutover')
@@ -491,13 +491,13 @@ func (r *SQLExecRepository) SweepExpiredRunningExecutions(ctx context.Context) (
 	}
 	type expiredRow struct {
 		id, changeID, planID, targetResID, initiatedBy uint64
-		execKey, status, execMode                      string
+		execKey, engine, status, execMode              string
 		coordsRaw                                      []byte
 	}
 	var expired []expiredRow
 	for rows.Next() {
 		var er expiredRow
-		if scanErr := rows.Scan(&er.id, &er.changeID, &er.planID, &er.execKey, &er.targetResID, &er.initiatedBy, &er.status, &er.execMode, &er.coordsRaw); scanErr != nil {
+		if scanErr := rows.Scan(&er.id, &er.changeID, &er.planID, &er.execKey, &er.targetResID, &er.initiatedBy, &er.engine, &er.status, &er.execMode, &er.coordsRaw); scanErr != nil {
 			_ = rows.Close()
 			return 0, scanErr
 		}
@@ -566,6 +566,9 @@ func (r *SQLExecRepository) SweepExpiredRunningExecutions(ctx context.Context) (
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
+	}
+	for _, er := range expired {
+		r.notifySweptUnknown(er.engine, er.execMode)
 	}
 	return len(expired), nil
 }

@@ -72,6 +72,7 @@ type Registry struct {
 	scheduler     *schedulerMetrics
 	phase3        *phase3Metrics
 	dbdiag        *dbdiagMetrics
+	sqlexec       *sqlExecMetrics
 }
 
 // NewRegistry creates a Registry initialized with the given build version.
@@ -90,6 +91,7 @@ func NewRegistry(buildVersion string) *Registry {
 		scheduler:     newSchedulerMetrics(),
 		phase3:        newPhase3Metrics(),
 		dbdiag:        newDBDiagMetrics(),
+		sqlexec:       newSQLExecMetrics(),
 	}
 }
 
@@ -321,6 +323,7 @@ func (r *Registry) WritePrometheus(w io.Writer) {
 	r.scheduler.writePrometheus(&b)
 	r.phase3.writePrometheus(&b)
 	r.dbdiag.writePrometheus(&b)
+	r.sqlexec.writePrometheus(&b)
 
 	_, _ = io.WriteString(w, b.String())
 }

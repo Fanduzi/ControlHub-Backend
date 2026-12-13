@@ -439,7 +439,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		db, cfg, queryGuard, accessResolver, targetPools,
 		queryExecutionSvc.ActiveQueryRegistry(), metricsRegistry,
 	)
-	sqlExec := buildSQLExecSubsystems(db, cfg, credKeyring, userMFASvc, replicaID)
+	sqlExec := buildSQLExecSubsystems(db, cfg, credKeyring, userMFASvc, replicaID, metricsRegistry)
 
 	expectedSchemaVersion, _ := migrations.LatestVersion()
 	readinessChecker := mysql.NewReadinessChecker(db, expectedSchemaVersion)
