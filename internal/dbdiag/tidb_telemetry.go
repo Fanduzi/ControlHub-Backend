@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,16 +13,37 @@ import (
 )
 
 // CollectTiDBDeadlocks reads bounded recent deadlock events from
+// INFORMATION_SCHEMA.CLUSTER_DEADLOCKS without local-node timezone context.
+func CollectTiDBDeadlocks(ctx context.Context, db *sql.DB) (model.DBDiagDeadlocksSummary, error) {
+	return CollectTiDBDeadlocksWithConfig(ctx, db, TiDBConfigInfo{})
+}
+
+// CollectTiDBDeadlocksWithConfig reads bounded recent deadlock events from
 // INFORMATION_SCHEMA.CLUSTER_DEADLOCKS using exact real columns
 // (DEADLOCK_ID, OCCUR_TIME, TRY_LOCK_TRX_ID, TRX_HOLDING_LOCK,
 // CURRENT_SQL_DIGEST, INSTANCE — never KEY_INFO), grouped by
 // (INSTANCE, DEADLOCK_ID, OCCUR_TIME) and reported as bounded observed events.
-func CollectTiDBDeadlocks(ctx context.Context, db *sql.DB) (model.DBDiagDeadlocksSummary, error) {
+//
+// Because TiDB records CLUSTER_DEADLOCKS.OCCUR_TIME using the originating node's
+// process-local wall clock without converting to session timezone, wall-clock
+// timestamps are converted to UTC ONLY when an explicit offset is present or
+// when the originating node matches the connected local node with an unambiguous
+// @@system_time_zone; otherwise OccurTime stays nil (honestly unknown).
+func CollectTiDBDeadlocksWithConfig(ctx context.Context, db *sql.DB, cfgInfo TiDBConfigInfo) (model.DBDiagDeadlocksSummary, error) {
 	out := model.DBDiagDeadlocksSummary{
 		Status:          model.DBDiagCapUnknown,
 		ObservationMode: model.DBDiagDeadlockModeBoundedEvents,
 		ObservedEvents:  []model.DBDiagDeadlockEvent{},
 	}
+
+	var sysTZ sql.NullString
+	if tzErr := db.QueryRowContext(ctx, `SELECT COALESCE(@@system_time_zone, '')`).Scan(&sysTZ); tzErr != nil {
+		if ctx.Err() != nil || isMySQLTransportOrTimeoutError(tzErr) {
+			return out, tzErr
+		}
+	}
+	localLoc := resolveTiDBUnambiguousLocation(sysTZ.String)
+
 	rows, err := db.QueryContext(ctx, `
 		SELECT DEADLOCK_ID, OCCUR_TIME,
 		       COALESCE(CAST(TRY_LOCK_TRX_ID AS CHAR), ''),
@@ -44,7 +66,7 @@ func CollectTiDBDeadlocks(ctx context.Context, db *sql.DB) (model.DBDiagDeadlock
 	type groupKey struct {
 		instance   string
 		deadlockID uint64
-		occurUnix  int64
+		occurKey   string
 	}
 	grouped := make(map[groupKey]*model.DBDiagDeadlockEvent)
 	order := make([]groupKey, 0)
@@ -58,18 +80,15 @@ func CollectTiDBDeadlocks(ctx context.Context, db *sql.DB) (model.DBDiagDeadlock
 			return out, scanErr
 		}
 		inst := sanitizeBoundedText(instance, maxSanitizedFieldLength)
-		ts, ok := parseTiDBUTCTimestamp(occurRaw)
-		if !ok {
-			ts = time.Time{}
-		}
-		k := groupKey{instance: inst, deadlockID: deadlockID, occurUnix: ts.UnixNano()}
+		tsPtr, rawKey := parseTiDBDeadlockTimestamp(occurRaw, inst, cfgInfo.LocalInstance, localLoc)
+		k := groupKey{instance: inst, deadlockID: deadlockID, occurKey: rawKey}
 		if ev, ok := grouped[k]; ok {
 			ev.EdgeCount++
 		} else {
 			grouped[k] = &model.DBDiagDeadlockEvent{
 				Instance:         inst,
 				DeadlockID:       deadlockID,
-				OccurTime:        ts,
+				OccurTime:        tsPtr,
 				TryLockTrxID:     sanitizeBoundedText(tryTrx, 64),
 				TrxHoldingLock:   sanitizeBoundedText(holdTrx, 64),
 				CurrentSQLDigest: sanitizeBoundedText(sqlDigest, 64),
@@ -241,6 +260,116 @@ func CollectTiDBDDLJobs(ctx context.Context, db *sql.DB) (*model.DBDiagTiDBDDLJo
 	}
 	out.Status = model.DBDiagCapAvailable
 	return out, nil
+}
+
+// resolveTiDBUnambiguousLocation maps @@system_time_zone into a *time.Location
+// ONLY when the timezone identifier is unambiguous (UTC/GMT, explicit ±HH:MM
+// offset, or canonical IANA Area/Location name). Ambiguous abbreviations such
+// as "CST", "EST", "PST", "IST", or "Local" return nil so callers never guess
+// an offset.
+func resolveTiDBUnambiguousLocation(raw string) *time.Location {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	switch strings.ToUpper(s) {
+	case "UTC", "ETC/UTC", "GMT", "ETC/GMT", "Z", "+00:00", "-00:00":
+		return time.UTC
+	case "LOCAL", "SYSTEM":
+		return nil
+	}
+	if len(s) == 6 && (s[0] == '+' || s[0] == '-') && s[3] == ':' {
+		hh, errH := strconv.Atoi(s[1:3])
+		mm, errM := strconv.Atoi(s[4:6])
+		if errH == nil && errM == nil && hh >= 0 && hh <= 14 && mm >= 0 && mm < 60 {
+			sign := 1
+			if s[0] == '-' {
+				sign = -1
+			}
+			sec := sign * (hh*3600 + mm*60)
+			if sec >= -12*3600 && sec <= 14*3600 {
+				return time.FixedZone(s, sec)
+			}
+		}
+		return nil
+	}
+	// Accept canonical IANA identifiers containing '/' (e.g., Asia/Shanghai,
+	// America/New_York, Etc/GMT+5) while refusing ambiguous abbreviations.
+	if strings.Contains(s, "/") {
+		if loc, err := time.LoadLocation(s); err == nil {
+			return loc
+		}
+	}
+	return nil
+}
+
+// parseTiDBDeadlockTimestamp normalizes CLUSTER_DEADLOCKS.OCCUR_TIME into UTC
+// ONLY when an explicit offset is carried in the value OR when the deadlock
+// row came from the connected local TiDB node whose @@system_time_zone resolved
+// to an unambiguous location. Returns (nil, rawKey) when ambiguous so grouping
+// stays exact without fabricating shifted timestamps.
+func parseTiDBDeadlockTimestamp(raw any, rowInstance, localInstance string, localLoc *time.Location) (*time.Time, string) {
+	if raw == nil {
+		return nil, ""
+	}
+	canTrustLocal := localLoc != nil &&
+		(rowInstance == "" || (strings.TrimSpace(localInstance) != "" && strings.EqualFold(strings.TrimSpace(rowInstance), strings.TrimSpace(localInstance))))
+
+	switch v := raw.(type) {
+	case time.Time:
+		if v.IsZero() {
+			return nil, ""
+		}
+		rawKey := v.Format("2006-01-02 15:04:05.999999")
+		if loc := v.Location(); loc != nil && loc != time.UTC && loc != time.Local {
+			ts := v.UTC()
+			return &ts, ts.Format(time.RFC3339Nano)
+		}
+		if !canTrustLocal {
+			return nil, rawKey
+		}
+		ts := time.Date(v.Year(), v.Month(), v.Day(), v.Hour(), v.Minute(), v.Second(), v.Nanosecond(), localLoc).UTC()
+		return &ts, ts.Format(time.RFC3339Nano)
+	case []byte:
+		return parseTiDBDeadlockTimeString(string(v), canTrustLocal, localLoc)
+	case string:
+		return parseTiDBDeadlockTimeString(v, canTrustLocal, localLoc)
+	default:
+		return nil, ""
+	}
+}
+
+func parseTiDBDeadlockTimeString(raw string, canTrustLocal bool, localLoc *time.Location) (*time.Time, string) {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.HasPrefix(s, "0000-00-00") {
+		return nil, ""
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999 -0700 MST",
+		"2006-01-02 15:04:05.999999 -0700",
+		"2006-01-02 15:04:05 -0700",
+	} {
+		if ts, err := time.Parse(layout, s); err == nil {
+			u := ts.UTC()
+			return &u, u.Format(time.RFC3339Nano)
+		}
+	}
+	for _, layout := range []string{
+		"2006-01-02 15:04:05.999999",
+		"2006-01-02 15:04:05",
+	} {
+		if _, err := time.ParseInLocation(layout, s, time.UTC); err == nil {
+			if !canTrustLocal {
+				return nil, s
+			}
+			ts, _ := time.ParseInLocation(layout, s, localLoc)
+			u := ts.UTC()
+			return &u, u.Format(time.RFC3339Nano)
+		}
+	}
+	return nil, s
 }
 
 // parseTiDBUTCTimestamp normalizes TIMESTAMP, DATETIME, or VARCHAR time values

@@ -86,14 +86,16 @@ type DBDiagPGBloatXIDSummary struct {
 
 // DBDiagDeadlockEvent captures one grouped bounded deadlock observation from
 // TiDB INFORMATION_SCHEMA.CLUSTER_DEADLOCKS (never raw KEY_INFO or SQL).
+// OccurTime is nil when the originating TiDB node's process timezone cannot be
+// verified unambiguously.
 type DBDiagDeadlockEvent struct {
-	Instance         string    `json:"instance"`
-	DeadlockID       uint64    `json:"deadlockId"`
-	OccurTime        time.Time `json:"occurTime"`
-	TryLockTrxID     string    `json:"tryLockTrxId"`
-	TrxHoldingLock   string    `json:"trxHoldingLock"`
-	CurrentSQLDigest string    `json:"currentSqlDigest"`
-	EdgeCount        int       `json:"edgeCount"`
+	Instance         string     `json:"instance"`
+	DeadlockID       uint64     `json:"deadlockId"`
+	OccurTime        *time.Time `json:"occurTime"`
+	TryLockTrxID     string     `json:"tryLockTrxId"`
+	TrxHoldingLock   string     `json:"trxHoldingLock"`
+	CurrentSQLDigest string     `json:"currentSqlDigest"`
+	EdgeCount        int        `json:"edgeCount"`
 }
 
 // DBDiagTiDBDDLJobItem reports one non-sensitive DDL job from TiDB
@@ -148,6 +150,7 @@ type DBDiagBinlogBackup struct {
 	Status                string     `json:"status"`
 	TaskID                string     `json:"taskId,omitempty"`
 	TaskState             string     `json:"taskState,omitempty"`
+	ReplicationStatus     string     `json:"replicationStatus,omitempty"`
 	WorkerID              string     `json:"workerId,omitempty"`
 	MatchedTaskCount      int        `json:"matchedTaskCount,omitempty"`
 	LagSeconds            *int64     `json:"lagSeconds"`

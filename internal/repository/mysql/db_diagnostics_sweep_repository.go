@@ -3,6 +3,8 @@ package mysql
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -11,54 +13,101 @@ import (
 )
 
 // ListSweepTargets returns up to limit enabled active database diagnostic
-// targets strictly inside the caller's ctx AccessScope, ordered fairly by
-// never-captured first and then oldest latest snapshot timestamp so large
-// fleets never starve tail targets across scheduled runs.
-func (r *DBDiagnosticsRepository) ListSweepTargets(ctx context.Context, limit int) ([]service.DBDiagSweepTarget, error) {
+// targets strictly inside the caller's ctx AccessScope, advancing via a
+// deterministic resource_id keyset cursor starting strictly after
+// afterResourceID and wrapping around to <= afterResourceID. Ordering depends
+// solely on enabled target resource_ids and NEVER on expiring snapshot history.
+func (r *DBDiagnosticsRepository) ListSweepTargets(ctx context.Context, afterResourceID uint64, limit int) ([]service.DBDiagSweepTarget, error) {
 	if limit <= 0 {
 		limit = 20
 	}
-	whereClause := "where t.enabled = 1 and r.archived_at is null and r.resource_type = 'database_instance'"
-	var args []any
-	if scopeSQL, scopeArgs, applied := accessScopePredicate(ctx, "r"); applied {
-		whereClause += " and " + scopeSQL
-		args = append(args, scopeArgs...)
+	baseWhere := "where t.enabled = 1 and r.archived_at is null and r.resource_type = 'database_instance'"
+	var scopeArgs []any
+	if scopeSQL, sArgs, applied := accessScopePredicate(ctx, "r"); applied {
+		baseWhere += " and (" + scopeSQL + ")"
+		scopeArgs = sArgs
 	}
-	args = append(args, limit)
 
-	rows, err := r.db.QueryContext(ctx, `
-		select t.resource_id, t.target_generation, t.engine, max(s.captured_at) as last_captured_at
-		from db_diagnostic_targets t
-		join resources r on r.id = t.resource_id
-		left join db_diagnostic_snapshots s
-		  on s.resource_id = t.resource_id and s.target_generation = t.target_generation
-		`+whereClause+`
-		group by t.resource_id, t.target_generation, t.engine
-		order by (max(s.captured_at) is not null) asc, max(s.captured_at) asc, t.resource_id asc
-		limit ?
-	`, args...)
-	if err != nil {
-		return nil, fmt.Errorf("list db diagnostics sweep targets: %w", err)
-	}
-	defer rows.Close()
-
-	items := make([]service.DBDiagSweepTarget, 0)
-	for rows.Next() {
-		var item service.DBDiagSweepTarget
-		var lastCap sql.NullTime
-		if scanErr := rows.Scan(&item.ResourceID, &item.TargetGeneration, &item.Engine, &lastCap); scanErr != nil {
-			return nil, fmt.Errorf("scan db diagnostics sweep target: %w", scanErr)
+	querySlice := func(cmp string, bound uint64, take int) ([]service.DBDiagSweepTarget, error) {
+		if take <= 0 {
+			return nil, nil
 		}
-		item.LastCapturedAt = nullTimeToPtr(lastCap)
-		items = append(items, item)
+		args := make([]any, 0, len(scopeArgs)+2)
+		args = append(args, scopeArgs...)
+		args = append(args, bound, take)
+		rows, err := r.db.QueryContext(ctx, `
+			select t.resource_id, t.target_generation, t.engine
+			from db_diagnostic_targets t
+			join resources r on r.id = t.resource_id
+			`+baseWhere+` and t.resource_id `+cmp+` ?
+			order by t.resource_id asc
+			limit ?
+		`, args...)
+		if err != nil {
+			return nil, fmt.Errorf("list db diagnostics sweep targets: %w", err)
+		}
+		defer rows.Close()
+
+		items := make([]service.DBDiagSweepTarget, 0, take)
+		for rows.Next() {
+			var item service.DBDiagSweepTarget
+			if scanErr := rows.Scan(&item.ResourceID, &item.TargetGeneration, &item.Engine); scanErr != nil {
+				return nil, fmt.Errorf("scan db diagnostics sweep target: %w", scanErr)
+			}
+			items = append(items, item)
+		}
+		return items, rows.Err()
 	}
-	return items, rows.Err()
+
+	items, err := querySlice(">", afterResourceID, limit)
+	if err != nil {
+		return nil, err
+	}
+	if len(items) < limit && afterResourceID > 0 {
+		wrapped, wErr := querySlice("<=", afterResourceID, limit-len(items))
+		if wErr != nil {
+			return nil, wErr
+		}
+		items = append(items, wrapped...)
+	}
+	return items, nil
+}
+
+// GetLastSweepCursor reads the durable lastCursorResourceId persisted in the
+// most recent non-null ops_scheduled_job_runs.summary_json for jobID.
+func (r *DBDiagnosticsRepository) GetLastSweepCursor(ctx context.Context, jobID uint64) (uint64, error) {
+	if jobID == 0 {
+		return 0, nil
+	}
+	var raw []byte
+	err := r.db.QueryRowContext(ctx, `
+		select summary_json
+		from ops_scheduled_job_runs
+		where job_id = ? and summary_json is not null
+		order by id desc
+		limit 1
+	`, jobID).Scan(&raw)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("load last db diagnostics sweep cursor: %w", err)
+	}
+	var parsed struct {
+		LastCursorResourceID uint64 `json:"lastCursorResourceId"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return 0, nil
+	}
+	return parsed.LastCursorResourceID, nil
 }
 
 // PruneOldSnapshots deletes historical db_diagnostic_snapshots older than
 // cutoff in bounded batches strictly restricted to resources inside the
-// caller's AccessScope (so scoped jobs can NEVER delete another team's
-// snapshots, and deny-all scopes delete 0 rows).
+// caller's AccessScope. Scoped deletes re-join resources and re-verify both
+// captured_at < cutoff and the scope predicate atomically inside the DELETE
+// statement itself so concurrent resource reassignment between candidate
+// selection and deletion can NEVER remove snapshots moved to another scope.
 func (r *DBDiagnosticsRepository) PruneOldSnapshots(ctx context.Context, cutoff time.Time, batchLimit int) (int64, error) {
 	if batchLimit <= 0 || batchLimit > 2000 {
 		batchLimit = 500
@@ -109,6 +158,7 @@ func (r *DBDiagnosticsRepository) PruneOldSnapshots(ctx context.Context, cutoff 
 			return totalDeleted, fmt.Errorf("select scoped db diagnostic snapshots to prune: %w", err)
 		}
 		ids := make([]any, 0, batchLimit)
+		rawIDs := make([]uint64, 0, batchLimit)
 		placeholders := make([]string, 0, batchLimit)
 		for rows.Next() {
 			var id uint64
@@ -117,6 +167,7 @@ func (r *DBDiagnosticsRepository) PruneOldSnapshots(ctx context.Context, cutoff 
 				return totalDeleted, fmt.Errorf("scan scoped db diagnostic snapshot id: %w", scanErr)
 			}
 			ids = append(ids, id)
+			rawIDs = append(rawIDs, id)
 			placeholders = append(placeholders, "?")
 		}
 		if rErr := rows.Err(); rErr != nil {
@@ -128,10 +179,22 @@ func (r *DBDiagnosticsRepository) PruneOldSnapshots(ctx context.Context, cutoff 
 			break
 		}
 
+		if r.beforeScopedPruneDelete != nil {
+			r.beforeScopedPruneDelete(ctx, rawIDs)
+		}
+
+		delArgs := make([]any, 0, len(ids)+1+len(scopeArgs))
+		delArgs = append(delArgs, ids...)
+		delArgs = append(delArgs, cutoffUTC)
+		delArgs = append(delArgs, scopeArgs...)
 		res, err := r.db.ExecContext(ctx, `
-			delete from db_diagnostic_snapshots
-			where id in (`+strings.Join(placeholders, ",")+`)
-		`, ids...)
+			delete s
+			from db_diagnostic_snapshots s
+			inner join resources r on r.id = s.resource_id
+			where s.id in (`+strings.Join(placeholders, ",")+`)
+			  and s.captured_at < ?
+			  and (`+scopeSQL+`)
+		`, delArgs...)
 		if err != nil {
 			return totalDeleted, fmt.Errorf("delete scoped old db diagnostic snapshots: %w", err)
 		}

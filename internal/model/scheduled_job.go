@@ -270,6 +270,7 @@ type ScheduledJob struct {
 	LastRunStatus      *string         `json:"lastRunStatus"`
 	LastRunDurationMs  *uint32         `json:"lastRunDurationMs"`
 	LastError          *string         `json:"lastError"`
+	LastRunSummaryJSON json.RawMessage `json:"-"`
 	Version            uint64          `json:"version"`
 	CreatedByUserID    uint64          `json:"createdByUserId"`
 	UpdatedByUserID    *uint64         `json:"updatedByUserId"`

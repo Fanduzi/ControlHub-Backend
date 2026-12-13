@@ -57,9 +57,10 @@ type SchedulerRunbookDryRunner interface {
 }
 
 // SchedulerDBDiagnosticsSweeper runs bounded read-only database diagnostics
-// sweeps inside the scheduled job's immutable AccessScope.
+// sweeps inside the scheduled job's immutable AccessScope, resuming from the
+// job's durable cursor in ops_scheduled_job_runs.summary_json.
 type SchedulerDBDiagnosticsSweeper interface {
-	RunSweep(ctx context.Context, cfg model.DBDiagnosticsSweepJobConfig) (DBDiagSweepSummary, error)
+	RunSweepForJob(ctx context.Context, jobID uint64, lastRunSummaryJSON json.RawMessage, cfg model.DBDiagnosticsSweepJobConfig) (DBDiagSweepSummary, error)
 }
 
 // SchedulerExecutionResult captures the sanitized outcome of one scheduled run.
@@ -72,8 +73,9 @@ type SchedulerExecutionResult struct {
 
 const maxReplicaSchedulerConcurrency = 8
 
-// SchedulerExecutors dispatches the four closed built-in scheduled job kinds
-// (active_health_probe, tls_cert_scan, expiry_radar_sweep, runbook_dry_run).
+// SchedulerExecutors dispatches the five closed built-in scheduled job kinds
+// (active_health_probe, tls_cert_scan, expiry_radar_sweep, runbook_dry_run,
+// db_diagnostics_sweep).
 // It enforces one shared per-replica worker semaphore and one shared per-host
 // concurrency limiter across all active_health_probe and tls_cert_scan runs (ADR-3).
 type SchedulerExecutors struct {
@@ -573,7 +575,7 @@ func (e *SchedulerExecutors) runDBDiagnosticsSweep(ctx context.Context, job mode
 			return failExec("invalid_job_config", "invalid db_diagnostics_sweep configJson")
 		}
 	}
-	summary, err := e.dbDiagnosticsSvc.RunSweep(ctx, cfg)
+	summary, err := e.dbDiagnosticsSvc.RunSweepForJob(ctx, job.ID, job.LastRunSummaryJSON, cfg)
 	if err != nil {
 		return failExecWithSummary("db_diagnostics_sweep_failed", sanitizeSchedulerError(err.Error()), summary)
 	}

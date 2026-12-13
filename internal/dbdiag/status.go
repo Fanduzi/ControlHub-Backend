@@ -192,13 +192,18 @@ func EvaluateOverviewStatusAndBreaches(
 		}
 	}
 
-	// 6. BinlogServer backup health (ONLY when available; broken window chain is critical).
+	// 6. BinlogServer backup health (ONLY when available; broken window chain or
+	// genuine stopped/failed lifecycle state is critical; transitional states and
+	// replication status=idle NEVER fabricate critical outages).
 	if binlogBackup != nil && binlogBackup.Status == model.DBDiagExtStatusAvailable {
 		st := strings.ToLower(strings.TrimSpace(binlogBackup.TaskState))
+		repSt := strings.ToLower(strings.TrimSpace(binlogBackup.ReplicationStatus))
 		chainBroken := (binlogBackup.WindowContinuous != nil && !*binlogBackup.WindowContinuous) || binlogBackup.WindowBreakCount > 0
 		if st == "failed" || st == "stopped" || binlogBackup.CriticalFindingsCount > 0 || chainBroken {
 			addCritical("binlog_backup_failed", fmt.Sprintf("BinlogServer backup task state=%s criticalFindings=%d windowBreaks=%d", binlogBackup.TaskState, binlogBackup.CriticalFindingsCount, binlogBackup.WindowBreakCount))
-		} else if st == "retry_backoff" || binlogBackup.OpenFindingsCount > 0 || binlogBackup.UploadFailureCount > 0 {
+		} else if st == "retry_backoff" || st == "lease_degraded" || st == "rebuilding_file" || st == "stopping" ||
+			repSt == "delayed" || repSt == "abnormal" ||
+			binlogBackup.OpenFindingsCount > 0 || binlogBackup.UploadFailureCount > 0 {
 			promoteWarning()
 		}
 	}

@@ -180,6 +180,124 @@ func TestCollectBinlogServerBackup_RealProducerContracts(t *testing.T) {
 	}
 }
 
+func TestCollectBinlogServerBackup_IdleStatusNeverFabricatesStoppedCritical(t *testing.T) {
+	// Producer BinlogServer emits status=IDLE for LEASE_DEGRADED, REBUILDING_FILE,
+	// CREATED, STARTING, and STOPPED. Only genuine STOPPED/FAILED lifecycle state
+	// (or broken window / critical findings) may trigger critical binlog_backup_failed!
+	cases := []struct {
+		name          string
+		state         string
+		repStatus     string
+		wantTaskState string
+		wantRepStatus string
+		wantSeverity  string
+		wantBreaches  int
+	}{
+		{
+			name:          "LEASE_DEGRADED_with_IDLE",
+			state:         "LEASE_DEGRADED",
+			repStatus:     "IDLE",
+			wantTaskState: "lease_degraded",
+			wantRepStatus: "idle",
+			wantSeverity:  model.DBDiagStatusWarning,
+			wantBreaches:  0,
+		},
+		{
+			name:          "REBUILDING_FILE_with_IDLE",
+			state:         "REBUILDING_FILE",
+			repStatus:     "IDLE",
+			wantTaskState: "rebuilding_file",
+			wantRepStatus: "idle",
+			wantSeverity:  model.DBDiagStatusWarning,
+			wantBreaches:  0,
+		},
+		{
+			name:          "CREATED_with_IDLE",
+			state:         "CREATED",
+			repStatus:     "IDLE",
+			wantTaskState: "created",
+			wantRepStatus: "idle",
+			wantSeverity:  model.DBDiagStatusHealthy,
+			wantBreaches:  0,
+		},
+		{
+			name:          "missing_state_with_IDLE_stays_unknown",
+			state:         "",
+			repStatus:     "IDLE",
+			wantTaskState: "unknown",
+			wantRepStatus: "idle",
+			wantSeverity:  model.DBDiagStatusHealthy,
+			wantBreaches:  0,
+		},
+		{
+			name:          "STOPPED_with_IDLE_is_critical",
+			state:         "STOPPED",
+			repStatus:     "IDLE",
+			wantTaskState: "stopped",
+			wantRepStatus: "idle",
+			wantSeverity:  model.DBDiagStatusCritical,
+			wantBreaches:  1,
+		},
+		{
+			name:          "FAILED_with_ABNORMAL_is_critical",
+			state:         "FAILED",
+			repStatus:     "ABNORMAL",
+			wantTaskState: "failed",
+			wantRepStatus: "abnormal",
+			wantSeverity:  model.DBDiagStatusCritical,
+			wantBreaches:  1,
+		},
+	}
+
+	nonProdPolicy := DSNPolicy{
+		IsProduction: false,
+		SSRF:         netprobe.SSRFPolicy{AllowPrivate: true, AllowLoopbackForTests: true},
+		MaxTimeout:   3 * time.Second,
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/tasks/task-idle-test/replication":
+					_, _ = fmt.Fprintf(w, `{"task_id":"task-idle-test","state":%q,"status":%q,"has_progress":false}`, tc.state, tc.repStatus)
+				case "/api/tasks/task-idle-test/window":
+					_, _ = w.Write([]byte(`{"continuous":true,"earliest":"2026-12-01T00:00:00Z","latest":"2026-12-13T10:00:00Z","breaks":[]}`))
+				case "/api/tasks/task-idle-test/findings":
+					_, _ = w.Write([]byte(`[]`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			res := CollectBinlogServerBackup(
+				context.Background(),
+				[]byte(fmt.Sprintf(`{"baseUrl":%q,"taskId":"task-idle-test"}`, srv.URL)),
+				TargetPin{},
+				nonProdPolicy,
+				"",
+				"",
+			)
+			if res.Status != model.DBDiagExtStatusAvailable || res.TaskState != tc.wantTaskState || res.ReplicationStatus != tc.wantRepStatus {
+				t.Fatalf("projection = %+v, want status=available taskState=%q repStatus=%q", res, tc.wantTaskState, tc.wantRepStatus)
+			}
+			sev, breaches := EvaluateOverviewStatusAndBreaches(
+				model.DBDiagLockSummary{},
+				model.DBDiagReplicationSummary{},
+				model.DBDiagDeadlocksSummary{},
+				nil,
+				res,
+				model.DefaultDBDiagThresholds(),
+			)
+			if sev != tc.wantSeverity || len(breaches) != tc.wantBreaches {
+				t.Fatalf("EvaluateOverviewStatusAndBreaches(%s) = (sev=%q, breaches=%+v), want (sev=%q, breaches=%d)",
+					tc.name, sev, breaches, tc.wantSeverity, tc.wantBreaches)
+			}
+		})
+	}
+}
+
 func TestCollectTiCDCLag_ListSingleFeedZeroSkewAndIndex51(t *testing.T) {
 	const bearerSecret = "ticdc-bearer-token-999"
 	const sinkURISentinel = "mysql://root:TopSecretPass@10.0.0.99:3306/?max-txn-row=256"

@@ -100,7 +100,7 @@ func (c *TiDBCollector) CollectOverview(
 	if err != nil || ctx.Err() != nil {
 		return OverviewResult{}, ErrTargetUnreachable
 	}
-	deadlocks, err := CollectTiDBDeadlocks(ctx, db)
+	deadlocks, err := CollectTiDBDeadlocksWithConfig(ctx, db, cfgInfo)
 	if err != nil || ctx.Err() != nil {
 		return OverviewResult{}, ErrTargetUnreachable
 	}
@@ -386,15 +386,39 @@ func queryTiDBActiveSessionCountSafe(ctx context.Context, db *sql.DB, cfgInfo Ti
 	return cnt, err
 }
 
+const minValidTiDBTSOPhysicalMs int64 = 946684800000 // 2000-01-01T00:00:00Z
+
+// tidbTrxAgeSecFromStartTS derives transaction age in seconds strictly from
+// TiDB's 64-bit StartTS TSO (physical UTC epoch ms = trxID >> 18) against a
+// UTC epoch millisecond clock, making age completely immune to TiDB node
+// process timezones (positive or negative UTC offsets under a UTC session).
+func tidbTrxAgeSecFromStartTS(trxID uint64, nowEpochMs int64) *uint64 {
+	if trxID == 0 || nowEpochMs <= 0 {
+		return nil
+	}
+	physMs := int64(trxID >> 18)
+	if physMs < minValidTiDBTSOPhysicalMs {
+		return nil
+	}
+	deltaMs := nowEpochMs - physMs
+	if deltaMs < 0 {
+		// Minor PD-vs-server clock jitter clamps to 0s; large future skew is unknown.
+		if -deltaMs > 60_000 {
+			return nil
+		}
+		deltaMs = 0
+	}
+	sec := uint64(deltaMs / 1000)
+	return &sec
+}
+
 func queryTiDBClusterTrxSafe(ctx context.Context, db *sql.DB) ([]tidbTrxRow, bool, error) {
 	rows, err := db.QueryContext(ctx, `
 		SELECT ID, SESSION_ID, COALESCE(INSTANCE, ''), COALESCE(STATE, ''),
-		       CASE
-		           WHEN START_TIME IS NULL THEN NULL
-		           ELSE GREATEST(0, TIMESTAMPDIFF(SECOND, START_TIME, NOW()))
-		       END
+		       CAST(FLOOR(UNIX_TIMESTAMP(NOW(6)) * 1000) AS SIGNED)
 		FROM INFORMATION_SCHEMA.CLUSTER_TIDB_TRX
-		ORDER BY START_TIME ASC
+		WHERE ID > 0
+		ORDER BY ID ASC
 		LIMIT ?
 	`, maxSessionRows+1)
 	if err != nil {
@@ -406,17 +430,16 @@ func queryTiDBClusterTrxSafe(ctx context.Context, db *sql.DB) ([]tidbTrxRow, boo
 	for rows.Next() {
 		var r tidbTrxRow
 		var idStr, sessStr string
-		var age sql.NullInt64
-		if scanErr := rows.Scan(&idStr, &sessStr, &r.instance, &r.state, &age); scanErr != nil {
+		var nowEpochMs sql.NullInt64
+		if scanErr := rows.Scan(&idStr, &sessStr, &r.instance, &r.state, &nowEpochMs); scanErr != nil {
 			return nil, false, scanErr
 		}
 		r.trxID, _ = strconv.ParseUint(strings.TrimSpace(idStr), 10, 64)
 		r.sessionID, _ = strconv.ParseUint(strings.TrimSpace(sessStr), 10, 64)
 		r.instance = sanitizeBoundedText(r.instance, maxSanitizedFieldLength)
 		r.state = sanitizeBoundedText(r.state, 64)
-		if age.Valid && age.Int64 >= 0 {
-			v := uint64(age.Int64)
-			r.trxAgeSec = &v
+		if nowEpochMs.Valid {
+			r.trxAgeSec = tidbTrxAgeSecFromStartTS(r.trxID, nowEpochMs.Int64)
 		}
 		out = append(out, r)
 	}
@@ -431,21 +454,23 @@ func queryTiDBClusterTrxSafe(ctx context.Context, db *sql.DB) ([]tidbTrxRow, boo
 }
 
 func queryTiDBMaxTrxAgeSafe(ctx context.Context, db *sql.DB) (*uint64, error) {
-	var maxAge sql.NullInt64
+	var minID sql.NullString
+	var nowEpochMs sql.NullInt64
 	if err := db.QueryRowContext(ctx, `
-		SELECT MAX(CASE
-		           WHEN START_TIME IS NULL THEN NULL
-		           ELSE GREATEST(0, TIMESTAMPDIFF(SECOND, START_TIME, NOW()))
-		       END)
+		SELECT CAST(MIN(ID) AS CHAR), CAST(FLOOR(UNIX_TIMESTAMP(NOW(6)) * 1000) AS SIGNED)
 		FROM INFORMATION_SCHEMA.CLUSTER_TIDB_TRX
-	`).Scan(&maxAge); err != nil {
+		WHERE ID > 0
+	`).Scan(&minID, &nowEpochMs); err != nil {
 		return nil, err
 	}
-	if maxAge.Valid && maxAge.Int64 >= 0 {
-		v := uint64(maxAge.Int64)
-		return &v, nil
+	if !minID.Valid || !nowEpochMs.Valid {
+		return nil, nil
 	}
-	return nil, nil
+	trxID, pErr := strconv.ParseUint(strings.TrimSpace(minID.String), 10, 64)
+	if pErr != nil || trxID == 0 {
+		return nil, nil
+	}
+	return tidbTrxAgeSecFromStartTS(trxID, nowEpochMs.Int64), nil
 }
 
 func queryTiDBDataLockWaitsSafe(ctx context.Context, db *sql.DB) ([]tidbLockWaitRow, bool, error) {
@@ -577,10 +602,21 @@ func BuildTiDBLockSummary(procs []tidbProcessRow, trxs []tidbTrxRow, waits []tid
 		}
 		wStr := strconv.FormatUint(wKey.sessionID, 10)
 		bStr := strconv.FormatUint(bKey.sessionID, 10)
+		var wInstPtr, bInstPtr *string
+		if wKey.instance != "" {
+			v := wKey.instance
+			wInstPtr = &v
+		}
+		if bKey.instance != "" {
+			v := bKey.instance
+			bInstPtr = &v
+		}
 		lockType := "ROW"
 		edges = append(edges, model.DBDiagLockWaitEdge{
 			WaiterSessionID:  wStr,
 			BlockerSessionID: bStr,
+			WaiterInstance:   wInstPtr,
+			BlockerInstance:  bInstPtr,
 			LockType:         &lockType,
 		})
 		if waiterToBlockers[wKey] == nil {
@@ -596,6 +632,10 @@ func BuildTiDBLockSummary(procs []tidbProcessRow, trxs []tidbTrxRow, waits []tid
 			if item.BlockingSessionID == nil {
 				bc := bStr
 				item.BlockingSessionID = &bc
+				if bInstPtr != nil {
+					bi := *bInstPtr
+					item.BlockingInstance = &bi
+				}
 			}
 		}
 	}

@@ -967,8 +967,18 @@ func TestV180Wave2_ScopedRetentionAntiStarvationAndStaleRebindIncidentGuard(t *t
 	if err := resRepo.UpsertDatabaseInstanceProfile(ctx, resDrift.ID, "mysql", "8.4", dsnHost, dsnPort, "primary"); err != nil {
 		t.Fatalf("UpsertDatabaseInstanceProfile(resDrift): %v", err)
 	}
+	resReassign, err := resRepo.CreateResource(ctx, model.ResourceCreateInput{
+		Name: "w2-reassign-target-2", ResourceType: "database_instance",
+		EnvironmentID: envA, OwnerID: ownerID, LifecycleStatus: "active",
+	})
+	if err != nil {
+		t.Fatalf("CreateResource(resReassign): %v", err)
+	}
+	if err := resRepo.UpsertDatabaseInstanceProfile(ctx, resReassign.ID, "mysql", "8.4", dsnHost, dsnPort, "primary"); err != nil {
+		t.Fatalf("UpsertDatabaseInstanceProfile(resReassign): %v", err)
+	}
 	resHealthy, err := resRepo.CreateResource(ctx, model.ResourceCreateInput{
-		Name: "w2-healthy-target-2", ResourceType: "database_instance",
+		Name: "w2-healthy-target-3", ResourceType: "database_instance",
 		EnvironmentID: envB, OwnerID: ownerID, LifecycleStatus: "active",
 	})
 	if err != nil {
@@ -1006,7 +1016,7 @@ func TestV180Wave2_ScopedRetentionAntiStarvationAndStaleRebindIncidentGuard(t *t
 	var roCred model.DBDiagCredential
 	_ = json.Unmarshal(cRO.Body.Bytes(), &roCred)
 
-	for _, resID := range []uint64{resDrift.ID, resHealthy.ID} {
+	for _, resID := range []uint64{resDrift.ID, resReassign.ID, resHealthy.ID} {
 		bRec := doWave2JSON(t, routerA, http.MethodPost, "/admin/db-diagnostic-targets", adminToken, map[string]any{
 			"resourceId": resID, "engine": "mysql", "diagCredentialId": roCred.ID, "autoIncidentEnabled": true,
 		})
@@ -1015,8 +1025,11 @@ func TestV180Wave2_ScopedRetentionAntiStarvationAndStaleRebindIncidentGuard(t *t
 		}
 	}
 
-	// 1. P0-4: Scoped snapshot retention pruning MUST NEVER cross team/environment boundaries, and deny-all deletes 0!
-	for _, resID := range []uint64{resDrift.ID, resHealthy.ID} {
+	// 1. P0-4 + Re-check #4: Scoped snapshot retention pruning MUST NEVER cross
+	//    environment boundaries, deny-all deletes 0, AND concurrent resource
+	//    reassignment from envA -> envB between candidate selection and deletion
+	//    MUST preserve the reassigned resource's snapshots!
+	for _, resID := range []uint64{resDrift.ID, resReassign.ID, resHealthy.ID} {
 		if _, err := db.Exec(`
 			INSERT INTO db_diagnostic_snapshots (
 				resource_id, target_generation, engine, server_flavor, captured_at, status, summary_json
@@ -1032,47 +1045,149 @@ func TestV180Wave2_ScopedRetentionAntiStarvationAndStaleRebindIncidentGuard(t *t
 	if prunedDeny, err := diagRepo.PruneOldSnapshots(denyAllCtx, cutoff1d, 100); err != nil || prunedDeny != 0 {
 		t.Fatalf("deny-all prune = (%d, %v), want (0, nil)", prunedDeny, err)
 	}
+
+	// Interleave a committed reassignment of resReassign from envA -> envB right
+	// after candidate selection (which selected both resDrift and resReassign)
+	// and right BEFORE the atomic joined DELETE!
+	reassigned := false
+	diagRepo.SetBeforeScopedPruneDeleteHook(func(_ context.Context, candidateIDs []uint64) {
+		if reassigned {
+			return
+		}
+		reassigned = true
+		if len(candidateIDs) != 2 {
+			t.Errorf("expected 2 envA candidate snapshot IDs before reassignment, got %v", candidateIDs)
+		}
+		if _, err := db.Exec(`UPDATE resources SET environment_id = ? WHERE id = ?`, envB, resReassign.ID); err != nil {
+			t.Errorf("concurrent reassign resReassign envA->envB: %v", err)
+		}
+	})
 	envACtx := model.WithAccessScope(ctx, model.ScopedAccessScope([]model.AccessScopeRule{{EnvironmentID: &envA}}))
-	if prunedEnvA, err := diagRepo.PruneOldSnapshots(envACtx, cutoff1d, 100); err != nil || prunedEnvA != 1 {
-		t.Fatalf("envA scoped prune = (%d, %v), want (1, nil)", prunedEnvA, err)
+	prunedEnvA, err := diagRepo.PruneOldSnapshots(envACtx, cutoff1d, 100)
+	diagRepo.SetBeforeScopedPruneDeleteHook(nil)
+	if err != nil || prunedEnvA != 1 {
+		t.Fatalf("envA scoped prune with concurrent reassignment = (%d, %v), want (1, nil)", prunedEnvA, err)
 	}
-	var cntEnvA, cntEnvB int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM db_diagnostic_snapshots WHERE resource_id = ?`, resDrift.ID).Scan(&cntEnvA); err != nil {
-		t.Fatalf("count envA snapshots: %v", err)
+	var cntDrift, cntReassign, cntHealthy int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM db_diagnostic_snapshots WHERE resource_id = ?`, resDrift.ID).Scan(&cntDrift); err != nil {
+		t.Fatalf("count resDrift snapshots: %v", err)
 	}
-	if err := db.QueryRow(`SELECT COUNT(*) FROM db_diagnostic_snapshots WHERE resource_id = ?`, resHealthy.ID).Scan(&cntEnvB); err != nil {
-		t.Fatalf("count envB snapshots: %v", err)
+	if err := db.QueryRow(`SELECT COUNT(*) FROM db_diagnostic_snapshots WHERE resource_id = ?`, resReassign.ID).Scan(&cntReassign); err != nil {
+		t.Fatalf("count resReassign snapshots: %v", err)
 	}
-	if cntEnvA != 0 || cntEnvB != 1 {
-		t.Fatalf("scoped retention leaked across envs: envA=%d (want 0), envB=%d (want 1)", cntEnvA, cntEnvB)
+	if err := db.QueryRow(`SELECT COUNT(*) FROM db_diagnostic_snapshots WHERE resource_id = ?`, resHealthy.ID).Scan(&cntHealthy); err != nil {
+		t.Fatalf("count resHealthy snapshots: %v", err)
+	}
+	if cntDrift != 0 || cntReassign != 1 || cntHealthy != 1 {
+		t.Fatalf("scoped retention leaked or deleted reassigned resource: drift=%d (want 0), reassigned=%d (want 1), envB=%d (want 1)",
+			cntDrift, cntReassign, cntHealthy)
 	}
 
-	// Clean envB's seeded snapshot so both targets start fresh for anti-starvation check.
+	// Clean remaining seeded snapshots so all 3 targets start fresh for durable cursor rotation check.
 	if _, err := db.Exec(`DELETE FROM db_diagnostic_snapshots`); err != nil {
 		t.Fatalf("clear snapshots: %v", err)
 	}
 
-	// 2. P0-5: Drift resDrift's live CMDB port so Replica A permanently skips it, then verify Replica B reaches resHealthy!
+	// 2. P0-5 + Re-check #5: Durable per-job sweep cursor across 3 enabled targets
+	//    with maxTargetsPerRun=1, retentionDays=1, alternating HA replicas A & B,
+	//    and weekly-equivalent snapshot aging/pruning on EVERY tick!
+	//    Even with target 1 permanently drifting AND retention erasing all snapshots
+	//    every tick, 6 ticks MUST produce 2 full rotations [t1, t2, t3, t1, t2, t3]!
 	if err := resRepo.UpsertDatabaseInstanceProfile(ctx, resDrift.ID, "mysql", "8.4", dsnHost, dsnPort+1000, "primary"); err != nil {
 		t.Fatalf("drift resDrift endpoint: %v", err)
 	}
-	globalCtx := model.WithAccessScope(ctx, model.UnrestrictedAccessScope())
-	sumA, err := partsA.DBDiagnosticsService.RunSweep(globalCtx, model.DBDiagnosticsSweepJobConfig{MaxTargetsPerRun: 1, RetentionDays: 30})
-	if err != nil {
-		t.Fatalf("Replica A RunSweep: %v", err)
+	createJobRec := doWave2JSON(t, routerA, http.MethodPost, "/ops/schedules", adminToken, map[string]any{
+		"name":       "w2-weekly-cursor-sweep",
+		"jobKind":    "db_diagnostics_sweep",
+		"cronExpr":   "0 0 * * 0",
+		"timezone":   "UTC",
+		"isGlobal":   true,
+		"configJson": map[string]any{"maxTargetsPerRun": 1, "retentionDays": 1},
+	})
+	if createJobRec.Code != http.StatusCreated {
+		t.Fatalf("create db_diagnostics_sweep job = %d %s", createJobRec.Code, createJobRec.Body.String())
 	}
-	if sumA.Selected != 1 || sumA.Skipped != 1 || sumA.Probed != 0 {
-		t.Fatalf("Replica A expected skip of drifting target 1, got %+v", sumA)
+	var sweepJob model.ScheduledJob
+	if err := json.Unmarshal(createJobRec.Body.Bytes(), &sweepJob); err != nil {
+		t.Fatalf("decode scheduled job: %v", err)
 	}
-	sumB, err := partsB.DBDiagnosticsService.RunSweep(globalCtx, model.DBDiagnosticsSweepJobConfig{MaxTargetsPerRun: 1, RetentionDays: 30})
-	if err != nil {
-		t.Fatalf("Replica B RunSweep: %v", err)
+
+	schedRepo := mysql.NewScheduledJobRepository(db)
+	execA := service.NewSchedulerExecutors(service.SchedulerExecutorsOptions{
+		ScopeResolver:    schedRepo,
+		DBDiagnosticsSvc: partsA.DBDiagnosticsService,
+	})
+	execB := service.NewSchedulerExecutors(service.SchedulerExecutorsOptions{
+		ScopeResolver:    schedRepo,
+		DBDiagnosticsSvc: partsB.DBDiagnosticsService,
+	})
+
+	runOneTicket := func(tick int) service.DBDiagSweepSummary {
+		t.Helper()
+		// Age all snapshots by 7 days so retentionDays=1 prunes ALL prior snapshots on every tick!
+		if _, err := db.Exec(`UPDATE db_diagnostic_snapshots SET captured_at = DATE_SUB(captured_at, INTERVAL 7 DAY)`); err != nil {
+			t.Fatalf("tick %d age snapshots: %v", tick, err)
+		}
+		if _, err := db.Exec(`UPDATE ops_scheduled_jobs SET claimable_at = DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 1 SECOND) WHERE id = ?`, sweepJob.ID); err != nil {
+			t.Fatalf("tick %d make job due: %v", tick, err)
+		}
+		replicaID := fmt.Sprintf("replica-%d", tick%2)
+		claimed, err := schedRepo.ClaimDueJobs(ctx, replicaID, time.Minute, 1)
+		if err != nil || len(claimed) != 1 {
+			t.Fatalf("tick %d ClaimDueJobs = (%d, %v), want 1", tick, len(claimed), err)
+		}
+		exec := execA
+		if tick%2 == 0 {
+			exec = execB
+		}
+		res := exec.Execute(ctx, claimed[0].Job)
+		if !res.Succeeded {
+			t.Fatalf("tick %d execute failed: %+v", tick, res)
+		}
+		applied, cErr := schedRepo.CompleteJobRunWithFence(ctx, service.ScheduledJobCompletionInput{
+			JobID:       claimed[0].Job.ID,
+			RunID:       claimed[0].RunID,
+			LeaseToken:  claimed[0].LeaseToken,
+			RunStatus:   model.ScheduledJobRunStatusSucceeded,
+			DurationMs:  50,
+			SummaryJSON: res.SummaryJSON,
+		})
+		if cErr != nil || !applied {
+			t.Fatalf("tick %d CompleteJobRunWithFence = (%v, %v)", tick, applied, cErr)
+		}
+		var sum service.DBDiagSweepSummary
+		if err := json.Unmarshal([]byte(res.SummaryJSON), &sum); err != nil {
+			t.Fatalf("tick %d decode summary %q: %v", tick, res.SummaryJSON, err)
+		}
+		return sum
 	}
-	if sumB.Selected != 1 || sumB.Probed != 1 {
-		t.Fatalf("Replica B starved behind drifting target 1 instead of rotating to target 2: %+v", sumB)
+
+	wantOrder := []uint64{resDrift.ID, resReassign.ID, resHealthy.ID, resDrift.ID, resReassign.ID, resHealthy.ID}
+	gotOrder := make([]uint64, 0, 6)
+	for tick := 1; tick <= 6; tick++ {
+		sum := runOneTicket(tick)
+		if tick > 1 && sum.PrunedSnapshots < 1 {
+			t.Fatalf("tick %d expected prior snapshot pruned under 1d retention, got %+v", tick, sum)
+		}
+		gotOrder = append(gotOrder, sum.LastCursorResourceID)
+	}
+	for i := range wantOrder {
+		if gotOrder[i] != wantOrder[i] {
+			t.Fatalf("6 weekly ticks with 1d retention visited %v, want 2 full rotations %v", gotOrder, wantOrder)
+		}
+	}
+
+	// Verify 30-day job-run pruning preserves the latest summary-bearing run cursor!
+	if err := schedRepo.PruneScheduledJobRuns(ctx, time.Now().UTC().Add(24*time.Hour)); err != nil {
+		t.Fatalf("PruneScheduledJobRuns: %v", err)
+	}
+	tick7Sum := runOneTicket(7)
+	if tick7Sum.LastCursorResourceID != resDrift.ID {
+		t.Fatalf("tick 7 after run pruning visited %d, want wrap-around to %d", tick7Sum.LastCursorResourceID, resDrift.ID)
 	}
 
 	// 3. P1-12: Stale generation/version incident guard under FOR SHARE prevents creating incident after concurrent rebind!
+	globalCtx := model.WithAccessScope(ctx, model.UnrestrictedAccessScope())
 	if _, err := db.Exec(`UPDATE db_diagnostic_targets SET target_generation = target_generation + 1, version = version + 1 WHERE resource_id = ?`, resHealthy.ID); err != nil {
 		t.Fatalf("simulate concurrent rebind: %v", err)
 	}

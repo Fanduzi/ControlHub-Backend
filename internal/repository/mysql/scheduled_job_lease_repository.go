@@ -51,7 +51,12 @@ func (r *ScheduledJobRepository) ClaimDueJobs(
 		       j.created_by_user_id,
 		       date_format(j.created_at, '%Y-%m-%d %H:%i:%s.%f'),
 		       date_format(j.updated_at, '%Y-%m-%d %H:%i:%s.%f'),
-		       date_format(utc_timestamp(6), '%Y-%m-%d %H:%i:%s.%f')
+		       date_format(utc_timestamp(6), '%Y-%m-%d %H:%i:%s.%f'),
+		       (select r.summary_json
+		        from ops_scheduled_job_runs r
+		        where r.job_id = j.id and r.summary_json is not null
+		        order by r.id desc
+		        limit 1)
 		from ops_scheduled_jobs j
 		where j.enabled = 1
 		  and j.status in ('idle', 'running')
@@ -87,13 +92,14 @@ func (r *ScheduledJobRepository) ClaimDueJobs(
 			createdAtRaw     string
 			updatedAtRaw     string
 			dbNowRaw         string
+			lastSummaryRaw   []byte
 		)
 		if scanErr := rows.Scan(
 			&pc.job.ID, &pc.job.Name, &pc.job.Description, &pc.job.JobKind, &pc.job.CronExpr, &pc.job.Timezone,
 			&enabledInt, &isGlobalInt, &scopeEnvID, &scopeOwnerID, &owningTeamID,
 			&configRaw, &pc.priorStatus, &nextRunRaw,
 			&pendingTriggerBy, &lastRunID, &pc.job.Version,
-			&pc.job.CreatedByUserID, &createdAtRaw, &updatedAtRaw, &dbNowRaw,
+			&pc.job.CreatedByUserID, &createdAtRaw, &updatedAtRaw, &dbNowRaw, &lastSummaryRaw,
 		); scanErr != nil {
 			rows.Close()
 			return nil, fmt.Errorf("scan claimed scheduled job: %w", scanErr)
@@ -125,6 +131,9 @@ func (r *ScheduledJobRepository) ClaimDueJobs(
 			pc.job.ConfigJSON = json.RawMessage("{}")
 		} else {
 			pc.job.ConfigJSON = json.RawMessage(append([]byte(nil), configRaw...))
+		}
+		if len(lastSummaryRaw) > 0 {
+			pc.job.LastRunSummaryJSON = json.RawMessage(append([]byte(nil), lastSummaryRaw...))
 		}
 		pc.pendingTriggerBy = nullUint64ToPtr(pendingTriggerBy)
 		pc.priorRunID = nullUint64ToPtr(lastRunID)
@@ -491,7 +500,21 @@ func (r *ScheduledJobRepository) PruneScheduledJobRuns(ctx context.Context, cuto
 	for i := 0; i < 20; i++ {
 		res, err := r.db.ExecContext(ctx, `
 			delete from ops_scheduled_job_runs
-			where started_at < ? and status <> 'running'
+			where started_at < ?
+			  and status <> 'running'
+			  and id not in (
+			      select last_run_id
+			      from ops_scheduled_jobs
+			      where last_run_id is not null
+			  )
+			  and id not in (
+			      select keep_id from (
+			          select max(id) as keep_id
+			          from ops_scheduled_job_runs
+			          where summary_json is not null
+			          group by job_id
+			      ) as latest_summaries
+			  )
 			order by started_at asc, id asc
 			limit 5000
 		`, cutoffUTC)

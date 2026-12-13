@@ -15,36 +15,81 @@ import (
 const sweepCleanupReserve = 5 * time.Second
 
 // DBDiagSweepSummary is the sanitized JSON summary persisted on each
-// db_diagnostics_sweep scheduled job run.
+// db_diagnostics_sweep scheduled job run. LastCursorResourceID is durably
+// carried in ops_scheduled_job_runs.summary_json so target rotation is
+// completely independent of expiring snapshot retention windows.
 type DBDiagSweepSummary struct {
-	Selected         int   `json:"selected"`
-	Probed           int   `json:"probed"`
-	Healthy          int   `json:"healthy"`
-	Warning          int   `json:"warning"`
-	Critical         int   `json:"critical"`
-	Unreachable      int   `json:"unreachable"`
-	Skipped          int   `json:"skipped"`
-	IncidentsCreated int   `json:"incidentsCreated"`
-	PrunedSnapshots  int64 `json:"prunedSnapshots"`
-	PersistErrors    int   `json:"persistErrors,omitempty"`
-	IncidentErrors   int   `json:"incidentErrors,omitempty"`
-	BudgetExhausted  bool  `json:"budgetExhausted,omitempty"`
+	Selected             int    `json:"selected"`
+	Probed               int    `json:"probed"`
+	Healthy              int    `json:"healthy"`
+	Warning              int    `json:"warning"`
+	Critical             int    `json:"critical"`
+	Unreachable          int    `json:"unreachable"`
+	Skipped              int    `json:"skipped"`
+	IncidentsCreated     int    `json:"incidentsCreated"`
+	PrunedSnapshots      int64  `json:"prunedSnapshots"`
+	LastCursorResourceID uint64 `json:"lastCursorResourceId"`
+	PersistErrors        int    `json:"persistErrors,omitempty"`
+	IncidentErrors       int    `json:"incidentErrors,omitempty"`
+	BudgetExhausted      bool   `json:"budgetExhausted,omitempty"`
 }
 
-// RunSweep executes one bounded HA db_diagnostics_sweep job run inside the
-// caller's AccessScope context:
-//   - Selects up to cfg.MaxTargetsPerRun enabled targets ordered fairly by
-//     oldest/never-captured snapshot first (including non-paging skip attempt
-//     markers so broken/drifting targets never starve tail targets across HA
-//     replicas).
+func parseDBDiagSweepCursor(raw json.RawMessage) (uint64, bool) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return 0, false
+	}
+	var parsed struct {
+		LastCursorResourceID *uint64 `json:"lastCursorResourceId"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil || parsed.LastCursorResourceID == nil {
+		return 0, false
+	}
+	return *parsed.LastCursorResourceID, true
+}
+
+// RunSweep executes one bounded HA db_diagnostics_sweep run starting from
+// cursor 0 (convenience entry point for direct callers and tests).
+func (s *DBDiagnosticsService) RunSweep(ctx context.Context, cfg model.DBDiagnosticsSweepJobConfig) (DBDiagSweepSummary, error) {
+	return s.RunSweepWithCursor(ctx, cfg, 0)
+}
+
+// RunSweepForJob executes one scheduled db_diagnostics_sweep run resuming from
+// the job's durable lastCursorResourceId (read from lastRunSummaryJSON or
+// ops_scheduled_job_runs for jobID) so pruning snapshots never erases rotation
+// progress across HA replicas.
+func (s *DBDiagnosticsService) RunSweepForJob(
+	ctx context.Context,
+	jobID uint64,
+	lastRunSummaryJSON json.RawMessage,
+	cfg model.DBDiagnosticsSweepJobConfig,
+) (DBDiagSweepSummary, error) {
+	cursor, found := parseDBDiagSweepCursor(lastRunSummaryJSON)
+	if !found && jobID > 0 && s.sweepRepo != nil {
+		loaded, err := s.sweepRepo.GetLastSweepCursor(ctx, jobID)
+		if err != nil {
+			return DBDiagSweepSummary{}, err
+		}
+		cursor = loaded
+	}
+	return s.RunSweepWithCursor(ctx, cfg, cursor)
+}
+
+// RunSweepWithCursor executes one bounded HA db_diagnostics_sweep job run
+// inside the caller's AccessScope context starting strictly after
+// afterResourceID and wrapping around by resource_id ASC:
+//   - Selects up to cfg.MaxTargetsPerRun enabled targets via durable resource_id
+//     keyset cursor completely independent of expiring snapshot retention.
 //   - Probes each target with a bounded timeout strictly outside DB TXs while
 //     reserving time for bounded scoped retention cleanup before ctx expires.
+//   - Advances LastCursorResourceID for every attempted target (including skips
+//     on drift/credential errors) so broken targets never starve tail targets.
 //   - Persists snapshots and opens deduplicated internal auto-incidents ONLY
 //     for measured critical signals (shared with Overview severity) when
 //     auto_incident_enabled = 1 and generation/version/scope still match.
 //   - Prunes expired db_diagnostic_snapshots strictly within the job's
 //     AccessScope in bounded batches.
-func (s *DBDiagnosticsService) RunSweep(ctx context.Context, cfg model.DBDiagnosticsSweepJobConfig) (DBDiagSweepSummary, error) {
+func (s *DBDiagnosticsService) RunSweepWithCursor(ctx context.Context, cfg model.DBDiagnosticsSweepJobConfig, afterResourceID uint64) (DBDiagSweepSummary, error) {
 	if s.keyring == nil {
 		return DBDiagSweepSummary{}, errors.New("credential vault keyring is not configured")
 	}
@@ -60,7 +105,7 @@ func (s *DBDiagnosticsService) RunSweep(ctx context.Context, cfg model.DBDiagnos
 		retentionDays = model.DefaultDBDiagRetentionDays
 	}
 
-	targets, err := s.sweepRepo.ListSweepTargets(ctx, maxTargets)
+	targets, err := s.sweepRepo.ListSweepTargets(ctx, afterResourceID, maxTargets)
 	if err != nil {
 		return DBDiagSweepSummary{}, err
 	}
@@ -77,7 +122,13 @@ func (s *DBDiagnosticsService) RunSweep(ctx context.Context, cfg model.DBDiagnos
 		}
 	}
 
-	summary := DBDiagSweepSummary{Selected: len(targets)}
+	summary := DBDiagSweepSummary{
+		Selected:             len(targets),
+		LastCursorResourceID: afterResourceID,
+	}
+	if len(targets) == 0 {
+		summary.LastCursorResourceID = 0
+	}
 	for _, target := range targets {
 		if ctx.Err() != nil {
 			return summary, ctx.Err()
@@ -87,6 +138,7 @@ func (s *DBDiagnosticsService) RunSweep(ctx context.Context, cfg model.DBDiagnos
 			break
 		}
 		s.sweepOneTarget(ctx, target.ResourceID, probeDeadline, &summary)
+		summary.LastCursorResourceID = target.ResourceID
 	}
 
 	if ctx.Err() == nil {

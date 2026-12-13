@@ -145,49 +145,52 @@ func (f *fakeDBRemAndSweepRepo) ListRemediations(_ context.Context, resourceID, 
 	return out, len(out), nil
 }
 
-func (f *fakeDBRemAndSweepRepo) ListSweepTargets(_ context.Context, limit int) ([]DBDiagSweepTarget, error) {
+func (f *fakeDBRemAndSweepRepo) ListSweepTargets(_ context.Context, afterResourceID uint64, limit int) ([]DBDiagSweepTarget, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	latest := make(map[uint64]time.Time)
-	for _, s := range f.snapshots {
-		if cur, ok := latest[s.ResourceID]; !ok || s.CapturedAt.After(cur) {
-			latest[s.ResourceID] = s.CapturedAt
-		}
-	}
-	var all []DBDiagSweepTarget
+	var after, before []DBDiagSweepTarget
 	for _, t := range f.targets {
 		if !t.Enabled {
 			continue
 		}
 		item := DBDiagSweepTarget{ResourceID: t.ResourceID, TargetGeneration: t.TargetGeneration, Engine: t.Engine}
-		if ts, ok := latest[t.ResourceID]; ok {
-			cp := ts
-			item.LastCapturedAt = &cp
+		if t.ResourceID > afterResourceID {
+			after = append(after, item)
+		} else {
+			before = append(before, item)
 		}
-		all = append(all, item)
 	}
-	sort.Slice(all, func(i, j int) bool {
-		iHas := all[i].LastCapturedAt != nil
-		jHas := all[j].LastCapturedAt != nil
-		if iHas != jHas {
-			return !iHas
-		}
-		if iHas && !all[i].LastCapturedAt.Equal(*all[j].LastCapturedAt) {
-			return all[i].LastCapturedAt.Before(*all[j].LastCapturedAt)
-		}
-		return all[i].ResourceID < all[j].ResourceID
-	})
+	sort.Slice(after, func(i, j int) bool { return after[i].ResourceID < after[j].ResourceID })
+	sort.Slice(before, func(i, j int) bool { return before[i].ResourceID < before[j].ResourceID })
+	all := append(after, before...)
 	if len(all) > limit {
 		all = all[:limit]
 	}
 	return all, nil
 }
 
+func (f *fakeDBRemAndSweepRepo) GetLastSweepCursor(_ context.Context, _ uint64) (uint64, error) {
+	return 0, nil
+}
+
 func (f *fakeDBRemAndSweepRepo) PruneOldSnapshots(_ context.Context, cutoff time.Time, _ int) (int64, error) {
 	f.remMu.Lock()
-	defer f.remMu.Unlock()
 	f.prunedCutoffs = append(f.prunedCutoffs, cutoff)
-	return 3, nil
+	f.remMu.Unlock()
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var kept []model.DBDiagSnapshotRecord
+	var deleted int64
+	for _, s := range f.snapshots {
+		if s.CapturedAt.Before(cutoff) {
+			deleted++
+			continue
+		}
+		kept = append(kept, s)
+	}
+	f.snapshots = kept
+	return deleted, nil
 }
 
 func (f *fakeDBRemAndSweepRepo) UpsertDBDiagAutoIncident(_ context.Context, sig DBDiagIncidentSignal, _ time.Time) (uint64, bool, error) {
@@ -895,6 +898,11 @@ func TestDBDiagnosticsSweep_AntiStarvationReservedCleanupAndErrorPropagation(t *
 		EnvironmentID: 1, EnvironmentTier: model.EnvironmentTierStaging,
 		ProfileEngine: "postgresql", ProfileHost: "10.0.0.2", ProfilePort: 5432,
 	}
+	repo.resources[103] = DBDiagLiveResourceInfo{
+		ResourceID: 103, ResourceName: "healthy-3", ResourceType: "database_instance",
+		EnvironmentID: 1, EnvironmentTier: model.EnvironmentTierStaging,
+		ProfileEngine: "postgresql", ProfileHost: "10.0.0.3", ProfilePort: 5432,
+	}
 
 	var probedHosts []string
 	var probeDelay time.Duration
@@ -928,24 +936,45 @@ func TestDBDiagnosticsSweep_AntiStarvationReservedCleanupAndErrorPropagation(t *
 		Name: "pg-s2", Engine: model.DBDiagEnginePostgreSQL, CredentialKind: model.DBDiagCredKindDiagnosticRO,
 		DSN: "postgres://ro:pw@10.0.0.2:5432/postgres?sslmode=disable",
 	})
+	c3, _ := svc.CreateCredential(ctx, admin, model.DBDiagCredentialCreateRequest{
+		Name: "pg-s3", Engine: model.DBDiagEnginePostgreSQL, CredentialKind: model.DBDiagCredKindDiagnosticRO,
+		DSN: "postgres://ro:pw@10.0.0.3:5432/postgres?sslmode=disable",
+	})
 	_, _ = svc.CreateTarget(ctx, admin, model.DBDiagTargetCreateRequest{ResourceID: 101, Engine: model.DBDiagEnginePostgreSQL, DiagCredentialID: c1.ID, AutoIncidentEnabled: true})
 	_, _ = svc.CreateTarget(ctx, admin, model.DBDiagTargetCreateRequest{ResourceID: 102, Engine: model.DBDiagEnginePostgreSQL, DiagCredentialID: c2.ID, AutoIncidentEnabled: true})
+	_, _ = svc.CreateTarget(ctx, admin, model.DBDiagTargetCreateRequest{ResourceID: 103, Engine: model.DBDiagEnginePostgreSQL, DiagCredentialID: c3.ID, AutoIncidentEnabled: true})
 
 	// Cause permanent CMDB drift on target 101!
 	live101 := repo.resources[101]
 	live101.ProfileHost = "10.0.0.99"
 	repo.resources[101] = live101
 
-	// Run 1 with maxTargetsPerRun=1 picks 101 -> skips & records non-paging attempt marker (advancing cursor!).
-	sum1, err := svc.RunSweep(ctx, model.DBDiagnosticsSweepJobConfig{MaxTargetsPerRun: 1, RetentionDays: 7})
-	if err != nil || sum1.Skipped != 1 || sum1.Probed != 0 {
-		t.Fatalf("run1 = (%+v, %v), want skipped=1 probed=0", sum1, err)
+	// P1-#5: Weekly ticks (7d apart) with maxTargetsPerRun=1 and retentionDays=1
+	// erase previous snapshots every run, yet durable lastCursorResourceId MUST
+	// complete 2 full rotations [101, 102, 103, 101, 102, 103] (never 101,102,101,102)!
+	var lastSummary json.RawMessage
+	var visited []uint64
+	for tick := 1; tick <= 6; tick++ {
+		clk.now = clk.now.Add(7 * 24 * time.Hour)
+		sum, err := svc.RunSweepForJob(ctx, 77, lastSummary, model.DBDiagnosticsSweepJobConfig{MaxTargetsPerRun: 1, RetentionDays: 1})
+		if err != nil {
+			t.Fatalf("tick %d RunSweepForJob: %v", tick, err)
+		}
+		if tick > 1 && sum.PrunedSnapshots < 1 {
+			t.Fatalf("tick %d expected prior snapshot pruned under 1d retention, got %+v", tick, sum)
+		}
+		visited = append(visited, sum.LastCursorResourceID)
+		raw, _ := json.Marshal(sum)
+		lastSummary = raw
 	}
-	// Run 2 with maxTargetsPerRun=1 MUST now pick tail target 102 (never starved by 101)!
-	clk.now = clk.now.Add(time.Minute)
-	sum2, err := svc.RunSweep(ctx, model.DBDiagnosticsSweepJobConfig{MaxTargetsPerRun: 1, RetentionDays: 7})
-	if err != nil || sum2.Probed != 1 || len(probedHosts) != 1 || probedHosts[0] != "10.0.0.2" {
-		t.Fatalf("run2 = (%+v, %v) probedHosts=%v, want tail target 10.0.0.2 sampled!", sum2, err, probedHosts)
+	wantSeq := []uint64{101, 102, 103, 101, 102, 103}
+	for i := range wantSeq {
+		if visited[i] != wantSeq[i] {
+			t.Fatalf("weekly 1d-retention rotation visited %v, want exact 2 full rotations %v", visited, wantSeq)
+		}
+	}
+	if len(probedHosts) != 4 || probedHosts[0] != "10.0.0.2" || probedHosts[1] != "10.0.0.3" || probedHosts[2] != "10.0.0.2" || probedHosts[3] != "10.0.0.3" {
+		t.Fatalf("probedHosts = %v, want [10.0.0.2 10.0.0.3 10.0.0.2 10.0.0.3]", probedHosts)
 	}
 
 	// Reserved cleanup budget: tight 300ms ctx deadline with slow probes stops probing early and STILL prunes!
@@ -953,7 +982,7 @@ func TestDBDiagnosticsSweep_AntiStarvationReservedCleanupAndErrorPropagation(t *
 	prunesBefore := len(repo.prunedCutoffs)
 	tightCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 	defer cancel()
-	sumTight, err := svc.RunSweep(tightCtx, model.DBDiagnosticsSweepJobConfig{MaxTargetsPerRun: 2, RetentionDays: 7})
+	sumTight, err := svc.RunSweepWithCursor(tightCtx, model.DBDiagnosticsSweepJobConfig{MaxTargetsPerRun: 2, RetentionDays: 7}, 103)
 	if err != nil {
 		t.Fatalf("tight budget sweep err = %v", err)
 	}
@@ -964,7 +993,7 @@ func TestDBDiagnosticsSweep_AntiStarvationReservedCleanupAndErrorPropagation(t *
 	// P1-12: Injected snapshot persistence error surfaces PersistErrors + non-nil sweep error!
 	probeDelay = 0
 	repo.recordSnapshotErr = errors.New("db write unavailable")
-	sumErr, err := svc.RunSweep(ctx, model.DBDiagnosticsSweepJobConfig{MaxTargetsPerRun: 1, RetentionDays: 7})
+	sumErr, err := svc.RunSweepWithCursor(ctx, model.DBDiagnosticsSweepJobConfig{MaxTargetsPerRun: 1, RetentionDays: 7}, 0)
 	if err == nil || sumErr.PersistErrors == 0 {
 		t.Fatalf("expected snapshot persistence error to surface, got sum=%+v err=%v", sumErr, err)
 	}

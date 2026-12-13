@@ -211,10 +211,12 @@ type DBDiagIncidentSignal struct {
 	OwningTeamID          *uint64
 }
 
-// DBDiagSweepRepository defines fair target selection, bounded snapshot
-// retention pruning, and deduplicated auto-incident persistence for HA sweeps.
+// DBDiagSweepRepository defines cursor-ordered target selection, bounded
+// scoped snapshot retention pruning, and deduplicated auto-incident persistence
+// for HA sweeps.
 type DBDiagSweepRepository interface {
-	ListSweepTargets(ctx context.Context, limit int) ([]DBDiagSweepTarget, error)
+	ListSweepTargets(ctx context.Context, afterResourceID uint64, limit int) ([]DBDiagSweepTarget, error)
+	GetLastSweepCursor(ctx context.Context, jobID uint64) (uint64, error)
 	PruneOldSnapshots(ctx context.Context, cutoff time.Time, batchLimit int) (int64, error)
 	UpsertDBDiagAutoIncident(ctx context.Context, sig DBDiagIncidentSignal, now time.Time) (incidentID uint64, created bool, err error)
 }

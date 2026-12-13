@@ -295,9 +295,13 @@ func parseBinlogReplication(body []byte, out *model.DBDiagBinlogBackup) error {
 	if strings.TrimSpace(p.TaskID) == "" && strings.TrimSpace(p.State) == "" && strings.TrimSpace(p.Status) == "" {
 		return errors.New("malformed binlog replication payload")
 	}
+	// Keep task lifecycle state strictly separate from replication stream status.
+	// BinlogServer emits status=IDLE for non-critical transitional states
+	// (CREATED, STARTING, LEASE_DEGRADED, REBUILDING_FILE) as well as STOPPED;
+	// NEVER fall back from missing/unknown state into status=IDLE -> stopped!
 	out.TaskState = normalizeBinlogTaskState(p.State)
-	if out.TaskState == "unknown" && strings.TrimSpace(p.Status) != "" {
-		out.TaskState = normalizeBinlogTaskState(p.Status)
+	if strings.TrimSpace(p.Status) != "" {
+		out.ReplicationStatus = normalizeBinlogReplicationStatus(p.Status)
 	}
 	if p.OwnerWorkerID != "" {
 		out.WorkerID = sanitizeBoundedText(p.OwnerWorkerID, 64)
@@ -393,18 +397,46 @@ func isBinlogUploadFailureFindingKind(kind string) bool {
 	}
 }
 
+// normalizeBinlogTaskState maps BinlogServer tasks.State lifecycle values
+// (BinlogServer/internal/tasks/model.go) without collapsing transitional states
+// into stopped or unknown into failure.
 func normalizeBinlogTaskState(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "running", "active", "streaming":
 		return "running"
+	case "created":
+		return "created"
 	case "starting", "leased":
 		return "starting"
+	case "lease_degraded":
+		return "lease_degraded"
+	case "rebuilding_file":
+		return "rebuilding_file"
 	case "retry_backoff", "reconnecting":
 		return "retry_backoff"
-	case "stopped", "stopping", "paused", "idle":
+	case "stopping":
+		return "stopping"
+	case "stopped", "paused":
 		return "stopped"
-	case "failed", "error", "abnormal":
+	case "failed", "error":
 		return "failed"
+	default:
+		return "unknown"
+	}
+}
+
+// normalizeBinlogReplicationStatus maps BinlogServer replication stream status
+// (NORMAL, DELAYED, ABNORMAL, IDLE) strictly separate from task lifecycle state.
+func normalizeBinlogReplicationStatus(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "normal":
+		return "normal"
+	case "delayed":
+		return "delayed"
+	case "abnormal":
+		return "abnormal"
+	case "idle":
+		return "idle"
 	default:
 		return "unknown"
 	}

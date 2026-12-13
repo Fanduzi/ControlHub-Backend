@@ -330,6 +330,7 @@ type DBDiagSessionItem struct {
 	ObjectName        *string    `json:"objectName"`
 	IndexName         *string    `json:"indexName"`
 	BlockingSessionID *string    `json:"blockingSessionId"`
+	BlockingInstance  *string    `json:"blockingInstance,omitempty"`
 	IsRootBlocker     bool       `json:"isRootBlocker"`
 	BlockedCount      int        `json:"blockedCount"`
 	WaitAgeMs         *uint64    `json:"waitAgeMs"`
@@ -355,6 +356,8 @@ type DBDiagSessionItem struct {
 type DBDiagLockWaitEdge struct {
 	WaiterSessionID  string  `json:"waiterSessionId"`
 	BlockerSessionID string  `json:"blockerSessionId"`
+	WaiterInstance   *string `json:"waiterInstance,omitempty"`
+	BlockerInstance  *string `json:"blockerInstance,omitempty"`
 	LockType         *string `json:"lockType"`
 	LockMode         *string `json:"lockMode"`
 	ObjectSchema     *string `json:"objectSchema"`

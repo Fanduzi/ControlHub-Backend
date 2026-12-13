@@ -373,27 +373,83 @@ func resolveLocalTiDBInstance(ctx context.Context, conn *sql.Conn, cfgInfo TiDBC
 		}
 		return "", true, nil
 	}
-	defer rows.Close()
 	var found []string
 	for rows.Next() {
 		var inst string
 		if sErr := rows.Scan(&inst); sErr != nil {
+			_ = rows.Close()
 			return "", true, nil
 		}
 		if trimmed := strings.TrimSpace(inst); trimmed != "" {
 			found = append(found, trimmed)
 		}
 	}
-	if rErr := rows.Err(); rErr != nil {
+	rErr := rows.Err()
+	_ = rows.Close()
+	if rErr != nil {
 		if ctx.Err() != nil || isMySQLTransportOrTimeoutError(rErr) {
 			return "", false, rErr
 		}
 		return "", true, nil
 	}
-	if len(found) != 1 {
+	if len(found) == 1 {
+		return found[0], false, nil
+	}
+	if len(found) == 0 {
 		return "", true, nil
 	}
-	return found[0], false, nil
+	// Multiple nodes share this local CONNECTION_ID() (e.g., under Enhanced
+	// Security Mode opaque server IDs). Disambiguate using our exact local
+	// (USER, HOST) from local INFORMATION_SCHEMA.PROCESSLIST on this pinned conn.
+	var selfUser, selfHost string
+	if lErr := conn.QueryRowContext(ctx, `
+		SELECT COALESCE(USER, ''), COALESCE(HOST, '')
+		FROM INFORMATION_SCHEMA.PROCESSLIST
+		WHERE ID = ?
+	`, selfID).Scan(&selfUser, &selfHost); lErr != nil {
+		if ctx.Err() != nil || isMySQLTransportOrTimeoutError(lErr) {
+			return "", false, lErr
+		}
+		return "", true, nil
+	}
+	if strings.TrimSpace(selfUser) == "" || strings.TrimSpace(selfHost) == "" {
+		return "", true, nil
+	}
+	nRows, nErr := conn.QueryContext(ctx, `
+		SELECT COALESCE(INSTANCE, '')
+		FROM INFORMATION_SCHEMA.CLUSTER_PROCESSLIST
+		WHERE ID = ? AND COALESCE(USER, '') = ? AND COALESCE(HOST, '') = ?
+		LIMIT 2
+	`, selfID, selfUser, selfHost)
+	if nErr != nil {
+		if ctx.Err() != nil || isMySQLTransportOrTimeoutError(nErr) {
+			return "", false, nErr
+		}
+		return "", true, nil
+	}
+	var narrowed []string
+	for nRows.Next() {
+		var inst string
+		if sErr := nRows.Scan(&inst); sErr != nil {
+			_ = nRows.Close()
+			return "", true, nil
+		}
+		if trimmed := strings.TrimSpace(inst); trimmed != "" {
+			narrowed = append(narrowed, trimmed)
+		}
+	}
+	nrErr := nRows.Err()
+	_ = nRows.Close()
+	if nrErr != nil {
+		if ctx.Err() != nil || isMySQLTransportOrTimeoutError(nrErr) {
+			return "", false, nrErr
+		}
+		return "", true, nil
+	}
+	if len(narrowed) != 1 {
+		return "", true, nil
+	}
+	return narrowed[0], false, nil
 }
 
 func inspectTiDBKillWarnings(ctx context.Context, conn *sql.Conn) (RemediationOutcome, bool) {

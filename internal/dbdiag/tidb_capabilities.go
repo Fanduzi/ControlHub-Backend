@@ -4,11 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"fmt"
+	"net"
+	"strconv"
 	"strings"
 
 	"github.com/fan/controlhub/internal/model"
 )
+
+const defaultTiDBStatusPort = 10080
 
 type sqlQueryRower interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
@@ -17,13 +20,18 @@ type sqlQueryRower interface {
 // TiDBConfigInfo holds non-sensitive runtime settings parsed from TiDB's
 // read-only @@tidb_config JSON system variable (no SUPER required).
 type TiDBConfigInfo struct {
-	GlobalKill    *bool
-	LocalInstance string
+	GlobalKill           *bool
+	LocalInstance        string
+	StatusPort           int
+	EnhancedSecurityMode bool
 }
 
 // InspectTiDBConfig reads SELECT @@tidb_config (supported in TiDB v7.5 LTS and
 // v8.5+ without SUPER) and extracts enable-global-kill and the local node's
-// advertise-address:port identity.
+// CLUSTER_PROCESSLIST.INSTANCE identity (<advertise-address>:<status-port>,
+// defaulting status-port to 10080 per TiDB pkg/config/config.go, or leaving
+// LocalInstance empty under Enhanced Security Mode so opaque server IDs are
+// resolved from CLUSTER_PROCESSLIST).
 func InspectTiDBConfig(ctx context.Context, q sqlQueryRower) (TiDBConfigInfo, error) {
 	var raw sql.NullString
 	if err := q.QueryRowContext(ctx, `SELECT @@tidb_config`).Scan(&raw); err != nil {
@@ -40,12 +48,31 @@ func InspectTiDBConfig(ctx context.Context, q sqlQueryRower) (TiDBConfigInfo, er
 		AdvertiseAddress string `json:"advertise-address"`
 		Host             string `json:"host"`
 		Port             int    `json:"port"`
+		Status           struct {
+			StatusHost string `json:"status-host"`
+			StatusPort int    `json:"status-port"`
+		} `json:"status"`
+		Security struct {
+			EnableSEM bool `json:"enable-sem"`
+		} `json:"security"`
 	}
 	if err := json.Unmarshal([]byte(raw.String), &parsed); err != nil {
 		return TiDBConfigInfo{}, nil
 	}
+	statusPort := parsed.Status.StatusPort
+	if statusPort == 0 {
+		statusPort = defaultTiDBStatusPort
+	}
 	info := TiDBConfigInfo{
-		GlobalKill: parsed.EnableGlobalKill,
+		GlobalKill:           parsed.EnableGlobalKill,
+		StatusPort:           statusPort,
+		EnhancedSecurityMode: parsed.Security.EnableSEM,
+	}
+	if parsed.Security.EnableSEM {
+		// Under Enhanced Security Mode, TiDB replaces IP:StatusPort with an
+		// opaque server ID in CLUSTER_PROCESSLIST.INSTANCE; resolve via live
+		// session lookup instead of synthesizing IP:StatusPort.
+		return info, nil
 	}
 	addr := strings.TrimSpace(parsed.AdvertiseAddress)
 	if addr == "" || addr == "0.0.0.0" || addr == "::" {
@@ -54,12 +81,9 @@ func InspectTiDBConfig(ctx context.Context, q sqlQueryRower) (TiDBConfigInfo, er
 			addr = host
 		}
 	}
-	if addr != "" && parsed.Port > 0 && parsed.Port <= 65535 {
-		if strings.Contains(addr, ":") && !strings.HasPrefix(addr, "[") {
-			info.LocalInstance = fmt.Sprintf("[%s]:%d", addr, parsed.Port)
-		} else {
-			info.LocalInstance = fmt.Sprintf("%s:%d", addr, parsed.Port)
-		}
+	if addr != "" && statusPort > 0 && statusPort <= 65535 {
+		addr = strings.TrimPrefix(strings.TrimSuffix(addr, "]"), "[")
+		info.LocalInstance = net.JoinHostPort(addr, strconv.Itoa(statusPort))
 	}
 	return info, nil
 }

@@ -28068,6 +28068,10 @@ components:
           oneOf:
             - type: string
             - $ref: "#/components/schemas/QueryAccessNullableValue"
+        blockingInstance:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
         isRootBlocker:
           type: boolean
         blockedCount:
@@ -28133,6 +28137,14 @@ components:
           type: string
         blockerSessionId:
           type: string
+        waiterInstance:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        blockerInstance:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
         lockType:
           oneOf:
             - type: string
@@ -28862,8 +28874,10 @@ components:
           format: int64
           minimum: 0
         occurTime:
-          type: string
-          format: date-time
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
         tryLockTrxId:
           type: string
         trxHoldingLock:
@@ -29017,6 +29031,8 @@ components:
         taskId:
           type: string
         taskState:
+          type: string
+        replicationStatus:
           type: string
         workerId:
           type: string
