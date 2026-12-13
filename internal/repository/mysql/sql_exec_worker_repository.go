@@ -474,15 +474,14 @@ func (r *SQLExecRepository) SweepExpiredRunningExecutions(ctx context.Context) (
 
 	rows, err := tx.QueryContext(ctx, `
 		select id, change_request_id, plan_id, execution_key, target_resource_id, initiated_by_user_id, engine, status, execution_mode, recovery_coords_json,
-		       (
-		           json_unquote(json_extract(coalesce(control_params_json, json_object()), '$.runnerJob.jobKind')) = 'binlogviz_flashback_apply'
-		           or exists (
+		       case
+		           when coalesce(json_unquote(json_extract(coalesce(control_params_json, json_object()), '$.runnerJob.jobKind')), '') = 'binlogviz_flashback_apply'
+		             or exists (
 		               select 1 from change_sql_execution_steps s
 		               where s.execution_id = change_sql_executions.id
 		                 and s.step_kind = 'pg_local_rollback'
 		                 and s.status = 'running'
-		           )
-		       )
+		           ) then 1 else 0 end
 		from change_sql_executions
 		where (
 		    status in ('running', 'awaiting_cutover')
