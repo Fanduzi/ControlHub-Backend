@@ -49,6 +49,7 @@ type Config struct {
 	KMS                             KMSConfig
 	Scheduler                       SchedulerConfig
 	DBDiagnostics                   DBDiagnosticsConfig
+	SQLExec                         SQLExecConfig
 	OIDCGroupsClaim                 string
 	OIDCAdminGroups                 []string
 	OIDCEditorGroups                []string
@@ -218,6 +219,10 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	sqlExecCfg, err := ParseSQLExecConfig(getenv)
+	if err != nil {
+		return Config{}, err
+	}
 	oidcGroupsClaim, oidcAdminGroups, oidcEditorGroups, oidcViewerGroups, oidcTeamGroupsMap, err := parseOIDCGroupRoleConfig(
 		getenv("CONTROLHUB_OIDC_GROUPS_CLAIM"),
 		getenv("CONTROLHUB_OIDC_ADMIN_GROUPS"),
@@ -243,6 +248,7 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 		KMS:                             kmsCfg,
 		Scheduler:                       schedulerCfg,
 		DBDiagnostics:                   dbDiagCfg,
+		SQLExec:                         sqlExecCfg,
 		OIDCGroupsClaim:                 oidcGroupsClaim,
 		OIDCAdminGroups:                 oidcAdminGroups,
 		OIDCEditorGroups:                oidcEditorGroups,

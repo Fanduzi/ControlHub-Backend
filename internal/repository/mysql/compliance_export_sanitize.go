@@ -106,6 +106,7 @@ var complianceSensitiveValueMarkers = []string{
 	"chai_",
 	"chmp_",
 	"chci_",
+	"chdr_",
 	"mysql://",
 	"postgres://",
 	"postgresql://",

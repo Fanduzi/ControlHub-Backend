@@ -203,6 +203,13 @@ func TestOpenAPIFuzz(t *testing.T) {
 	).WithStepUpVerifier(userMFAService).
 		WithRemediationRepo(dbDiagRepo).
 		WithSweepRepo(dbDiagRepo)
+	sqlExecCredRepo := mysql.NewDBExecCredentialRepository(db)
+	sqlExecPlanRepo := mysql.NewSQLExecPlanRepository(db)
+	sqlExecRepo := mysql.NewSQLExecRepository(db)
+	sqlExecCfg := config.SQLExecConfig{IsProduction: true, AllowPrivate: false}
+	dbExecCredSvc := service.NewDBExecCredentialService(sqlExecCredRepo, credKeyring, sqlExecCfg, wallClock{})
+	sqlExecPlanSvc := service.NewSQLExecPlanService(sqlExecPlanRepo, sqlExecCredRepo, credKeyring, sqlExecCfg, nil, wallClock{})
+	sqlExecSvc := service.NewSQLExecService(sqlExecRepo, userMFAService, wallClock{})
 	personalBudget := mysql.NewPersonalQueryBudget(db, 30, 1000)
 	alertIntakeSvc.WithMaintenanceWindowReader(govWindowRepo)
 	incidentSvc.WithRunbookSuggester(runbookRepo)
@@ -247,6 +254,9 @@ func TestOpenAPIFuzz(t *testing.T) {
 		SQLPrecheckService:             sqlPrecheckSvc,
 		TeamSQLSnippetService:          teamSnippetSvc,
 		DBDiagnosticsService:           dbDiagnosticsSvc,
+		DBExecCredentialService:        dbExecCredSvc,
+		SQLExecPlanService:             sqlExecPlanSvc,
+		SQLExecService:                 sqlExecSvc,
 		PersonalQueryBudget:            personalBudget,
 		ReadinessChecker:               readinessChecker,
 		ProfileService:                 profileSvc,
@@ -457,6 +467,16 @@ func TestOpenAPIFuzz(t *testing.T) {
 		{http.MethodGet, "/databases/1/diagnostics/history"},
 		{http.MethodGet, "/databases/1/remediations"},
 		{http.MethodPost, "/databases/1/remediations"},
+		{http.MethodGet, "/admin/db-execution-credentials"},
+		{http.MethodPost, "/admin/db-execution-credentials"},
+		{http.MethodPut, "/admin/db-execution-credentials/1"},
+		{http.MethodDelete, "/admin/db-execution-credentials/1"},
+		{http.MethodPost, "/admin/db-execution-credentials/1/test"},
+		{http.MethodGet, "/changes/1/execution-plans"},
+		{http.MethodPost, "/changes/1/execution-plans"},
+		{http.MethodGet, "/changes/1/execution"},
+		{http.MethodPost, "/changes/1/execution"},
+		{http.MethodPost, "/changes/1/execution/reconcile"},
 	} {
 		recorder := httptest.NewRecorder()
 		router.ServeHTTP(recorder, httptest.NewRequest(route.method, route.path, nil))

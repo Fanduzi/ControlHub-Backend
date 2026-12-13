@@ -72,6 +72,16 @@ func (r *IMApprovalRepository) ProcessIMChangeDecision(
 	nowUTC := now.UTC().Truncate(time.Microsecond)
 	switch action {
 	case model.IMCallbackActionApprove:
+		// v1.9.0: Managed SQL execution changes unconditionally require Web Console
+		// plan review & (expectedPrecheckId, expectedPlanSha256) approval.
+		if cur.ExecutionKind == model.ChangeExecutionKindManagedSQL {
+			return "", fmt.Errorf("%w: managed SQL execution changes cannot be approved via IM callback", service.ErrIMCallbackProductionForbidden)
+		}
+		if latestPlan, pErr := loadLatestSQLExecPlanForShareTx(ctx, tx, cur.ID); pErr != nil {
+			return "", pErr
+		} else if latestPlan != nil {
+			return "", fmt.Errorf("%w: managed SQL execution changes cannot be approved via IM callback", service.ErrIMCallbackProductionForbidden)
+		}
 		if !verifyChangeSpecHash(cur, storedHash) {
 			return "", service.ErrChangeSpecChanged
 		}
@@ -100,10 +110,10 @@ func (r *IMApprovalRepository) ProcessIMChangeDecision(
 			set status = 'approved',
 			    approved_sql_precheck_id = ?,
 			    approved_by_user_id = ?,
-			    approved_at = now(6),
-			    approval_expires_at = date_add(now(6), interval ? second),
+			    approved_at = utc_timestamp(6),
+			    approval_expires_at = date_add(utc_timestamp(6), interval ? second),
 			    version = ?,
-			    updated_at = now(6)
+			    updated_at = utc_timestamp(6)
 			where id = ?
 		`, nullableUint64Ptr(approvedPrecheckID), actor.ID, ttlSeconds, nextVersion, cur.ID); err != nil {
 			return "", fmt.Errorf("im approve change request: %w", err)
@@ -267,9 +277,9 @@ func (r *IMApprovalRepository) ProcessIMRunbookExecutionDecision(
 			update runbook_executions
 			set status = 'approved',
 			    approved_by_user_id = ?,
-			    approved_at = now(6),
-			    approval_expires_at = date_add(now(6), interval ? second),
-			    updated_at = now(6)
+			    approved_at = utc_timestamp(6),
+			    approval_expires_at = date_add(utc_timestamp(6), interval ? second),
+			    updated_at = utc_timestamp(6)
 			where id = ?
 		`, actor.ID, ttlSeconds, cur.ID); err != nil {
 			return "", fmt.Errorf("im approve runbook execution: %w", err)

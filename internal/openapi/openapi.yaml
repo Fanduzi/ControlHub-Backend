@@ -13004,7 +13004,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "409":
-          description: Invalid lifecycle transition, spec changed, or critical SQL precheck acknowledgement required (change_sql_critical_ack_required)
+          description: Invalid lifecycle transition, spec changed, critical SQL precheck acknowledgement required (change_sql_critical_ack_required), or managed SQL execution plan/precheck mismatch (sql_exec_plan_mismatch)
           content:
             application/json:
               schema:
@@ -13123,7 +13123,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "409":
-          description: Blocked by active change freeze, expired approval, or invalid transition
+          description: Blocked by active change freeze, expired approval, invalid transition, or managed SQL change requiring POST /changes/{id}/execution (change_managed_sql_use_execution_api)
           content:
             application/json:
               schema:
@@ -13180,7 +13180,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "409":
-          description: Invalid lifecycle transition
+          description: Invalid lifecycle transition or managed SQL change controlled by execution worker (change_managed_sql_use_execution_api)
           content:
             application/json:
               schema:
@@ -14275,16 +14275,16 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
   /admin/security/kms-status:
     get:
-      summary: Inspect active KMS provider status and 8-table vault key hygiene
+      summary: Inspect active KMS provider status and 9-table vault key hygiene
       description: >
         Fresh global admin operator-session-only endpoint (Cache-Control: no-store)
         reporting active envelope KMS metadata, non-mutating provider health, and
-        per-table primary vs legacy secret counts across all 8 Vault-sealed tables.
+        per-table primary vs legacy secret counts across all 9 Vault-sealed tables.
         Never exposes tokens, keys, ciphertexts, or raw URLs.
       operationId: getAdminSecurityKMSStatus
       responses:
         "200":
-          description: Active KMS provider status and 8-table secret inventory
+          description: Active KMS provider status and 9-table secret inventory
           content:
             application/json:
               schema:
@@ -14342,13 +14342,14 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
   /admin/security/vault/rewrap:
     post:
-      summary: Rewrap all 8 Vault-sealed secret tables onto the active KMS primary key
+      summary: Rewrap all 9 Vault-sealed secret tables onto the active KMS primary key
       description: >
         Fresh global admin operator-session-only endpoint (Cache-Control: no-store)
-        performing lock-free optimistic CAS re-encryption across all 8 Vault-sealed
+        performing lock-free optimistic CAS re-encryption across all 9 Vault-sealed
         secret tables (query_credential_secrets, governance_webhooks, user_mfa_totp,
         alert_integrations, runbook_targets, im_callback_configs, ci_integrations,
-        db_diagnostic_credentials) and recording counts-only vault rewrap audit events.
+        db_diagnostic_credentials, db_execution_credentials) and recording
+        counts-only vault rewrap audit events.
       operationId: postAdminSecurityVaultRewrap
       responses:
         "200":
@@ -16637,6 +16638,603 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "502":
           description: Target database unreachable before remediation dispatch (db_diag_unreachable, including idempotent replays of an unreachable outcome)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/db-execution-credentials:
+    get:
+      summary: List Vault-sealed SQL change execution credentials (metadata only)
+      description: >
+        Fresh global admin operator-session-only endpoint (Cache-Control: no-store)
+        returning non-secret metadata for write-capable SQL change execution
+        credentials (Vault-sealed secret table #9, strictly isolated from Query
+        Workbench and DB Diagnostics credentials). Never exposes DSN bytes,
+        ciphertext, or secretRef.
+      operationId: listAdminDBExecutionCredentials
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Execution credential metadata list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBExecCredentialListResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global admin operator session required (machine credentials rejected)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      summary: Create a Vault-sealed SQL change execution credential
+      description: >
+        Fresh global admin operator-session-only endpoint (Cache-Control: no-store)
+        validating a write-capable execution DSN against the live CMDB
+        database_instance endpoint pin, SSRF policy, production verified TLS,
+        and non-system database allowlist before sealing with AAD
+        db-exec-cred:<secret_ref>.
+      operationId: createAdminDBExecutionCredential
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DBExecCredentialCreateRequest"
+      responses:
+        "201":
+          description: Execution credential created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBExecCredential"
+        "400":
+          description: Invalid payload, DSN, endpoint pin, or system database allowlist
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global admin operator session required (machine credentials rejected)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Duplicate execution credential name (db_exec_credential_conflict)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/db-execution-credentials/{id}:
+    put:
+      summary: Update an execution credential or rotate its Vault-sealed DSN
+      description: >
+        Fresh global admin operator-session-only endpoint (Cache-Control: no-store).
+        Edits to bound host/port, allowedDatabases, allowedModes,
+        maxDmlRowsPerChange, or DSN increment both version and policyVersion so
+        previously approved execution plans cannot run under altered write scope.
+      operationId: updateAdminDBExecutionCredential
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DBExecCredentialUpdateRequest"
+      responses:
+        "200":
+          description: Execution credential updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBExecCredential"
+        "400":
+          description: Invalid credential id or update payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global admin operator session required (machine credentials rejected)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Execution credential not found (db_exec_credential_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Version conflict or duplicate credential name (db_exec_credential_conflict)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      summary: Delete an unreferenced SQL change execution credential
+      description: >
+        Fresh global admin operator-session-only endpoint (Cache-Control: no-store).
+        Refuses deletion (409 db_exec_credential_in_use) when referenced by any
+        compiled execution plan or execution record.
+      operationId: deleteAdminDBExecutionCredential
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "204":
+          description: Execution credential deleted
+        "400":
+          description: Invalid credential id
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global admin operator session required (machine credentials rejected)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Execution credential not found (db_exec_credential_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Execution credential referenced by plans or executions (db_exec_credential_in_use)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/db-execution-credentials/{id}/test:
+    post:
+      summary: Probe live connectivity for a pinned SQL change execution credential
+      description: >
+        Fresh global admin operator-session-only endpoint (Cache-Control: no-store)
+        verifying live CMDB endpoint alignment and read-only server version
+        connectivity over a single-use isolated connection.
+      operationId: testAdminDBExecutionCredential
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Execution credential target reachable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBExecCredentialTestResult"
+        "400":
+          description: Invalid credential id or unexpected request body
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global admin operator session required (machine credentials rejected)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Execution credential not found (db_exec_credential_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: CMDB target endpoint drifted from bound credential host/port (sql_exec_plan_mismatch)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Target database unreachable (db_exec_credential_unreachable)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /changes/{id}/execution-plans:
+    get:
+      summary: List immutable compiled SQL execution plans for a change request
+      description: >
+        Returns newest-first immutable compiled execution plans attached to a
+        change request under live AccessScope and production MFA enforcement.
+      operationId: listChangeSQLExecutionPlans
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: page
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - in: query
+          name: pageSize
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 20
+      responses:
+        "200":
+          description: Paginated compiled SQL execution plans
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeSQLExecutionPlanListResponse"
+        "400":
+          description: Invalid path or query parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Production MFA enrollment required (mfa_enrollment_required)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Change request not found or outside operator scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      summary: Compile and attach an immutable SQL execution plan to a draft change
+      description: >
+        Fresh operator-session-only endpoint (Cache-Control: no-store) parsing
+        single-table bounded DML via closed AST grammar, inspecting live table
+        safety metadata read-only (transactional storage engine, single integer
+        PK, zero triggers, zero cascading FK children, no modified generated
+        columns), optionally running DeltaScope Server HTTP audit, and attaching
+        an immutable change_sql_execution_plans record while marking the parent
+        change executionKind=managed_sql.
+      operationId: compileChangeSQLExecutionPlan
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangeSQLExecutionPlanCreateRequest"
+      responses:
+        "201":
+          description: Immutable SQL execution plan compiled and attached
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeSQLExecutionPlan"
+        "400":
+          description: Invalid payload, database identifier, or conflicting sql/precheckId inputs
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden by operator role or production MFA enrollment policy (mfa_enrollment_required)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Change request, SQL precheck, or execution credential not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Change is not draft, spec changed, target binding unsupported, or credential/endpoint drifted (sql_exec_plan_mismatch)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          description: SQL statement, table metadata, row cap, or external DeltaScope audit rejected the plan (sql_exec_plan_rejected)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Target database unreachable during read-only metadata inspection (db_exec_credential_unreachable)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /changes/{id}/execution:
+    get:
+      summary: Inspect the 1:1 managed SQL execution state and step history
+      description: >
+        Returns the managed SQL execution status, per-step telemetry, captured
+        recovery coordinates (MySQL GTID/binlog, TiDB start_tso, PostgreSQL WAL
+        LSN), and reconciliation evidence under live AccessScope and production
+        MFA policy.
+      operationId: getChangeSQLExecution
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Managed SQL execution record
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeSQLExecution"
+        "400":
+          description: Invalid change id
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Production MFA enrollment required (mfa_enrollment_required)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Change request or execution record not found (change_not_found, sql_exec_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      summary: Admit and queue an approved managed SQL execution plan
+      description: >
+        Fresh operator-session-only endpoint (Cache-Control: no-store) verifying
+        approved planSha256 pinning, live credential policyVersion, live CMDB
+        endpoint alignment, active change_freeze/maintenance windows under FOR
+        SHARE, and fresh production Step-Up TOTP, then atomically transitioning
+        change_requests approved -> executing and acquiring the target database
+        mutual-exclusion lock (uk_cse_active_target_db).
+      operationId: admitChangeSQLExecution
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangeSQLExecutionAdmitRequest"
+      responses:
+        "201":
+          description: Managed SQL execution queued and target database lock acquired
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeSQLExecution"
+        "400":
+          description: Invalid payload, planSha256 format, or freeze override reason
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing/invalid operator Bearer token or invalid Step-Up TOTP code (invalid_mfa_code)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden by role, freeze override policy, MFA enrollment (mfa_enrollment_required), or missing Step-Up TOTP (sql_exec_step_up_required)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Change request or approved execution plan not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Target DB locked by active/unknown execution (sql_exec_target_busy), plan/credential/endpoint mismatch (sql_exec_plan_mismatch), active freeze (change_freeze_active), approval expired, or invalid state (sql_exec_invalid_state)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /changes/{id}/execution/reconcile:
+    post:
+      summary: Reconcile an ambiguous (unknown) managed SQL execution
+      description: >
+        Fresh admin operator-session-only endpoint (Cache-Control: no-store)
+        requiring fresh Step-Up TOTP on production targets and a 10..500 char
+        verification note to settle an unknown execution and parent change
+        request atomically, releasing uk_cse_active_target_db and recording
+        immutable audit evidence.
+      operationId: reconcileChangeSQLExecution
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangeSQLExecutionReconcileRequest"
+      responses:
+        "200":
+          description: Unknown SQL execution reconciled and database lock released
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeSQLExecution"
+        "400":
+          description: Invalid finalOutcome or verification note length
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing/invalid operator Bearer token or invalid Step-Up TOTP code (invalid_mfa_code)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Admin operator session, production MFA, or Step-Up TOTP required (sql_exec_step_up_required)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Change request or execution record not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Execution is not in unknown state (sql_exec_invalid_state)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
           content:
             application/json:
               schema:
@@ -19221,6 +19819,7 @@ components:
             - change_approval_expired
             - change_freeze_active
             - change_invalid_transition
+            - change_managed_sql_use_execution_api
             - change_not_found
             - change_scope_mismatch
             - change_spec_changed
@@ -19242,6 +19841,10 @@ components:
             - db_diag_target_not_found
             - db_diag_target_unsupported
             - db_diag_unreachable
+            - db_exec_credential_conflict
+            - db_exec_credential_in_use
+            - db_exec_credential_not_found
+            - db_exec_credential_unreachable
             - db_remediation_action_disabled
             - db_remediation_handle_invalid
             - db_remediation_not_found
@@ -19356,6 +19959,13 @@ components:
             - service_unavailable
             - slo_conflict
             - slo_not_found
+            - sql_exec_invalid_state
+            - sql_exec_not_found
+            - sql_exec_plan_mismatch
+            - sql_exec_plan_not_found
+            - sql_exec_plan_rejected
+            - sql_exec_step_up_required
+            - sql_exec_target_busy
             - sql_precheck_not_found
             - sql_precheck_target_unsupported
             - status_component_conflict
@@ -23496,7 +24106,7 @@ components:
           type: string
         changeType:
           type: string
-          enum: [deployment, config, database_ddl, infrastructure, runbook, other]
+          enum: [deployment, config, database_ddl, database_dml, infrastructure, runbook, other]
         riskLevel:
           type: string
           enum: [low, medium, high, critical]
@@ -23532,7 +24142,16 @@ components:
           nullable: true
         specSha256:
           type: string
+        executionKind:
+          type: string
+          enum: [manual, managed_sql]
         approvedSqlPrecheckId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        approvedSqlExecutionPlanId:
           oneOf:
             - type: integer
               format: int64
@@ -23643,7 +24262,7 @@ components:
           maxLength: 8000
         changeType:
           type: string
-          enum: [deployment, config, database_ddl, infrastructure, runbook, other]
+          enum: [deployment, config, database_ddl, database_dml, infrastructure, runbook, other]
         riskLevel:
           type: string
           enum: [low, medium, high, critical]
@@ -23690,7 +24309,7 @@ components:
           maxLength: 8000
         changeType:
           type: string
-          enum: [deployment, config, database_ddl, infrastructure, runbook, other]
+          enum: [deployment, config, database_ddl, database_dml, infrastructure, runbook, other]
         riskLevel:
           type: string
           enum: [low, medium, high, critical]
@@ -23717,6 +24336,15 @@ components:
           type: integer
           format: int64
           minimum: 1
+        expectedPrecheckId:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Required for executionKind=managed_sql; must match the latest compiled execution plan's precheckId
+        expectedPlanSha256:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+          description: Required for executionKind=managed_sql; must match the latest compiled execution plan's planSha256
     ChangeRequestRejectRequest:
       type: object
       additionalProperties: false
@@ -29218,3 +29846,677 @@ components:
             $ref: "#/components/schemas/DBRemediationAction"
         pageInfo:
           $ref: "#/components/schemas/PageInfo"
+    DBExecEngine:
+      type: string
+      enum: [mysql, tidb, postgresql]
+    SQLExecMode:
+      type: string
+      enum: [dml_single_tx, dml_batched, mysql_instant, mysql_inplace, mysql_ghost, tidb_native_ddl, pg_safe_ddl]
+    SQLExecStatus:
+      type: string
+      enum: [queued, running, paused, awaiting_cutover, succeeded, failed, cancelled, unknown, rolled_back]
+    SQLExecStepStatus:
+      type: string
+      enum: [pending, running, succeeded, failed, cancelled, unknown, skipped]
+    SQLExecControlSignal:
+      type: string
+      enum: [none, pause, resume, cancel, approve_cutover, throttle_update]
+    DBExecCredential:
+      type: object
+      additionalProperties: false
+      required: [id, name, resourceId, engine, boundHost, boundPort, allowedDatabases, allowedModes, maxDmlRowsPerChange, keyId, enabled, version, policyVersion, createdByUserId, updatedByUserId, rotatedAt, createdAt, updatedAt]
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        name:
+          type: string
+        resourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        resourceName:
+          type: string
+        engine:
+          $ref: "#/components/schemas/DBExecEngine"
+        boundHost:
+          type: string
+        boundPort:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        allowedDatabases:
+          type: array
+          items:
+            type: string
+        allowedModes:
+          type: array
+          items:
+            $ref: "#/components/schemas/SQLExecMode"
+        maxDmlRowsPerChange:
+          type: integer
+          minimum: 1
+          maximum: 500000
+        keyId:
+          type: string
+        enabled:
+          type: boolean
+        version:
+          type: integer
+          format: int64
+          minimum: 1
+        policyVersion:
+          type: integer
+          format: int64
+          minimum: 1
+        createdByUserId:
+          type: integer
+          format: int64
+          minimum: 1
+        updatedByUserId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        rotatedAt:
+          type: string
+          format: date-time
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    DBExecCredentialListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBExecCredential"
+    DBExecCredentialCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name, resourceId, engine, allowedDatabases, allowedModes, dsn]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        resourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        engine:
+          $ref: "#/components/schemas/DBExecEngine"
+        allowedDatabases:
+          type: array
+          minItems: 1
+          maxItems: 64
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        allowedModes:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/SQLExecMode"
+        maxDmlRowsPerChange:
+          type: integer
+          minimum: 1
+          maximum: 500000
+        dsn:
+          type: string
+          minLength: 1
+          maxLength: 4096
+          writeOnly: true
+        enabled:
+          type: boolean
+    DBExecCredentialUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        allowedDatabases:
+          type: array
+          minItems: 1
+          maxItems: 64
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        allowedModes:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/SQLExecMode"
+        maxDmlRowsPerChange:
+          type: integer
+          minimum: 1
+          maximum: 500000
+        dsn:
+          type: string
+          minLength: 1
+          maxLength: 4096
+          writeOnly: true
+        enabled:
+          type: boolean
+        rebindEndpoint:
+          type: boolean
+        expectedVersion:
+          type: integer
+          format: int64
+          minimum: 1
+    DBExecCredentialTestResult:
+      type: object
+      additionalProperties: false
+      required: [credentialId, reachable, engine, serverFlavor, engineVersion, boundHost, boundPort, testedAt]
+      properties:
+        credentialId:
+          type: integer
+          format: int64
+          minimum: 1
+        reachable:
+          type: boolean
+        engine:
+          $ref: "#/components/schemas/DBExecEngine"
+        serverFlavor:
+          type: string
+        engineVersion:
+          type: string
+        boundHost:
+          type: string
+        boundPort:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        testedAt:
+          type: string
+          format: date-time
+    SQLExecPlanBounds:
+      type: object
+      additionalProperties: false
+      required: [maxAffectedRows, statementTimeoutSec, batchSize, maxLagMs, cutoverRequired]
+      properties:
+        maxAffectedRows:
+          type: integer
+          minimum: 1
+          maximum: 500000
+        statementTimeoutSec:
+          type: integer
+          minimum: 1
+          maximum: 300
+        batchSize:
+          type: integer
+          minimum: 0
+        maxLagMs:
+          type: integer
+          minimum: 0
+        cutoverRequired:
+          type: boolean
+    SQLExecPlanStep:
+      type: object
+      additionalProperties: false
+      required: [ordinal, kind, databaseName, tableName, pkColumn, pkType, lockSelectSql, applySqlTemplate, renderedSql]
+      properties:
+        ordinal:
+          type: integer
+          minimum: 1
+        kind:
+          $ref: "#/components/schemas/SQLExecMode"
+        dmlKind:
+          type: string
+          enum: [update, delete]
+        databaseName:
+          type: string
+        schemaName:
+          type: string
+        tableName:
+          type: string
+        storageEngine:
+          type: string
+        pkColumn:
+          type: string
+        pkType:
+          type: string
+          enum: [int64, uint64]
+        modifiedColumns:
+          type: array
+          items:
+            type: string
+        lockSelectSql:
+          type: string
+        applySqlTemplate:
+          type: string
+        renderedSql:
+          type: string
+    SQLExecExternalAuditSummary:
+      type: object
+      additionalProperties: false
+      required: [statements, blockers, warnings, notices]
+      properties:
+        statements:
+          type: integer
+          minimum: 0
+        blockers:
+          type: integer
+          minimum: 0
+        warnings:
+          type: integer
+          minimum: 0
+        notices:
+          type: integer
+          minimum: 0
+        suppressed:
+          type: integer
+          minimum: 0
+    SQLExecExternalAuditFinding:
+      type: object
+      additionalProperties: false
+      required: [ruleId, level, message]
+      properties:
+        ruleId:
+          type: string
+        level:
+          type: string
+        statementIndex:
+          type: integer
+          minimum: 0
+        message:
+          type: string
+        suggestion:
+          type: string
+    SQLExecExternalAudit:
+      type: object
+      additionalProperties: false
+      required: [provider, status]
+      properties:
+        provider:
+          type: string
+        status:
+          type: string
+          enum: [not_configured, audited, denied, unreachable]
+        preset:
+          type: string
+        verdict:
+          type: string
+          enum: [pass, review, reject]
+        coverageStatus:
+          type: string
+        summary:
+          $ref: "#/components/schemas/SQLExecExternalAuditSummary"
+        findings:
+          type: array
+          items:
+            $ref: "#/components/schemas/SQLExecExternalAuditFinding"
+        truncated:
+          type: boolean
+    ChangeSQLExecutionPlan:
+      type: object
+      additionalProperties: false
+      required: [id, changeRequestId, precheckId, changeSpecSha256, originalSqlSha256, planSha256, physicalEngine, serverFlavor, engineVersion, targetResourceId, targetEnvironmentTier, databaseName, schemaName, execCredentialId, execCredentialPolicyVersion, executionMode, renderedSteps, bounds, createdByUserId, createdAt]
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        changeRequestId:
+          type: integer
+          format: int64
+          minimum: 1
+        precheckId:
+          type: integer
+          format: int64
+          minimum: 1
+        changeSpecSha256:
+          type: string
+        originalSqlSha256:
+          type: string
+        planSha256:
+          type: string
+        physicalEngine:
+          $ref: "#/components/schemas/DBExecEngine"
+        serverFlavor:
+          type: string
+        engineVersion:
+          type: string
+        targetResourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        targetEnvironmentTier:
+          type: string
+        databaseName:
+          type: string
+        schemaName:
+          type: string
+        execCredentialId:
+          type: integer
+          format: int64
+          minimum: 1
+        execCredentialPolicyVersion:
+          type: integer
+          format: int64
+          minimum: 1
+        executionMode:
+          $ref: "#/components/schemas/SQLExecMode"
+        renderedSteps:
+          type: array
+          items:
+            $ref: "#/components/schemas/SQLExecPlanStep"
+        bounds:
+          $ref: "#/components/schemas/SQLExecPlanBounds"
+        externalAudit:
+          $ref: "#/components/schemas/SQLExecExternalAudit"
+        createdByUserId:
+          type: integer
+          format: int64
+          minimum: 1
+        createdAt:
+          type: string
+          format: date-time
+    ChangeSQLExecutionPlanCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [execCredentialId, databaseName]
+      properties:
+        precheckId:
+          type: integer
+          format: int64
+          minimum: 1
+        sql:
+          type: string
+          minLength: 1
+          maxLength: 65536
+        execCredentialId:
+          type: integer
+          format: int64
+          minimum: 1
+        databaseName:
+          type: string
+          minLength: 1
+          maxLength: 128
+        schemaName:
+          type: string
+          maxLength: 128
+        executionMode:
+          $ref: "#/components/schemas/SQLExecMode"
+        maxAffectedRows:
+          type: integer
+          minimum: 1
+          maximum: 500000
+        statementTimeoutSec:
+          type: integer
+          minimum: 1
+          maximum: 300
+    ChangeSQLExecutionPlanListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, pageInfo]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ChangeSQLExecutionPlan"
+        pageInfo:
+          $ref: "#/components/schemas/PageInfo"
+    SQLExecRecoveryCoords:
+      type: object
+      additionalProperties: false
+      required: [engine]
+      properties:
+        engine:
+          $ref: "#/components/schemas/DBExecEngine"
+        mysqlGtidExecuted:
+          type: string
+        binlogFile:
+          type: string
+        binlogPosition:
+          type: integer
+          format: int64
+          minimum: 0
+        tidbStartTso:
+          type: string
+        pgWalLsn:
+          type: string
+        pgTxId:
+          type: string
+        capturedAtUtc:
+          type: string
+    ChangeSQLExecutionStep:
+      type: object
+      additionalProperties: false
+      required: [id, executionId, stepOrdinal, attemptNumber, stepKind, status, rowsMatched, rowsAffected, startedAt, finishedAt, createdAt, updatedAt]
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        executionId:
+          type: integer
+          format: int64
+          minimum: 1
+        stepOrdinal:
+          type: integer
+          minimum: 1
+        attemptNumber:
+          type: integer
+          minimum: 1
+        stepKind:
+          type: string
+        status:
+          $ref: "#/components/schemas/SQLExecStepStatus"
+        rowsMatched:
+          type: integer
+          format: int64
+          minimum: 0
+        rowsAffected:
+          type: integer
+          format: int64
+          minimum: 0
+        telemetry:
+          type: object
+          additionalProperties: true
+        errorCode:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        errorSummary:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        startedAt:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        finishedAt:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    ChangeSQLExecution:
+      type: object
+      additionalProperties: false
+      required: [id, executionKey, changeRequestId, planId, precheckId, targetResourceId, canonicalDbKey, status, execCredentialId, execCredentialPolicyVersion, engine, executionMode, initiatedByUserId, attemptEpoch, progressPercent, rowsMatched, rowsAffected, currentBatch, controlSignal, signalSeq, ackedSignalSeq, startedAt, finishedAt, version, createdAt, updatedAt, steps]
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        executionKey:
+          type: string
+        changeRequestId:
+          type: integer
+          format: int64
+          minimum: 1
+        planId:
+          type: integer
+          format: int64
+          minimum: 1
+        precheckId:
+          type: integer
+          format: int64
+          minimum: 1
+        targetResourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        canonicalDbKey:
+          type: string
+        status:
+          $ref: "#/components/schemas/SQLExecStatus"
+        execCredentialId:
+          type: integer
+          format: int64
+          minimum: 1
+        execCredentialPolicyVersion:
+          type: integer
+          format: int64
+          minimum: 1
+        engine:
+          $ref: "#/components/schemas/DBExecEngine"
+        executionMode:
+          $ref: "#/components/schemas/SQLExecMode"
+        initiatedByUserId:
+          type: integer
+          format: int64
+          minimum: 1
+        workerId:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        attemptEpoch:
+          type: integer
+          format: int64
+          minimum: 0
+        progressPercent:
+          type: number
+          minimum: 0
+          maximum: 100
+        rowsMatched:
+          type: integer
+          format: int64
+          minimum: 0
+        rowsAffected:
+          type: integer
+          format: int64
+          minimum: 0
+        currentBatch:
+          type: integer
+          minimum: 0
+        externalJobRef:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        recoveryCoords:
+          oneOf:
+            - $ref: "#/components/schemas/SQLExecRecoveryCoords"
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        controlSignal:
+          $ref: "#/components/schemas/SQLExecControlSignal"
+        signalSeq:
+          type: integer
+          format: int64
+          minimum: 0
+        ackedSignalSeq:
+          type: integer
+          format: int64
+          minimum: 0
+        reconciledByUserId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        reconciledAt:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        reconciliationNote:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        errorCode:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        errorSummary:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        startedAt:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        finishedAt:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        version:
+          type: integer
+          format: int64
+          minimum: 1
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        steps:
+          type: array
+          items:
+            $ref: "#/components/schemas/ChangeSQLExecutionStep"
+    ChangeSQLExecutionAdmitRequest:
+      type: object
+      additionalProperties: false
+      required: [expectedPlanSha256]
+      properties:
+        expectedPlanSha256:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        totpCode:
+          type: string
+          minLength: 6
+          maxLength: 8
+          writeOnly: true
+        freezeOverride:
+          type: boolean
+        freezeOverrideReason:
+          type: string
+          minLength: 10
+          maxLength: 500
+    ChangeSQLExecutionReconcileRequest:
+      type: object
+      additionalProperties: false
+      required: [finalOutcome, note]
+      properties:
+        finalOutcome:
+          type: string
+          enum: [succeeded, failed]
+        note:
+          type: string
+          minLength: 10
+          maxLength: 500
+        totpCode:
+          type: string
+          minLength: 6
+          maxLength: 8
+          writeOnly: true

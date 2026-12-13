@@ -11,7 +11,7 @@ import (
 	"github.com/fan/controlhub/internal/model"
 )
 
-// VaultSecretTableInventory inspects all 8 Vault-sealed secret tables in MySQL
+// VaultSecretTableInventory inspects all 9 Vault-sealed secret tables in MySQL
 // using server-side exact prefix matching without transferring ciphertext bytes.
 // When ignoreMissingTables is true (e.g. controlhub doctor on older schemas),
 // tables returning MySQL error 1146 are omitted gracefully.
@@ -112,6 +112,15 @@ func InspectVaultSecretInventory(
 				select count(*),
 				       coalesce(sum(case when key_id = ? and left(dsn_ciphertext, ?) collate utf8mb4_0900_bin = ? collate utf8mb4_0900_bin then 1 else 0 end), 0)
 				from db_diagnostic_credentials
+			`,
+			args: []any{primaryKeyID, prefixLen, prefix},
+		},
+		{
+			table: "db_execution_credentials",
+			query: `
+				select count(*),
+				       coalesce(sum(case when key_id = ? and left(dsn_ciphertext, ?) collate utf8mb4_0900_bin = ? collate utf8mb4_0900_bin then 1 else 0 end), 0)
+				from db_execution_credentials
 			`,
 			args: []any{primaryKeyID, prefixLen, prefix},
 		},

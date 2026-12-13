@@ -336,6 +336,16 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"db diag history stays operator session only", http.MethodGet, "/databases/22/diagnostics/history", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"db remediations list stays operator session only", http.MethodGet, "/databases/22/remediations", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"db remediations execute stays operator session only", http.MethodPost, "/databases/22/remediations", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"db exec credentials list stays operator session only", http.MethodGet, "/admin/db-execution-credentials", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"db exec credentials create stays operator session only", http.MethodPost, "/admin/db-execution-credentials", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"db exec credential update stays operator session only", http.MethodPut, "/admin/db-execution-credentials/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"db exec credential delete stays operator session only", http.MethodDelete, "/admin/db-execution-credentials/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"db exec credential test stays operator session only", http.MethodPost, "/admin/db-execution-credentials/1/test", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"change sql execution plans list stays operator session only", http.MethodGet, "/changes/1/execution-plans", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"change sql execution plan compile stays operator session only", http.MethodPost, "/changes/1/execution-plans", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"change sql execution get stays operator session only", http.MethodGet, "/changes/1/execution", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"change sql execution admit stays operator session only", http.MethodPost, "/changes/1/execution", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"change sql execution reconcile stays operator session only", http.MethodPost, "/changes/1/execution/reconcile", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 	}
 
 	for _, tc := range tests {
@@ -380,6 +390,9 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.SQLPrecheckService = &stubSQLPrecheckBoundaryAPI{}
 			server.deps.TeamSQLSnippetService = &stubTeamSnippetBoundaryAPI{}
 			server.deps.DBDiagnosticsService = &stubDBDiagnosticsBoundaryAPI{}
+			server.deps.DBExecCredentialService = &stubDBExecCredentialBoundaryAPI{}
+			server.deps.SQLExecPlanService = &stubSQLExecPlanBoundaryAPI{}
+			server.deps.SQLExecService = &stubSQLExecBoundaryAPI{}
 			server.deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 			server.deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 			req := httptest.NewRequest(tc.method, tc.path, nil)

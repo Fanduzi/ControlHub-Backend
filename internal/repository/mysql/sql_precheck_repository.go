@@ -36,7 +36,7 @@ const sqlPrecheckSelectCols = `
 // running out-of-transaction live target inspection.
 func (r *SQLPrecheckRepository) GetChangeRequestPrecheckParent(ctx context.Context, changeID uint64) (service.ChangePrecheckParent, error) {
 	query := `
-		select c.id, c.status, lower(hex(c.spec_sha256)), c.resource_id,
+		select c.id, c.status, c.execution_kind, lower(hex(c.spec_sha256)), c.resource_id,
 		       c.scope_environment_id, c.scope_owner_id, e.tier,
 		       (select p.sql_sha256 from change_sql_prechecks p where p.change_request_id = c.id order by p.id desc limit 1)
 		from change_requests c
@@ -57,7 +57,7 @@ func (r *SQLPrecheckRepository) GetChangeRequestPrecheckParent(ctx context.Conte
 		envTier  sql.NullString
 		latestSH sql.NullString
 	)
-	if err := r.db.QueryRowContext(ctx, query, args...).Scan(&out.ID, &out.Status, &specHex, &resID, &envID, &ownerID, &envTier, &latestSH); err != nil {
+	if err := r.db.QueryRowContext(ctx, query, args...).Scan(&out.ID, &out.Status, &out.ExecutionKind, &specHex, &resID, &envID, &ownerID, &envTier, &latestSH); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return service.ChangePrecheckParent{}, service.ErrChangeRequestNotFound
 		}
@@ -216,6 +216,9 @@ func (r *SQLPrecheckRepository) AttachChangeSQLPrecheckWithAudit(
 		return model.ChangeSQLPrecheck{}, err
 	}
 	if cur.Status != model.ChangeStatusDraft && cur.Status != model.ChangeStatusPendingApproval {
+		return model.ChangeSQLPrecheck{}, service.ErrChangeInvalidTransition
+	}
+	if cur.ExecutionKind == model.ChangeExecutionKindManagedSQL && cur.Status != model.ChangeStatusDraft {
 		return model.ChangeSQLPrecheck{}, service.ErrChangeInvalidTransition
 	}
 	if err := service.RequireMFAForProductionTier(ctx, cur.EnvironmentTier); err != nil {

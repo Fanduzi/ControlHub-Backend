@@ -16,6 +16,7 @@ import (
 type ChangePrecheckParent struct {
 	ID                 uint64
 	Status             string
+	ExecutionKind      string
 	SpecSHA256         string
 	ResourceID         *uint64
 	ScopeEnvironmentID *uint64
@@ -224,6 +225,9 @@ func (s *SQLPrecheckService) Attach(
 		return model.ChangeSQLPrecheck{}, err
 	}
 	if parent.Status != model.ChangeStatusDraft && parent.Status != model.ChangeStatusPendingApproval {
+		return model.ChangeSQLPrecheck{}, ErrChangeInvalidTransition
+	}
+	if parent.ExecutionKind == model.ChangeExecutionKindManagedSQL && parent.Status != model.ChangeStatusDraft {
 		return model.ChangeSQLPrecheck{}, ErrChangeInvalidTransition
 	}
 	if err := RequireMFAForProductionTier(ctx, parent.EnvironmentTier); err != nil {

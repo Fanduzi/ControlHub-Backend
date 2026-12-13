@@ -35,17 +35,18 @@ func ResolveVaultKeyring(getenv func(string) string) (*credvault.Keyring, error)
 	return kmsCfg.BuildKeyring(primaryKey, primaryKeyID, legacyKeys, getenv("JWT_SECRET"))
 }
 
-// RunVaultRewrap re-encrypts all 7 Vault-sealed secret tables under
+// RunVaultRewrap re-encrypts all 9 Vault-sealed secret tables under
 // keyring.PrimaryKeyID() using lock-free CAS updates and counts-only audits.
 func RunVaultRewrap(ctx context.Context, db *sql.DB, keyring *credvault.Keyring) (model.QueryCredentialSecretRewrapResult, error) {
 	return RunVaultRewrapWithLegacyWebhookSecret(ctx, db, keyring, "")
 }
 
-// RunVaultRewrapWithLegacyWebhookSecret runs lock-free CAS rewrap across all 7
+// RunVaultRewrapWithLegacyWebhookSecret runs lock-free CAS rewrap across all 9
 // Vault-sealed secret tables (query_credential_secrets, governance_webhooks,
-// user_mfa_totp, alert_integrations, runbook_targets, im_callback_configs, and
-// ci_integrations), optionally providing legacyJWTSecret so pre-v1.3.1 "wh1."
-// webhook envelopes decrypt and migrate in the same pass.
+// user_mfa_totp, alert_integrations, runbook_targets, im_callback_configs,
+// ci_integrations, db_diagnostic_credentials, and db_execution_credentials),
+// optionally providing legacyJWTSecret so pre-v1.3.1 "wh1." webhook envelopes
+// decrypt and migrate in the same pass.
 func RunVaultRewrapWithLegacyWebhookSecret(
 	ctx context.Context,
 	db *sql.DB,
@@ -64,7 +65,7 @@ func RunVaultRewrapWithLegacyWebhookSecret(
 	}, nil
 }
 
-// RunUnifiedVaultRewrap runs lock-free CAS rewrap across all 7 Vault-sealed
+// RunUnifiedVaultRewrap runs lock-free CAS rewrap across all 9 Vault-sealed
 // secret tables and returns per-table and aggregate counts.
 func RunUnifiedVaultRewrap(
 	ctx context.Context,

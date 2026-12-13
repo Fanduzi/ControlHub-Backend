@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
@@ -72,6 +73,42 @@ func (r *ChangeRequestRepository) ApproveChangeRequestWithAudit(
 		approvedPrecheckID = &pid
 	}
 
+	// v1.9.0 Wave 1: For managed_sql changes, require explicit anti-TOCTOU
+	// pinning of (expectedPrecheckId, expectedPlanSha256) matching the latest
+	// compiled immutable plan, enforce separation of duties on the plan author,
+	// and bind approved_sql_execution_plan_id atomically.
+	var (
+		approvedPlanID *uint64
+		latestPlan     *latestSQLExecPlanRow
+	)
+	if cur.ExecutionKind == model.ChangeExecutionKindManagedSQL {
+		lp, pErr := loadLatestSQLExecPlanForShareTx(ctx, tx, cur.ID)
+		if pErr != nil {
+			return model.ChangeRequest{}, pErr
+		}
+		if latestPrecheck == nil || lp == nil {
+			return model.ChangeRequest{}, service.ErrSQLExecPlanMismatch
+		}
+		if lp.CreatedByUserID == actor.ID {
+			return model.ChangeRequest{}, service.ErrSelfApprovalForbidden
+		}
+		if lp.PrecheckID != latestPrecheck.ID || lp.ChangeSpecSHA256 != cur.SpecSHA256 {
+			return model.ChangeRequest{}, service.ErrSQLExecPlanMismatch
+		}
+		if lp.ExternalAuditVerdict == "reject" {
+			return model.ChangeRequest{}, service.ErrSQLExecPlanRejected
+		}
+		if req.ExpectedPrecheckID == nil || *req.ExpectedPrecheckID != latestPrecheck.ID ||
+			req.ExpectedPlanSHA256 == "" || !strings.EqualFold(req.ExpectedPlanSHA256, lp.PlanSHA256) {
+			return model.ChangeRequest{}, service.ErrSQLExecPlanMismatch
+		}
+		planID := lp.ID
+		approvedPlanID = &planID
+		latestPlan = lp
+	} else if req.ExpectedPlanSHA256 != "" {
+		return model.ChangeRequest{}, service.ErrSQLExecPlanMismatch
+	}
+
 	ttlSeconds := int64(ttl / time.Second)
 	if ttlSeconds < 1 {
 		ttlSeconds = 1
@@ -81,13 +118,14 @@ func (r *ChangeRequestRepository) ApproveChangeRequestWithAudit(
 		update change_requests
 		set status = 'approved',
 		    approved_sql_precheck_id = ?,
+		    approved_sql_execution_plan_id = ?,
 		    approved_by_user_id = ?,
-		    approved_at = now(6),
-		    approval_expires_at = date_add(now(6), interval ? second),
+		    approved_at = utc_timestamp(6),
+		    approval_expires_at = date_add(utc_timestamp(6), interval ? second),
 		    version = ?,
-		    updated_at = now(6)
+		    updated_at = utc_timestamp(6)
 		where id = ?
-	`, nullableUint64Ptr(approvedPrecheckID), actor.ID, ttlSeconds, nextVersion, cur.ID); err != nil {
+	`, nullableUint64Ptr(approvedPrecheckID), nullableUint64Ptr(approvedPlanID), actor.ID, ttlSeconds, nextVersion, cur.ID); err != nil {
 		return model.ChangeRequest{}, fmt.Errorf("approve change request: %w", err)
 	}
 
@@ -121,6 +159,12 @@ func (r *ChangeRequestRepository) ApproveChangeRequestWithAudit(
 				model.AuditChange{Field: "change.acknowledgedCriticalSqlSha256", Operation: model.AuditChangeAdd, After: latestPrecheck.SQLSHA256},
 			)
 		}
+	}
+	if latestPlan != nil {
+		changes = append(changes,
+			model.AuditChange{Field: "change.approvedSqlExecutionPlanId", Operation: model.AuditChangeAdd, After: latestPlan.ID},
+			model.AuditChange{Field: "change.approvedPlanSha256", Operation: model.AuditChangeAdd, After: latestPlan.PlanSHA256},
+		)
 	}
 	if err := insertOperationalAuditTx(ctx, tx, actor.ID, cur.ResourceID, "change.approved", changes); err != nil {
 		return model.ChangeRequest{}, err
@@ -213,7 +257,7 @@ func (r *ChangeRequestRepository) RejectChangeRequestWithAudit(
 
 // StartChangeRequestWithAudit verifies approval freshness, anti-TOCTOU spec
 // digest, live production MFA, and FOR SHARE change_freeze evaluation using
-// DB NOW(6) ([W1-P0-4], [W1-P0-5], [W1-P0-6]).
+// DB UTC_TIMESTAMP(6) ([W1-P0-4], [W1-P0-5], [W1-P0-6]).
 func (r *ChangeRequestRepository) StartChangeRequestWithAudit(
 	ctx context.Context,
 	actor service.AuthenticatedUser,
@@ -226,15 +270,17 @@ func (r *ChangeRequestRepository) StartChangeRequestWithAudit(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var dbNow time.Time
-	if err := tx.QueryRowContext(ctx, `select now(6)`).Scan(&dbNow); err != nil {
-		return model.ChangeRequest{}, fmt.Errorf("read db now(6): %w", err)
+	dbNow, err := queryDBUTCNowTx(ctx, tx)
+	if err != nil {
+		return model.ChangeRequest{}, err
 	}
-	dbNow = dbNow.UTC()
 
 	cur, storedHash, err := lockScopedChangeRequestTx(ctx, tx, id)
 	if err != nil {
 		return model.ChangeRequest{}, err
+	}
+	if cur.ExecutionKind == model.ChangeExecutionKindManagedSQL {
+		return model.ChangeRequest{}, service.ErrChangeManagedSQLUseExecutionAPI
 	}
 	if cur.Status != model.ChangeStatusApproved {
 		return model.ChangeRequest{}, service.ErrChangeInvalidTransition
@@ -400,6 +446,9 @@ func (r *ChangeRequestRepository) CompleteChangeRequestWithAudit(
 	cur, _, err := lockScopedChangeRequestTx(ctx, tx, id)
 	if err != nil {
 		return model.ChangeRequest{}, err
+	}
+	if cur.ExecutionKind == model.ChangeExecutionKindManagedSQL {
+		return model.ChangeRequest{}, service.ErrChangeManagedSQLUseExecutionAPI
 	}
 	if cur.Status != model.ChangeStatusExecuting {
 		return model.ChangeRequest{}, service.ErrChangeInvalidTransition

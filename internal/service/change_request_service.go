@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
@@ -281,6 +282,16 @@ func (s *ChangeRequestService) Approve(ctx context.Context, actor AuthenticatedU
 	}
 	if req.CriticalPrecheckID != nil && *req.CriticalPrecheckID == 0 {
 		return model.ChangeRequest{}, fmt.Errorf("%w: criticalPrecheckId must be positive", ErrValidationFailed)
+	}
+	if req.ExpectedPrecheckID != nil && *req.ExpectedPrecheckID == 0 {
+		return model.ChangeRequest{}, fmt.Errorf("%w: expectedPrecheckId must be positive", ErrValidationFailed)
+	}
+	if req.ExpectedPlanSHA256 != "" {
+		normSHA := strings.ToLower(strings.TrimSpace(req.ExpectedPlanSHA256))
+		if !model.IsValidLowerHex64(normSHA) {
+			return model.ChangeRequest{}, fmt.Errorf("%w: expectedPlanSha256 must be a 64-character lowercase hex SHA-256 digest", ErrValidationFailed)
+		}
+		req.ExpectedPlanSHA256 = normSHA
 	}
 	cr, err := s.repo.ApproveChangeRequestWithAudit(ctx, actor, id, ttl, req, s.clock.Now().UTC().Truncate(time.Microsecond))
 	if err == nil {

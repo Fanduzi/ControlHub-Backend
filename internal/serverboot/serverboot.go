@@ -76,6 +76,11 @@ type Parts struct {
 	UserMFAService *service.UserMFAService
 	// DBDiagnosticsService exposes the concrete database diagnostics & remediation service.
 	DBDiagnosticsService *service.DBDiagnosticsService
+	// SQLExecWorker runs the background HA managed SQL change execution loop.
+	// Closed STRICTLY FIRST before ActiveQueryRegistry, OutboxWorker,
+	// WebhookDispatcher, AuditGroupCommitter, ControlPlaneStore, TargetPools,
+	// and VaultKeyring.
+	SQLExecWorker *service.SQLExecWorker
 	// CHPreview tracks active ClickHouse lease locks across single or multi-target
 	// directories; released cleanly by Close().
 	CHPreview *service.CHPreview
@@ -86,6 +91,9 @@ type Parts struct {
 
 // Close releases process-level resources owned by the assembled services.
 func (p Parts) Close() {
+	if p.SQLExecWorker != nil {
+		_ = p.SQLExecWorker.Close()
+	}
 	if p.CHPreview != nil {
 		_ = p.CHPreview.Close()
 	}
@@ -427,6 +435,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		db, cfg, queryGuard, accessResolver, targetPools,
 		queryExecutionSvc.ActiveQueryRegistry(), metricsRegistry,
 	)
+	sqlExec := buildSQLExecSubsystems(db, cfg, credKeyring, userMFASvc, replicaID)
 
 	expectedSchemaVersion, _ := migrations.LatestVersion()
 	readinessChecker := mysql.NewReadinessChecker(db, expectedSchemaVersion)
@@ -477,6 +486,9 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			SQLPrecheckService:             phase3.sqlPrecheckSvc,
 			TeamSQLSnippetService:          phase3.teamSQLSnippetSvc,
 			DBDiagnosticsService:           dbDiagnosticsSvc,
+			DBExecCredentialService:        sqlExec.credSvc,
+			SQLExecPlanService:             sqlExec.planSvc,
+			SQLExecService:                 sqlExec.execSvc,
 			PersonalQueryBudget:            personalBudget,
 			ReadinessChecker:               readinessChecker,
 			MetricsRegistry:                metricsRegistry,
@@ -530,6 +542,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			LoginRateLimiter:      loginRateLimiter,
 			UserMFAService:        userMFASvc,
 			DBDiagnosticsService:  dbDiagnosticsSvc,
+			SQLExecWorker:         sqlExec.worker,
 			CHPreview:             preview,
 			VaultKeyring:          credKeyring,
 		}

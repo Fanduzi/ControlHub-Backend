@@ -80,6 +80,9 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	deps.SQLPrecheckService = &stubSQLPrecheckBoundaryAPI{}
 	deps.TeamSQLSnippetService = &stubTeamSnippetBoundaryAPI{}
 	deps.DBDiagnosticsService = &stubDBDiagnosticsBoundaryAPI{}
+	deps.DBExecCredentialService = &stubDBExecCredentialBoundaryAPI{}
+	deps.SQLExecPlanService = &stubSQLExecPlanBoundaryAPI{}
+	deps.SQLExecService = &stubSQLExecBoundaryAPI{}
 	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 	deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
@@ -333,6 +336,9 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 	deps.SQLPrecheckService = &stubSQLPrecheckBoundaryAPI{}
 	deps.TeamSQLSnippetService = &stubTeamSnippetBoundaryAPI{}
 	deps.DBDiagnosticsService = &stubDBDiagnosticsBoundaryAPI{}
+	deps.DBExecCredentialService = &stubDBExecCredentialBoundaryAPI{}
+	deps.SQLExecPlanService = &stubSQLExecPlanBoundaryAPI{}
+	deps.SQLExecService = &stubSQLExecBoundaryAPI{}
 	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 	deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
@@ -399,6 +405,8 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 		{http.MethodGet, "/incidents/1/status-updates", ""},
 		{http.MethodGet, "/changes/1/sql-prechecks", ""},
 		{http.MethodGet, "/changes/1/sql-prechecks/1", ""},
+		{http.MethodGet, "/changes/1/execution-plans", ""},
+		{http.MethodGet, "/changes/1/execution", ""},
 		{http.MethodGet, "/query/team-snippets", ""},
 		{http.MethodGet, "/query/team-snippets/1", ""},
 		{http.MethodGet, "/databases/22/diagnostics/overview", ""},
@@ -471,6 +479,8 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 		{http.MethodPatch, "/incidents/1/status-updates/1", `{"isPublished":false}`},
 		{http.MethodPost, "/changes/sql-lint", `{"engine":"mysql","sql":"SELECT 1"}`},
 		{http.MethodPost, "/changes/1/sql-prechecks", `{"engine":"mysql","sql":"SELECT 1"}`},
+		{http.MethodPost, "/changes/1/execution-plans", `{"sql":"UPDATE orders SET status='archived' WHERE id=1","execCredentialId":1,"databaseName":"appdb"}`},
+		{http.MethodPost, "/changes/1/execution", `{"expectedPlanSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`},
 		{http.MethodPost, "/query/team-snippets", `{"name":"Viewer Snippet","engineType":"mysql","statement":"SELECT 1","owningTeamId":1}`},
 		{http.MethodPatch, "/query/team-snippets/1", `{"expectedVersion":1,"name":"Viewer Patch"}`},
 		{http.MethodDelete, "/query/team-snippets/1", ""},
@@ -751,6 +761,18 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"enabled":true}`
 	case "POST /databases/{id}/remediations":
 		return `{"actionKind":"mysql_kill_query","observationHandle":"opaque-handle","reason":"clear runaway reporting lock","idempotencyKey":"idem-boundary-1"}`
+	case "POST /admin/db-execution-credentials":
+		return `{"name":"boundary-orders-rw","resourceId":22,"engine":"mysql","allowedDatabases":["appdb"],"allowedModes":["dml_single_tx"],"dsn":"exec_rw:pw@tcp(10.0.0.10:3306)/appdb?tls=true"}`
+	case "PUT /admin/db-execution-credentials/{id}":
+		return `{"name":"boundary-orders-rw-v2"}`
+	case "POST /admin/db-execution-credentials/{id}/test":
+		return `{}`
+	case "POST /changes/{id}/execution-plans":
+		return `{"sql":"UPDATE orders SET status='archived' WHERE id=1","execCredentialId":1,"databaseName":"appdb"}`
+	case "POST /changes/{id}/execution":
+		return `{"expectedPlanSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`
+	case "POST /changes/{id}/execution/reconcile":
+		return `{"finalOutcome":"succeeded","note":"Verified committed on primary via binlog"}`
 	default:
 		return ""
 	}
@@ -1762,4 +1784,78 @@ func (*stubDBDiagnosticsBoundaryAPI) ExecuteRemediation(_ context.Context, actor
 func (*stubDBDiagnosticsBoundaryAPI) ListRemediations(_ context.Context, _ service.AuthenticatedUser, resourceID uint64, page, pageSize int) (model.DBRemediationListResponse, error) {
 	p, ps := model.NormalizePagination(page, pageSize)
 	return model.DBRemediationListResponse{ResourceID: resourceID, TargetGeneration: 1, Items: []model.DBRemediationAction{}, PageInfo: model.NewPageInfo(p, ps, 0)}, nil
+}
+
+type stubDBExecCredentialBoundaryAPI struct{}
+
+func (*stubDBExecCredentialBoundaryAPI) ListCredentials(context.Context, service.AuthenticatedUser) (model.DBExecCredentialListResponse, error) {
+	return model.DBExecCredentialListResponse{Items: []model.DBExecCredential{}}, nil
+}
+func (*stubDBExecCredentialBoundaryAPI) CreateCredential(_ context.Context, actor service.AuthenticatedUser, req model.DBExecCredentialCreateRequest) (model.DBExecCredential, error) {
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	return model.DBExecCredential{ID: 1, Name: req.Name, ResourceID: req.ResourceID, Engine: req.Engine, BoundHost: "10.0.0.10", BoundPort: 3306, AllowedDatabases: req.AllowedDatabases, AllowedModes: req.AllowedModes, MaxDMLRowsPerChange: 50000, KeyID: "k1", Enabled: true, Version: 1, PolicyVersion: 1, CreatedByUserID: actor.ID, RotatedAt: now, CreatedAt: now, UpdatedAt: now}, nil
+}
+func (*stubDBExecCredentialBoundaryAPI) UpdateCredential(_ context.Context, actor service.AuthenticatedUser, id uint64, _ model.DBExecCredentialUpdateRequest) (model.DBExecCredential, error) {
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	u := actor.ID
+	return model.DBExecCredential{ID: id, Name: "boundary-orders-rw-v2", ResourceID: 22, Engine: model.DBExecEngineMySQL, BoundHost: "10.0.0.10", BoundPort: 3306, AllowedDatabases: []string{"appdb"}, AllowedModes: []string{model.SQLExecModeDMLSingleTX}, MaxDMLRowsPerChange: 50000, KeyID: "k1", Enabled: true, Version: 2, PolicyVersion: 1, CreatedByUserID: 1, UpdatedByUserID: &u, RotatedAt: now, CreatedAt: now, UpdatedAt: now}, nil
+}
+func (*stubDBExecCredentialBoundaryAPI) DeleteCredential(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
+}
+func (*stubDBExecCredentialBoundaryAPI) TestCredential(_ context.Context, _ service.AuthenticatedUser, id uint64) (model.DBExecCredentialTestResult, error) {
+	return model.DBExecCredentialTestResult{CredentialID: id, Reachable: true, Engine: model.DBExecEngineMySQL, ServerFlavor: "mysql", EngineVersion: "8.0.40", BoundHost: "10.0.0.10", BoundPort: 3306, TestedAt: time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)}, nil
+}
+
+type stubSQLExecPlanBoundaryAPI struct{}
+
+func (*stubSQLExecPlanBoundaryAPI) List(_ context.Context, _ uint64, page, pageSize int) (model.ChangeSQLExecutionPlanListResponse, error) {
+	p, ps := model.NormalizePagination(page, pageSize)
+	return model.ChangeSQLExecutionPlanListResponse{Items: []model.ChangeSQLExecutionPlan{}, PageInfo: model.NewPageInfo(p, ps, 0)}, nil
+}
+func (*stubSQLExecPlanBoundaryAPI) CompileAndAttach(_ context.Context, actor service.AuthenticatedUser, changeID uint64, req model.ChangeSQLExecutionPlanCreateRequest) (model.ChangeSQLExecutionPlan, error) {
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	return model.ChangeSQLExecutionPlan{
+		ID: 1, ChangeRequestID: changeID, PrecheckID: 1,
+		ChangeSpecSHA256: strings.Repeat("b", 64), OriginalSQLSHA256: strings.Repeat("c", 64), PlanSHA256: strings.Repeat("a", 64),
+		PhysicalEngine: model.DBExecEngineMySQL, ServerFlavor: "mysql", EngineVersion: "8.0.40",
+		TargetResourceID: 22, TargetEnvironmentTier: model.EnvironmentTierStaging, DatabaseName: req.DatabaseName,
+		ExecCredentialID: req.ExecCredentialID, ExecCredentialPolicyVersion: 1, ExecutionMode: model.SQLExecModeDMLSingleTX,
+		RenderedSteps:   []model.SQLExecPlanStep{{Ordinal: 1, Kind: model.SQLExecModeDMLSingleTX, DMLKind: "update", DatabaseName: req.DatabaseName, TableName: "orders", PKColumn: "id", PKType: "int64", LockSelectSQL: "SELECT `id` FROM `orders` WHERE `id` = 1 ORDER BY `id` ASC LIMIT 1001 FOR UPDATE", ApplySQLTemplate: "UPDATE `orders` SET `status` = 'archived' WHERE `id` IN ({{LOCKED_PK_LIST}}) AND (`id` = 1)", RenderedSQL: "UPDATE `orders` SET `status` = 'archived' WHERE `id` = 1"}},
+		Bounds:          model.SQLExecPlanBounds{MaxAffectedRows: 1000, StatementTimeoutSec: 30},
+		CreatedByUserID: actor.ID, CreatedAt: now,
+	}, nil
+}
+
+type stubSQLExecBoundaryAPI struct{}
+
+func (*stubSQLExecBoundaryAPI) GetExecution(_ context.Context, changeID uint64) (model.ChangeSQLExecution, error) {
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	return model.ChangeSQLExecution{
+		ID: 1, ExecutionKey: "SQE-2026-000001", ChangeRequestID: changeID, PlanID: 1, PrecheckID: 1,
+		TargetResourceID: 22, CanonicalDBKey: "appdb", Status: model.SQLExecStatusQueued,
+		ExecCredentialID: 1, ExecCredentialPolicyVersion: 1, Engine: model.DBExecEngineMySQL, ExecutionMode: model.SQLExecModeDMLSingleTX,
+		InitiatedByUserID: 7, ControlSignal: model.SQLExecSignalNone, Version: 1, CreatedAt: now, UpdatedAt: now, Steps: []model.ChangeSQLExecutionStep{},
+	}, nil
+}
+func (*stubSQLExecBoundaryAPI) AdmitExecution(_ context.Context, actor service.AuthenticatedUser, changeID uint64, _ model.ChangeSQLExecutionAdmitRequest) (model.ChangeSQLExecution, error) {
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	return model.ChangeSQLExecution{
+		ID: 1, ExecutionKey: "SQE-2026-000001", ChangeRequestID: changeID, PlanID: 1, PrecheckID: 1,
+		TargetResourceID: 22, CanonicalDBKey: "appdb", Status: model.SQLExecStatusQueued,
+		ExecCredentialID: 1, ExecCredentialPolicyVersion: 1, Engine: model.DBExecEngineMySQL, ExecutionMode: model.SQLExecModeDMLSingleTX,
+		InitiatedByUserID: actor.ID, ControlSignal: model.SQLExecSignalNone, Version: 1, CreatedAt: now, UpdatedAt: now, Steps: []model.ChangeSQLExecutionStep{},
+	}, nil
+}
+func (*stubSQLExecBoundaryAPI) ReconcileExecution(_ context.Context, actor service.AuthenticatedUser, changeID uint64, req model.ChangeSQLExecutionReconcileRequest) (model.ChangeSQLExecution, error) {
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	note := req.Note
+	recBy := actor.ID
+	return model.ChangeSQLExecution{
+		ID: 1, ExecutionKey: "SQE-2026-000001", ChangeRequestID: changeID, PlanID: 1, PrecheckID: 1,
+		TargetResourceID: 22, CanonicalDBKey: "appdb", Status: req.FinalOutcome,
+		ExecCredentialID: 1, ExecCredentialPolicyVersion: 1, Engine: model.DBExecEngineMySQL, ExecutionMode: model.SQLExecModeDMLSingleTX,
+		InitiatedByUserID: 7, ControlSignal: model.SQLExecSignalNone, ReconciledByUserID: &recBy, ReconciledAt: &now, ReconciliationNote: &note,
+		Version: 2, CreatedAt: now, UpdatedAt: now, Steps: []model.ChangeSQLExecutionStep{},
+	}, nil
 }

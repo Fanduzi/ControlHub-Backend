@@ -28,9 +28,10 @@ func NewChangeRequestRepository(db *sql.DB) *ChangeRequestRepository {
 }
 
 const changeRequestSelectCols = `
-	c.id, c.change_key, c.title, c.description, c.change_type, c.risk_level, c.status,
+	c.id, c.change_key, c.title, c.description, c.change_type, c.execution_kind, c.risk_level, c.status,
 	c.resource_id, c.scope_environment_id, c.scope_owner_id, c.owning_team_id,
 	c.planned_start_at, c.planned_end_at, c.rollback_plan, c.spec_sha256, c.approved_sql_precheck_id,
+	c.approved_sql_execution_plan_id,
 	c.requester_user_id, c.approved_by_user_id, c.approved_at, c.approval_expires_at,
 	c.rejected_by_user_id, c.rejection_reason,
 	c.freeze_override, c.freeze_override_window_id, c.freeze_override_by_user_id,
@@ -377,6 +378,17 @@ func (r *ChangeRequestRepository) SubmitChangeRequestWithAudit(ctx context.Conte
 	if lErr != nil {
 		return model.ChangeRequest{}, lErr
 	}
+	if cur.ExecutionKind == model.ChangeExecutionKindManagedSQL {
+		latestPlan, pErr := loadLatestSQLExecPlanForShareTx(ctx, tx, cur.ID)
+		if pErr != nil {
+			return model.ChangeRequest{}, pErr
+		}
+		if latestPrecheck == nil || latestPlan == nil ||
+			latestPlan.PrecheckID != latestPrecheck.ID ||
+			latestPlan.ChangeSpecSHA256 != cur.SpecSHA256 {
+			return model.ChangeRequest{}, service.ErrSQLExecPlanMismatch
+		}
+	}
 	nowUTC, err := queryDBUTCNowTx(ctx, tx)
 	if err != nil {
 		return model.ChangeRequest{}, err
@@ -410,6 +422,11 @@ func (r *ChangeRequestRepository) SubmitChangeRequestWithAudit(ctx context.Conte
 		model.IsNonProductionEnvironmentTier(updated.EnvironmentTier) &&
 		(updated.RiskLevel == model.ChangeRiskLow || updated.RiskLevel == model.ChangeRiskMedium)
 	if imEligible && latestPrecheck != nil && latestPrecheck.HasCriticalFindings {
+		imEligible = false
+	}
+	// v1.9.0: Managed SQL execution changes unconditionally require Web Console
+	// plan review and approval — never one-click IM approval.
+	if updated.ExecutionKind == model.ChangeExecutionKindManagedSQL {
 		imEligible = false
 	}
 	actorID := actor.ID
@@ -469,6 +486,7 @@ func scanChangeRequest(s alertRowScanner) (model.ChangeRequest, []byte, error) {
 	var (
 		resID, envID, ownerID, teamID                  sql.Null[uint64]
 		approvedSQLPrecheckID                          sql.Null[uint64]
+		approvedSQLExecPlanID                          sql.Null[uint64]
 		approvedBy, rejectedBy, freezeWinID, freezeBy  sql.Null[uint64]
 		linkedIncID                                    sql.Null[uint64]
 		plannedStart, plannedEnd, approvedAt           sql.NullTime
@@ -479,9 +497,10 @@ func scanChangeRequest(s alertRowScanner) (model.ChangeRequest, []byte, error) {
 		freezeOverrideInt                              int
 	)
 	if err := s.Scan(
-		&c.ID, &c.ChangeKey, &c.Title, &c.Description, &c.ChangeType, &c.RiskLevel, &c.Status,
+		&c.ID, &c.ChangeKey, &c.Title, &c.Description, &c.ChangeType, &c.ExecutionKind, &c.RiskLevel, &c.Status,
 		&resID, &envID, &ownerID, &teamID,
 		&plannedStart, &plannedEnd, &rollbackPlan, &specHash, &approvedSQLPrecheckID,
+		&approvedSQLExecPlanID,
 		&c.RequesterUserID, &approvedBy, &approvedAt, &approvalExp,
 		&rejectedBy, &rejReason,
 		&freezeOverrideInt, &freezeWinID, &freezeBy,
@@ -501,6 +520,7 @@ func scanChangeRequest(s alertRowScanner) (model.ChangeRequest, []byte, error) {
 	c.RollbackPlan = nullStringToPtr(rollbackPlan)
 	c.SpecSHA256 = hex.EncodeToString(specHash)
 	c.ApprovedSQLPrecheckID = nullUint64ToPtr(approvedSQLPrecheckID)
+	c.ApprovedSQLExecutionPlanID = nullUint64ToPtr(approvedSQLExecPlanID)
 	c.ApprovedByUserID = nullUint64ToPtr(approvedBy)
 	c.ApprovedAt = nullTimeToPtr(approvedAt)
 	c.ApprovalExpiresAt = nullTimeToPtr(approvalExp)
