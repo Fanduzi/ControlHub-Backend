@@ -17,7 +17,9 @@ import (
 // dedicated, isolated write connection strictly outside control-plane DB
 // transactions.
 type Executor struct {
-	BeforeCommit BeforeCommitHook
+	BeforeCommit     BeforeCommitHook
+	BeforeBatch      func(ctx context.Context, batchNo uint32) error
+	LagProbeOverride func(ctx context.Context) (lagMs int64, hasReplica bool, err error)
 }
 
 // NewExecutor constructs a bounded single-transaction DML executor.

@@ -32,7 +32,7 @@ const sqlExecSelectCols = `
 	e.exec_credential_id, e.exec_credential_policy_version, e.engine, e.execution_mode,
 	e.initiated_by_user_id, e.worker_id, e.attempt_epoch, e.progress_percent,
 	e.rows_matched, e.rows_affected, e.current_batch, e.external_job_ref,
-	e.recovery_coords_json, e.control_signal, e.signal_seq, e.acked_signal_seq,
+	e.recovery_coords_json, e.throttle_state_json, e.control_signal, e.signal_seq, e.acked_signal_seq,
 	e.reconciled_by_user_id, e.reconciled_at, e.reconciliation_note,
 	e.error_code, e.error_summary, e.started_at, e.finished_at,
 	e.version, e.created_at, e.updated_at
@@ -356,16 +356,38 @@ func (r *SQLExecRepository) AdmitExecutionWithAudit(
 		return model.ChangeSQLExecution{}, err
 	}
 
-	stepKind := plan.ExecutionMode
-	if len(plan.RenderedSteps) > 0 && plan.RenderedSteps[0].Kind != "" {
-		stepKind = plan.RenderedSteps[0].Kind
-	}
-	if _, err := tx.ExecContext(ctx, `
-		insert into change_sql_execution_steps (
-			execution_id, step_ordinal, attempt_number, step_kind, status, created_at, updated_at
-		) values (?, 1, 1, ?, 'pending', ?, ?)
-	`, execID, stepKind, dbNowStr, dbNowStr); err != nil {
-		return model.ChangeSQLExecution{}, fmt.Errorf("insert initial sql execution step: %w", err)
+	if len(plan.RenderedSteps) == 0 {
+		if _, err := tx.ExecContext(ctx, `
+			insert into change_sql_execution_steps (
+				execution_id, step_ordinal, attempt_number, step_kind, status, created_at, updated_at
+			) values (?, 1, 1, ?, 'pending', ?, ?)
+		`, execID, plan.ExecutionMode, dbNowStr, dbNowStr); err != nil {
+			return model.ChangeSQLExecution{}, fmt.Errorf("insert initial sql execution step: %w", err)
+		}
+	} else {
+		for i, st := range plan.RenderedSteps {
+			ord := st.Ordinal
+			if ord <= 0 {
+				ord = i + 1
+			}
+			stepKind := st.DDLSubKind
+			if stepKind == "" {
+				stepKind = st.Kind
+			}
+			if stepKind == "" {
+				stepKind = plan.ExecutionMode
+			}
+			if len(stepKind) > 32 {
+				stepKind = stepKind[:32]
+			}
+			if _, err := tx.ExecContext(ctx, `
+				insert into change_sql_execution_steps (
+					execution_id, step_ordinal, attempt_number, step_kind, status, created_at, updated_at
+				) values (?, ?, 1, ?, 'pending', ?, ?)
+			`, execID, ord, stepKind, dbNowStr, dbNowStr); err != nil {
+				return model.ChangeSQLExecution{}, fmt.Errorf("insert sql execution step %d: %w", ord, err)
+			}
+		}
 	}
 
 	actorID := actor.ID

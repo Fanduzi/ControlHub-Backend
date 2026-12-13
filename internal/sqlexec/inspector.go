@@ -40,10 +40,13 @@ func TestCredential(ctx context.Context, engine, rawDSN, sampleDB string, policy
 		if err := db.QueryRowContext(probeCtx, `SELECT VERSION()`).Scan(&ver); err != nil {
 			return CredentialProbeResult{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
 		}
+		var verComment sql.NullString
+		_ = db.QueryRowContext(probeCtx, `SELECT @@version_comment`).Scan(&verComment)
+		ident := ParseServerIdentity(engine, ver, verComment.String)
 		return CredentialProbeResult{
 			Engine:        strings.ToLower(strings.TrimSpace(engine)),
-			ServerFlavor:  detectMySQLFlavor(ver, engine),
-			EngineVersion: sanitizeBoundedText(ver, 128),
+			ServerFlavor:  ident.Flavor,
+			EngineVersion: ident.RawVersion,
 		}, nil
 
 	case model.DBExecEnginePostgreSQL:
@@ -122,8 +125,12 @@ func inspectMySQLTableSafetyOn(
 	if err := q.QueryRowContext(ctx, `SELECT VERSION()`).Scan(&ver); err != nil {
 		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
 	}
-	meta.ServerFlavor = detectMySQLFlavor(ver, engine)
-	meta.EngineVersion = sanitizeBoundedText(ver, 128)
+	var verComment sql.NullString
+	_ = q.QueryRowContext(ctx, `SELECT @@version_comment`).Scan(&verComment)
+	ident := ParseServerIdentity(engine, ver, verComment.String)
+	meta.ServerFlavor = ident.Flavor
+	meta.EngineVersion = ident.RawVersion
+	meta.VersionComment = ident.RawComment
 
 	// 1. Table existence, type, and storage engine.
 	var tblType sql.NullString
@@ -227,6 +234,21 @@ func inspectMySQLTableSafetyOn(
 		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
 	}
 
+	// 6. MySQL/Percona 8.0.29+ / 8.4+ InnoDB INSTANT row version counter.
+	// Strictly gated off MariaDB, TiDB, and MySQL 5.7 where this column does not exist.
+	if ident.SupportsInnoDBRowVersionCounter() && strings.EqualFold(meta.StorageEngine, "InnoDB") {
+		var totalRowVers sql.NullInt64
+		innodbName := databaseName + "/" + meta.TableName
+		if rvErr := q.QueryRowContext(ctx, `
+			SELECT TOTAL_ROW_VERSIONS
+			FROM information_schema.INNODB_TABLES
+			WHERE NAME = ?
+		`, innodbName).Scan(&totalRowVers); rvErr == nil && totalRowVers.Valid {
+			v := totalRowVers.Int64
+			meta.InnoDBTotalRowVers = &v
+		}
+	}
+
 	return meta, nil
 }
 
@@ -270,6 +292,12 @@ func inspectPGTableSafetyOn(
 		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
 	}
 	meta.EngineVersion = sanitizeBoundedText(ver, 128)
+
+	// When tableName is empty (e.g. DROP INDEX CONCURRENTLY without explicit table),
+	// return server version metadata cleanly without querying pg_class.
+	if strings.TrimSpace(tableName) == "" {
+		return meta, nil
+	}
 
 	// 1. Relation OID, relkind, relpersistence.
 	var (
@@ -445,21 +473,7 @@ func isMySQLIntegerType(dataType string) bool {
 }
 
 func detectMySQLFlavor(version, engine string) string {
-	lower := strings.ToLower(version)
-	switch {
-	case strings.Contains(lower, "tidb") || strings.EqualFold(engine, model.DBExecEngineTiDB):
-		return "tidb"
-	case strings.Contains(lower, "mariadb"):
-		return "mariadb"
-	case strings.Contains(lower, "percona"):
-		return "percona"
-	case strings.HasPrefix(lower, "8.4"):
-		return "mysql_84"
-	case strings.HasPrefix(lower, "8.0"):
-		return "mysql_80"
-	default:
-		return "mysql"
-	}
+	return ParseServerIdentity(engine, version, "").Flavor
 }
 
 func nowUTCISO() string {

@@ -225,6 +225,10 @@ type stubSQLExecRepo struct {
 	renewFn        func(context.Context, uint64, string, uint64, time.Duration) (bool, error)
 	finalized      *SQLExecFinalizeInput
 	sweptCount     int
+	controlReq     *model.ChangeSQLExecutionControlRequest
+	rollbackCtx    *SQLExecRollbackContext
+	rollbackFin    *SQLExecRollbackFinalizeInput
+	pollResult     SQLExecControlPollResult
 }
 
 func (r *stubSQLExecRepo) GetAdmitPreflight(context.Context, uint64) (SQLExecAdmitPreflight, error) {
@@ -273,6 +277,41 @@ func (r *stubSQLExecRepo) FinalizeExecutionWithAudit(_ context.Context, in SQLEx
 
 func (r *stubSQLExecRepo) SweepExpiredRunningExecutions(context.Context) (int, error) {
 	return r.sweptCount, nil
+}
+
+func (r *stubSQLExecRepo) ControlExecutionWithAudit(_ context.Context, _ AuthenticatedUser, changeID uint64, req model.ChangeSQLExecutionControlRequest) (model.ChangeSQLExecution, error) {
+	cp := req
+	r.controlReq = &cp
+	return model.ChangeSQLExecution{ID: 1, ChangeRequestID: changeID, Status: model.SQLExecStatusPaused, ControlSignal: req.Action, SignalSeq: 1}, nil
+}
+
+func (r *stubSQLExecRepo) GetRollbackContext(context.Context, uint64) (*SQLExecRollbackContext, error) {
+	if r.rollbackCtx == nil {
+		return nil, ErrSQLExecNotFound
+	}
+	return r.rollbackCtx, nil
+}
+
+func (r *stubSQLExecRepo) FinalizeRollbackWithAudit(_ context.Context, _ AuthenticatedUser, in SQLExecRollbackFinalizeInput) (model.ChangeSQLExecution, error) {
+	cp := in
+	r.rollbackFin = &cp
+	st := model.SQLExecStatusRolledBack
+	if in.Outcome == model.SQLExecStatusUnknown {
+		st = model.SQLExecStatusUnknown
+	}
+	return model.ChangeSQLExecution{ID: in.ExecutionID, ChangeRequestID: in.ChangeRequestID, Status: st}, nil
+}
+
+func (r *stubSQLExecRepo) PollExecutionControlAndFreeze(context.Context, uint64, string, uint64) (SQLExecControlPollResult, error) {
+	return r.pollResult, nil
+}
+
+func (r *stubSQLExecRepo) UpdateExecutionProgress(context.Context, SQLExecProgressInput) error {
+	return nil
+}
+
+func (r *stubSQLExecRepo) UpdateStepStatus(context.Context, SQLExecStepUpdateInput) error {
+	return nil
 }
 
 func TestDBExecCredentialServiceLifecycleAndPolicyVersion(t *testing.T) {

@@ -18,10 +18,14 @@ import (
 )
 
 const (
-	defaultDriverTimeout = 5 * time.Second
-	maxExecSQLBytes      = 64 * 1024
-	maxPKInClauseChunk   = 1000
-	pkListPlaceholder    = "{{LOCKED_PK_LIST}}"
+	defaultDriverTimeout       = 5 * time.Second
+	maxExecSQLBytes            = 64 * 1024
+	maxPKInClauseChunk         = 1000
+	pkListPlaceholder          = "{{LOCKED_PK_LIST}}"
+	cursorPredicatePlaceholder = "{{CURSOR_PREDICATE}}"
+	batchSizePlaceholder       = "{{BATCH_SIZE}}"
+	maxPreSchemaDDLBytes       = 16 * 1024
+	maxInnoDBInstantRowVers    = 64
 )
 
 // Controlled error sentinels returned by internal/sqlexec.
@@ -33,8 +37,10 @@ var (
 	ErrDSNHostPortMismatch = errors.New("database execution DSN host or port does not match pinned CMDB endpoint")
 	ErrTargetUnreachable   = errors.New("database execution target is unreachable")
 	ErrPlanRejected        = errors.New("SQL execution plan rejected by safety compiler")
+	ErrDDLAlgoUnsupported  = errors.New("requested online DDL algorithm is not supported by target server")
 	ErrRowCapExceeded      = errors.New("matched rows exceeded execution plan maxAffectedRows")
 	ErrCommitAmbiguous     = errors.New("database commit outcome is ambiguous")
+	ErrRollbackUnavailable = errors.New("PostgreSQL local rollback table is missing or expired")
 )
 
 // DSNPolicy governs network SSRF, TLS, unix socket, and timeout enforcement
@@ -65,6 +71,7 @@ type TableSafetyMetadata struct {
 	Engine              string
 	ServerFlavor        string
 	EngineVersion       string
+	VersionComment      string
 	DatabaseName        string
 	SchemaName          string
 	TableName           string
@@ -77,6 +84,17 @@ type TableSafetyMetadata struct {
 	TriggerCount        int
 	CascadeChildFKCount int
 	InheritanceCount    int
+	InnoDBTotalRowVers  *int64 // MySQL/Percona 8.0.29+ / 8.4+ TOTAL_ROW_VERSIONS
+}
+
+// ParsedDDLTarget identifies the single target table (and optional object name)
+// extracted from a native DDL statement prior to live metadata inspection.
+type ParsedDDLTarget struct {
+	DatabaseName string
+	SchemaName   string
+	TableName    string
+	ObjectName   string
+	DDLSubKind   string
 }
 
 // ParsedDMLTarget identifies the single base table extracted from the AST
@@ -150,17 +168,101 @@ const (
 	ExecOutcomeSucceeded ExecOutcome = "succeeded"
 	ExecOutcomeFailed    ExecOutcome = "failed"
 	ExecOutcomeUnknown   ExecOutcome = "unknown"
+	ExecOutcomePaused    ExecOutcome = "paused"
+	ExecOutcomeCancelled ExecOutcome = "cancelled"
 )
 
-// ExecResult reports the structured outcome of ExecuteDMLSingleTX.
+// StepExecResult records per-step outcome and sanitized telemetry for multi-step plans.
+type StepExecResult struct {
+	StepOrdinal  int
+	Status       string
+	RowsMatched  uint64
+	RowsAffected uint64
+	Telemetry    map[string]any
+	ErrorCode    string
+	ErrorSummary string
+}
+
+// ExecResult reports the structured outcome of a target DB execution.
 type ExecResult struct {
 	Outcome        ExecOutcome
 	RowsMatched    uint64
 	RowsAffected   uint64
 	BatchCount     uint32
+	AckedSignalSeq uint64
+	ExternalJobRef string
 	RecoveryCoords *model.SQLExecRecoveryCoords
+	ThrottleState  *model.SQLExecThrottleState
+	Telemetry      map[string]any
+	StepResults    []StepExecResult
 	ErrorCode      string
 	ErrorSummary   string
+}
+
+// BatchedControlSnapshot carries live control signals, freeze posture, and lease
+// status polled from ControlHub between batches or DDL retries.
+type BatchedControlSnapshot struct {
+	SignalSeq     uint64
+	ControlSignal string
+	BatchSize     *uint32
+	SleepMs       *uint32
+	MaxLagMs      *uint32
+	FreezeActive  bool
+	LeaseLost     bool
+}
+
+// BatchedProgressUpdate reports live batch/DDL progress back to ControlHub.
+type BatchedProgressUpdate struct {
+	CurrentBatch   uint32
+	RowsMatched    uint64
+	RowsAffected   uint64
+	ProgressPct    float64
+	AckedSignalSeq uint64
+	ExternalJobRef string
+	ThrottleState  *model.SQLExecThrottleState
+	RecoveryCoords *model.SQLExecRecoveryCoords
+}
+
+// StepStatusUpdate reports a single step transition during multi-step execution.
+type StepStatusUpdate struct {
+	StepOrdinal  int
+	Status       string
+	RowsMatched  uint64
+	RowsAffected uint64
+	Telemetry    map[string]any
+	ErrorCode    string
+	ErrorSummary string
+}
+
+// BatchedExecCallbacks decouples internal/sqlexec from control-plane persistence.
+type BatchedExecCallbacks struct {
+	PollControl      func(ctx context.Context) (BatchedControlSnapshot, error)
+	ReportProgress   func(ctx context.Context, upd BatchedProgressUpdate) error
+	UpdateStep       func(ctx context.Context, upd StepStatusUpdate) error
+	BeforeBatch      func(ctx context.Context, batchNo uint32) error
+	LagProbeOverride func(ctx context.Context) (lagMs int64, hasReplica bool, err error)
+}
+
+// BatchedExecResumeState restores persisted progress when resuming a paused run.
+type BatchedExecResumeState struct {
+	ExecutionKey   string
+	HasCursor      bool
+	LastCursorPK   string
+	StartBatch     uint32
+	RowsMatched    uint64
+	RowsAffected   uint64
+	BatchSize      uint32
+	SleepMs        uint32
+	MaxLagMs       uint32
+	RecoveryCoords *model.SQLExecRecoveryCoords
+}
+
+// PGRollbackResult reports the outcome of CAS drift-safe PostgreSQL rollback.
+type PGRollbackResult struct {
+	Outcome      ExecOutcome
+	Telemetry    model.SQLExecRollbackTelemetry
+	ErrorCode    string
+	ErrorSummary string
 }
 
 // BeforeCommitHook is an optional test-only seam invoked right before (or in

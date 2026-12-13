@@ -50,6 +50,12 @@ func (e *errSQLExecAPI) AdmitExecution(context.Context, service.AuthenticatedUse
 func (e *errSQLExecAPI) ReconcileExecution(context.Context, service.AuthenticatedUser, uint64, model.ChangeSQLExecutionReconcileRequest) (model.ChangeSQLExecution, error) {
 	return model.ChangeSQLExecution{}, e.err
 }
+func (e *errSQLExecAPI) ControlExecution(context.Context, service.AuthenticatedUser, uint64, model.ChangeSQLExecutionControlRequest) (model.ChangeSQLExecution, error) {
+	return model.ChangeSQLExecution{}, e.err
+}
+func (e *errSQLExecAPI) RollbackExecution(context.Context, service.AuthenticatedUser, uint64, model.ChangeSQLExecutionRollbackRequest) (model.ChangeSQLExecutionRollbackResponse, error) {
+	return model.ChangeSQLExecutionRollbackResponse{}, e.err
+}
 
 func TestSQLExecErrorMappingsAndHeaders(t *testing.T) {
 	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
@@ -78,6 +84,11 @@ func TestSQLExecErrorMappingsAndHeaders(t *testing.T) {
 		{"resource not found", http.MethodPost, "/changes/1/execution", `{"expectedPlanSha256":"` + strings.Repeat("a", 64) + `"}`, editorToken, service.ErrResourceNotFound, http.StatusNotFound, "resource_not_found"},
 		{"exec not found", http.MethodGet, "/changes/1/execution", "", editorToken, service.ErrSQLExecNotFound, http.StatusNotFound, "sql_exec_not_found"},
 		{"exec invalid state", http.MethodPost, "/changes/1/execution/reconcile", `{"finalOutcome":"succeeded","note":"Verified committed on primary"}`, adminToken, service.ErrSQLExecInvalidState, http.StatusConflict, "sql_exec_invalid_state"},
+		{"ddl algo unsupported", http.MethodPost, "/changes/1/execution-plans", `{"sql":"ALTER TABLE t ADD COLUMN c INT","execCredentialId":1,"databaseName":"app","executionMode":"mysql_instant"}`, editorToken, service.ErrSQLExecDDLAlgorithmUnsupported, http.StatusUnprocessableEntity, "sql_exec_ddl_algorithm_unsupported"},
+		{"lag timeout", http.MethodPost, "/changes/1/execution/control", `{"action":"pause"}`, editorToken, service.ErrSQLExecLagTimeout, http.StatusGatewayTimeout, "sql_exec_lag_timeout"},
+		{"rollback unavailable", http.MethodPost, "/changes/1/execution/rollback", `{"reason":"Revert failed batch"}`, editorToken, service.ErrSQLExecRollbackUnavailable, http.StatusConflict, "sql_exec_rollback_unavailable"},
+		{"control invalid state", http.MethodPost, "/changes/1/execution/control", `{"action":"resume"}`, editorToken, service.ErrSQLExecInvalidState, http.StatusConflict, "sql_exec_invalid_state"},
+		{"rollback step up required", http.MethodPost, "/changes/1/execution/rollback", `{"reason":"Revert production update"}`, adminToken, service.ErrSQLExecStepUpRequired, http.StatusForbidden, "sql_exec_step_up_required"},
 	}
 
 	for _, tc := range cases {

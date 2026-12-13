@@ -771,6 +771,10 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"sql":"UPDATE orders SET status='archived' WHERE id=1","execCredentialId":1,"databaseName":"appdb"}`
 	case "POST /changes/{id}/execution":
 		return `{"expectedPlanSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`
+	case "POST /changes/{id}/execution/control":
+		return `{"action":"pause"}`
+	case "POST /changes/{id}/execution/rollback":
+		return `{"reason":"Revert unintended backfill update"}`
 	case "POST /changes/{id}/execution/reconcile":
 		return `{"finalOutcome":"succeeded","note":"Verified committed on primary via binlog"}`
 	default:
@@ -1857,5 +1861,26 @@ func (*stubSQLExecBoundaryAPI) ReconcileExecution(_ context.Context, actor servi
 		ExecCredentialID: 1, ExecCredentialPolicyVersion: 1, Engine: model.DBExecEngineMySQL, ExecutionMode: model.SQLExecModeDMLSingleTX,
 		InitiatedByUserID: 7, ControlSignal: model.SQLExecSignalNone, ReconciledByUserID: &recBy, ReconciledAt: &now, ReconciliationNote: &note,
 		Version: 2, CreatedAt: now, UpdatedAt: now, Steps: []model.ChangeSQLExecutionStep{},
+	}, nil
+}
+func (*stubSQLExecBoundaryAPI) ControlExecution(_ context.Context, _ service.AuthenticatedUser, changeID uint64, req model.ChangeSQLExecutionControlRequest) (model.ChangeSQLExecution, error) {
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	return model.ChangeSQLExecution{
+		ID: 1, ExecutionKey: "SQE-2026-000001", ChangeRequestID: changeID, PlanID: 1, PrecheckID: 1,
+		TargetResourceID: 22, CanonicalDBKey: "appdb", Status: model.SQLExecStatusPaused,
+		ExecCredentialID: 1, ExecCredentialPolicyVersion: 1, Engine: model.DBExecEngineMySQL, ExecutionMode: model.SQLExecModeDMLBatched,
+		InitiatedByUserID: 7, ControlSignal: req.Action, SignalSeq: 1, Version: 2, CreatedAt: now, UpdatedAt: now, Steps: []model.ChangeSQLExecutionStep{},
+	}, nil
+}
+func (*stubSQLExecBoundaryAPI) RollbackExecution(_ context.Context, _ service.AuthenticatedUser, changeID uint64, _ model.ChangeSQLExecutionRollbackRequest) (model.ChangeSQLExecutionRollbackResponse, error) {
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	return model.ChangeSQLExecutionRollbackResponse{
+		Execution: model.ChangeSQLExecution{
+			ID: 1, ExecutionKey: "SQE-2026-000001", ChangeRequestID: changeID, PlanID: 1, PrecheckID: 1,
+			TargetResourceID: 22, CanonicalDBKey: "appdb", Status: model.SQLExecStatusRolledBack,
+			ExecCredentialID: 1, ExecCredentialPolicyVersion: 1, Engine: model.DBExecEnginePostgreSQL, ExecutionMode: model.SQLExecModeDMLBatched,
+			InitiatedByUserID: 7, ControlSignal: model.SQLExecSignalNone, Version: 2, CreatedAt: now, UpdatedAt: now, Steps: []model.ChangeSQLExecutionStep{},
+		},
+		Rollback: model.SQLExecRollbackTelemetry{RestoredRows: 10, SkippedDriftedRows: 1, FailedRows: 0, RollbackTable: "rb_sqlexec_000001", RolledBackAtUTC: now.Format(time.RFC3339Nano)},
 	}, nil
 }

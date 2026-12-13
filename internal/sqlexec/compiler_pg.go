@@ -224,6 +224,70 @@ func compilePGSingleTX(in CompileInput, cleanSQL, pkCol, pkType string) (model.S
 	}, nil
 }
 
+func compilePGBatched(in CompileInput, cleanSQL, pkCol, pkType string) (model.SQLExecPlanStep, error) {
+	schemaName := strings.TrimSpace(in.SchemaName)
+	if schemaName == "" {
+		schemaName = strings.TrimSpace(in.TableMeta.SchemaName)
+	}
+	if schemaName == "" {
+		schemaName = "public"
+	}
+	parsed, err := parsePGStatement(in.DatabaseName, schemaName, cleanSQL)
+	if err != nil {
+		return model.SQLExecPlanStep{}, err
+	}
+	if parsed.tableName != in.TableMeta.TableName {
+		return model.SQLExecPlanStep{}, fmt.Errorf("%w: target table mismatch", ErrPlanRejected)
+	}
+	refCols := make([]string, 0)
+	whereSQL, _, err := validateAndRenderPGPredicate(parsed.whereNode, parsed.tableName, pkCol, true, &refCols)
+	if err != nil {
+		return model.SQLExecPlanStep{}, err
+	}
+	if err := validateTargetColumns(in.TableMeta, parsed.modifiedCols, refCols, pkCol, false); err != nil {
+		return model.SQLExecPlanStep{}, err
+	}
+
+	qTable := quotePGIdent(schemaName) + "." + quotePGIdent(in.TableMeta.TableName)
+	qPK := quotePGIdent(pkCol)
+	lockSelectSQL := fmt.Sprintf(
+		"SELECT %s FROM %s WHERE (%s(%s)) ORDER BY %s ASC LIMIT %s FOR UPDATE",
+		qPK, qTable, cursorPredicatePlaceholder, whereSQL, qPK, batchSizePlaceholder,
+	)
+
+	var setClause, applyTemplate, renderedPreview string
+	if parsed.dmlKind == "update" {
+		parts := make([]string, len(parsed.setExprs))
+		for i, a := range parsed.setExprs {
+			parts[i] = quotePGIdent(a.column) + " = " + a.rhsSQL
+		}
+		setClause = strings.Join(parts, ", ")
+		applyTemplate = fmt.Sprintf("UPDATE %s SET %s WHERE %s IN (%s) AND (%s)", qTable, setClause, qPK, pkListPlaceholder, whereSQL)
+		renderedPreview = fmt.Sprintf("UPDATE %s SET %s WHERE (%s)", qTable, setClause, whereSQL)
+	} else {
+		applyTemplate = fmt.Sprintf("DELETE FROM %s WHERE %s IN (%s) AND (%s)", qTable, qPK, pkListPlaceholder, whereSQL)
+		renderedPreview = fmt.Sprintf("DELETE FROM %s WHERE (%s)", qTable, whereSQL)
+	}
+
+	return model.SQLExecPlanStep{
+		Ordinal:          1,
+		Kind:             model.SQLExecModeDMLBatched,
+		DMLKind:          parsed.dmlKind,
+		DatabaseName:     in.DatabaseName,
+		SchemaName:       schemaName,
+		TableName:        in.TableMeta.TableName,
+		StorageEngine:    in.TableMeta.StorageEngine,
+		PKColumn:         pkCol,
+		PKType:           pkType,
+		ModifiedColumns:  append([]string(nil), parsed.modifiedCols...),
+		WherePredicate:   whereSQL,
+		SetClause:        setClause,
+		LockSelectSQL:    lockSelectSQL,
+		ApplySQLTemplate: applyTemplate,
+		RenderedSQL:      renderedPreview,
+	}, nil
+}
+
 func validateAndRenderPGPredicate(
 	node *pg.Node,
 	tableName, pkCol string,

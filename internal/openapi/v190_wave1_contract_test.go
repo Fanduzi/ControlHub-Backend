@@ -96,10 +96,10 @@ func TestOpenAPIV190Wave1SQLExecutionFoundationContract(t *testing.T) {
 		t.Fatal("ChangeRequestApproveRequest must document expectedPrecheckId and expectedPlanSha256")
 	}
 
-	// Verify exact 179 controlled error codes including all 12 new Wave 1 codes.
+	// Verify exact 182 controlled error codes including all 12 Wave 1 + 3 Wave 2 codes.
 	errEnum := doc.Components.Schemas["ErrorResponse"].Value.Properties["error"].Value.Enum
-	if len(errEnum) != 179 {
-		t.Fatalf("ErrorResponse.error enum count = %d, want 179", len(errEnum))
+	if len(errEnum) != 182 {
+		t.Fatalf("ErrorResponse.error enum count = %d, want 182", len(errEnum))
 	}
 	for _, code := range []any{
 		"change_managed_sql_use_execution_api",

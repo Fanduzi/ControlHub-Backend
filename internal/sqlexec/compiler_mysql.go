@@ -248,6 +248,62 @@ func compileMySQLSingleTX(in CompileInput, cleanSQL, pkCol, pkType string) (mode
 	}, nil
 }
 
+func compileMySQLBatched(in CompileInput, cleanSQL, pkCol, pkType string) (model.SQLExecPlanStep, error) {
+	parsed, err := parseMySQLStatement(in.DatabaseName, cleanSQL)
+	if err != nil {
+		return model.SQLExecPlanStep{}, err
+	}
+	if !strings.EqualFold(parsed.tableName, in.TableMeta.TableName) {
+		return model.SQLExecPlanStep{}, fmt.Errorf("%w: target table mismatch", ErrPlanRejected)
+	}
+	refCols := make([]string, 0)
+	whereSQL, _, err := validateAndRenderMySQLPredicate(parsed.whereExpr, parsed.tableName, pkCol, true, &refCols)
+	if err != nil {
+		return model.SQLExecPlanStep{}, err
+	}
+	if err := validateTargetColumns(in.TableMeta, parsed.modifiedCols, refCols, pkCol, true); err != nil {
+		return model.SQLExecPlanStep{}, err
+	}
+
+	qTable := quoteMySQLIdent(in.DatabaseName) + "." + quoteMySQLIdent(in.TableMeta.TableName)
+	qPK := quoteMySQLIdent(pkCol)
+	lockSelectSQL := fmt.Sprintf(
+		"SELECT %s FROM %s WHERE (%s(%s)) ORDER BY %s ASC LIMIT %s FOR UPDATE",
+		qPK, qTable, cursorPredicatePlaceholder, whereSQL, qPK, batchSizePlaceholder,
+	)
+
+	var setClause, applyTemplate, renderedPreview string
+	if parsed.dmlKind == "update" {
+		parts := make([]string, len(parsed.setExprs))
+		for i, a := range parsed.setExprs {
+			parts[i] = quoteMySQLIdent(a.column) + " = " + a.rhsSQL
+		}
+		setClause = strings.Join(parts, ", ")
+		applyTemplate = fmt.Sprintf("UPDATE %s SET %s WHERE %s IN (%s) AND (%s)", qTable, setClause, qPK, pkListPlaceholder, whereSQL)
+		renderedPreview = fmt.Sprintf("UPDATE %s SET %s WHERE (%s)", qTable, setClause, whereSQL)
+	} else {
+		applyTemplate = fmt.Sprintf("DELETE FROM %s WHERE %s IN (%s) AND (%s)", qTable, qPK, pkListPlaceholder, whereSQL)
+		renderedPreview = fmt.Sprintf("DELETE FROM %s WHERE (%s)", qTable, whereSQL)
+	}
+
+	return model.SQLExecPlanStep{
+		Ordinal:          1,
+		Kind:             model.SQLExecModeDMLBatched,
+		DMLKind:          parsed.dmlKind,
+		DatabaseName:     in.DatabaseName,
+		TableName:        in.TableMeta.TableName,
+		StorageEngine:    in.TableMeta.StorageEngine,
+		PKColumn:         pkCol,
+		PKType:           pkType,
+		ModifiedColumns:  append([]string(nil), parsed.modifiedCols...),
+		WherePredicate:   whereSQL,
+		SetClause:        setClause,
+		LockSelectSQL:    lockSelectSQL,
+		ApplySQLTemplate: applyTemplate,
+		RenderedSQL:      renderedPreview,
+	}, nil
+}
+
 // validateAndRenderMySQLPredicate enforces the closed predicate grammar:
 //   - Only column-vs-constant comparisons, IN, NOT IN, BETWEEN, IS [NOT] NULL
 //   - Zero subqueries, zero function calls, zero variables, zero tautologies

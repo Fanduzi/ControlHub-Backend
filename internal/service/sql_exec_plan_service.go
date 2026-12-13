@@ -167,8 +167,8 @@ func (s *SQLExecPlanService) CompileAndAttach(
 	if !model.IsValidSQLExecMode(mode) {
 		return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: unsupported executionMode %q", ErrValidationFailed, req.ExecutionMode)
 	}
-	if mode != model.SQLExecModeDMLSingleTX {
-		return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: execution mode %q is not enabled in Wave 1 (only dml_single_tx is supported)", ErrSQLExecPlanRejected, mode)
+	if mode == model.SQLExecModeMySQLGhost {
+		return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: execution mode %q is not yet enabled in Wave 2", ErrSQLExecPlanRejected, mode)
 	}
 
 	parent, err := s.planRepo.GetPlanCompileParent(ctx, changeID, req.PrecheckID)
@@ -196,6 +196,9 @@ func (s *SQLExecPlanService) CompileAndAttach(
 	}
 	dbName = matchedDB
 
+	if !model.ModeCompatibleWithEngine(cred.Engine, mode) {
+		return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: execution mode %q is incompatible with engine %q", ErrSQLExecPlanRejected, mode, cred.Engine)
+	}
 	if !containsFold(cred.AllowedModes, mode) {
 		return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: mode %q is not permitted by execution credential", ErrSQLExecPlanRejected, mode)
 	}
@@ -283,40 +286,36 @@ func (s *SQLExecPlanService) CompileAndAttach(
 	}
 
 	// Resolve bounded execution caps strictly within credential ceiling.
-	maxRows := uint32(1000)
-	if cred.MaxDMLRowsPerChange < maxRows {
-		maxRows = cred.MaxDMLRowsPerChange
-	}
-	if req.MaxAffectedRows != nil {
-		if *req.MaxAffectedRows == 0 {
-			return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: maxAffectedRows must be positive", ErrValidationFailed)
-		}
-		if *req.MaxAffectedRows > cred.MaxDMLRowsPerChange {
-			return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: maxAffectedRows (%d) exceeds execution credential limit (%d)", ErrSQLExecPlanRejected, *req.MaxAffectedRows, cred.MaxDMLRowsPerChange)
-		}
-		maxRows = *req.MaxAffectedRows
-	}
-	stmtTimeout := uint32(model.DefaultSQLExecStmtTimeoutSec)
-	if req.StatementTimeoutSec != nil {
-		if *req.StatementTimeoutSec < 1 || *req.StatementTimeoutSec > model.MaxSQLExecStmtTimeoutSec {
-			return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: statementTimeoutSec must be between 1 and %d", ErrValidationFailed, model.MaxSQLExecStmtTimeoutSec)
-		}
-		stmtTimeout = *req.StatementTimeoutSec
-	}
-	bounds := model.SQLExecPlanBounds{
-		MaxAffectedRows:     maxRows,
-		StatementTimeoutSec: stmtTimeout,
+	bounds, err := resolveSQLExecPlanBounds(cred, mode, req)
+	if err != nil {
+		return model.ChangeSQLExecutionPlan{}, err
 	}
 
 	// Closed-grammar AST parsing BEFORE touching the target database.
-	parsed, err := sqlexec.ParseDMLTarget(cred.Engine, dbName, schemaName, sqlText)
-	if err != nil {
-		return model.ChangeSQLExecutionPlan{}, mapSQLExecCompileError(err)
-	}
-	if cred.Engine == model.DBExecEnginePostgreSQL && parsed.SchemaName != "" {
-		schemaName = parsed.SchemaName
-		if autoPrecheck != nil {
-			autoPrecheck.SchemaName = schemaName
+	var targetTable string
+	if model.IsSQLExecDMLMode(mode) {
+		parsed, pErr := sqlexec.ParseDMLTarget(cred.Engine, dbName, schemaName, sqlText)
+		if pErr != nil {
+			return model.ChangeSQLExecutionPlan{}, mapSQLExecCompileError(pErr)
+		}
+		targetTable = parsed.TableName
+		if cred.Engine == model.DBExecEnginePostgreSQL && parsed.SchemaName != "" {
+			schemaName = parsed.SchemaName
+			if autoPrecheck != nil {
+				autoPrecheck.SchemaName = schemaName
+			}
+		}
+	} else {
+		parsed, pErr := sqlexec.ParseDDLTarget(cred.Engine, mode, dbName, schemaName, sqlText)
+		if pErr != nil {
+			return model.ChangeSQLExecutionPlan{}, mapSQLExecCompileError(pErr)
+		}
+		targetTable = parsed.TableName
+		if cred.Engine == model.DBExecEnginePostgreSQL && parsed.SchemaName != "" {
+			schemaName = parsed.SchemaName
+			if autoPrecheck != nil {
+				autoPrecheck.SchemaName = schemaName
+			}
 		}
 	}
 
@@ -326,12 +325,12 @@ func (s *SQLExecPlanService) CompileAndAttach(
 		return model.ChangeSQLExecutionPlan{}, errors.New("failed to decrypt execution credential")
 	}
 	pin := sqlexec.TargetPin{Host: cred.BoundHost, Port: cred.BoundPort}
-	meta, err := s.inspectFn(ctx, cred.Engine, rawDSN, dbName, schemaName, parsed.TableName, s.dsnPolicy(), pin)
+	meta, err := s.inspectFn(ctx, cred.Engine, rawDSN, dbName, schemaName, targetTable, s.dsnPolicy(), pin)
 	if err != nil {
 		return model.ChangeSQLExecutionPlan{}, mapSQLExecInspectError(err)
 	}
 
-	steps, err := sqlexec.CompileDMLSingleTX(sqlexec.CompileInput{
+	steps, err := sqlexec.CompilePlan(mode, sqlexec.CompileInput{
 		Engine:       cred.Engine,
 		DatabaseName: dbName,
 		SchemaName:   schemaName,
@@ -343,10 +342,14 @@ func (s *SQLExecPlanService) CompileAndAttach(
 		return model.ChangeSQLExecutionPlan{}, mapSQLExecCompileError(err)
 	}
 
-	// Optional DeltaScope Server HTTP audit on the compiled rendered statement.
+	// Optional DeltaScope Server HTTP audit on the compiled rendered statement(s).
 	var extAudit *model.SQLExecExternalAudit
-	if s.deltaScope != nil {
-		extAudit = s.deltaScope.Audit(ctx, steps[0].RenderedSQL, cred.Engine, schemaName, meta.EngineVersion)
+	if s.deltaScope != nil && len(steps) > 0 {
+		auditSQLParts := make([]string, len(steps))
+		for i, st := range steps {
+			auditSQLParts[i] = st.RenderedSQL
+		}
+		extAudit = s.deltaScope.Audit(ctx, strings.Join(auditSQLParts, ";\n"), cred.Engine, schemaName, meta.EngineVersion)
 		if extAudit != nil && extAudit.Verdict == "reject" {
 			return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: rejected by DeltaScope audit policy (%d blocker(s))", ErrSQLExecPlanRejected, auditBlockerCount(extAudit))
 		}
@@ -400,10 +403,174 @@ func auditBlockerCount(a *model.SQLExecExternalAudit) int {
 }
 
 func mapSQLExecCompileError(err error) error {
+	if errors.Is(err, sqlexec.ErrDDLAlgoUnsupported) {
+		return fmt.Errorf("%w: %v", ErrSQLExecDDLAlgorithmUnsupported, err)
+	}
 	if errors.Is(err, sqlexec.ErrPlanRejected) {
 		return fmt.Errorf("%w: %v", ErrSQLExecPlanRejected, err)
 	}
 	return err
+}
+
+func resolveSQLExecPlanBounds(
+	cred *model.DBExecCredentialRecord,
+	mode string,
+	req model.ChangeSQLExecutionPlanCreateRequest,
+) (model.SQLExecPlanBounds, error) {
+	stmtTimeout := uint32(model.DefaultSQLExecStmtTimeoutSec)
+	if req.StatementTimeoutSec != nil {
+		if *req.StatementTimeoutSec < 1 || *req.StatementTimeoutSec > model.MaxSQLExecStmtTimeoutSec {
+			return model.SQLExecPlanBounds{}, fmt.Errorf("%w: statementTimeoutSec must be between 1 and %d", ErrValidationFailed, model.MaxSQLExecStmtTimeoutSec)
+		}
+		stmtTimeout = *req.StatementTimeoutSec
+	}
+
+	bounds := model.SQLExecPlanBounds{
+		StatementTimeoutSec: stmtTimeout,
+	}
+
+	switch mode {
+	case model.SQLExecModeDMLSingleTX:
+		if req.EnableLocalRollback != nil && *req.EnableLocalRollback {
+			return model.SQLExecPlanBounds{}, fmt.Errorf("%w: enableLocalRollback is only supported for PostgreSQL dml_batched", ErrSQLExecPlanRejected)
+		}
+		maxRows := uint32(1000)
+		if cred.MaxDMLRowsPerChange < maxRows {
+			maxRows = cred.MaxDMLRowsPerChange
+		}
+		if req.MaxAffectedRows != nil {
+			if *req.MaxAffectedRows == 0 {
+				return model.SQLExecPlanBounds{}, fmt.Errorf("%w: maxAffectedRows must be positive", ErrValidationFailed)
+			}
+			if *req.MaxAffectedRows > cred.MaxDMLRowsPerChange {
+				return model.SQLExecPlanBounds{}, fmt.Errorf("%w: maxAffectedRows (%d) exceeds execution credential limit (%d)", ErrSQLExecPlanRejected, *req.MaxAffectedRows, cred.MaxDMLRowsPerChange)
+			}
+			maxRows = *req.MaxAffectedRows
+		}
+		bounds.MaxAffectedRows = maxRows
+		return bounds, nil
+
+	case model.SQLExecModeDMLBatched:
+		maxRows := uint32(model.DefaultSQLExecBatchedMaxRows)
+		if cred.MaxDMLRowsPerChange < maxRows {
+			maxRows = cred.MaxDMLRowsPerChange
+		}
+		if req.MaxAffectedRows != nil {
+			if *req.MaxAffectedRows == 0 {
+				return model.SQLExecPlanBounds{}, fmt.Errorf("%w: maxAffectedRows must be positive", ErrValidationFailed)
+			}
+			if *req.MaxAffectedRows > cred.MaxDMLRowsPerChange {
+				return model.SQLExecPlanBounds{}, fmt.Errorf("%w: maxAffectedRows (%d) exceeds execution credential limit (%d)", ErrSQLExecPlanRejected, *req.MaxAffectedRows, cred.MaxDMLRowsPerChange)
+			}
+			maxRows = *req.MaxAffectedRows
+		}
+		batchSize := uint32(model.DefaultSQLExecBatchSize)
+		if req.BatchSize != nil {
+			if *req.BatchSize < model.MinSQLExecBatchSize || *req.BatchSize > model.MaxSQLExecBatchSize {
+				return model.SQLExecPlanBounds{}, fmt.Errorf("%w: batchSize must be between %d and %d", ErrValidationFailed, model.MinSQLExecBatchSize, model.MaxSQLExecBatchSize)
+			}
+			batchSize = *req.BatchSize
+		}
+		sleepMs := uint32(model.DefaultSQLExecSleepMs)
+		if req.SleepMs != nil {
+			if *req.SleepMs > model.MaxSQLExecSleepMs {
+				return model.SQLExecPlanBounds{}, fmt.Errorf("%w: sleepMs must be between 0 and %d", ErrValidationFailed, model.MaxSQLExecSleepMs)
+			}
+			sleepMs = *req.SleepMs
+		}
+		maxLagMs := uint32(model.DefaultSQLExecMaxLagMs)
+		if req.MaxLagMs != nil {
+			if *req.MaxLagMs > model.MaxSQLExecMaxLagMs {
+				return model.SQLExecPlanBounds{}, fmt.Errorf("%w: maxLagMs must be between 0 and %d", ErrValidationFailed, model.MaxSQLExecMaxLagMs)
+			}
+			maxLagMs = *req.MaxLagMs
+		}
+		lagMode, err := model.ValidateSQLExecLagCheckMode(req.LagCheckMode)
+		if err != nil {
+			return model.SQLExecPlanBounds{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
+		}
+		if lagMode == model.SQLExecLagCheckRequired && maxLagMs == 0 {
+			return model.SQLExecPlanBounds{}, fmt.Errorf("%w: lagCheckMode=required requires maxLagMs > 0", ErrValidationFailed)
+		}
+		lagHoldSec := uint32(model.DefaultSQLExecLagHoldTimeoutSec)
+		if req.LagHoldTimeoutSec != nil {
+			if *req.LagHoldTimeoutSec < 1 || *req.LagHoldTimeoutSec > model.MaxSQLExecLagHoldTimeoutSec {
+				return model.SQLExecPlanBounds{}, fmt.Errorf("%w: lagHoldTimeoutSec must be between 1 and %d", ErrValidationFailed, model.MaxSQLExecLagHoldTimeoutSec)
+			}
+			lagHoldSec = *req.LagHoldTimeoutSec
+		}
+		enableRB := req.EnableLocalRollback != nil && *req.EnableLocalRollback
+		var rbTTL uint32
+		if enableRB {
+			if cred.Engine != model.DBExecEnginePostgreSQL {
+				return model.SQLExecPlanBounds{}, fmt.Errorf("%w: enableLocalRollback is only supported on PostgreSQL", ErrSQLExecPlanRejected)
+			}
+			rbTTL = model.DefaultSQLExecRollbackTTLHours
+			if req.RollbackTTLHours != nil {
+				if *req.RollbackTTLHours < 1 || *req.RollbackTTLHours > model.MaxSQLExecRollbackTTLHours {
+					return model.SQLExecPlanBounds{}, fmt.Errorf("%w: rollbackTtlHours must be between 1 and %d", ErrValidationFailed, model.MaxSQLExecRollbackTTLHours)
+				}
+				rbTTL = *req.RollbackTTLHours
+			}
+		} else if req.RollbackTTLHours != nil {
+			return model.SQLExecPlanBounds{}, fmt.Errorf("%w: rollbackTtlHours requires enableLocalRollback=true", ErrValidationFailed)
+		}
+
+		bounds.MaxAffectedRows = maxRows
+		bounds.BatchSize = batchSize
+		bounds.SleepMs = sleepMs
+		bounds.MaxLagMs = maxLagMs
+		bounds.LagCheckMode = lagMode
+		bounds.LagHoldTimeoutSec = lagHoldSec
+		bounds.EnableLocalRollback = enableRB
+		bounds.RollbackTTLHours = rbTTL
+		return bounds, nil
+
+	case model.SQLExecModeMySQLInstant, model.SQLExecModeMySQLInplace:
+		if req.EnableLocalRollback != nil && *req.EnableLocalRollback {
+			return model.SQLExecPlanBounds{}, fmt.Errorf("%w: enableLocalRollback is only supported for PostgreSQL dml_batched", ErrSQLExecPlanRejected)
+		}
+		lockSec := uint32(model.DefaultMySQLDDLLockTimeoutSec)
+		if req.LockTimeoutSec != nil {
+			if *req.LockTimeoutSec < 1 || *req.LockTimeoutSec > model.MaxMySQLDDLLockTimeoutSec {
+				return model.SQLExecPlanBounds{}, fmt.Errorf("%w: lockTimeoutSec must be between 1 and %d for MySQL DDL", ErrValidationFailed, model.MaxMySQLDDLLockTimeoutSec)
+			}
+			lockSec = *req.LockTimeoutSec
+		}
+		bounds.LockTimeoutSec = lockSec
+		return bounds, nil
+
+	case model.SQLExecModePGSafeDDL:
+		if req.EnableLocalRollback != nil && *req.EnableLocalRollback {
+			return model.SQLExecPlanBounds{}, fmt.Errorf("%w: enableLocalRollback is only supported for PostgreSQL dml_batched", ErrSQLExecPlanRejected)
+		}
+		lockSec := uint32(model.DefaultPGDDLLockTimeoutSec)
+		if req.LockTimeoutSec != nil {
+			if *req.LockTimeoutSec < 1 || *req.LockTimeoutSec > model.MaxPGDDLLockTimeoutSec {
+				return model.SQLExecPlanBounds{}, fmt.Errorf("%w: lockTimeoutSec must be between 1 and %d for PostgreSQL safe DDL", ErrValidationFailed, model.MaxPGDDLLockTimeoutSec)
+			}
+			lockSec = *req.LockTimeoutSec
+		}
+		retries := uint32(model.DefaultPGDDLMaxLockRetries)
+		if req.MaxLockRetries != nil {
+			if *req.MaxLockRetries > model.MaxPGDDLMaxLockRetries {
+				return model.SQLExecPlanBounds{}, fmt.Errorf("%w: maxLockRetries must be between 0 and %d", ErrValidationFailed, model.MaxPGDDLMaxLockRetries)
+			}
+			retries = *req.MaxLockRetries
+		}
+		bounds.LockTimeoutSec = lockSec
+		bounds.MaxLockRetries = retries
+		return bounds, nil
+
+	case model.SQLExecModeTiDBNative:
+		if req.EnableLocalRollback != nil && *req.EnableLocalRollback {
+			return model.SQLExecPlanBounds{}, fmt.Errorf("%w: enableLocalRollback is only supported for PostgreSQL dml_batched", ErrSQLExecPlanRejected)
+		}
+		return bounds, nil
+
+	default:
+		return model.SQLExecPlanBounds{}, fmt.Errorf("%w: unsupported execution mode %q", ErrSQLExecPlanRejected, mode)
+	}
 }
 
 func mapSQLExecInspectError(err error) error {

@@ -345,6 +345,8 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"change sql execution plan compile stays operator session only", http.MethodPost, "/changes/1/execution-plans", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"change sql execution get stays operator session only", http.MethodGet, "/changes/1/execution", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"change sql execution admit stays operator session only", http.MethodPost, "/changes/1/execution", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"change sql execution control stays operator session only", http.MethodPost, "/changes/1/execution/control", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"change sql execution rollback stays operator session only", http.MethodPost, "/changes/1/execution/rollback", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"change sql execution reconcile stays operator session only", http.MethodPost, "/changes/1/execution/reconcile", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 	}
 

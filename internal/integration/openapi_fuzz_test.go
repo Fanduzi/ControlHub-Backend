@@ -209,7 +209,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 	sqlExecCfg := config.SQLExecConfig{IsProduction: true, AllowPrivate: false}
 	dbExecCredSvc := service.NewDBExecCredentialService(sqlExecCredRepo, credKeyring, sqlExecCfg, wallClock{})
 	sqlExecPlanSvc := service.NewSQLExecPlanService(sqlExecPlanRepo, sqlExecCredRepo, credKeyring, sqlExecCfg, nil, wallClock{})
-	sqlExecSvc := service.NewSQLExecService(sqlExecRepo, userMFAService, wallClock{})
+	sqlExecSvc := service.NewSQLExecService(sqlExecRepo, userMFAService, wallClock{}).WithRollbackSupport(credKeyring, sqlExecCfg)
 	personalBudget := mysql.NewPersonalQueryBudget(db, 30, 1000)
 	alertIntakeSvc.WithMaintenanceWindowReader(govWindowRepo)
 	incidentSvc.WithRunbookSuggester(runbookRepo)
@@ -476,6 +476,8 @@ func TestOpenAPIFuzz(t *testing.T) {
 		{http.MethodPost, "/changes/1/execution-plans"},
 		{http.MethodGet, "/changes/1/execution"},
 		{http.MethodPost, "/changes/1/execution"},
+		{http.MethodPost, "/changes/1/execution/control"},
+		{http.MethodPost, "/changes/1/execution/rollback"},
 		{http.MethodPost, "/changes/1/execution/reconcile"},
 	} {
 		recorder := httptest.NewRecorder()

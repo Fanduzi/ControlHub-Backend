@@ -60,12 +60,15 @@ const (
 
 // Execution-level controlled failure/unknown error codes stored on executions.
 const (
-	SQLExecErrRowCapExceeded  = "sql_exec_row_cap_exceeded"
-	SQLExecErrCommitAmbiguous = "sql_exec_commit_ambiguous"
-	SQLExecErrLeaseExpired    = "sql_exec_lease_expired"
-	SQLExecErrPlanMismatch    = "sql_exec_plan_mismatch"
-	SQLExecErrFreezeActive    = "change_freeze_active"
-	SQLExecErrTargetError     = "sql_exec_target_error"
+	SQLExecErrRowCapExceeded      = "sql_exec_row_cap_exceeded"
+	SQLExecErrCommitAmbiguous     = "sql_exec_commit_ambiguous"
+	SQLExecErrLeaseExpired        = "sql_exec_lease_expired"
+	SQLExecErrPlanMismatch        = "sql_exec_plan_mismatch"
+	SQLExecErrFreezeActive        = "change_freeze_active"
+	SQLExecErrTargetError         = "sql_exec_target_error"
+	SQLExecErrDDLAlgoUnsupported  = "sql_exec_ddl_algorithm_unsupported"
+	SQLExecErrLagTimeout          = "sql_exec_lag_timeout"
+	SQLExecErrRollbackUnavailable = "sql_exec_rollback_unavailable"
 )
 
 const (
@@ -311,6 +314,13 @@ type SQLExecPlanBounds struct {
 	BatchSize           uint32 `json:"batchSize"`
 	MaxLagMs            uint32 `json:"maxLagMs"`
 	CutoverRequired     bool   `json:"cutoverRequired"`
+	SleepMs             uint32 `json:"sleepMs,omitempty"`
+	LagCheckMode        string `json:"lagCheckMode,omitempty"`
+	LagHoldTimeoutSec   uint32 `json:"lagHoldTimeoutSec,omitempty"`
+	LockTimeoutSec      uint32 `json:"lockTimeoutSec,omitempty"`
+	MaxLockRetries      uint32 `json:"maxLockRetries,omitempty"`
+	EnableLocalRollback bool   `json:"enableLocalRollback,omitempty"`
+	RollbackTTLHours    uint32 `json:"rollbackTtlHours,omitempty"`
 }
 
 // SQLExecPlanStep carries one immutable compiled execution step shown to the
@@ -319,15 +329,21 @@ type SQLExecPlanStep struct {
 	Ordinal          int      `json:"ordinal"`
 	Kind             string   `json:"kind"`
 	DMLKind          string   `json:"dmlKind,omitempty"`
+	DDLSubKind       string   `json:"ddlSubKind,omitempty"`
 	DatabaseName     string   `json:"databaseName"`
 	SchemaName       string   `json:"schemaName,omitempty"`
 	TableName        string   `json:"tableName"`
+	ObjectName       string   `json:"objectName,omitempty"`
 	StorageEngine    string   `json:"storageEngine,omitempty"`
-	PKColumn         string   `json:"pkColumn"`
-	PKType           string   `json:"pkType"`
+	PKColumn         string   `json:"pkColumn,omitempty"`
+	PKType           string   `json:"pkType,omitempty"`
 	ModifiedColumns  []string `json:"modifiedColumns,omitempty"`
-	LockSelectSQL    string   `json:"lockSelectSql"`
-	ApplySQLTemplate string   `json:"applySqlTemplate"`
+	WherePredicate   string   `json:"wherePredicate,omitempty"`
+	SetClause        string   `json:"setClause,omitempty"`
+	AlgorithmClause  string   `json:"algorithmClause,omitempty"`
+	LockClause       string   `json:"lockClause,omitempty"`
+	LockSelectSQL    string   `json:"lockSelectSql,omitempty"`
+	ApplySQLTemplate string   `json:"applySqlTemplate,omitempty"`
 	RenderedSQL      string   `json:"renderedSql"`
 }
 
@@ -397,6 +413,15 @@ type ChangeSQLExecutionPlanCreateRequest struct {
 	ExecutionMode       string  `json:"executionMode,omitempty"`
 	MaxAffectedRows     *uint32 `json:"maxAffectedRows,omitempty"`
 	StatementTimeoutSec *uint32 `json:"statementTimeoutSec,omitempty"`
+	BatchSize           *uint32 `json:"batchSize,omitempty"`
+	SleepMs             *uint32 `json:"sleepMs,omitempty"`
+	MaxLagMs            *uint32 `json:"maxLagMs,omitempty"`
+	LagCheckMode        string  `json:"lagCheckMode,omitempty"`
+	LagHoldTimeoutSec   *uint32 `json:"lagHoldTimeoutSec,omitempty"`
+	LockTimeoutSec      *uint32 `json:"lockTimeoutSec,omitempty"`
+	MaxLockRetries      *uint32 `json:"maxLockRetries,omitempty"`
+	EnableLocalRollback *bool   `json:"enableLocalRollback,omitempty"`
+	RollbackTTLHours    *uint32 `json:"rollbackTtlHours,omitempty"`
 }
 
 // ChangeSQLExecutionPlanListResponse wraps GET /changes/{id}/execution-plans.
@@ -406,15 +431,31 @@ type ChangeSQLExecutionPlanListResponse struct {
 }
 
 // SQLExecRecoveryCoords holds captured database recovery coordinates for audit/rollback.
+// Zero target row values or PII are ever stored here.
 type SQLExecRecoveryCoords struct {
-	Engine        string `json:"engine"`
-	MySQLGTID     string `json:"mysqlGtidExecuted,omitempty"`
-	BinlogFile    string `json:"binlogFile,omitempty"`
-	BinlogPos     uint64 `json:"binlogPosition,omitempty"`
-	TiDBStartTSO  string `json:"tidbStartTso,omitempty"`
-	PGWALLSN      string `json:"pgWalLsn,omitempty"`
-	PGTxID        string `json:"pgTxId,omitempty"`
-	CapturedAtUTC string `json:"capturedAtUtc,omitempty"`
+	Engine            string `json:"engine"`
+	ServerFlavor      string `json:"serverFlavor,omitempty"`
+	PreMySQLGTID      string `json:"preMysqlGtidExecuted,omitempty"`
+	MySQLGTID         string `json:"mysqlGtidExecuted,omitempty"`
+	PreBinlogFile     string `json:"preBinlogFile,omitempty"`
+	PreBinlogPos      uint64 `json:"preBinlogPosition,omitempty"`
+	BinlogFile        string `json:"binlogFile,omitempty"`
+	BinlogPos         uint64 `json:"binlogPosition,omitempty"`
+	BinlogFormat      string `json:"binlogFormat,omitempty"`
+	BinlogRowImage    string `json:"binlogRowImage,omitempty"`
+	PreSchemaDDL      string `json:"preSchemaDdl,omitempty"`
+	TiDBStartTSO      string `json:"tidbStartTso,omitempty"`
+	TiDBStartTimeUTC  string `json:"tidbStartTimeUtc,omitempty"`
+	TiDBGCLifeTime    string `json:"tidbGcLifeTime,omitempty"`
+	TiDBRecoveryHint  string `json:"tidbRecoveryHint,omitempty"`
+	PrePGWALLSN       string `json:"prePgWalLsn,omitempty"`
+	PGWALLSN          string `json:"pgWalLsn,omitempty"`
+	PGTxID            string `json:"pgTxId,omitempty"`
+	PGRollbackSchema  string `json:"pgRollbackSchema,omitempty"`
+	PGRollbackTable   string `json:"pgRollbackTable,omitempty"`
+	PGRollbackExpires string `json:"pgRollbackExpiresAt,omitempty"`
+	PGRollbackOp      string `json:"pgRollbackOp,omitempty"`
+	CapturedAtUTC     string `json:"capturedAtUtc,omitempty"`
 }
 
 // ChangeSQLExecutionStep represents one persisted step row of a managed execution.
@@ -460,6 +501,7 @@ type ChangeSQLExecution struct {
 	CurrentBatch                uint32                   `json:"currentBatch"`
 	ExternalJobRef              *string                  `json:"externalJobRef,omitempty"`
 	RecoveryCoords              *SQLExecRecoveryCoords   `json:"recoveryCoords,omitempty"`
+	ThrottleState               *SQLExecThrottleState    `json:"throttleState,omitempty"`
 	ControlSignal               string                   `json:"controlSignal"`
 	SignalSeq                   uint64                   `json:"signalSeq"`
 	AckedSignalSeq              uint64                   `json:"ackedSignalSeq"`

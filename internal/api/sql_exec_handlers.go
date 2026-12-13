@@ -30,6 +30,8 @@ type sqlExecAPI interface {
 	GetExecution(ctx context.Context, changeID uint64) (model.ChangeSQLExecution, error)
 	AdmitExecution(ctx context.Context, actor service.AuthenticatedUser, changeID uint64, req model.ChangeSQLExecutionAdmitRequest) (model.ChangeSQLExecution, error)
 	ReconcileExecution(ctx context.Context, actor service.AuthenticatedUser, changeID uint64, req model.ChangeSQLExecutionReconcileRequest) (model.ChangeSQLExecution, error)
+	ControlExecution(ctx context.Context, actor service.AuthenticatedUser, changeID uint64, req model.ChangeSQLExecutionControlRequest) (model.ChangeSQLExecution, error)
+	RollbackExecution(ctx context.Context, actor service.AuthenticatedUser, changeID uint64, req model.ChangeSQLExecutionRollbackRequest) (model.ChangeSQLExecutionRollbackResponse, error)
 }
 
 func handleListDBExecCredentials(svc dbExecCredentialAPI) http.HandlerFunc {
@@ -276,6 +278,66 @@ func handleReconcileChangeSQLExecution(svc sqlExecAPI) http.HandlerFunc {
 	}
 }
 
+func handleControlChangeSQLExecution(svc sqlExecAPI) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		actor, ok := actorFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+			return
+		}
+		changeID, err := parseUint64IDParam(chi.URLParam(r, "id"), "change id")
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+			return
+		}
+		var req model.ChangeSQLExecutionControlRequest
+		if status, code, msg, ok := decodeGovernanceJSONBody(r, sqlExecMaxBodyBytes, false, &req); !ok {
+			writeJSONError(w, status, code, msg)
+			return
+		}
+		execItem, err := svc.ControlExecution(r.Context(), actor, changeID, req)
+		if err != nil {
+			writeSQLExecError(w, err)
+			return
+		}
+		if execItem.Steps == nil {
+			execItem.Steps = []model.ChangeSQLExecutionStep{}
+		}
+		writeJSON(w, http.StatusOK, execItem)
+	}
+}
+
+func handleRollbackChangeSQLExecution(svc sqlExecAPI) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		actor, ok := actorFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+			return
+		}
+		changeID, err := parseUint64IDParam(chi.URLParam(r, "id"), "change id")
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+			return
+		}
+		var req model.ChangeSQLExecutionRollbackRequest
+		if status, code, msg, ok := decodeGovernanceJSONBody(r, sqlExecMaxBodyBytes, false, &req); !ok {
+			writeJSONError(w, status, code, msg)
+			return
+		}
+		resp, err := svc.RollbackExecution(r.Context(), actor, changeID, req)
+		if err != nil {
+			writeSQLExecError(w, err)
+			return
+		}
+		if resp.Execution.Steps == nil {
+			resp.Execution.Steps = []model.ChangeSQLExecutionStep{}
+		}
+		writeJSON(w, http.StatusOK, resp)
+	}
+}
+
 func writeSQLExecError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, service.ErrValidationFailed):
@@ -324,10 +386,16 @@ func writeSQLExecError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusConflict, "sql_exec_invalid_state", err.Error())
 	case errors.Is(err, service.ErrSQLExecTargetBusy):
 		writeJSONError(w, http.StatusConflict, "sql_exec_target_busy", err.Error())
+	case errors.Is(err, service.ErrSQLExecRollbackUnavailable):
+		writeJSONError(w, http.StatusConflict, "sql_exec_rollback_unavailable", err.Error())
 	case errors.Is(err, service.ErrConflict):
 		writeJSONError(w, http.StatusConflict, "conflict", err.Error())
+	case errors.Is(err, service.ErrSQLExecDDLAlgorithmUnsupported):
+		writeJSONError(w, http.StatusUnprocessableEntity, "sql_exec_ddl_algorithm_unsupported", err.Error())
 	case errors.Is(err, service.ErrSQLExecPlanRejected):
 		writeJSONError(w, http.StatusUnprocessableEntity, "sql_exec_plan_rejected", err.Error())
+	case errors.Is(err, service.ErrSQLExecLagTimeout):
+		writeJSONError(w, http.StatusGatewayTimeout, "sql_exec_lag_timeout", err.Error())
 	case errors.Is(err, service.ErrDBExecCredentialUnreachable):
 		writeJSONError(w, http.StatusBadGateway, "db_exec_credential_unreachable", err.Error())
 	default:

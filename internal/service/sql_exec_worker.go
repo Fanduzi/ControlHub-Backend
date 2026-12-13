@@ -290,7 +290,6 @@ func (w *SQLExecWorker) executeClaimedRun(parentCtx context.Context, claimed SQL
 		Host: strings.TrimSpace(dctx.Credential.BoundHost),
 		Port: dctx.Credential.BoundPort,
 	}
-	step := dctx.Plan.RenderedSteps[0]
 
 	if runCtx.Err() != nil {
 		w.finalize(claimed, sqlexec.ExecResult{
@@ -301,8 +300,113 @@ func (w *SQLExecWorker) executeClaimedRun(parentCtx context.Context, claimed SQL
 		return
 	}
 
-	result := w.executor.ExecuteDMLSingleTX(runCtx, dctx.Credential.Engine, rawDSN, policy, pin, step, dctx.Plan.Bounds)
+	cb := w.buildWorkerCallbacks(claimed)
+	var result sqlexec.ExecResult
+	switch dctx.Plan.ExecutionMode {
+	case model.SQLExecModeDMLSingleTX:
+		result = w.executor.ExecuteDMLSingleTX(runCtx, dctx.Credential.Engine, rawDSN, policy, pin, dctx.Plan.RenderedSteps[0], dctx.Plan.Bounds)
+	case model.SQLExecModeDMLBatched:
+		resume := buildBatchedResumeState(dctx)
+		result = w.executor.ExecuteDMLBatched(runCtx, dctx.Credential.Engine, rawDSN, policy, pin, dctx.Plan.RenderedSteps[0], dctx.Plan.Bounds, resume, cb)
+	case model.SQLExecModeMySQLInstant, model.SQLExecModeMySQLInplace:
+		result = w.executor.ExecuteMySQLDDL(runCtx, dctx.Credential.Engine, rawDSN, policy, pin, dctx.Plan.RenderedSteps[0], dctx.Plan.Bounds)
+	case model.SQLExecModePGSafeDDL:
+		result = w.executor.ExecutePGDDL(runCtx, rawDSN, policy, pin, dctx.Plan.RenderedSteps, dctx.Plan.Bounds, cb)
+	case model.SQLExecModeTiDBNative:
+		result = w.executor.ExecuteTiDBDDL(runCtx, rawDSN, policy, pin, dctx.Plan.RenderedSteps[0], dctx.Plan.Bounds, cb)
+	default:
+		result = sqlexec.ExecResult{
+			Outcome:      sqlexec.ExecOutcomeFailed,
+			ErrorCode:    model.SQLExecErrPlanMismatch,
+			ErrorSummary: fmt.Sprintf("unsupported worker execution mode %q", dctx.Plan.ExecutionMode),
+		}
+	}
 	w.finalize(claimed, result)
+}
+
+func (w *SQLExecWorker) buildWorkerCallbacks(claimed SQLExecClaimedRun) sqlexec.BatchedExecCallbacks {
+	return sqlexec.BatchedExecCallbacks{
+		PollControl: func(ctx context.Context) (sqlexec.BatchedControlSnapshot, error) {
+			pollRes, err := w.repo.PollExecutionControlAndFreeze(ctx, claimed.ExecutionID, claimed.LeaseToken, claimed.AttemptEpoch)
+			if err != nil {
+				return sqlexec.BatchedControlSnapshot{}, err
+			}
+			snap := sqlexec.BatchedControlSnapshot{
+				SignalSeq:     pollRes.SignalSeq,
+				ControlSignal: pollRes.ControlSignal,
+				FreezeActive:  pollRes.FreezeActive,
+				LeaseLost:     pollRes.LeaseLost,
+			}
+			if pollRes.Params != nil {
+				snap.BatchSize = pollRes.Params.BatchSize
+				snap.SleepMs = pollRes.Params.SleepMs
+				snap.MaxLagMs = pollRes.Params.MaxLagMs
+			}
+			return snap, nil
+		},
+		ReportProgress: func(ctx context.Context, upd sqlexec.BatchedProgressUpdate) error {
+			var throttleRaw, coordsRaw json.RawMessage
+			if upd.ThrottleState != nil {
+				if b, err := json.Marshal(upd.ThrottleState); err == nil {
+					throttleRaw = b
+				}
+			}
+			if upd.RecoveryCoords != nil {
+				if b, err := json.Marshal(upd.RecoveryCoords); err == nil {
+					coordsRaw = b
+				}
+			}
+			return w.repo.UpdateExecutionProgress(ctx, SQLExecProgressInput{
+				ExecutionID:        claimed.ExecutionID,
+				LeaseToken:         claimed.LeaseToken,
+				AttemptEpoch:       claimed.AttemptEpoch,
+				CurrentBatch:       upd.CurrentBatch,
+				RowsMatched:        upd.RowsMatched,
+				RowsAffected:       upd.RowsAffected,
+				ProgressPercent:    upd.ProgressPct,
+				AckedSignalSeq:     upd.AckedSignalSeq,
+				ExternalJobRef:     upd.ExternalJobRef,
+				ThrottleStateJSON:  throttleRaw,
+				RecoveryCoordsJSON: coordsRaw,
+			})
+		},
+		UpdateStep: func(ctx context.Context, upd sqlexec.StepStatusUpdate) error {
+			var telRaw json.RawMessage
+			if len(upd.Telemetry) > 0 {
+				if b, err := json.Marshal(upd.Telemetry); err == nil {
+					telRaw = b
+				}
+			}
+			return w.repo.UpdateStepStatus(ctx, SQLExecStepUpdateInput{
+				ExecutionID:   claimed.ExecutionID,
+				StepOrdinal:   upd.StepOrdinal,
+				Status:        upd.Status,
+				RowsMatched:   upd.RowsMatched,
+				RowsAffected:  upd.RowsAffected,
+				TelemetryJSON: telRaw,
+				ErrorCode:     upd.ErrorCode,
+				ErrorSummary:  upd.ErrorSummary,
+			})
+		},
+	}
+}
+
+func buildBatchedResumeState(dctx *SQLExecDispatchContext) sqlexec.BatchedExecResumeState {
+	st := sqlexec.BatchedExecResumeState{
+		ExecutionKey:   dctx.Execution.ExecutionKey,
+		StartBatch:     dctx.Execution.CurrentBatch,
+		RowsMatched:    dctx.Execution.RowsMatched,
+		RowsAffected:   dctx.Execution.RowsAffected,
+		RecoveryCoords: dctx.Execution.RecoveryCoords,
+	}
+	if ts := dctx.Execution.ThrottleState; ts != nil {
+		st.HasCursor = ts.HasCursor
+		st.LastCursorPK = ts.LastCursorPK
+		st.BatchSize = ts.BatchSize
+		st.SleepMs = ts.SleepMs
+		st.MaxLagMs = ts.MaxLagMs
+	}
+	return st
 }
 
 func validateDispatchContext(claimed SQLExecClaimedRun, dctx *SQLExecDispatchContext) (string, string, bool) {
@@ -313,8 +417,8 @@ func validateDispatchContext(claimed SQLExecClaimedRun, dctx *SQLExecDispatchCon
 		return model.SQLExecErrPlanMismatch, "change request state or spec hash drifted prior to dispatch", false
 	}
 	if dctx.Plan.ID != claimed.PlanID ||
-		dctx.Plan.ExecutionMode != model.SQLExecModeDMLSingleTX ||
-		len(dctx.Plan.RenderedSteps) != 1 {
+		!isWorkerSupportedExecMode(dctx.Plan.ExecutionMode) ||
+		len(dctx.Plan.RenderedSteps) == 0 {
 		return model.SQLExecErrPlanMismatch, "compiled execution plan is invalid or unsupported", false
 	}
 	if !dctx.Credential.Enabled ||
@@ -438,22 +542,52 @@ func (w *SQLExecWorker) renewLeaseLoop(
 }
 
 func (w *SQLExecWorker) finalize(claimed SQLExecClaimedRun, res sqlexec.ExecResult) {
-	var coordsJSON json.RawMessage
+	var coordsJSON, throttleJSON json.RawMessage
 	if res.RecoveryCoords != nil {
 		if b, err := json.Marshal(res.RecoveryCoords); err == nil {
 			coordsJSON = b
 		}
 	}
-	telemetry, _ := json.Marshal(map[string]any{
+	if res.ThrottleState != nil {
+		if b, err := json.Marshal(res.ThrottleState); err == nil {
+			throttleJSON = b
+		}
+	}
+	telMap := map[string]any{
 		"workerId":      w.workerID,
 		"engine":        claimed.Engine,
 		"executionMode": claimed.ExecutionMode,
 		"batches":       res.BatchCount,
-	})
+	}
+	for k, v := range res.Telemetry {
+		telMap[k] = v
+	}
+	telemetry, _ := json.Marshal(telMap)
+
+	stepResults := make([]SQLExecStepUpdateInput, 0, len(res.StepResults))
+	for _, sr := range res.StepResults {
+		var srTel json.RawMessage
+		if len(sr.Telemetry) > 0 {
+			if b, err := json.Marshal(sr.Telemetry); err == nil {
+				srTel = b
+			}
+		}
+		stepResults = append(stepResults, SQLExecStepUpdateInput{
+			ExecutionID:   claimed.ExecutionID,
+			StepOrdinal:   sr.StepOrdinal,
+			Status:        sr.Status,
+			RowsMatched:   sr.RowsMatched,
+			RowsAffected:  sr.RowsAffected,
+			TelemetryJSON: srTel,
+			ErrorCode:     sr.ErrorCode,
+			ErrorSummary:  sr.ErrorSummary,
+		})
+	}
 
 	outcome := string(res.Outcome)
 	switch outcome {
-	case model.SQLExecStatusSucceeded, model.SQLExecStatusFailed, model.SQLExecStatusUnknown:
+	case model.SQLExecStatusSucceeded, model.SQLExecStatusFailed, model.SQLExecStatusUnknown,
+		model.SQLExecStatusPaused, model.SQLExecStatusCancelled:
 	default:
 		outcome = model.SQLExecStatusFailed
 	}
@@ -470,14 +604,32 @@ func (w *SQLExecWorker) finalize(claimed SQLExecClaimedRun, res sqlexec.ExecResu
 		RowsMatched:        res.RowsMatched,
 		RowsAffected:       res.RowsAffected,
 		BatchCount:         res.BatchCount,
+		AckedSignalSeq:     res.AckedSignalSeq,
+		ExternalJobRef:     res.ExternalJobRef,
 		RecoveryCoordsJSON: coordsJSON,
+		ThrottleStateJSON:  throttleJSON,
 		TelemetryJSON:      telemetry,
+		StepResults:        stepResults,
 		ErrorCode:          res.ErrorCode,
 		ErrorSummary:       res.ErrorSummary,
 		Now:                w.clock.Now().UTC().Truncate(time.Microsecond),
 	})
 	if err != nil {
 		w.logger.Error("failed to finalize sql execution", "execution_id", claimed.ExecutionID, "outcome", outcome, "err", err)
+	}
+}
+
+func isWorkerSupportedExecMode(mode string) bool {
+	switch mode {
+	case model.SQLExecModeDMLSingleTX,
+		model.SQLExecModeDMLBatched,
+		model.SQLExecModeMySQLInstant,
+		model.SQLExecModeMySQLInplace,
+		model.SQLExecModeTiDBNative,
+		model.SQLExecModePGSafeDDL:
+		return true
+	default:
+		return false
 	}
 }
 
