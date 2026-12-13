@@ -157,14 +157,31 @@ func VerifyMySQLGhostLiveSafety(
 		return fmt.Errorf("%w: mysql_ghost requires binlog_row_image=FULL (got %q)", ErrPlanRejected, meta.BinlogRowImage)
 	}
 
-	// Gate 5: Strictly reject Percona XtraDB Cluster / MariaDB Galera (wsrep_on=ON).
+	// Gate 5: Strictly reject Percona XtraDB Cluster / MariaDB Galera (wsrep_on=ON or unverified).
+	if strings.TrimSpace(meta.WsrepProbeError) != "" {
+		return fmt.Errorf("%w: %s", ErrPlanRejected, meta.WsrepProbeError)
+	}
 	if strings.EqualFold(strings.TrimSpace(meta.WsrepOn), "ON") || strings.TrimSpace(meta.WsrepOn) == "1" {
 		return fmt.Errorf("%w: mysql_ghost is forbidden on Percona XtraDB Cluster / MariaDB Galera (wsrep_on=ON)", ErrPlanRejected)
 	}
 
-	// Gate 6: Require replica topology OR explicit allowOnMaster=true.
+	// Gate 6: Target CI must be a writable primary (never a replica, never read_only/super_read_only).
+	if strings.TrimSpace(meta.ReadOnlyProbeError) != "" {
+		return fmt.Errorf("%w: %s", ErrPlanRejected, meta.ReadOnlyProbeError)
+	}
+	if meta.ReadOnly || meta.SuperReadOnly {
+		return fmt.Errorf("%w: mysql_ghost target CI must be writable (read_only=OFF, super_read_only=OFF)", ErrPlanRejected)
+	}
+	if strings.TrimSpace(meta.ReplicaStatusProbeError) != "" {
+		return fmt.Errorf("%w: %s", ErrPlanRejected, meta.ReplicaStatusProbeError)
+	}
+	if meta.IsReplica {
+		return fmt.Errorf("%w: mysql_ghost target CI must be the writable primary, not a downstream replica", ErrPlanRejected)
+	}
+
+	// Gate 7: Require connected downstream replica topology OR explicit allowOnMaster=true.
 	if !meta.HasReplica && !bounds.AllowOnMaster {
-		return fmt.Errorf("%w: mysql_ghost requires a replica topology or explicit allowOnMaster=true in plan bounds", ErrPlanRejected)
+		return fmt.Errorf("%w: mysql_ghost requires a downstream replica topology or explicit allowOnMaster=true in plan bounds", ErrPlanRejected)
 	}
 
 	return nil

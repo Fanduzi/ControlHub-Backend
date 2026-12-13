@@ -110,16 +110,197 @@ func enrichMySQLPostExecCoords(
 
 	if gtid, trunc := queryMySQLGTID(cCtx, conn, ident); gtid != "" {
 		out.MySQLGTID = gtid
-		out.GTIDScope = "server_global"
+		if out.GTIDScope == "" {
+			out.GTIDScope = model.GTIDScopeServerGlobal
+		}
 		if trunc {
 			out.GTIDTruncated = true
 		}
 	}
+	finalizeMySQLSessionGTIDScope(out)
 	if file, pos := queryMySQLBinlogPos(cCtx, conn, ident); file != "" {
 		out.BinlogFile = file
 		out.BinlogPos = pos
 	}
 	return out
+}
+
+const maxCommittedGTIDs = 2048
+
+// mysqlSessionGTIDTracker captures the EXACT committed GTID produced by THIS
+// connection for every write transaction (MySQL/Percona via performance_schema
+// events_transactions_history for THREAD_ID; MariaDB via @@session.last_gtid).
+// It never guesses from server-global @@gtid_executed diffs.
+type mysqlSessionGTIDTracker struct {
+	ident        ServerIdentity
+	threadID     uint64
+	lastEventID  uint64
+	prevLastGTID string
+	ready        bool
+}
+
+func newMySQLSessionGTIDTracker(ctx context.Context, conn *sql.Conn, ident ServerIdentity) *mysqlSessionGTIDTracker {
+	if ident.IsTiDB {
+		return nil
+	}
+	t := &mysqlSessionGTIDTracker{ident: ident}
+	if ident.IsMariaDB {
+		t.ready = true
+		return t
+	}
+	tCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var tid uint64
+	if err := conn.QueryRowContext(tCtx, `SELECT THREAD_ID FROM performance_schema.threads WHERE PROCESSLIST_ID = CONNECTION_ID()`).Scan(&tid); err == nil && tid > 0 {
+		t.threadID = tid
+		t.ready = true
+	}
+	return t
+}
+
+// PrepareBeforeTx snapshots this connection's pre-transaction watermark BEFORE
+// BeginTx so post-commit lookup never misattributes an earlier transaction.
+func (t *mysqlSessionGTIDTracker) PrepareBeforeTx(ctx context.Context, conn *sql.Conn) {
+	if t == nil {
+		return
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if t.ident.IsMariaDB {
+		var prev sql.NullString
+		if err := conn.QueryRowContext(pCtx, `SELECT @@session.last_gtid`).Scan(&prev); err == nil && prev.Valid {
+			t.prevLastGTID = strings.TrimSpace(prev.String)
+		}
+		return
+	}
+	if !t.ready {
+		var tid uint64
+		if err := conn.QueryRowContext(pCtx, `SELECT THREAD_ID FROM performance_schema.threads WHERE PROCESSLIST_ID = CONNECTION_ID()`).Scan(&tid); err == nil && tid > 0 {
+			t.threadID = tid
+			t.ready = true
+		}
+	}
+	if !t.ready {
+		return
+	}
+	var maxEv sql.NullInt64
+	if err := conn.QueryRowContext(pCtx, `SELECT COALESCE(MAX(EVENT_ID), 0) FROM performance_schema.events_transactions_history WHERE THREAD_ID = ?`, t.threadID).Scan(&maxEv); err == nil && maxEv.Valid && maxEv.Int64 > 0 {
+		if uint64(maxEv.Int64) > t.lastEventID {
+			t.lastEventID = uint64(maxEv.Int64)
+		}
+	}
+}
+
+// RecordCommittedTx captures this connection's exact committed GTID immediately
+// after tx.Commit(). If rowsAffected > 0 and no exact GTID can be verified
+// (e.g. gtid_mode=OFF, ANONYMOUS, or performance_schema unavailable), it marks
+// coords.CoordinatesIncomplete = true so flashback fails closed.
+func (t *mysqlSessionGTIDTracker) RecordCommittedTx(conn *sql.Conn, coords *model.SQLExecRecoveryCoords, rowsAffected uint64) {
+	if t == nil || coords == nil || t.ident.IsTiDB || rowsAffected == 0 {
+		return
+	}
+	cCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	var exactGTID string
+	if t.ident.IsMariaDB {
+		var val sql.NullString
+		if err := conn.QueryRowContext(cCtx, `SELECT @@session.last_gtid`).Scan(&val); err == nil && val.Valid {
+			cand := strings.TrimSpace(val.String)
+			if cand != "" && cand != t.prevLastGTID && isValidExactGTID(cand) {
+				exactGTID = cand
+				t.prevLastGTID = cand
+			}
+		}
+	} else if t.ready && t.threadID > 0 {
+		var evID uint64
+		var gtid sql.NullString
+		err := conn.QueryRowContext(cCtx, `
+			SELECT EVENT_ID, GTID
+			FROM performance_schema.events_transactions_history
+			WHERE THREAD_ID = ? AND EVENT_ID > ? AND STATE = 'COMMITTED'
+			  AND GTID IS NOT NULL AND GTID NOT IN ('', 'AUTOMATIC', 'ANONYMOUS')
+			ORDER BY EVENT_ID DESC
+			LIMIT 1
+		`, t.threadID, t.lastEventID).Scan(&evID, &gtid)
+		if err != nil {
+			err = conn.QueryRowContext(cCtx, `
+				SELECT EVENT_ID, GTID
+				FROM performance_schema.events_transactions_current
+				WHERE THREAD_ID = ? AND EVENT_ID > ? AND STATE = 'COMMITTED'
+				  AND GTID IS NOT NULL AND GTID NOT IN ('', 'AUTOMATIC', 'ANONYMOUS')
+				ORDER BY EVENT_ID DESC
+				LIMIT 1
+			`, t.threadID, t.lastEventID).Scan(&evID, &gtid)
+		}
+		if err == nil && gtid.Valid {
+			t.lastEventID = evID
+			cand := strings.TrimSpace(gtid.String)
+			if isValidExactGTID(cand) {
+				exactGTID = cand
+			}
+		}
+	}
+
+	if exactGTID == "" {
+		coords.CoordinatesIncomplete = true
+		finalizeMySQLSessionGTIDScope(coords)
+		return
+	}
+	for _, existing := range coords.CommittedGTIDs {
+		if existing == exactGTID {
+			finalizeMySQLSessionGTIDScope(coords)
+			return
+		}
+	}
+	if len(coords.CommittedGTIDs) >= maxCommittedGTIDs {
+		coords.GTIDTruncated = true
+		coords.CoordinatesIncomplete = true
+		finalizeMySQLSessionGTIDScope(coords)
+		return
+	}
+	coords.CommittedGTIDs = append(coords.CommittedGTIDs, exactGTID)
+	finalizeMySQLSessionGTIDScope(coords)
+}
+
+func finalizeMySQLSessionGTIDScope(coords *model.SQLExecRecoveryCoords) {
+	if coords == nil {
+		return
+	}
+	if !coords.CoordinatesIncomplete && len(coords.CommittedGTIDs) > 0 {
+		coords.GTIDScope = model.GTIDScopeSessionExact
+		return
+	}
+	if coords.CoordinatesIncomplete && coords.GTIDScope == model.GTIDScopeSessionExact {
+		coords.GTIDScope = model.GTIDScopeServerGlobal
+	}
+}
+
+func isValidExactGTID(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	upper := strings.ToUpper(s)
+	if upper == "ANONYMOUS" || upper == "AUTOMATIC" || s == "0-0-0" {
+		return false
+	}
+	// MySQL/Percona UUID:seq
+	if idx := strings.LastIndexByte(s, ':'); idx > 0 && idx < len(s)-1 {
+		seq, err := strconv.ParseUint(s[idx+1:], 10, 64)
+		return err == nil && seq > 0 && !strings.ContainsAny(s, " \t\r\n,;")
+	}
+	// MariaDB domain-server-seq
+	parts := strings.Split(s, "-")
+	if len(parts) == 3 {
+		for _, p := range parts {
+			if _, err := strconv.ParseUint(p, 10, 64); err != nil {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func queryMySQLGTID(ctx context.Context, conn *sql.Conn, ident ServerIdentity) (string, bool) {

@@ -473,9 +473,15 @@ func (r *SQLExecRepository) SweepExpiredRunningExecutions(ctx context.Context) (
 	defer func() { _ = tx.Rollback() }()
 
 	rows, err := tx.QueryContext(ctx, `
-		select id, change_request_id, execution_key, target_resource_id, initiated_by_user_id, status
+		select id, change_request_id, plan_id, execution_key, target_resource_id, initiated_by_user_id, status, execution_mode, recovery_coords_json
 		from change_sql_executions
-		where status in ('running', 'awaiting_cutover') and lease_expires_at is not null and lease_expires_at <= utc_timestamp(6)
+		where (
+		    status in ('running', 'awaiting_cutover')
+		    or (status = 'paused' and runner_id is not null)
+		)
+		  and lease_token is not null
+		  and lease_expires_at is not null
+		  and lease_expires_at <= utc_timestamp(6)
 		order by id asc
 		limit 32
 		for update skip locked
@@ -484,13 +490,14 @@ func (r *SQLExecRepository) SweepExpiredRunningExecutions(ctx context.Context) (
 		return 0, err
 	}
 	type expiredRow struct {
-		id, changeID, targetResID, initiatedBy uint64
-		execKey, status                        string
+		id, changeID, planID, targetResID, initiatedBy uint64
+		execKey, status, execMode                      string
+		coordsRaw                                      []byte
 	}
 	var expired []expiredRow
 	for rows.Next() {
 		var er expiredRow
-		if scanErr := rows.Scan(&er.id, &er.changeID, &er.execKey, &er.targetResID, &er.initiatedBy, &er.status); scanErr != nil {
+		if scanErr := rows.Scan(&er.id, &er.changeID, &er.planID, &er.execKey, &er.targetResID, &er.initiatedBy, &er.status, &er.execMode, &er.coordsRaw); scanErr != nil {
 			_ = rows.Close()
 			return 0, scanErr
 		}
@@ -523,17 +530,19 @@ func (r *SQLExecRepository) SweepExpiredRunningExecutions(ctx context.Context) (
 
 	const msg = "worker lease expired after dispatch; manual reconciliation required"
 	for _, er := range expired {
+		coordsArg := buildSweptGhostOrphanCoordsTx(ctx, tx, er.planID, er.execMode, er.coordsRaw)
 		if _, err := tx.ExecContext(ctx, `
 			update change_sql_executions
 			set status = 'unknown',
 			    lease_token = null,
 			    lease_expires_at = null,
+			    recovery_coords_json = coalesce(?, recovery_coords_json),
 			    error_code = ?,
 			    error_summary = ?,
 			    version = version + 1,
 			    updated_at = utc_timestamp(6)
-			where id = ? and status in ('running', 'awaiting_cutover')
-		`, model.SQLExecErrLeaseExpired, msg, er.id); err != nil {
+			where id = ? and (status in ('running', 'awaiting_cutover') or (status = 'paused' and runner_id is not null))
+		`, coordsArg, model.SQLExecErrLeaseExpired, msg, er.id); err != nil {
 			return 0, err
 		}
 		if _, err := tx.ExecContext(ctx, `

@@ -29,6 +29,7 @@ type RunnerConfig struct {
 	BinlogvizBinary       string
 	MySQLBinary           string
 	WorkDir               string
+	SSLCAFile             string
 	PollInterval          time.Duration
 	HeartbeatInterval     time.Duration
 	LeaseRenewInterval    time.Duration
@@ -161,6 +162,14 @@ func (r *Runner) executeClaimedJob(ctx context.Context, job model.DDLRunnerClaim
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 
+	// P1 #6: Independent local lease-expiry deadline watchdog guarantees runCtx
+	// cancels BEFORE lease expiry even if an in-flight RenewLease HTTP call hangs!
+	watchdogDone := make(chan struct{})
+	go func() {
+		defer close(watchdogDone)
+		r.leaseDeadlineWatchdog(runCtx, cancelRun, leaseState)
+	}()
+
 	// Start background lease renewal goroutine with local safety-margin fencing.
 	leaseDone := make(chan struct{})
 	go func() {
@@ -197,6 +206,7 @@ func (r *Runner) executeClaimedJob(ctx context.Context, job model.DDLRunnerClaim
 			BinlogvizBinary:       r.cfg.BinlogvizBinary,
 			MySQLBinary:           r.cfg.MySQLBinary,
 			WorkDir:               r.cfg.WorkDir,
+			SSLCAFile:             r.cfg.SSLCAFile,
 			AllowInsecureLocalDev: r.cfg.AllowInsecureLocalDev,
 		})
 		completeReq.Outcome = res.Outcome
@@ -205,11 +215,43 @@ func (r *Runner) executeClaimedJob(ctx context.Context, job model.DDLRunnerClaim
 		completeReq.ErrorSummary = res.ErrorSummary
 
 	case model.DDLRunnerJobKindFlashbackApply:
+		preApplyCheck := func(checkCtx context.Context) error {
+			if checkCtx.Err() != nil {
+				return checkCtx.Err()
+			}
+			if leaseState.Snapshot().LeaseLost {
+				return fmt.Errorf("execution lease lost before flashback apply")
+			}
+			req := leaseState.BuildLeaseRequest(job.LeaseToken, job.AttemptEpoch)
+			cCtx, cancel := context.WithTimeout(checkCtx, 10*time.Second)
+			defer cancel()
+			resp, err := r.client.RenewLease(cCtx, job.ExecutionID, req)
+			if err != nil {
+				if IsLeaseLost(err) {
+					leaseState.MarkLeaseLost()
+				}
+				return err
+			}
+			if !resp.Renewed {
+				leaseState.MarkLeaseLost()
+				return fmt.Errorf("execution lease renewal denied before flashback apply")
+			}
+			leaseState.ApplyLeaseResponse(resp)
+			if resp.FreezeActive {
+				return fmt.Errorf("active change freeze blocked flashback apply")
+			}
+			if strings.EqualFold(strings.TrimSpace(resp.ControlSignal), model.SQLExecSignalCancel) {
+				return fmt.Errorf("operator cancel signal blocked flashback apply")
+			}
+			return nil
+		}
 		res := RunFlashbackApply(runCtx, job, BinlogvizRunOptions{
 			BinlogvizBinary:       r.cfg.BinlogvizBinary,
 			MySQLBinary:           r.cfg.MySQLBinary,
 			WorkDir:               r.cfg.WorkDir,
+			SSLCAFile:             r.cfg.SSLCAFile,
 			AllowInsecureLocalDev: r.cfg.AllowInsecureLocalDev,
+			PreApplyCheck:         preApplyCheck,
 		})
 		completeReq.Outcome = res.Outcome
 		completeReq.RollbackTelemetry = res.Telemetry
@@ -222,9 +264,10 @@ func (r *Runner) executeClaimedJob(ctx context.Context, job model.DDLRunnerClaim
 		completeReq.ErrorSummary = fmt.Sprintf("unsupported runner job kind %q", job.JobKind)
 	}
 
-	// Stop the lease loop before calling Complete so we do not race renewal with completion.
+	// Stop the lease loop and deadline watchdog before calling Complete.
 	cancelRun()
 	<-leaseDone
+	<-watchdogDone
 
 	// If lease was already lost on the server, skip Complete (fenced out) unless server still accepts unknown.
 	if leaseState.Snapshot().LeaseLost {
@@ -282,6 +325,56 @@ func (r *Runner) leaseLoop(runCtx context.Context, cancelRun context.CancelFunc,
 	}
 }
 
+func (r *Runner) leaseDeadlineWatchdog(runCtx context.Context, cancelRun context.CancelFunc, state *leaseCoordinator) {
+	margin := r.cfg.LeaseSafetyMargin
+	computeWait := func() (time.Duration, bool) {
+		snap := state.Snapshot()
+		if snap.LeaseLost || snap.LeaseExpiresAt.IsZero() {
+			return 0, false
+		}
+		wait := time.Until(snap.LeaseExpiresAt.Add(-margin))
+		return wait, true
+	}
+
+	wait, ok := computeWait()
+	if !ok || wait <= 0 {
+		state.MarkLeaseLost()
+		cancelRun()
+		return
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-runCtx.Done():
+			return
+		case <-state.deadlineUpdatedCh:
+			nextWait, nextOK := computeWait()
+			if !nextOK || nextWait <= 0 {
+				state.MarkLeaseLost()
+				cancelRun()
+				return
+			}
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(nextWait)
+		case <-timer.C:
+			rem, remOK := computeWait()
+			if !remOK || rem <= 0 {
+				state.MarkLeaseLost()
+				cancelRun()
+				return
+			}
+			timer.Reset(rem)
+		}
+	}
+}
+
 type leaseSnapshot struct {
 	LeaseExpiresAt time.Time
 	LeaseLost      bool
@@ -296,25 +389,27 @@ func (s leaseSnapshot) HasValidLease(now time.Time) bool {
 }
 
 type leaseCoordinator struct {
-	mu              sync.Mutex
-	leaseExpiresAt  time.Time
-	leaseLost       bool
-	signalSeq       uint64
-	controlSignal   string
-	controlParams   *model.SQLExecControlParams
-	freezeActive    bool
-	reportedStatus  string
-	progressPercent *float64
-	throttleState   *model.SQLExecThrottleState
-	externalJobRef  string
-	ackedSignalSeq  uint64
+	mu                sync.Mutex
+	leaseExpiresAt    time.Time
+	leaseLost         bool
+	signalSeq         uint64
+	controlSignal     string
+	controlParams     *model.SQLExecControlParams
+	freezeActive      bool
+	reportedStatus    string
+	progressPercent   *float64
+	throttleState     *model.SQLExecThrottleState
+	externalJobRef    string
+	ackedSignalSeq    uint64
+	deadlineUpdatedCh chan struct{}
 }
 
 func newLeaseCoordinator(expiresAt time.Time, initialSeq uint64, initialSignal string) *leaseCoordinator {
 	return &leaseCoordinator{
-		leaseExpiresAt: expiresAt,
-		signalSeq:      initialSeq,
-		controlSignal:  initialSignal,
+		leaseExpiresAt:    expiresAt,
+		signalSeq:         initialSeq,
+		controlSignal:     initialSignal,
+		deadlineUpdatedCh: make(chan struct{}, 1),
 	}
 }
 
@@ -335,14 +430,22 @@ func (c *leaseCoordinator) HasLeaseMargin(now time.Time, margin time.Duration) b
 
 func (c *leaseCoordinator) ApplyLeaseResponse(resp model.DDLRunnerLeaseResponse) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	extended := false
 	if !resp.LeaseExpiresAt.IsZero() {
 		c.leaseExpiresAt = resp.LeaseExpiresAt.UTC()
+		extended = true
 	}
 	c.signalSeq = resp.SignalSeq
 	c.controlSignal = resp.ControlSignal
 	c.controlParams = resp.ControlParams
 	c.freezeActive = resp.FreezeActive
+	c.mu.Unlock()
+	if extended && c.deadlineUpdatedCh != nil {
+		select {
+		case c.deadlineUpdatedCh <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (c *leaseCoordinator) SetExternalJobRef(ref string) {

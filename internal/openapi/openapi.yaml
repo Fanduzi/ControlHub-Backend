@@ -17805,6 +17805,14 @@ paths:
       operationId: ddlRunnerHeartbeat
       security:
         - ddlRunnerAuth: []
+      parameters:
+        - in: header
+          name: X-ControlHub-Runner-Image-Digest
+          required: false
+          description: Optional container image digest verified against pinnedImageDigest when configured on the runner.
+          schema:
+            type: string
+            maxLength: 128
       requestBody:
         required: false
         content:
@@ -17855,6 +17863,14 @@ paths:
       operationId: ddlRunnerClaimJob
       security:
         - ddlRunnerAuth: []
+      parameters:
+        - in: header
+          name: X-ControlHub-Runner-Image-Digest
+          required: false
+          description: Optional container image digest verified against pinnedImageDigest when configured on the runner.
+          schema:
+            type: string
+            maxLength: 128
       responses:
         "200":
           description: Claim result (claimed=false when no eligible job is queued)
@@ -17904,6 +17920,13 @@ paths:
             type: integer
             format: int64
             minimum: 1
+        - in: header
+          name: X-ControlHub-Runner-Image-Digest
+          required: false
+          description: Optional container image digest verified against pinnedImageDigest when configured on the runner.
+          schema:
+            type: string
+            maxLength: 128
       requestBody:
         required: true
         content:
@@ -17966,6 +17989,13 @@ paths:
             type: integer
             format: int64
             minimum: 1
+        - in: header
+          name: X-ControlHub-Runner-Image-Digest
+          required: false
+          description: Optional container image digest verified against pinnedImageDigest when configured on the runner.
+          schema:
+            type: string
+            maxLength: 128
       requestBody:
         required: true
         content:
@@ -31157,6 +31187,10 @@ components:
           type: string
         mysqlGtidExecuted:
           type: string
+        committedGtids:
+          type: array
+          items:
+            type: string
         gtidScope:
           type: string
         gtidTruncated:
@@ -31780,6 +31814,17 @@ components:
         planSha256:
           type: string
           pattern: "^[0-9a-f]{64}$"
+        artifactSha256:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        databaseName:
+          type: string
+        tableName:
+          type: string
+        committedGtids:
+          type: array
+          items:
+            type: string
         transactions:
           type: integer
           minimum: 0

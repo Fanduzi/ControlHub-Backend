@@ -2,6 +2,8 @@ package ddlrunner
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -227,4 +229,24 @@ func sanitizeRunnerError(raw string) string {
 		clean = clean[:512]
 	}
 	return clean
+}
+
+// formatControlledExitError produces a strictly row-free, stderr-free error
+// summary for a failed subprocess so raw child stderr/stdout (which may contain
+// row values or SQL literals) NEVER enters persisted error_summary (P1 #11).
+func formatControlledExitError(tool, phase string, err error) string {
+	if err == nil {
+		return fmt.Sprintf("%s failed during %s", tool, phase)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Sprintf("%s timed out during %s", tool, phase)
+	}
+	if errors.Is(err, context.Canceled) {
+		return fmt.Sprintf("%s interrupted during %s", tool, phase)
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return fmt.Sprintf("%s exited with code %d during %s", tool, exitErr.ExitCode(), phase)
+	}
+	return fmt.Sprintf("%s failed to execute during %s", tool, phase)
 }

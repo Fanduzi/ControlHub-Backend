@@ -332,20 +332,39 @@ func TestV190Wave3_MySQL80_RealBinlogvizFlashbackDriftAndRollback(t *testing.T) 
 		) ENGINE=InnoDB
 	`)
 	const piiSentinel = "secret-w3-flashback-alice@corp.internal"
-	for i := 1; i <= 4; i++ {
+	for i := 1; i <= 150; i++ {
 		mustExec(t, rootDB, `INSERT INTO w3fb.orders (id, status, customer_email) VALUES (?, 'pending', ?)`, i, piiSentinel)
 	}
-	mustExec(t, rootDB, `INSERT INTO w3fb.orders (id, status, customer_email) VALUES (5, 'other', ?)`, piiSentinel)
+	mustExec(t, rootDB, `INSERT INTO w3fb.orders (id, status, customer_email) VALUES (200, 'other', ?)`, piiSentinel)
+	mustExec(t, rootDB, `INSERT INTO w3fb.orders (id, status, customer_email) VALUES (201, 'nopfs_pending', ?)`, piiSentinel)
 
 	mustExec(t, rootDB, `CREATE USER 'execw3'@'%' IDENTIFIED WITH mysql_native_password BY 'execw3-pass'`)
 	mustExec(t, rootDB, `GRANT SELECT, INSERT, UPDATE, DELETE, ALTER, INDEX, TRIGGER ON w3fb.* TO 'execw3'@'%'`)
+	mustExec(t, rootDB, `GRANT SELECT ON performance_schema.* TO 'execw3'@'%'`)
 	mustExec(t, rootDB, `GRANT ALL PRIVILEGES ON binlogviz.* TO 'execw3'@'%'`)
 	mustExec(t, rootDB, `GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'execw3'@'%'`)
+
+	// Second credential intentionally lacks SELECT on performance_schema.* so
+	// per-session exact GTID capture fails closed (P0 #1 negative gate).
+	mustExec(t, rootDB, `CREATE USER 'execw3_nopfs'@'%' IDENTIFIED WITH mysql_native_password BY 'execw3-nopfs-pass'`)
+	mustExec(t, rootDB, `GRANT SELECT, INSERT, UPDATE, DELETE, ALTER, INDEX, TRIGGER ON w3fb.* TO 'execw3_nopfs'@'%'`)
+	mustExec(t, rootDB, `GRANT REPLICATION CLIENT ON *.* TO 'execw3_nopfs'@'%'`)
 
 	env := setupV190Wave3ControlPlane(t, "ch_v190_w3_fb")
 	execDSN := fmt.Sprintf("execw3:execw3-pass@tcp(%s:%d)/w3fb", host, portNum)
 	ci, cred := env.createTargetAndCred("w3-prod-orders", env.prodEnvID, "mysql", host, portNum, "w3fb",
 		[]string{model.SQLExecModeDMLBatched, model.SQLExecModeMySQLGhost}, execDSN)
+
+	noPFSCredRec := doWave2JSON(t, env.router, http.MethodPost, "/admin/db-execution-credentials", env.adminToken, map[string]any{
+		"name": "w3-prod-orders-nopfs-cred", "resourceId": ci.ID, "engine": "mysql",
+		"allowedDatabases": []string{"w3fb"}, "allowedModes": []string{model.SQLExecModeDMLBatched},
+		"maxDmlRowsPerChange": 100000, "dsn": fmt.Sprintf("execw3_nopfs:execw3-nopfs-pass@tcp(%s:%d)/w3fb", host, portNum),
+	})
+	if noPFSCredRec.Code != http.StatusCreated {
+		t.Fatalf("create nopfs cred = %d %s", noPFSCredRec.Code, noPFSCredRec.Body.String())
+	}
+	var noPFSCred model.DBExecCredential
+	_ = json.Unmarshal(noPFSCredRec.Body.Bytes(), &noPFSCred)
 
 	// 1. Register pull-mode DDL runner with pinned image digest; verify token secrecy, rotation overlap, and digest pinning!
 	pinnedDigest := "sha256:" + strings.Repeat("a", 64)
@@ -428,25 +447,59 @@ func TestV190Wave3_MySQL80_RealBinlogvizFlashbackDriftAndRollback(t *testing.T) 
 		t.Fatalf("SendHeartbeat failed: %v", err)
 	}
 
-	// 2. Run governed dml_batched updating rows 1..4 to 'archived' on production MySQL 8.0.
+	// 2. Run 2-batch governed dml_batched updating rows 1..150 to 'archived' on production MySQL 8.0,
+	// WHILE an interleaved concurrent writer updates row id=200 on the SAME table strictly between
+	// batch 1 and batch 2! Flashback MUST undo ONLY our 2 exact committed GTIDs (P0 #1).
 	ch := env.createChange(ci.ID, env.prodEnvID, model.ChangeTypeDatabaseDML, "Wave 3 archive pending orders")
 	code, body, plan := env.compilePlanRaw(ch.ID, map[string]any{
 		"sql":              "UPDATE orders SET status = 'archived' WHERE status = 'pending'",
 		"execCredentialId": cred.ID,
 		"databaseName":     "w3fb",
 		"executionMode":    model.SQLExecModeDMLBatched,
-		"maxAffectedRows":  100,
+		"maxAffectedRows":  200,
 		"batchSize":        100,
-		"sleepMs":          0,
+		"sleepMs":          600,
 		"maxLagMs":         0,
 	})
 	if code != http.StatusCreated {
 		t.Fatalf("compile dml_batched failed: %d %s", code, body)
 	}
 	env.submitApproveAndAdmit(ch.ID, plan, true)
+
+	// Interleave a concurrent writer on the SAME table between batch 1 (100 rows) and batch 2 (50 rows).
+	concurrentDone := make(chan error, 1)
+	concurrentInterleaved := make(chan bool, 1)
+	go func() {
+		deadline := time.Now().Add(20 * time.Second)
+		interleaved := false
+		for time.Now().Before(deadline) {
+			var archived int
+			if err := rootDB.QueryRow(`SELECT COUNT(*) FROM w3fb.orders WHERE status = 'archived'`).Scan(&archived); err == nil && archived >= 100 {
+				interleaved = archived < 150
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		_, err := rootDB.Exec(`UPDATE w3fb.orders SET status = 'concurrent_writer_ok' WHERE id = 200`)
+		concurrentInterleaved <- interleaved
+		concurrentDone <- err
+	}()
+
 	exDone := env.waitStatus(ch.ID, model.SQLExecStatusSucceeded, 30*time.Second)
-	if exDone.RowsAffected != 4 || exDone.RecoveryCoords == nil || exDone.RecoveryCoords.PreMySQLGTID == "" || exDone.RecoveryCoords.MySQLGTID == "" || !strings.Contains(exDone.RecoveryCoords.PreSchemaDDL, "CREATE TABLE `orders`") {
-		t.Fatalf("expected 4 affected rows + complete pre/post MySQL GTID & schema DDL, got rows=%d coords=%+v", exDone.RowsAffected, exDone.RecoveryCoords)
+	if wErr := <-concurrentDone; wErr != nil {
+		t.Fatalf("concurrent writer UPDATE failed: %v", wErr)
+	}
+	if !<-concurrentInterleaved {
+		t.Fatalf("expected concurrent writer to commit strictly between batch 1 and batch 2")
+	}
+	if exDone.RowsAffected != 150 || exDone.CurrentBatch != 2 || exDone.RecoveryCoords == nil ||
+		exDone.RecoveryCoords.PreMySQLGTID == "" || exDone.RecoveryCoords.MySQLGTID == "" ||
+		exDone.RecoveryCoords.GTIDScope != model.GTIDScopeSessionExact ||
+		exDone.RecoveryCoords.CoordinatesIncomplete ||
+		len(exDone.RecoveryCoords.CommittedGTIDs) != 2 ||
+		!strings.Contains(exDone.RecoveryCoords.PreSchemaDDL, "CREATE TABLE `orders`") {
+		t.Fatalf("expected 150 affected rows across 2 batches + 2 exact session GTIDs, got rows=%d batches=%d coords=%+v",
+			exDone.RowsAffected, exDone.CurrentBatch, exDone.RecoveryCoords)
 	}
 
 	// 3. Mutate row id=2 externally to create real write drift!
@@ -468,7 +521,8 @@ func TestV190Wave3_MySQL80_RealBinlogvizFlashbackDriftAndRollback(t *testing.T) 
 		t.Fatalf("expected pinned flashbackPlan in recoveryCoords, got %+v", exWithPlan.RecoveryCoords)
 	}
 	fbPlan := exWithPlan.RecoveryCoords.FlashbackPlan
-	if fbPlan.PlanVersion != 2 || fbPlan.ConflictMode != "guard" || fbPlan.ConflictCount != 1 || fbPlan.EstimatedRows != 4 || fbPlan.WouldRefuse || len(fbPlan.PlanSHA256) != 64 {
+	if fbPlan.PlanVersion != 2 || fbPlan.ConflictMode != "guard" || fbPlan.ConflictCount != 1 || fbPlan.EstimatedRows != 150 ||
+		fbPlan.WouldRefuse || len(fbPlan.PlanSHA256) != 64 || len(fbPlan.ArtifactSHA256) != 64 || len(fbPlan.CommittedGTIDs) != 2 {
 		t.Fatalf("unexpected real binlogviz flashback plan summary: %+v", fbPlan)
 	}
 	// CRITICAL: ZERO PII sentinel anywhere in ControlHub DB!
@@ -502,7 +556,15 @@ func TestV190Wave3_MySQL80_RealBinlogvizFlashbackDriftAndRollback(t *testing.T) 
 		t.Fatalf("POST rollback (MySQL flashback) = %d %s", rbRec.Code, rbRec.Body.String())
 	}
 
-	// Pull-mode runner executes real `binlogviz flashback --conflict guard` + `binlogviz flashback verify` + stock `mysql`!
+	// P1 #7: pause/throttle_update on a queued/running flashback apply job MUST be rejected with 409!
+	fbPauseRec := doWave2JSON(t, env.router, http.MethodPost, fmt.Sprintf("/changes/%d/execution/control", ch.ID), env.editorToken, map[string]any{
+		"action": "pause",
+	})
+	if fbPauseRec.Code != http.StatusConflict || !strings.Contains(fbPauseRec.Body.String(), `"sql_exec_invalid_state"`) {
+		t.Fatalf("expected 409 sql_exec_invalid_state rejecting pause on flashback job, got %d %s", fbPauseRec.Code, fbPauseRec.Body.String())
+	}
+
+	// Pull-mode runner executes real `binlogviz flashback --conflict guard --include-gtids ...` + `verify` + stock `mysql`!
 	claimed, err = runner.RunOnce(context.Background())
 	if err != nil || !claimed {
 		t.Fatalf("runner.RunOnce(flashback-apply) claimed=%v err=%v", claimed, err)
@@ -513,7 +575,11 @@ func TestV190Wave3_MySQL80_RealBinlogvizFlashbackDriftAndRollback(t *testing.T) 
 		t.Fatalf("final execution status = %q, want rolled_back", exRolledBack.Status)
 	}
 
-	// Verify live MySQL 8.0 table state: rows 1,3,4 restored to 'pending', drifted row 2 kept 'manual_override', row 5 stayed 'other'!
+	// Verify live MySQL 8.0 table state:
+	// - rows 1, 3..150 (149 rows) restored to 'pending'
+	// - drifted row id=2 kept 'manual_override'
+	// - interleaved concurrent writer row id=200 STILL 'concurrent_writer_ok' (NOT undone!)
+	// - untouched row id=201 STILL 'nopfs_pending'
 	rows, err := rootDB.Query(`SELECT id, status FROM w3fb.orders ORDER BY id ASC`)
 	if err != nil {
 		t.Fatalf("query orders after flashback: %v", err)
@@ -528,21 +594,50 @@ func TestV190Wave3_MySQL80_RealBinlogvizFlashbackDriftAndRollback(t *testing.T) 
 		}
 		gotStatuses[id] = st
 	}
-	wantStatuses := map[int]string{
-		1: "pending",
-		2: "manual_override",
-		3: "pending",
-		4: "pending",
-		5: "other",
-	}
-	for id, want := range wantStatuses {
-		if gotStatuses[id] != want {
-			t.Fatalf("row id=%d status after binlogviz --conflict guard rollback = %q, want %q (all=%v)", id, gotStatuses[id], want, gotStatuses)
+	for i := 1; i <= 150; i++ {
+		want := "pending"
+		if i == 2 {
+			want = "manual_override"
 		}
+		if gotStatuses[i] != want {
+			t.Fatalf("row id=%d status after exact-GTID flashback = %q, want %q", i, gotStatuses[i], want)
+		}
+	}
+	if gotStatuses[200] != "concurrent_writer_ok" {
+		t.Fatalf("CRITICAL P0 #1 VIOLATION: interleaved concurrent writer row id=200 status = %q, want concurrent_writer_ok", gotStatuses[200])
+	}
+	if gotStatuses[201] != "nopfs_pending" {
+		t.Fatalf("row id=201 status = %q, want nopfs_pending", gotStatuses[201])
 	}
 	assertZeroPIIInControlHubDB(t, env.db, piiSentinel)
 
-	// 7. Deleting a runner referenced by change_sql_executions MUST fail with 409 db_ddl_runner_in_use (ON DELETE RESTRICT)!
+	// 7. P0 #1 fail-closed check: execution without exact session GTID evidence
+	// (no performance_schema privilege) MUST be rejected with 409 sql_exec_rollback_unavailable!
+	chNoPFS := env.createChange(ci.ID, env.prodEnvID, model.ChangeTypeDatabaseDML, "Wave 3 incomplete GTID evidence check")
+	code, body, planNoPFS := env.compilePlanRaw(chNoPFS.ID, map[string]any{
+		"sql":              "UPDATE orders SET status = 'nopfs_done' WHERE id = 201",
+		"execCredentialId": noPFSCred.ID,
+		"databaseName":     "w3fb",
+		"executionMode":    model.SQLExecModeDMLBatched,
+		"maxAffectedRows":  100,
+		"batchSize":        100,
+		"sleepMs":          0,
+		"maxLagMs":         0,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("compile nopfs dml_batched failed: %d %s", code, body)
+	}
+	env.submitApproveAndAdmit(chNoPFS.ID, planNoPFS, true)
+	exNoPFS := env.waitStatus(chNoPFS.ID, model.SQLExecStatusSucceeded, 30*time.Second)
+	if exNoPFS.RecoveryCoords == nil || !exNoPFS.RecoveryCoords.CoordinatesIncomplete || exNoPFS.RecoveryCoords.GTIDScope == model.GTIDScopeSessionExact {
+		t.Fatalf("expected coordinatesIncomplete=true without performance_schema SELECT, got %+v", exNoPFS.RecoveryCoords)
+	}
+	noPFSPlanRec := doWave2JSON(t, env.router, http.MethodPost, fmt.Sprintf("/changes/%d/execution/flashback-plan", chNoPFS.ID), env.editorToken, map[string]any{})
+	if noPFSPlanRec.Code != http.StatusConflict || !strings.Contains(noPFSPlanRec.Body.String(), `"sql_exec_rollback_unavailable"`) {
+		t.Fatalf("expected 409 sql_exec_rollback_unavailable on incomplete GTID evidence, got %d %s", noPFSPlanRec.Code, noPFSPlanRec.Body.String())
+	}
+
+	// 8. Deleting a runner referenced by change_sql_executions MUST fail with 409 db_ddl_runner_in_use (ON DELETE RESTRICT)!
 	delRec := doWave2JSON(t, env.router, http.MethodDelete, fmt.Sprintf("/admin/db-ddl-runners/%d", issued.Runner.ID), env.adminToken, nil)
 	if delRec.Code != http.StatusConflict || !strings.Contains(delRec.Body.String(), `"db_ddl_runner_in_use"`) {
 		t.Fatalf("DELETE referenced runner = %d %s, want 409 db_ddl_runner_in_use", delRec.Code, delRec.Body.String())
@@ -556,7 +651,7 @@ func TestWave3FakeGhostSubprocess(t *testing.T) {
 		return
 	}
 	mode := os.Getenv("CONTROLHUB_W3_FAKE_GHOST_MODE")
-	var sockPath, postponePath, panicPath string
+	var sockPath, postponePath, panicPath, assumeMaster string
 	for _, arg := range os.Args {
 		switch {
 		case strings.HasPrefix(arg, "--serve-socket-file="):
@@ -565,9 +660,11 @@ func TestWave3FakeGhostSubprocess(t *testing.T) {
 			postponePath = strings.TrimPrefix(arg, "--postpone-cut-over-flag-file=")
 		case strings.HasPrefix(arg, "--panic-flag-file="):
 			panicPath = strings.TrimPrefix(arg, "--panic-flag-file=")
+		case strings.HasPrefix(arg, "--assume-master-host="):
+			assumeMaster = strings.TrimPrefix(arg, "--assume-master-host=")
 		}
 	}
-	if sockPath == "" {
+	if sockPath == "" || assumeMaster == "" {
 		os.Exit(2)
 	}
 	_ = os.Remove(sockPath)
@@ -757,11 +854,32 @@ func TestV190Wave3_MySQL80_GhostPullRunnerLifecycleFreezeCutoverAndLeaseLoss(t *
 		t.Fatalf("expected 409 change_freeze_active blocking cut-over, got %d %s", cutFreezeRec.Code, cutFreezeRec.Body.String())
 	}
 
-	// Cancel freeze -> cut-over WITHOUT TOTP returns 403 sql_exec_step_up_required!
+	// Cancel freeze -> pause blocks cut-over (P1 #4 stop precedence) -> resume restores awaiting_cutover -> cut-over WITHOUT TOTP returns 403!
 	cancelFreezeRec := doWave2JSON(t, env.router, http.MethodPost, fmt.Sprintf("/governance-windows/%d/cancel", freezeWin.ID), env.adminToken, map[string]any{})
 	if cancelFreezeRec.Code != http.StatusOK {
 		t.Fatalf("cancel change_freeze = %d %s", cancelFreezeRec.Code, cancelFreezeRec.Body.String())
 	}
+	pauseRec := doWave2JSON(t, env.router, http.MethodPost, fmt.Sprintf("/changes/%d/execution/control", chGate.ID), env.editorToken, map[string]any{
+		"action": "pause",
+	})
+	if pauseRec.Code != http.StatusOK {
+		t.Fatalf("pause awaiting_cutover execution = %d %s", pauseRec.Code, pauseRec.Body.String())
+	}
+	cutWhilePaused := doWave2JSON(t, env.router, http.MethodPost, fmt.Sprintf("/changes/%d/execution/cut-over", chGate.ID), env.editorToken, map[string]any{
+		"totpCode": nextStepTOTPCode(t, env.editorTOTPSecret, env.clk),
+	})
+	if cutWhilePaused.Code != http.StatusConflict || !strings.Contains(cutWhilePaused.Body.String(), `"sql_exec_invalid_state"`) {
+		t.Fatalf("expected 409 sql_exec_invalid_state rejecting cut-over while pause pending/paused, got %d %s", cutWhilePaused.Code, cutWhilePaused.Body.String())
+	}
+	env.waitStatus(chGate.ID, model.SQLExecStatusPaused, 10*time.Second)
+	resumeRec := doWave2JSON(t, env.router, http.MethodPost, fmt.Sprintf("/changes/%d/execution/control", chGate.ID), env.editorToken, map[string]any{
+		"action": "resume",
+	})
+	if resumeRec.Code != http.StatusOK {
+		t.Fatalf("resume paused ghost execution = %d %s", resumeRec.Code, resumeRec.Body.String())
+	}
+	env.waitStatus(chGate.ID, model.SQLExecStatusAwaitingCutover, 10*time.Second)
+
 	cutNoTOTP := doWave2JSON(t, env.router, http.MethodPost, fmt.Sprintf("/changes/%d/execution/cut-over", chGate.ID), env.editorToken, map[string]any{})
 	if cutNoTOTP.Code != http.StatusForbidden || !strings.Contains(cutNoTOTP.Body.String(), `"sql_exec_step_up_required"`) {
 		t.Fatalf("expected 403 sql_exec_step_up_required on prod cut-over without TOTP, got %d %s", cutNoTOTP.Code, cutNoTOTP.Body.String())
@@ -809,15 +927,34 @@ func TestV190Wave3_MySQL80_GhostPullRunnerLifecycleFreezeCutoverAndLeaseLoss(t *
 	}()
 
 	exLeaseAwait := env.waitStatus(chLease.ID, model.SQLExecStatusAwaitingCutover, 15*time.Second)
+	// P1 #5: Transition runner-leased execution to paused, then expire lease!
+	// Both resume and cancel MUST be refused (409), the sweeper MUST sweep the
+	// expired paused runner execution to unknown WITH _orders_gho/_orders_ghc
+	// orphan guidance, AND postpone-cutover.flag MUST remain intact on disk!
+	if pRec := doWave2JSON(t, env.router, http.MethodPost, fmt.Sprintf("/changes/%d/execution/control", chLease.ID), env.editorToken, map[string]any{"action": "pause"}); pRec.Code != http.StatusOK {
+		t.Fatalf("pause chLease before lease expiry = %d %s", pRec.Code, pRec.Body.String())
+	}
+	env.waitStatus(chLease.ID, model.SQLExecStatusPaused, 10*time.Second)
 	// Force lease expiration in ControlHub DB to simulate network partition / lease loss!
 	if _, err := env.db.Exec(`UPDATE change_sql_executions SET lease_expires_at = UTC_TIMESTAMP(6) - INTERVAL 15 SECOND WHERE id = ?`, exLeaseAwait.ID); err != nil {
 		t.Fatalf("force expire lease: %v", err)
 	}
+	if rRec := doWave2JSON(t, env.router, http.MethodPost, fmt.Sprintf("/changes/%d/execution/control", chLease.ID), env.editorToken, map[string]any{"action": "resume"}); rRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 refusing resume on expired runner-leased paused execution, got %d %s", rRec.Code, rRec.Body.String())
+	}
+	if cRec := doWave2JSON(t, env.router, http.MethodPost, fmt.Sprintf("/changes/%d/execution/control", chLease.ID), env.editorToken, map[string]any{"action": "cancel"}); cRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 refusing cancel on expired runner-leased paused execution, got %d %s", cRec.Code, cRec.Body.String())
+	}
 	if err := <-run2ErrCh; err != nil {
 		t.Fatalf("runner2.RunOnce error after lease loss: %v", err)
 	}
-	// Control-plane sweeper transitions expired runner-held awaiting_cutover execution to unknown!
-	env.waitStatus(chLease.ID, model.SQLExecStatusUnknown, 15*time.Second)
+	// Control-plane sweeper transitions expired runner-held paused execution to unknown with orphan guidance!
+	exLeaseUnknown := env.waitStatus(chLease.ID, model.SQLExecStatusUnknown, 15*time.Second)
+	if exLeaseUnknown.RecoveryCoords == nil || exLeaseUnknown.RecoveryCoords.OrphanGuidance == nil ||
+		exLeaseUnknown.RecoveryCoords.OrphanGuidance.GhostTable != "_orders_gho" ||
+		exLeaseUnknown.RecoveryCoords.OrphanGuidance.ChangelogTable != "_orders_ghc" {
+		t.Fatalf("expected swept ghost unknown execution to include _orders_gho/_orders_ghc orphan guidance, got %+v", exLeaseUnknown.RecoveryCoords)
+	}
 
 	// CRITICAL INVARIANT: verify postpone-cutover.flag STILL EXISTS in workDir2 AND .my.cnf does NOT!
 	matches, _ := filepath.Glob(filepath.Join(workDir2, "chdr-*", "postpone-cutover.flag"))
@@ -937,7 +1074,12 @@ func TestV190Wave3_MySQL57_And_MariaDB114_GhostPrecheckGates(t *testing.T) {
 
 		mustExec(t, rootDB, `CREATE USER 'ghcheck'@'%' IDENTIFIED BY 'ghcheck-pass'`)
 		mustExec(t, rootDB, fmt.Sprintf(`GRANT SELECT, INSERT, UPDATE, DELETE, ALTER, INDEX, TRIGGER ON %s.* TO 'ghcheck'@'%%'`, dbName))
-		mustExec(t, rootDB, `GRANT REPLICATION CLIENT ON *.* TO 'ghcheck'@'%'`)
+		if checkGalera {
+			// MariaDB 10.5+ splits REPLICA MONITOR from REPLICATION CLIENT (BINLOG MONITOR).
+			mustExec(t, rootDB, `GRANT REPLICATION CLIENT, REPLICA MONITOR ON *.* TO 'ghcheck'@'%'`)
+		} else {
+			mustExec(t, rootDB, `GRANT REPLICATION CLIENT ON *.* TO 'ghcheck'@'%'`)
+		}
 
 		env := setupV190Wave3ControlPlane(t, "ch_v190_w3_"+label)
 		execDSN := fmt.Sprintf("ghcheck:ghcheck-pass@tcp(%s:%d)/%s", host, portNum, dbName)
@@ -988,6 +1130,14 @@ func TestV190Wave3_MySQL57_And_MariaDB114_GhostPrecheckGates(t *testing.T) {
 			t.Fatalf("%s binlog_row_image=MINIMAL expected 422, got %d %s", label, code, body)
 		}
 		mustExec(t, rootDB, `SET GLOBAL binlog_row_image = 'FULL'`)
+
+		// P0 #2: read_only = ON target rejected (must be writable primary)!
+		mustExec(t, rootDB, `SET GLOBAL read_only = ON`)
+		if code, body := tryCompile("ALTER TABLE clean_tbl ADD COLUMN note_ro VARCHAR(32) NULL"); code != http.StatusUnprocessableEntity {
+			mustExec(t, rootDB, `SET GLOBAL read_only = OFF`)
+			t.Fatalf("%s read_only=ON expected 422, got %d %s", label, code, body)
+		}
+		mustExec(t, rootDB, `SET GLOBAL read_only = OFF`)
 
 		// Live Galera / PXC wsrep_on=ON gate verification against live inspected metadata.
 		if checkGalera {

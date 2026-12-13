@@ -77,32 +77,38 @@ type UniqueKeyMeta struct {
 // TableSafetyMetadata holds live read-only table metadata verified before
 // emitting an immutable execution plan.
 type TableSafetyMetadata struct {
-	Engine                string
-	ServerFlavor          string
-	EngineVersion         string
-	VersionComment        string
-	DatabaseName          string
-	SchemaName            string
-	TableName             string
-	Exists                bool
-	IsBaseTable           bool
-	StorageEngine         string // e.g. "InnoDB" on MySQL/TiDB, "permanent" on PostgreSQL
-	PrimaryKeyColumns     []string
-	PrimaryKeyDataType    string // normalized: "int64" or "uint64"
-	NonNullUniqueKeys     []UniqueKeyMeta
-	Columns               map[string]ColumnMeta
-	TriggerCount          int
-	CascadeChildFKCount   int
-	InboundFKCount        int
-	OutboundFKCount       int
-	InheritanceCount      int
-	InnoDBTotalRowVers    *int64 // MySQL/Percona 8.0.29+ / 8.4+ TOTAL_ROW_VERSIONS
-	InnoDBTotalRowVersErr string // Non-empty when TOTAL_ROW_VERSIONS could not be read on >= 8.0.29
-	LogBin                bool
-	BinlogFormat          string
-	BinlogRowImage        string
-	WsrepOn               string
-	HasReplica            bool
+	Engine                  string
+	ServerFlavor            string
+	EngineVersion           string
+	VersionComment          string
+	DatabaseName            string
+	SchemaName              string
+	TableName               string
+	Exists                  bool
+	IsBaseTable             bool
+	StorageEngine           string // e.g. "InnoDB" on MySQL/TiDB, "permanent" on PostgreSQL
+	PrimaryKeyColumns       []string
+	PrimaryKeyDataType      string // normalized: "int64" or "uint64"
+	NonNullUniqueKeys       []UniqueKeyMeta
+	Columns                 map[string]ColumnMeta
+	TriggerCount            int
+	CascadeChildFKCount     int
+	InboundFKCount          int
+	OutboundFKCount         int
+	InheritanceCount        int
+	InnoDBTotalRowVers      *int64 // MySQL/Percona 8.0.29+ / 8.4+ TOTAL_ROW_VERSIONS
+	InnoDBTotalRowVersErr   string // Non-empty when TOTAL_ROW_VERSIONS could not be read on >= 8.0.29
+	LogBin                  bool
+	BinlogFormat            string
+	BinlogRowImage          string
+	WsrepOn                 string
+	WsrepProbeError         string
+	IsReplica               bool
+	ReplicaStatusProbeError string
+	ReadOnly                bool
+	SuperReadOnly           bool
+	ReadOnlyProbeError      string
+	HasReplica              bool
 }
 
 // ParsedDDLTarget identifies the single target table (and optional object name)

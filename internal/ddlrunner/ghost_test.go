@@ -154,6 +154,7 @@ func TestBuildGhostArgsClosedAndNoSecrets(t *testing.T) {
 		"--conf=/tmp/run/.my.cnf",
 		"--host=10.0.0.5",
 		"--port=3306",
+		"--assume-master-host=10.0.0.5:3306",
 		"--database=appdb",
 		"--table=orders",
 		"--alter=ADD COLUMN note VARCHAR(64)",
@@ -218,7 +219,13 @@ func TestBuildGhostArgsClosedAndNoSecrets(t *testing.T) {
 }
 
 func TestGhostSocketClientRealUnixSocket(t *testing.T) {
-	sockPath := filepath.Join(t.TempDir(), "gh-ost.sock")
+	// P2 #16: Use short /tmp dir so macOS 104-byte sun_path limit never overflows under default TMPDIR.
+	sockDir, err := os.MkdirTemp("/tmp", "ch-ghost-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "g.sock")
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatalf("listen unix: %v", err)
@@ -336,7 +343,7 @@ func TestFakeGhostHelperProcess(t *testing.T) {
 
 	if mode == "crash_before_cutover" {
 		time.Sleep(120 * time.Millisecond)
-		fmt.Fprintln(os.Stderr, "simulated gh-ost copy error before cut-over")
+		fmt.Fprintln(os.Stderr, "Duplicate entry 'PII_ROW_SENTINEL_999' for key 'uk_email'")
 		os.Exit(1)
 	}
 
@@ -577,6 +584,10 @@ func TestRunGhostJobPostponeFlagInvariants(t *testing.T) {
 		if res.Outcome != model.SQLExecStatusFailed {
 			t.Fatalf("outcome = %q, want failed", res.Outcome)
 		}
+		// P1 #11: Raw subprocess stderr PII MUST NEVER appear in ErrorSummary!
+		if strings.Contains(res.ErrorSummary, "PII_ROW_SENTINEL_999") {
+			t.Fatalf("SECURITY VIOLATION: raw stderr PII leaked into ErrorSummary: %q", res.ErrorSummary)
+		}
 		if res.OrphanGuidance == nil || res.OrphanGuidance.GhostTable != "_orders_gho" {
 			t.Fatalf("expected orphan guidance on failure, got %+v", res.OrphanGuidance)
 		}
@@ -584,4 +595,73 @@ func TestRunGhostJobPostponeFlagInvariants(t *testing.T) {
 			t.Fatalf("CRITICAL VIOLATION: postpone flag file was deleted on error: %v", err)
 		}
 	})
+}
+
+type hangingRenewClient struct {
+	job       model.DDLRunnerClaimedJob
+	claimed   bool
+	blockCh   chan struct{}
+	completed bool
+}
+
+func (c *hangingRenewClient) Heartbeat(context.Context, model.DDLRunnerHeartbeatRequest) (model.DDLRunnerHeartbeatResponse, error) {
+	return model.DDLRunnerHeartbeatResponse{}, nil
+}
+
+func (c *hangingRenewClient) Claim(context.Context) (model.DDLRunnerClaimedJob, error) {
+	if c.claimed {
+		return model.DDLRunnerClaimedJob{Claimed: false}, nil
+	}
+	c.claimed = true
+	return c.job, nil
+}
+
+func (c *hangingRenewClient) RenewLease(ctx context.Context, _ uint64, _ model.DDLRunnerLeaseRequest) (model.DDLRunnerLeaseResponse, error) {
+	select {
+	case <-ctx.Done():
+		return model.DDLRunnerLeaseResponse{}, ctx.Err()
+	case <-c.blockCh:
+		return model.DDLRunnerLeaseResponse{}, nil
+	}
+}
+
+func (c *hangingRenewClient) Complete(_ context.Context, execID uint64, req model.DDLRunnerCompleteRequest) (model.DDLRunnerCompleteResponse, error) {
+	c.completed = true
+	return model.DDLRunnerCompleteResponse{ExecutionID: execID, Status: req.Outcome}, nil
+}
+
+func TestRunnerLeaseWatchdogCancelsEvenWhenRenewHangs(t *testing.T) {
+	workDir := t.TempDir()
+	exp := time.Now().UTC().Add(500 * time.Millisecond)
+	job := baseGhostClaimedJob("exec_hang")
+	job.LeaseToken = "tok-hang"
+	job.AttemptEpoch = 1
+	job.LeaseExpiresAt = &exp
+
+	client := &hangingRenewClient{job: job, blockCh: make(chan struct{})}
+	defer close(client.blockCh)
+
+	r := NewRunner(client, RunnerConfig{
+		GhOstBinary:        makeFakeGhostWrapperScript(t, "normal"),
+		WorkDir:            workDir,
+		LeaseRenewInterval: 50 * time.Millisecond,
+		LeaseSafetyMargin:  200 * time.Millisecond,
+		SocketPollInterval: 30 * time.Millisecond,
+		GhostPrecheck:      func(context.Context, model.DDLRunnerClaimedJob) error { return nil },
+	})
+
+	start := time.Now()
+	claimed, err := r.RunOnce(context.Background())
+	elapsed := time.Since(start)
+	if err != nil || !claimed {
+		t.Fatalf("RunOnce claimed=%v err=%v", claimed, err)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("watchdog did not cancel promptly on hung RenewLease (elapsed=%v)", elapsed)
+	}
+	// CRITICAL INVARIANT: postpone flag preserved on watchdog lease expiry!
+	matches, _ := filepath.Glob(filepath.Join(workDir, "chdr-*", "postpone-cutover.flag"))
+	if len(matches) != 1 {
+		t.Fatalf("expected postpone-cutover.flag preserved after watchdog lease loss, got %v", matches)
+	}
 }

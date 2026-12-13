@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -81,10 +82,15 @@ func BuildGhostArgs(in GhostArgvInput) ([]string, error) {
 		return nil, err
 	}
 
+	hostTrim := strings.TrimSpace(in.Host)
+	assumeMaster := net.JoinHostPort(hostTrim, strconv.Itoa(in.Port))
 	args := []string{
 		"--conf=" + in.MyCNFPath,
-		"--host=" + strings.TrimSpace(in.Host),
+		"--host=" + hostTrim,
 		"--port=" + strconv.Itoa(in.Port),
+		// P0 #2: Pin gh-ost's write applier strictly to the approved target CI endpoint
+		// so gh-ost can NEVER discover and mutate an unreviewed upstream primary.
+		"--assume-master-host=" + assumeMaster,
 		"--database=" + strings.TrimSpace(in.Database),
 		"--table=" + strings.TrimSpace(in.Table),
 		"--alter=" + alter,
@@ -105,7 +111,7 @@ func BuildGhostArgs(in GhostArgvInput) ([]string, error) {
 		args = append(args, "--allow-on-master")
 	}
 	switch strings.ToLower(strings.TrimSpace(in.TLSConfig)) {
-	case "true", "preferred":
+	case "true", "verify_identity", "verify-identity", "verify_ca", "verify-ca", "preferred":
 		args = append(args, "--ssl")
 	case "skip-verify":
 		args = append(args, "--ssl", "--ssl-allow-insecure")
@@ -371,7 +377,7 @@ func RunGhostJob(ctx context.Context, job model.DDLRunnerClaimedJob, opts GhostR
 
 	if err := cmd.Start(); err != nil {
 		res.ErrorCode = "internal_error"
-		res.ErrorSummary = sanitizeRunnerError(fmt.Sprintf("start gh-ost: %v", err))
+		res.ErrorSummary = formatControlledExitError("gh-ost", "startup", err)
 		return res
 	}
 
@@ -458,9 +464,10 @@ func RunGhostJob(ctx context.Context, job model.DDLRunnerClaimedJob, opts GhostR
 		case model.SQLExecSignalApproveCutover:
 			// CRITICAL INVARIANT: ONLY remove postponeFlagPath when ALL hold:
 			// 1) ctx is live (no SIGTERM/cancel),
-			// 2) lease is valid and not expired/lost,
-			// 3) live change freeze is NOT active.
-			if ctx.Err() != nil || snap.LeaseLost || snap.FreezeActive || !snap.HasValidLease(time.Now().UTC()) {
+			// 2) no local cancel/pause is active,
+			// 3) lease is valid and not expired/lost,
+			// 4) live change freeze is NOT active.
+			if ctx.Err() != nil || cancelIssued || pausedState || snap.LeaseLost || snap.FreezeActive || !snap.HasValidLease(time.Now().UTC()) {
 				return
 			}
 			if bounds.CutoverRequired && postponeFlagPath != "" && !cutoverRemoved {
@@ -591,17 +598,18 @@ done:
 
 	// If cut-over was already released (or not postponed) and gh-ost failed, the
 	// table swap state is uncertain -> fail closed to unknown with orphan guidance.
+	// P1 #11: NEVER include raw subprocess stderr/stdout tail in error_summary!
 	if cutoverRemoved || !bounds.CutoverRequired {
 		res.Outcome = model.SQLExecStatusUnknown
 		res.ErrorCode = "sql_exec_uncertain"
-		res.ErrorSummary = sanitizeRunnerError(fmt.Sprintf("gh-ost exited with error during/after cut-over: %v (%s)", waitErr, tailBuf.String()))
+		res.ErrorSummary = formatControlledExitError("gh-ost", "cut-over phase", waitErr)
 		res.OrphanGuidance = BuildGhostOrphanGuidance(tableName)
 		return res
 	}
 
 	res.Outcome = model.SQLExecStatusFailed
 	res.ErrorCode = "sql_exec_failed"
-	res.ErrorSummary = sanitizeRunnerError(fmt.Sprintf("gh-ost failed before cut-over: %v (%s)", waitErr, tailBuf.String()))
+	res.ErrorSummary = formatControlledExitError("gh-ost", "copy phase before cut-over", waitErr)
 	res.OrphanGuidance = BuildGhostOrphanGuidance(tableName)
 	return res
 }

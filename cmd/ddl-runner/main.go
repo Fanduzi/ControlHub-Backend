@@ -26,6 +26,7 @@ func main() {
 		binlogvizBinary       string
 		mysqlBinary           string
 		workDir               string
+		sslCAFile             string
 		pollInterval          time.Duration
 		heartbeatInterval     time.Duration
 		leaseRenewInterval    time.Duration
@@ -40,6 +41,7 @@ func main() {
 	flag.StringVar(&binlogvizBinary, "binlogviz-binary", envOrDefault("CONTROLHUB_BINLOGVIZ_BINARY", "binlogviz"), "Path to binlogviz binary")
 	flag.StringVar(&mysqlBinary, "mysql-binary", envOrDefault("CONTROLHUB_MYSQL_BINARY", "mysql"), "Path to stock mysql client binary")
 	flag.StringVar(&workDir, "work-dir", envOrDefault("CONTROLHUB_DDL_RUNNER_WORK_DIR", ""), "Private 0700 working directory for per-job flag/socket/config files")
+	flag.StringVar(&sslCAFile, "ssl-ca", envOrDefault("CONTROLHUB_DDL_RUNNER_SSL_CA", ""), "Optional CA PEM file path for verified TLS connections to MySQL")
 	flag.DurationVar(&pollInterval, "poll-interval", 3*time.Second, "Claim polling interval")
 	flag.DurationVar(&heartbeatInterval, "heartbeat-interval", 25*time.Second, "Heartbeat interval")
 	flag.DurationVar(&leaseRenewInterval, "lease-renew-interval", 20*time.Second, "Active job lease renewal interval")
@@ -70,6 +72,7 @@ func main() {
 		BinlogvizBinary:       binlogvizBinary,
 		MySQLBinary:           mysqlBinary,
 		WorkDir:               workDir,
+		SSLCAFile:             sslCAFile,
 		PollInterval:          pollInterval,
 		HeartbeatInterval:     heartbeatInterval,
 		LeaseRenewInterval:    leaseRenewInterval,

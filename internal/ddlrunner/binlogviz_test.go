@@ -157,6 +157,102 @@ func TestBuildBinlogvizFlashbackArgs(t *testing.T) {
 	if localArgs[len(localArgs)-1] != "/tmp/run/binlogs/mysql-bin.000003" {
 		t.Fatalf("expected binlog path as trailing positional arg, got %v", localArgs)
 	}
+
+	// P0 #1: Missing --include-gtids MUST fail closed.
+	if _, err := BuildBinlogvizFlashbackArgs(BinlogvizArgsInput{
+		Plan:         true,
+		ConflictMode: "guard",
+		IncludeTable: "appdb.orders",
+		Remote:       true,
+		DefaultsFile: "/tmp/run/.my.cnf",
+		Host:         "10.0.0.5",
+		Port:         3306,
+	}); err == nil {
+		t.Fatal("expected missing --include-gtids to fail closed")
+	}
+}
+
+func TestResolveFlashbackTLSModesAndMySQLArgs(t *testing.T) {
+	// P1 #9: tls=true MUST map to verified verify_identity / VERIFY_IDENTITY, never unverified required!
+	bv, my, err := ResolveFlashbackTLSModes("true", true)
+	if err != nil || bv != "verify_identity" || my != "VERIFY_IDENTITY" {
+		t.Fatalf("ResolveFlashbackTLSModes(true, prod) = (%q, %q, %v)", bv, my, err)
+	}
+	bv, my, err = ResolveFlashbackTLSModes("verify_ca", true)
+	if err != nil || bv != "verify_ca" || my != "VERIFY_CA" {
+		t.Fatalf("ResolveFlashbackTLSModes(verify_ca, prod) = (%q, %q, %v)", bv, my, err)
+	}
+	for _, weak := range []string{"", "preferred", "false", "skip-verify", "required"} {
+		if _, _, err := ResolveFlashbackTLSModes(weak, true); err == nil {
+			t.Fatalf("expected production TLS mode %q to be rejected", weak)
+		}
+	}
+	// Non-prod allows preferred / disabled cleanly.
+	bv, my, err = ResolveFlashbackTLSModes("", false)
+	if err != nil || bv != "preferred" || my != "PREFERRED" {
+		t.Fatalf("ResolveFlashbackTLSModes('', nonprod) = (%q, %q, %v)", bv, my, err)
+	}
+
+	mysqlArgs := BuildMySQLApplyArgs("/tmp/run/.my.cnf", MySQLTargetConfig{Host: "db.prod", Port: 3306}, "VERIFY_IDENTITY", "/etc/ssl/ca.pem")
+	if mysqlArgs[0] != "--defaults-file=/tmp/run/.my.cnf" {
+		t.Fatalf("--defaults-file must be first mysql arg, got %v", mysqlArgs)
+	}
+	if !slices.Contains(mysqlArgs, "--ssl-mode=VERIFY_IDENTITY") || !slices.Contains(mysqlArgs, "--ssl-ca=/etc/ssl/ca.pem") {
+		t.Fatalf("missing verified TLS flags in mysql args: %v", mysqlArgs)
+	}
+}
+
+func TestRunFlashbackPlanRejectsIncompleteGTIDsAndNeverLeaksStderrPII(t *testing.T) {
+	// P0 #1: server_global or incomplete coords must fail closed with sql_exec_rollback_unavailable.
+	jobGlobal := model.DDLRunnerClaimedJob{
+		ExecutionKey: "exec_global",
+		DatabaseName: "appdb",
+		TableName:    "orders",
+		TargetDSN:    "u:p@tcp(127.0.0.1:3306)/appdb",
+		RecoveryCoords: &model.SQLExecRecoveryCoords{
+			Engine:       model.DBExecEngineMySQL,
+			PreMySQLGTID: "11111111-1111-1111-1111-111111111111:1",
+			MySQLGTID:    "11111111-1111-1111-1111-111111111111:2",
+			GTIDScope:    model.GTIDScopeServerGlobal,
+		},
+	}
+	resGlobal := RunFlashbackPlan(context.Background(), jobGlobal, BinlogvizRunOptions{WorkDir: t.TempDir()})
+	if resGlobal.Outcome != model.SQLExecStatusFailed || resGlobal.ErrorCode != model.SQLExecErrRollbackUnavailable {
+		t.Fatalf("expected sql_exec_rollback_unavailable for server_global coords, got %+v", resGlobal)
+	}
+
+	// P1 #11: Failing binlogviz binary emitting PII sentinel on stderr MUST NOT leak PII into ErrorSummary!
+	fakeBin := filepath.Join(t.TempDir(), "fake-binlogviz")
+	script := "#!/bin/sh\necho \"ERROR: Duplicate entry 'PII_ROW_SENTINEL_999'\" >&2\nexit 6\n"
+	if err := os.WriteFile(fakeBin, []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake binlogviz: %v", err)
+	}
+	jobExact := model.DDLRunnerClaimedJob{
+		ExecutionKey: "exec_pii",
+		DatabaseName: "appdb",
+		TableName:    "orders",
+		TargetHost:   "127.0.0.1",
+		TargetPort:   3306,
+		TargetDSN:    "u:p@tcp(127.0.0.1:3306)/appdb",
+		RecoveryCoords: &model.SQLExecRecoveryCoords{
+			Engine:         model.DBExecEngineMySQL,
+			GTIDScope:      model.GTIDScopeSessionExact,
+			CommittedGTIDs: []string{"11111111-1111-1111-1111-111111111111:5"},
+			PreBinlogFile:  "mysql-bin.000001",
+			PreBinlogPos:   154,
+		},
+	}
+	resPII := RunFlashbackPlan(context.Background(), jobExact, BinlogvizRunOptions{
+		BinlogvizBinary:       fakeBin,
+		WorkDir:               t.TempDir(),
+		AllowInsecureLocalDev: true,
+	})
+	if resPII.Outcome != model.SQLExecStatusFailed {
+		t.Fatalf("expected failed outcome, got %+v", resPII)
+	}
+	if strings.Contains(resPII.ErrorSummary, "PII_ROW_SENTINEL_999") {
+		t.Fatalf("SECURITY VIOLATION: raw binlogviz stderr PII leaked into ErrorSummary: %q", resPII.ErrorSummary)
+	}
 }
 
 func TestParseBinlogvizApplyOutput(t *testing.T) {
@@ -265,5 +361,42 @@ func TestFetchBinlogServerSegments(t *testing.T) {
 	info, err := os.Stat(paths[0])
 	if err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("segment file mode = %v (err=%v), want 0600", info.Mode().Perm(), err)
+	}
+
+	// P1 #10: Authorization header formats as "Bearer <token>", ambiguous multi-task lookup fails closed, and >32 segments fails closed!
+	var sawBearer string
+	ambigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawBearer = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"exists":true,"count":2,"task_ids":["t1","t2"]}`))
+	}))
+	defer ambigSrv.Close()
+	if _, err := FetchBinlogServerSegments(context.Background(), model.DDLRunnerBinlogServerBundle{
+		BaseURL:    ambigSrv.URL,
+		LookupHost: "db.internal",
+		LookupPort: 3306,
+		AuthHeader: "Authorization",
+		AuthToken:  "tok-123",
+	}, "", filepath.Join(t.TempDir(), "ambig"), true); err == nil {
+		t.Fatal("expected ambiguous multi-task BinlogServer lookup to fail closed")
+	}
+	if sawBearer != "Bearer tok-123" {
+		t.Fatalf("Authorization header = %q, want 'Bearer tok-123'", sawBearer)
+	}
+
+	manySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		var items []map[string]string
+		for i := 1; i <= maxBinlogServerDownloadFiles+1; i++ {
+			items = append(items, map[string]string{"file_name": "mysql-bin." + strings.Repeat("0", 4) + string(rune('a'+(i%26))) + string(rune('a'+(i/26)))})
+		}
+		_ = json.NewEncoder(w).Encode(items)
+	}))
+	defer manySrv.Close()
+	if _, err := FetchBinlogServerSegments(context.Background(), model.DDLRunnerBinlogServerBundle{
+		BaseURL: manySrv.URL,
+		TaskID:  "task-many",
+	}, "", filepath.Join(t.TempDir(), "many"), true); err == nil {
+		t.Fatal("expected >32 BinlogServer segments to fail closed instead of silently truncating")
 	}
 }

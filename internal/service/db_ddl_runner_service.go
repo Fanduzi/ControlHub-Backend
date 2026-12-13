@@ -368,7 +368,9 @@ func (s *DBDDLRunnerService) ClaimJob(ctx context.Context, runner model.DBDDLRun
 		ControlSignal:               claimed.ControlSignal,
 	}
 
-	if len(claimed.BinlogServerConfigJSON) > 0 && string(claimed.BinlogServerConfigJSON) != "null" {
+	// P1 #10: Attach BinlogServer archive bundle ONLY for flashback jobs (NEVER mysql_ghost).
+	if (claimed.JobKind == model.DDLRunnerJobKindFlashbackPlan || claimed.JobKind == model.DDLRunnerJobKindFlashbackApply) &&
+		len(claimed.BinlogServerConfigJSON) > 0 && string(claimed.BinlogServerConfigJSON) != "null" {
 		var bs struct {
 			BaseURL    string `json:"baseUrl"`
 			TaskID     string `json:"taskId"`
@@ -376,11 +378,19 @@ func (s *DBDDLRunnerService) ClaimJob(ctx context.Context, runner model.DBDDLRun
 			LookupPort int    `json:"lookupPort"`
 		}
 		if json.Unmarshal(claimed.BinlogServerConfigJSON, &bs) == nil && strings.TrimSpace(bs.BaseURL) != "" {
+			lookupHost := strings.TrimSpace(bs.LookupHost)
+			if lookupHost == "" {
+				lookupHost = strings.TrimSpace(claimed.TargetHost)
+			}
+			lookupPort := bs.LookupPort
+			if lookupPort <= 0 {
+				lookupPort = claimed.TargetPort
+			}
 			out.BinlogServer = &model.DDLRunnerBinlogServerBundle{
 				BaseURL:    strings.TrimSpace(bs.BaseURL),
 				TaskID:     strings.TrimSpace(bs.TaskID),
-				LookupHost: strings.TrimSpace(bs.LookupHost),
-				LookupPort: bs.LookupPort,
+				LookupHost: lookupHost,
+				LookupPort: lookupPort,
 				AuthHeader: s.binlogServerAuthHeader,
 				AuthToken:  s.binlogServerAuthToken,
 			}
@@ -489,8 +499,25 @@ func sanitizeRunnerBoundedText(raw string, maxLen int) string {
 }
 
 func sanitizeFlashbackPlanSummary(in model.SQLExecFlashbackPlanSummary) model.SQLExecFlashbackPlanSummary {
+	artifactSHA := strings.ToLower(strings.TrimSpace(in.ArtifactSHA256))
+	if !model.IsValidLowerHex64(artifactSHA) {
+		artifactSHA = ""
+	}
+	gtids := make([]string, 0, len(in.CommittedGTIDs))
+	for i, g := range in.CommittedGTIDs {
+		if i >= 2048 {
+			break
+		}
+		if clean := sanitizeRunnerShortASCII(g, 128); clean != "" {
+			gtids = append(gtids, clean)
+		}
+	}
 	out := model.SQLExecFlashbackPlanSummary{
 		PlanVersion:       in.PlanVersion,
+		ArtifactSHA256:    artifactSHA,
+		DatabaseName:      sanitizeRunnerShortASCII(in.DatabaseName, 128),
+		TableName:         sanitizeRunnerShortASCII(in.TableName, 128),
+		CommittedGTIDs:    gtids,
 		Transactions:      max(in.Transactions, 0),
 		EstimatedRows:     max(in.EstimatedRows, 0),
 		DMLCounts:         in.DMLCounts,

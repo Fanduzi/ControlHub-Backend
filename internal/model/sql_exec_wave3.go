@@ -40,6 +40,9 @@ const (
 	FlashbackSourceLiveBinlog   = "live_binlog"
 	FlashbackSourceBinlogServer = "binlog_server"
 
+	GTIDScopeSessionExact = "session_exact"
+	GTIDScopeServerGlobal = "server_global"
+
 	DDLRunnerImageDigestHeader = "X-ControlHub-Runner-Image-Digest"
 )
 
@@ -237,6 +240,10 @@ type SQLExecFlashbackPlanWarning struct {
 type SQLExecFlashbackPlanSummary struct {
 	PlanVersion       int                           `json:"planVersion"`
 	PlanSHA256        string                        `json:"planSha256"`
+	ArtifactSHA256    string                        `json:"artifactSha256,omitempty"`
+	DatabaseName      string                        `json:"databaseName,omitempty"`
+	TableName         string                        `json:"tableName,omitempty"`
+	CommittedGTIDs    []string                      `json:"committedGtids,omitempty"`
 	Transactions      int                           `json:"transactions"`
 	EstimatedRows     int                           `json:"estimatedRows"`
 	Tables            []SQLExecFlashbackPlanTable   `json:"tables"`
@@ -252,10 +259,16 @@ type SQLExecFlashbackPlanSummary struct {
 }
 
 // ComputeFlashbackPlanSHA256 deterministically hashes the sanitized plan summary
-// (excluding timestamps and self-digest) for anti-TOCTOU rollback verification.
+// together with the exact undo script artifact SHA-256, target database/table,
+// and exact committed GTIDs (excluding timestamps and self-digest) for strict
+// anti-TOCTOU rollback verification.
 func ComputeFlashbackPlanSHA256(s SQLExecFlashbackPlanSummary) string {
 	type canonical struct {
 		PlanVersion       int                           `json:"planVersion"`
+		ArtifactSHA256    string                        `json:"artifactSha256,omitempty"`
+		DatabaseName      string                        `json:"databaseName,omitempty"`
+		TableName         string                        `json:"tableName,omitempty"`
+		CommittedGTIDs    []string                      `json:"committedGtids,omitempty"`
 		Transactions      int                           `json:"transactions"`
 		EstimatedRows     int                           `json:"estimatedRows"`
 		Tables            []SQLExecFlashbackPlanTable   `json:"tables"`
@@ -271,8 +284,18 @@ func ComputeFlashbackPlanSHA256(s SQLExecFlashbackPlanSummary) string {
 	if tables == nil {
 		tables = []SQLExecFlashbackPlanTable{}
 	}
+	gtids := make([]string, 0, len(s.CommittedGTIDs))
+	for _, g := range s.CommittedGTIDs {
+		if trimmed := strings.TrimSpace(g); trimmed != "" {
+			gtids = append(gtids, trimmed)
+		}
+	}
 	raw, _ := json.Marshal(canonical{
 		PlanVersion:       s.PlanVersion,
+		ArtifactSHA256:    strings.ToLower(strings.TrimSpace(s.ArtifactSHA256)),
+		DatabaseName:      strings.TrimSpace(s.DatabaseName),
+		TableName:         strings.TrimSpace(s.TableName),
+		CommittedGTIDs:    gtids,
 		Transactions:      s.Transactions,
 		EstimatedRows:     s.EstimatedRows,
 		Tables:            tables,

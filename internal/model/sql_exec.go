@@ -446,6 +446,7 @@ type SQLExecRecoveryCoords struct {
 	ServerFlavor          string                       `json:"serverFlavor,omitempty"`
 	PreMySQLGTID          string                       `json:"preMysqlGtidExecuted,omitempty"`
 	MySQLGTID             string                       `json:"mysqlGtidExecuted,omitempty"`
+	CommittedGTIDs        []string                     `json:"committedGtids,omitempty"`
 	GTIDScope             string                       `json:"gtidScope,omitempty"`
 	GTIDTruncated         bool                         `json:"gtidTruncated,omitempty"`
 	PreBinlogFile         string                       `json:"preBinlogFile,omitempty"`

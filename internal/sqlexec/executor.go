@@ -127,6 +127,8 @@ func (e *Executor) executeMySQLSingleTX(
 	_ = conn.QueryRowContext(ctx, `SELECT @@version_comment`).Scan(&preComment)
 	preIdent := ParseServerIdentity(engine, preVer, preComment.String)
 	preCoords := captureMySQLPreExecCoords(ctx, conn, preIdent, step.DatabaseName, step.TableName)
+	gtidTracker := newMySQLSessionGTIDTracker(ctx, conn, preIdent)
+	gtidTracker.PrepareBeforeTx(ctx, conn)
 
 	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
@@ -284,7 +286,9 @@ func (e *Executor) executeMySQLSingleTX(
 	}
 	committed = true
 
-	// Best-effort post-commit GTID/binlog capture preserving pre-execution coords & SHOW CREATE TABLE.
+	// Capture THIS connection's exact committed GTID immediately after COMMIT,
+	// then merge post-exec global/binlog coordinates preserving exact GTID scope.
+	gtidTracker.RecordCommittedTx(conn, coords, totalAffected)
 	coords = enrichMySQLPostExecCoords(conn, preIdent, coords)
 	return ExecResult{
 		Outcome:        ExecOutcomeSucceeded,

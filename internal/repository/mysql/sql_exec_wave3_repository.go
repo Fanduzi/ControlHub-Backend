@@ -59,6 +59,11 @@ func (r *SQLExecRepository) ApproveCutoverWithAudit(
 	if curExec.Status != model.SQLExecStatusAwaitingCutover || curExec.ExecutionMode != model.SQLExecModeMySQLGhost {
 		return model.ChangeSQLExecution{}, service.ErrSQLExecInvalidState
 	}
+	// P1 #4: Reject cut-over if an unacknowledged cancel or pause signal is pending.
+	if curExec.SignalSeq > curExec.AckedSignalSeq &&
+		(curExec.ControlSignal == model.SQLExecSignalCancel || curExec.ControlSignal == model.SQLExecSignalPause) {
+		return model.ChangeSQLExecution{}, service.ErrSQLExecInvalidState
+	}
 
 	// Verify active non-expired runner lease before authorizing cut-over.
 	var leaseExpRaw sql.NullString
@@ -107,26 +112,30 @@ func (r *SQLExecRepository) ApproveCutoverWithAudit(
 			ResourceID:    &tResID,
 		}),
 	)
-	for _, bw := range blocking {
-		if !curChange.FreezeOverride ||
-			curChange.FreezeOverrideWindowID == nil ||
-			bw.ID != *curChange.FreezeOverrideWindowID ||
-			!bw.AllowEmergencyOverride {
-			return model.ChangeSQLExecution{}, service.ErrChangeFreezeActive
-		}
+	// P1 #4: Cut-over requires ZERO active freezes (never exempt an earlier admission freeze override).
+	if len(blocking) > 0 {
+		return model.ChangeSQLExecution{}, service.ErrChangeFreezeActive
 	}
 
 	nextSeq := curExec.SignalSeq + 1
-	if _, err := tx.ExecContext(ctx, `
+	cutRes, err := tx.ExecContext(ctx, `
 		update change_sql_executions
 		set control_signal = 'approve_cutover',
 		    signal_seq = ?,
 		    step_up_proof_ref = ?,
 		    version = version + 1,
 		    updated_at = ?
-		where id = ? and status = 'awaiting_cutover'
-	`, nextSeq, stepUpProofRef, dbNowStr, curExec.ID); err != nil {
+		where id = ?
+		  and status = 'awaiting_cutover'
+		  and lease_token is not null
+		  and lease_expires_at is not null
+		  and lease_expires_at > utc_timestamp(6)
+	`, nextSeq, stepUpProofRef, dbNowStr, curExec.ID)
+	if err != nil {
 		return model.ChangeSQLExecution{}, fmt.Errorf("approve cutover signal: %w", err)
+	}
+	if n, aErr := cutRes.RowsAffected(); aErr != nil || n != 1 {
+		return model.ChangeSQLExecution{}, service.ErrSQLExecInvalidState
 	}
 
 	targetResID := curExec.TargetResourceID
@@ -224,7 +233,7 @@ func (r *SQLExecRepository) EnqueueFlashbackPlanWithAudit(
 	}
 	if curExec.Engine != model.DBExecEngineMySQL ||
 		(curExec.ExecutionMode != model.SQLExecModeDMLSingleTX && curExec.ExecutionMode != model.SQLExecModeDMLBatched) ||
-		curExec.RecoveryCoords == nil {
+		!hasVerifiedSessionExactGTIDs(curExec.RecoveryCoords) {
 		return model.ChangeSQLExecutionFlashbackPlanResponse{}, service.ErrSQLExecRollbackUnavailable
 	}
 
@@ -366,7 +375,7 @@ func (r *SQLExecRepository) BeginMySQLFlashbackRollbackWithAudit(
 	}
 	if curExec.Engine != model.DBExecEngineMySQL ||
 		(curExec.ExecutionMode != model.SQLExecModeDMLSingleTX && curExec.ExecutionMode != model.SQLExecModeDMLBatched) ||
-		curExec.RecoveryCoords == nil ||
+		!hasVerifiedSessionExactGTIDs(curExec.RecoveryCoords) ||
 		curExec.RecoveryCoords.FlashbackPlan == nil ||
 		strings.TrimSpace(curExec.RecoveryCoords.FlashbackPlanSHA256) == "" ||
 		curExec.RecoveryCoords.FlashbackPlan.WouldRefuse {
@@ -504,4 +513,66 @@ func (r *SQLExecRepository) BeginMySQLFlashbackRollbackWithAudit(
 		return model.ChangeSQLExecution{}, err
 	}
 	return updated, nil
+}
+
+// hasVerifiedSessionExactGTIDs enforces P0 #1: MySQL/Percona/MariaDB flashback
+// strictly requires exact per-transaction GTIDs captured on the executing
+// connection (gtidScope == "session_exact", !coordinatesIncomplete, non-empty
+// committedGtids).
+func hasVerifiedSessionExactGTIDs(coords *model.SQLExecRecoveryCoords) bool {
+	if coords == nil || coords.CoordinatesIncomplete {
+		return false
+	}
+	if coords.GTIDScope != model.GTIDScopeSessionExact {
+		return false
+	}
+	if len(coords.CommittedGTIDs) == 0 {
+		return false
+	}
+	for _, g := range coords.CommittedGTIDs {
+		if strings.TrimSpace(g) == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// buildSweptGhostOrphanCoordsTx populates sanitized _<table>_gho/_ghc/_del
+// guidance when an expired mysql_ghost runner lease is swept to unknown (P1 #5).
+func buildSweptGhostOrphanCoordsTx(ctx context.Context, tx *sql.Tx, planID uint64, execMode string, coordsRaw []byte) any {
+	if execMode != model.SQLExecModeMySQLGhost {
+		return nil
+	}
+	var coords model.SQLExecRecoveryCoords
+	if len(coordsRaw) > 0 && string(coordsRaw) != "null" {
+		_ = json.Unmarshal(coordsRaw, &coords)
+	}
+	if coords.OrphanGuidance != nil && coords.OrphanGuidance.GhostTable != "" {
+		return nil
+	}
+	if coords.Engine == "" {
+		coords.Engine = model.DBExecEngineMySQL
+	}
+	plan, err := scanSQLExecPlan(tx.QueryRowContext(ctx, `select `+sqlExecPlanSelectCols+` from change_sql_execution_plans p where p.id = ? for share`, planID))
+	if err != nil || len(plan.RenderedSteps) == 0 {
+		return nil
+	}
+	tbl := strings.TrimSpace(plan.RenderedSteps[0].TableName)
+	if tbl == "" {
+		return nil
+	}
+	ghostTbl := fmt.Sprintf("_%s_gho", tbl)
+	changelogTbl := fmt.Sprintf("_%s_ghc", tbl)
+	oldTbl := fmt.Sprintf("_%s_del", tbl)
+	coords.OrphanGuidance = &model.SQLExecOrphanTableGuidance{
+		GhostTable:     ghostTbl,
+		ChangelogTable: changelogTbl,
+		OldTable:       oldTbl,
+		InspectionHint: fmt.Sprintf("Runner lease expired; inspect SHOW TABLES LIKE '_%s_%%' and SHOW CREATE TABLE `%s` before reconciling or dropping %s / %s.", tbl, tbl, ghostTbl, changelogTbl),
+	}
+	b, mErr := json.Marshal(coords)
+	if mErr != nil {
+		return nil
+	}
+	return string(b)
 }

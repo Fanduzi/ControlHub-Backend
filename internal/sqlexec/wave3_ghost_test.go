@@ -336,3 +336,63 @@ func TestComputeExecutedGTIDDiff(t *testing.T) {
 		t.Fatalf("mariadb diff = %v, want [0-1-11 0-1-12]", mariaDiff)
 	}
 }
+
+func TestCompileMySQLGhostDDL_RejectsReplicaReadOnlyAndProbeErrors(t *testing.T) {
+	cases := []struct {
+		name     string
+		mutate   func(*TableSafetyMetadata)
+		wantPart string
+	}{
+		{
+			name:     "target CI is itself a replica",
+			mutate:   func(m *TableSafetyMetadata) { m.IsReplica = true },
+			wantPart: "writable primary, not a downstream replica",
+		},
+		{
+			name:     "target CI has read_only=ON",
+			mutate:   func(m *TableSafetyMetadata) { m.ReadOnly = true },
+			wantPart: "must be writable",
+		},
+		{
+			name:     "target CI has super_read_only=ON",
+			mutate:   func(m *TableSafetyMetadata) { m.SuperReadOnly = true },
+			wantPart: "must be writable",
+		},
+		{
+			name:     "wsrep_on probe error fails closed",
+			mutate:   func(m *TableSafetyMetadata) { m.WsrepProbeError = "failed to query wsrep_on variable" },
+			wantPart: "wsrep_on",
+		},
+		{
+			name:     "replica status probe error fails closed",
+			mutate:   func(m *TableSafetyMetadata) { m.ReplicaStatusProbeError = "failed to verify replica status" },
+			wantPart: "replica status",
+		},
+		{
+			name:     "read_only probe error fails closed",
+			mutate:   func(m *TableSafetyMetadata) { m.ReadOnlyProbeError = "failed to verify global read_only posture" },
+			wantPart: "read_only",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := baseGhostTableMeta()
+			tc.mutate(&meta)
+			_, err := CompilePlan(model.SQLExecModeMySQLGhost, CompileInput{
+				Engine:       model.DBExecEngineMySQL,
+				DatabaseName: "orders",
+				SQL:          "ALTER TABLE order_items ADD COLUMN note VARCHAR(32) NULL",
+				Bounds:       baseGhostBounds(),
+				TableMeta:    meta,
+				IsProduction: true,
+			})
+			if !errors.Is(err, ErrPlanRejected) {
+				t.Fatalf("expected ErrPlanRejected, got %v", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantPart) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantPart)
+			}
+		})
+	}
+}

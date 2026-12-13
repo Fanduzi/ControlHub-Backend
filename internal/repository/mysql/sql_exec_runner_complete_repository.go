@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
@@ -234,7 +235,7 @@ func completeFlashbackApplyTx(
 	ctrlParams *model.SQLExecControlParams,
 	req model.DDLRunnerCompleteRequest,
 ) (model.DDLRunnerCompleteResponse, error) {
-	if curStatus != model.SQLExecStatusRunning {
+	if curStatus != model.SQLExecStatusRunning || ctrlParams.RunnerJob == nil || ctrlParams.RunnerJob.JobKind != model.DDLRunnerJobKindFlashbackApply {
 		return model.DDLRunnerCompleteResponse{}, service.ErrSQLExecInvalidState
 	}
 	job := ctrlParams.RunnerJob
@@ -264,6 +265,12 @@ func completeFlashbackApplyTx(
 
 	switch req.Outcome {
 	case model.SQLExecStatusRolledBack, model.SQLExecStatusSucceeded:
+		// P1 #7: Require verified rollback telemetry matching the pinned flashback plan digest.
+		if req.RollbackTelemetry == nil || !req.RollbackTelemetry.Verified ||
+			strings.TrimSpace(job.ExpectedFlashbackPlanSHA256) == "" ||
+			!strings.EqualFold(strings.TrimSpace(req.RollbackTelemetry.FlashbackPlanSHA256), strings.TrimSpace(job.ExpectedFlashbackPlanSHA256)) {
+			return model.DDLRunnerCompleteResponse{}, service.ErrSQLExecInvalidState
+		}
 		nextExecStatus = model.SQLExecStatusRolledBack
 		stepStatus = model.SQLExecStepSucceeded
 		finAtArg = dbNowStr
@@ -424,7 +431,8 @@ func completeMySQLGhostTx(
 
 	outcome := req.Outcome
 	if outcome == model.SQLExecStatusRolledBack {
-		outcome = model.SQLExecStatusFailed
+		// P1 #7: rolled_back is strictly forbidden for non-flashback mysql_ghost runs.
+		return model.DDLRunnerCompleteResponse{}, service.ErrSQLExecInvalidState
 	}
 
 	var coordsArg, throttleArg, extRefArg, errCodeArg, errSumArg, finAtArg any

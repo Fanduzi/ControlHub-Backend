@@ -14,23 +14,23 @@ import (
 	"github.com/fan/controlhub/internal/service"
 )
 
+type runnerClaimCandidateRef struct {
+	execID   uint64
+	changeID uint64
+}
+
 // ClaimNextRunnerJob claims at most one eligible queued job (mysql_ghost,
-// binlogviz_flashback_apply, or read-only binlogviz_flashback_plan) under
-// FOR UPDATE SKIP LOCKED while strictly enforcing live runner status, resource
-// and mode allowlists, optional environment scope, live CMDB host/port/tier,
-// pinned credential enabled + policy_version, and live governance_windows freezes.
+// binlogviz_flashback_apply, or read-only binlogviz_flashback_plan) while
+// preserving consistent InnoDB lock order (change_requests FIRST,
+// change_sql_executions SECOND via FOR UPDATE SKIP LOCKED) and strictly
+// enforcing live runner status, resource/mode allowlists, environment scope,
+// live CMDB identity, credential policy_version, and governance freezes.
 func (r *DBDDLRunnerRepository) ClaimNextRunnerJob(
 	ctx context.Context,
 	runner model.DBDDLRunner,
 	leaseTTL time.Duration,
 ) (*service.DDLRunnerClaimedRow, error) {
-	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
-	if err != nil {
-		return nil, fmt.Errorf("begin runner claim tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	liveRunner, err := scanDBDDLRunnerRecord(tx.QueryRowContext(ctx, `select `+dbDDLRunnerSelectCols+` from db_ddl_runners r where r.id = ? for share`, runner.ID))
+	liveRunner, err := scanDBDDLRunnerRecord(r.db.QueryRowContext(ctx, `select `+dbDDLRunnerSelectCols+` from db_ddl_runners r where r.id = ?`, runner.ID))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, service.ErrDDLRunnerUnauthorized
@@ -41,24 +41,16 @@ func (r *DBDDLRunnerRepository) ClaimNextRunnerJob(
 		return nil, nil
 	}
 
-	dbNow, err := queryDBUTCNowTx(ctx, tx)
-	if err != nil {
-		return nil, err
-	}
-	dbNowStr := formatMySQLUTC(dbNow)
-
+	// Phase 1 (P1 #12): Select candidate (execution_id, change_request_id) pairs
+	// read-only so we NEVER lock change_sql_executions before change_requests.
 	placeholders := make([]string, len(liveRunner.AllowedResourceIDs))
 	args := make([]any, 0, len(liveRunner.AllowedResourceIDs))
 	for i, resID := range liveRunner.AllowedResourceIDs {
 		placeholders[i] = "?"
 		args = append(args, resID)
 	}
-
-	query := fmt.Sprintf(`
-		select e.id, e.execution_key, e.change_request_id, e.plan_id, e.target_resource_id,
-		       e.status, e.exec_credential_id, e.exec_credential_policy_version,
-		       e.engine, e.execution_mode, e.attempt_epoch, e.signal_seq, e.control_signal,
-		       e.control_params_json, e.recovery_coords_json
+	candQuery := fmt.Sprintf(`
+		select e.id, e.change_request_id
 		from change_sql_executions e
 		where e.target_resource_id in (%s)
 		  and (
@@ -74,15 +66,76 @@ func (r *DBDDLRunnerRepository) ClaimNextRunnerJob(
 		  )
 		order by case when e.status = 'queued' then 0 else 1 end asc, e.created_at asc, e.id asc
 		limit 32
-		for update skip locked
 	`, strings.Join(placeholders, ","))
 
-	rows, err := tx.QueryContext(ctx, query, args...)
+	rows, err := r.db.QueryContext(ctx, candQuery, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query runner claim candidates: %w", err)
 	}
+	var refs []runnerClaimCandidateRef
+	for rows.Next() {
+		var ref runnerClaimCandidateRef
+		if scanErr := rows.Scan(&ref.execID, &ref.changeID); scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		refs = append(refs, ref)
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(refs) == 0 {
+		return nil, nil
+	}
 
-	type candidate struct {
+	// Phase 2 (P1 #12): For each candidate, open a short transaction locking
+	// change_requests FIRST and change_sql_executions SECOND (FOR UPDATE SKIP LOCKED).
+	for _, ref := range refs {
+		claimed, err := r.tryClaimRunnerCandidateTx(ctx, runner.ID, ref, leaseTTL)
+		if err != nil {
+			return nil, err
+		}
+		if claimed != nil {
+			return claimed, nil
+		}
+	}
+	return nil, nil
+}
+
+func (r *DBDDLRunnerRepository) tryClaimRunnerCandidateTx(
+	ctx context.Context,
+	runnerID uint64,
+	ref runnerClaimCandidateRef,
+	leaseTTL time.Duration,
+) (*service.DDLRunnerClaimedRow, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return nil, fmt.Errorf("begin runner claim tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	liveRunner, err := scanDBDDLRunnerRecord(tx.QueryRowContext(ctx, `select `+dbDDLRunnerSelectCols+` from db_ddl_runners r where r.id = ? for share`, runnerID))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, service.ErrDDLRunnerUnauthorized
+		}
+		return nil, err
+	}
+	if liveRunner.Status != model.DDLRunnerStatusActive || len(liveRunner.AllowedResourceIDs) == 0 || len(liveRunner.AllowedModes) == 0 {
+		return nil, nil
+	}
+
+	// Consistent InnoDB lock order: change_requests FIRST, change_sql_executions SECOND.
+	changeItem, storedHash, cErr := scanChangeRequest(tx.QueryRowContext(ctx, `select `+changeRequestSelectCols+changeRequestBaseFrom+` where c.id = ? for update of c`, ref.changeID))
+	if cErr != nil {
+		if errors.Is(cErr, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, cErr
+	}
+
+	var (
 		execID           uint64
 		execKey          string
 		changeID         uint64
@@ -98,258 +151,252 @@ func (r *DBDDLRunnerRepository) ClaimNextRunnerJob(
 		controlSignal    string
 		controlParamsRaw []byte
 		coordsRaw        []byte
-	}
-	var cands []candidate
-	for rows.Next() {
-		var c candidate
-		if scanErr := rows.Scan(
-			&c.execID, &c.execKey, &c.changeID, &c.planID, &c.targetResID,
-			&c.status, &c.credID, &c.credPolicyVer,
-			&c.engine, &c.mode, &c.attemptEpoch, &c.signalSeq, &c.controlSignal,
-			&c.controlParamsRaw, &c.coordsRaw,
-		); scanErr != nil {
-			_ = rows.Close()
-			return nil, scanErr
+	)
+	if err := tx.QueryRowContext(ctx, `
+		select e.id, e.execution_key, e.change_request_id, e.plan_id, e.target_resource_id,
+		       e.status, e.exec_credential_id, e.exec_credential_policy_version,
+		       e.engine, e.execution_mode, e.attempt_epoch, e.signal_seq, e.control_signal,
+		       e.control_params_json, e.recovery_coords_json
+		from change_sql_executions e
+		where e.id = ? and e.change_request_id = ?
+		for update skip locked
+	`, ref.execID, ref.changeID).Scan(
+		&execID, &execKey, &changeID, &planID, &targetResID,
+		&status, &credID, &credPolicyVer,
+		&engine, &mode, &attemptEpoch, &signalSeq, &controlSignal,
+		&controlParamsRaw, &coordsRaw,
+	); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
 		}
-		cands = append(cands, c)
-	}
-	_ = rows.Close()
-	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if len(cands) == 0 {
+
+	var ctrlParams model.SQLExecControlParams
+	if len(controlParamsRaw) > 0 && string(controlParamsRaw) != "null" {
+		_ = json.Unmarshal(controlParamsRaw, &ctrlParams)
+	}
+
+	var jobKind, requiredMode string
+	switch {
+	case ctrlParams.RunnerJob != nil && ctrlParams.RunnerJob.JobKind == model.DDLRunnerJobKindFlashbackPlan && ctrlParams.RunnerJob.Status == "queued" &&
+		(status == model.SQLExecStatusSucceeded || status == model.SQLExecStatusCancelled || status == model.SQLExecStatusFailed):
+		jobKind = model.DDLRunnerJobKindFlashbackPlan
+		requiredMode = model.DDLRunnerModeBinlogVizFlashback
+	case ctrlParams.RunnerJob != nil && ctrlParams.RunnerJob.JobKind == model.DDLRunnerJobKindFlashbackApply && status == model.SQLExecStatusQueued:
+		jobKind = model.DDLRunnerJobKindFlashbackApply
+		requiredMode = model.DDLRunnerModeBinlogVizFlashback
+	case mode == model.SQLExecModeMySQLGhost && status == model.SQLExecStatusQueued:
+		jobKind = model.DDLRunnerJobKindMySQLGhost
+		requiredMode = model.DDLRunnerModeMySQLGhost
+	default:
 		return nil, nil
+	}
+
+	if !slices.Contains(liveRunner.AllowedResourceIDs, targetResID) || !slices.Contains(liveRunner.AllowedModes, requiredMode) {
+		return nil, nil
+	}
+
+	plan, pErr := scanSQLExecPlan(tx.QueryRowContext(ctx, `select `+sqlExecPlanSelectCols+` from change_sql_execution_plans p where p.id = ? for share`, planID))
+	if pErr != nil || len(plan.RenderedSteps) == 0 {
+		return nil, nil
+	}
+	liveRes, rErr := queryLiveDBExecResourceInfo(ctx, tx, targetResID, true)
+	if rErr != nil || liveRes == nil || liveRes.Archived || liveRes.ResourceType != "database_instance" {
+		return nil, nil
+	}
+	if liveRunner.ScopeEnvironmentID != nil && liveRes.EnvironmentID != *liveRunner.ScopeEnvironmentID {
+		return nil, nil
+	}
+	liveTier := strings.TrimSpace(liveRes.EnvironmentTier)
+	if liveTier == "" {
+		liveTier = model.EnvironmentTierProduction
+	}
+	if !strings.EqualFold(liveTier, strings.TrimSpace(plan.TargetEnvironmentTier)) {
+		return nil, nil
+	}
+	cred, crErr := scanDBExecCredRecord(tx.QueryRowContext(ctx, `select `+dbExecCredSelectCols+dbExecCredFrom+` where c.id = ? for share of c`, credID))
+	if crErr != nil || !cred.Enabled ||
+		cred.ResourceID != targetResID ||
+		cred.PolicyVersion != credPolicyVer ||
+		!strings.EqualFold(strings.TrimSpace(cred.BoundHost), strings.TrimSpace(liveRes.ProfileHost)) ||
+		cred.BoundPort != liveRes.ProfilePort ||
+		!stringSliceContainsFold(cred.AllowedDatabases, plan.DatabaseName) ||
+		!slices.Contains(cred.AllowedModes, plan.ExecutionMode) {
+		return nil, nil
+	}
+
+	if jobKind == model.DDLRunnerJobKindMySQLGhost {
+		if changeItem.Status != model.ChangeStatusExecuting || !verifyChangeSpecHash(changeItem, storedHash) {
+			return nil, nil
+		}
 	}
 
 	activeFreezes, err := listActiveChangeFreezesForShareTx(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
-
-	for _, c := range cands {
-		var ctrlParams model.SQLExecControlParams
-		if len(c.controlParamsRaw) > 0 && string(c.controlParamsRaw) != "null" {
-			_ = json.Unmarshal(c.controlParamsRaw, &ctrlParams)
-		}
-
-		var jobKind, requiredMode string
-		switch {
-		case ctrlParams.RunnerJob != nil && ctrlParams.RunnerJob.JobKind == model.DDLRunnerJobKindFlashbackPlan && ctrlParams.RunnerJob.Status == "queued":
-			jobKind = model.DDLRunnerJobKindFlashbackPlan
-			requiredMode = model.DDLRunnerModeBinlogVizFlashback
-		case ctrlParams.RunnerJob != nil && ctrlParams.RunnerJob.JobKind == model.DDLRunnerJobKindFlashbackApply && c.status == model.SQLExecStatusQueued:
-			jobKind = model.DDLRunnerJobKindFlashbackApply
-			requiredMode = model.DDLRunnerModeBinlogVizFlashback
-		case c.mode == model.SQLExecModeMySQLGhost && c.status == model.SQLExecStatusQueued:
-			jobKind = model.DDLRunnerJobKindMySQLGhost
-			requiredMode = model.DDLRunnerModeMySQLGhost
-		default:
-			continue
-		}
-
-		if !slices.Contains(liveRunner.AllowedResourceIDs, c.targetResID) || !slices.Contains(liveRunner.AllowedModes, requiredMode) {
-			continue
-		}
-
-		changeItem, storedHash, cErr := scanChangeRequest(tx.QueryRowContext(ctx, `select `+changeRequestSelectCols+changeRequestBaseFrom+` where c.id = ? for share of c`, c.changeID))
-		if cErr != nil {
-			continue
-		}
-		plan, pErr := scanSQLExecPlan(tx.QueryRowContext(ctx, `select `+sqlExecPlanSelectCols+` from change_sql_execution_plans p where p.id = ? for share`, c.planID))
-		if pErr != nil || len(plan.RenderedSteps) == 0 {
-			continue
-		}
-		liveRes, rErr := queryLiveDBExecResourceInfo(ctx, tx, c.targetResID, true)
-		if rErr != nil || liveRes == nil || liveRes.Archived || liveRes.ResourceType != "database_instance" {
-			continue
-		}
-		if liveRunner.ScopeEnvironmentID != nil && liveRes.EnvironmentID != *liveRunner.ScopeEnvironmentID {
-			continue
-		}
-		liveTier := strings.TrimSpace(liveRes.EnvironmentTier)
-		if liveTier == "" {
-			liveTier = model.EnvironmentTierProduction
-		}
-		if !strings.EqualFold(liveTier, strings.TrimSpace(plan.TargetEnvironmentTier)) {
-			continue
-		}
-		cred, crErr := scanDBExecCredRecord(tx.QueryRowContext(ctx, `select `+dbExecCredSelectCols+dbExecCredFrom+` where c.id = ? for share of c`, c.credID))
-		if crErr != nil || !cred.Enabled ||
-			cred.ResourceID != c.targetResID ||
-			cred.PolicyVersion != c.credPolicyVer ||
-			!strings.EqualFold(strings.TrimSpace(cred.BoundHost), strings.TrimSpace(liveRes.ProfileHost)) ||
-			cred.BoundPort != liveRes.ProfilePort ||
-			!stringSliceContainsFold(cred.AllowedDatabases, plan.DatabaseName) ||
-			!slices.Contains(cred.AllowedModes, plan.ExecutionMode) {
-			continue
-		}
-
-		if jobKind == model.DDLRunnerJobKindMySQLGhost {
-			if changeItem.Status != model.ChangeStatusExecuting || !verifyChangeSpecHash(changeItem, storedHash) {
-				continue
+	if jobKind != model.DDLRunnerJobKindFlashbackPlan {
+		tEnvID := liveRes.EnvironmentID
+		tResID := liveRes.ResourceID
+		blocking := mergeBlockingFreezes(
+			findBlockingChangeFreezes(activeFreezes, changeItem.Scope()),
+			findBlockingChangeFreezes(activeFreezes, model.ScopeTuple{
+				EnvironmentID: &tEnvID,
+				OwnerID:       liveRes.OwnerID,
+				TeamID:        liveRes.OwningTeamID,
+				ResourceID:    &tResID,
+			}),
+		)
+		for _, bw := range blocking {
+			if jobKind == model.DDLRunnerJobKindFlashbackApply {
+				return nil, nil
+			}
+			if !changeItem.FreezeOverride ||
+				changeItem.FreezeOverrideWindowID == nil ||
+				bw.ID != *changeItem.FreezeOverrideWindowID ||
+				!bw.AllowEmergencyOverride {
+				return nil, nil
 			}
 		}
+	}
 
-		if jobKind != model.DDLRunnerJobKindFlashbackPlan {
-			tEnvID := liveRes.EnvironmentID
-			tResID := liveRes.ResourceID
-			blocking := mergeBlockingFreezes(
-				findBlockingChangeFreezes(activeFreezes, changeItem.Scope()),
-				findBlockingChangeFreezes(activeFreezes, model.ScopeTuple{
-					EnvironmentID: &tEnvID,
-					OwnerID:       liveRes.OwnerID,
-					TeamID:        liveRes.OwningTeamID,
-					ResourceID:    &tResID,
-				}),
-			)
-			blocked := false
-			for _, bw := range blocking {
-				if jobKind == model.DDLRunnerJobKindFlashbackApply {
-					blocked = true
-					break
-				}
-				if !changeItem.FreezeOverride ||
-					changeItem.FreezeOverrideWindowID == nil ||
-					bw.ID != *changeItem.FreezeOverrideWindowID ||
-					!bw.AllowEmergencyOverride {
-					blocked = true
-					break
-				}
-			}
-			if blocked {
-				continue
-			}
-		}
+	dbNow, err := queryDBUTCNowTx(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	dbNowStr := formatMySQLUTC(dbNow)
 
-		leaseToken, err := generateHex32()
-		if err != nil {
-			return nil, err
-		}
-		leaseMicros := leaseTTL.Microseconds()
-		if leaseMicros < 100_000 {
-			leaseMicros = 90 * time.Second.Microseconds()
-		}
-		nextEpoch := c.attemptEpoch + 1
-		workerID := "runner:" + liveRunner.RunnerKey
+	leaseToken, err := generateHex32()
+	if err != nil {
+		return nil, err
+	}
+	leaseMicros := leaseTTL.Microseconds()
+	if leaseMicros < 100_000 {
+		leaseMicros = 90 * time.Second.Microseconds()
+	}
+	nextEpoch := attemptEpoch + 1
+	workerID := "runner:" + liveRunner.RunnerKey
 
-		var expectedPlanSHA string
-		if jobKind == model.DDLRunnerJobKindFlashbackPlan {
-			ctrlParams.RunnerJob.Status = "running"
-			newParamsBytes, _ := json.Marshal(ctrlParams)
-			if _, err := tx.ExecContext(ctx, `
-				update change_sql_executions
-				set runner_id = ?,
-				    worker_id = ?,
-				    lease_token = ?,
-				    lease_expires_at = date_add(utc_timestamp(6), interval ? microsecond),
-				    attempt_epoch = ?,
-				    control_params_json = ?,
-				    version = version + 1,
-				    updated_at = ?
-				where id = ?
-			`, liveRunner.ID, workerID, leaseToken, leaseMicros, nextEpoch, string(newParamsBytes), dbNowStr, c.execID); err != nil {
-				return nil, fmt.Errorf("lease flashback plan job %d: %w", c.execID, err)
-			}
-			if ctrlParams.RunnerJob.StepOrdinal > 0 {
-				if _, err := tx.ExecContext(ctx, `
-					update change_sql_execution_steps
-					set status = 'running', started_at = coalesce(started_at, ?), updated_at = ?
-					where execution_id = ? and step_ordinal = ? and attempt_number = 1
-				`, dbNowStr, dbNowStr, c.execID, ctrlParams.RunnerJob.StepOrdinal); err != nil {
-					return nil, err
-				}
-			}
-		} else {
-			var paramsArg any
-			stepOrd := 1
-			if jobKind == model.DDLRunnerJobKindFlashbackApply && ctrlParams.RunnerJob != nil {
-				ctrlParams.RunnerJob.Status = "running"
-				expectedPlanSHA = ctrlParams.RunnerJob.ExpectedFlashbackPlanSHA256
-				if ctrlParams.RunnerJob.StepOrdinal > 0 {
-					stepOrd = ctrlParams.RunnerJob.StepOrdinal
-				}
-				if b, mErr := json.Marshal(ctrlParams); mErr == nil {
-					paramsArg = string(b)
-				}
-			}
-			if _, err := tx.ExecContext(ctx, `
-				update change_sql_executions
-				set status = 'running',
-				    runner_id = ?,
-				    worker_id = ?,
-				    lease_token = ?,
-				    lease_expires_at = date_add(utc_timestamp(6), interval ? microsecond),
-				    attempt_epoch = ?,
-				    control_params_json = coalesce(?, control_params_json),
-				    started_at = coalesce(started_at, ?),
-				    version = version + 1,
-				    updated_at = ?
-				where id = ? and status = 'queued'
-			`, liveRunner.ID, workerID, leaseToken, leaseMicros, nextEpoch, paramsArg, dbNowStr, dbNowStr, c.execID); err != nil {
-				return nil, fmt.Errorf("lease runner job %d: %w", c.execID, err)
-			}
+	var expectedPlanSHA string
+	if jobKind == model.DDLRunnerJobKindFlashbackPlan {
+		ctrlParams.RunnerJob.Status = "running"
+		newParamsBytes, _ := json.Marshal(ctrlParams)
+		if _, err := tx.ExecContext(ctx, `
+			update change_sql_executions
+			set runner_id = ?,
+			    worker_id = ?,
+			    lease_token = ?,
+			    lease_expires_at = date_add(utc_timestamp(6), interval ? microsecond),
+			    attempt_epoch = ?,
+			    control_params_json = ?,
+			    version = version + 1,
+			    updated_at = ?
+			where id = ?
+		`, liveRunner.ID, workerID, leaseToken, leaseMicros, nextEpoch, string(newParamsBytes), dbNowStr, execID); err != nil {
+			return nil, fmt.Errorf("lease flashback plan job %d: %w", execID, err)
+		}
+		if ctrlParams.RunnerJob.StepOrdinal > 0 {
 			if _, err := tx.ExecContext(ctx, `
 				update change_sql_execution_steps
 				set status = 'running', started_at = coalesce(started_at, ?), updated_at = ?
 				where execution_id = ? and step_ordinal = ? and attempt_number = 1
-			`, dbNowStr, dbNowStr, c.execID, stepOrd); err != nil {
+			`, dbNowStr, dbNowStr, execID, ctrlParams.RunnerJob.StepOrdinal); err != nil {
 				return nil, err
 			}
 		}
-
-		var leaseExp time.Time
-		if err := tx.QueryRowContext(ctx, `select lease_expires_at from change_sql_executions where id = ?`, c.execID).Scan(&leaseExp); err != nil {
+	} else {
+		var paramsArg any
+		stepOrd := 1
+		if jobKind == model.DDLRunnerJobKindFlashbackApply && ctrlParams.RunnerJob != nil {
+			ctrlParams.RunnerJob.Status = "running"
+			expectedPlanSHA = ctrlParams.RunnerJob.ExpectedFlashbackPlanSHA256
+			if ctrlParams.RunnerJob.StepOrdinal > 0 {
+				stepOrd = ctrlParams.RunnerJob.StepOrdinal
+			}
+			if b, mErr := json.Marshal(ctrlParams); mErr == nil {
+				paramsArg = string(b)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `
+			update change_sql_executions
+			set status = 'running',
+			    runner_id = ?,
+			    worker_id = ?,
+			    lease_token = ?,
+			    lease_expires_at = date_add(utc_timestamp(6), interval ? microsecond),
+			    attempt_epoch = ?,
+			    control_params_json = coalesce(?, control_params_json),
+			    started_at = coalesce(started_at, ?),
+			    version = version + 1,
+			    updated_at = ?
+			where id = ? and status = 'queued'
+		`, liveRunner.ID, workerID, leaseToken, leaseMicros, nextEpoch, paramsArg, dbNowStr, dbNowStr, execID); err != nil {
+			return nil, fmt.Errorf("lease runner job %d: %w", execID, err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			update change_sql_execution_steps
+			set status = 'running', started_at = coalesce(started_at, ?), updated_at = ?
+			where execution_id = ? and step_ordinal = ? and attempt_number = 1
+		`, dbNowStr, dbNowStr, execID, stepOrd); err != nil {
 			return nil, err
 		}
+	}
 
-		var bsConfigRaw []byte
+	var leaseExp time.Time
+	if err := tx.QueryRowContext(ctx, `select lease_expires_at from change_sql_executions where id = ?`, execID).Scan(&leaseExp); err != nil {
+		return nil, err
+	}
+
+	// P1 #10: Attach BinlogServer archive config ONLY for flashback jobs (NEVER mysql_ghost).
+	var bsConfigRaw []byte
+	if jobKind == model.DDLRunnerJobKindFlashbackPlan || jobKind == model.DDLRunnerJobKindFlashbackApply {
 		_ = tx.QueryRowContext(ctx, `
 			select binlog_server_config_json
 			from db_diagnostic_targets
 			where resource_id = ? and enabled = 1 and binlog_server_config_json is not null
 			order by id asc limit 1
-		`, c.targetResID).Scan(&bsConfigRaw)
-
-		var coords *model.SQLExecRecoveryCoords
-		if len(c.coordsRaw) > 0 && string(c.coordsRaw) != "null" {
-			var rc model.SQLExecRecoveryCoords
-			if json.Unmarshal(c.coordsRaw, &rc) == nil {
-				coords = &rc
-			}
-		}
-
-		if err := tx.Commit(); err != nil {
-			return nil, fmt.Errorf("commit runner claim tx: %w", err)
-		}
-
-		return &service.DDLRunnerClaimedRow{
-			JobKind:                     jobKind,
-			ExecutionID:                 c.execID,
-			ExecutionKey:                c.execKey,
-			ChangeRequestID:             c.changeID,
-			LeaseToken:                  leaseToken,
-			AttemptEpoch:                nextEpoch,
-			LeaseExpiresAt:              leaseExp.UTC(),
-			TargetResourceID:            c.targetResID,
-			TargetEnvironmentTier:       plan.TargetEnvironmentTier,
-			Engine:                      c.engine,
-			ServerFlavor:                plan.ServerFlavor,
-			DatabaseName:                plan.DatabaseName,
-			TableName:                   plan.RenderedSteps[0].TableName,
-			TargetHost:                  cred.BoundHost,
-			TargetPort:                  cred.BoundPort,
-			CredentialSecretRef:         cred.SecretRef,
-			CredentialDSNCiphertext:     cred.DSNCiphertext,
-			Step:                        plan.RenderedSteps[0],
-			Bounds:                      plan.Bounds,
-			RecoveryCoords:              coords,
-			ExpectedFlashbackPlanSHA256: expectedPlanSHA,
-			BinlogServerConfigJSON:      json.RawMessage(append([]byte(nil), bsConfigRaw...)),
-			SignalSeq:                   c.signalSeq,
-			ControlSignal:               c.controlSignal,
-		}, nil
+		`, targetResID).Scan(&bsConfigRaw)
 	}
-	return nil, nil
+
+	var coords *model.SQLExecRecoveryCoords
+	if len(coordsRaw) > 0 && string(coordsRaw) != "null" {
+		var rc model.SQLExecRecoveryCoords
+		if json.Unmarshal(coordsRaw, &rc) == nil {
+			coords = &rc
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit runner claim tx: %w", err)
+	}
+
+	return &service.DDLRunnerClaimedRow{
+		JobKind:                     jobKind,
+		ExecutionID:                 execID,
+		ExecutionKey:                execKey,
+		ChangeRequestID:             changeID,
+		LeaseToken:                  leaseToken,
+		AttemptEpoch:                nextEpoch,
+		LeaseExpiresAt:              leaseExp.UTC(),
+		TargetResourceID:            targetResID,
+		TargetEnvironmentTier:       plan.TargetEnvironmentTier,
+		Engine:                      engine,
+		ServerFlavor:                plan.ServerFlavor,
+		DatabaseName:                plan.DatabaseName,
+		TableName:                   plan.RenderedSteps[0].TableName,
+		TargetHost:                  cred.BoundHost,
+		TargetPort:                  cred.BoundPort,
+		CredentialSecretRef:         cred.SecretRef,
+		CredentialDSNCiphertext:     cred.DSNCiphertext,
+		Step:                        plan.RenderedSteps[0],
+		Bounds:                      plan.Bounds,
+		RecoveryCoords:              coords,
+		ExpectedFlashbackPlanSHA256: expectedPlanSHA,
+		BinlogServerConfigJSON:      json.RawMessage(append([]byte(nil), bsConfigRaw...)),
+		SignalSeq:                   signalSeq,
+		ControlSignal:               controlSignal,
+	}, nil
 }
 
 // RenewRunnerLeaseAndPoll renews a runner's lease under strict fencing on
@@ -370,6 +417,7 @@ func (r *DBDDLRunnerRepository) RenewRunnerLeaseAndPoll(
 
 	var (
 		curStatus      string
+		execMode       string
 		curRunnerID    sql.Null[uint64]
 		curLease       sql.NullString
 		curEpoch       uint64
@@ -382,7 +430,7 @@ func (r *DBDDLRunnerRepository) RenewRunnerLeaseAndPoll(
 		dbNowRaw       string
 	)
 	if err := tx.QueryRowContext(ctx, `
-		select status, runner_id, lease_token, attempt_epoch,
+		select status, execution_mode, runner_id, lease_token, attempt_epoch,
 		       date_format(lease_expires_at, '%Y-%m-%d %H:%i:%s.%f'),
 		       signal_seq, control_signal, control_params_json,
 		       change_request_id, target_resource_id,
@@ -391,7 +439,7 @@ func (r *DBDDLRunnerRepository) RenewRunnerLeaseAndPoll(
 		where id = ?
 		for update
 	`, execID).Scan(
-		&curStatus, &curRunnerID, &curLease, &curEpoch, &curLeaseExpRaw,
+		&curStatus, &execMode, &curRunnerID, &curLease, &curEpoch, &curLeaseExpRaw,
 		&sigSeq, &sig, &paramsRaw, &changeID, &targetResID, &dbNowRaw,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -416,13 +464,16 @@ func (r *DBDDLRunnerRepository) RenewRunnerLeaseAndPoll(
 
 	var ctrlParams *model.SQLExecControlParams
 	var isFlashbackPlan bool
+	var isFlashbackApply bool
 	if len(paramsRaw) > 0 && string(paramsRaw) != "null" {
 		var p model.SQLExecControlParams
 		if json.Unmarshal(paramsRaw, &p) == nil {
 			if p.RunnerJob != nil && p.RunnerJob.JobKind == model.DDLRunnerJobKindFlashbackPlan && p.RunnerJob.Status == "running" {
 				isFlashbackPlan = true
 			}
-			// Strip internal fields before returning throttle control params to runner.
+			if p.RunnerJob != nil && p.RunnerJob.JobKind == model.DDLRunnerJobKindFlashbackApply {
+				isFlashbackApply = true
+			}
 			if p.BatchSize != nil || p.SleepMs != nil || p.MaxLagMs != nil {
 				ctrlParams = &model.SQLExecControlParams{
 					BatchSize: p.BatchSize,
@@ -492,8 +543,11 @@ func (r *DBDDLRunnerRepository) RenewRunnerLeaseAndPoll(
 		return model.DDLRunnerLeaseResponse{}, err
 	}
 
-	// Fail closed on governance_windows, change_requests, or target resource read errors.
-	freezeActive, err := computeLiveFreezeActiveTx(ctx, tx, dbNow, changeID, targetResID, isFlashbackPlan)
+	// P1 #4 & #6: Fail closed on governance_windows, change_requests, or target
+	// resource read errors. For mysql_ghost cut-over and flashback_apply, require
+	// ZERO active freezes without exempting an earlier admission override!
+	strictZeroFreeze := isFlashbackApply || execMode == model.SQLExecModeMySQLGhost
+	freezeActive, err := computeLiveFreezeActiveTx(ctx, tx, dbNow, changeID, targetResID, isFlashbackPlan, strictZeroFreeze)
 	if err != nil {
 		return model.DDLRunnerLeaseResponse{}, err
 	}
@@ -527,7 +581,7 @@ func isAllowedRunnerLeaseStatusTransition(cur, next string) bool {
 	}
 }
 
-func computeLiveFreezeActiveTx(ctx context.Context, q *sql.Tx, dbNow time.Time, changeID, targetResID uint64, ignoreFreeze bool) (bool, error) {
+func computeLiveFreezeActiveTx(ctx context.Context, q *sql.Tx, dbNow time.Time, changeID, targetResID uint64, ignoreFreeze, strictZeroFreeze bool) (bool, error) {
 	if ignoreFreeze {
 		return false, nil
 	}
@@ -560,6 +614,9 @@ func computeLiveFreezeActiveTx(ctx context.Context, q *sql.Tx, dbNow time.Time, 
 			ResourceID:    &tResID,
 		}),
 	)
+	if strictZeroFreeze {
+		return len(blocking) > 0, nil
+	}
 	for _, bw := range blocking {
 		if !changeItem.FreezeOverride ||
 			changeItem.FreezeOverrideWindowID == nil ||

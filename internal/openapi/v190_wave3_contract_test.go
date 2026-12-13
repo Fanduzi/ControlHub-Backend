@@ -90,6 +90,15 @@ func TestOpenAPIV190Wave3DDLRunnerAndFlashbackContract(t *testing.T) {
 		if pi.Post.Responses.Value("401") == nil || pi.Post.Responses.Value("403") == nil {
 			t.Fatalf("POST %s must document 401 and 403 ErrorResponse", path)
 		}
+		foundDigestHdr := false
+		for _, p := range pi.Post.Parameters {
+			if p != nil && p.Value != nil && p.Value.In == "header" && p.Value.Name == "X-ControlHub-Runner-Image-Digest" && !p.Value.Required {
+				foundDigestHdr = true
+			}
+		}
+		if !foundDigestHdr {
+			t.Fatalf("POST %s must document optional X-ControlHub-Runner-Image-Digest header parameter", path)
+		}
 	}
 
 	// DBDDLRunner metadata schema must NEVER expose tokenHash, previousTokenHash, or plaintext token.
