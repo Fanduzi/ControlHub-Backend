@@ -151,3 +151,99 @@ func TestComputeSchemaDiff_MySQLAndPGAndTruncationSafety(t *testing.T) {
 		t.Fatalf("expected PG ADD COLUMN and CREATE INDEX CONCURRENTLY both compileEligible, got %+v", pgRes.Statements)
 	}
 }
+
+func TestPGBackslashDefaultAndMySQLFulltextAndModifiedIndexPreviewOnly(t *testing.T) {
+	validator := func(ep schemadiff.Endpoint, mode, sqlText string) error {
+		_, err := sqlexec.ParseDDLTarget(ep.Engine, mode, ep.Database, ep.Schema, sqlText)
+		return err
+	}
+
+	// P1 #2: PostgreSQL string default with backslash MUST NOT double backslashes.
+	pgSrc := schemadiff.Snapshot{
+		Endpoint: schemadiff.Endpoint{TargetResourceID: 30, Engine: "postgresql", Database: "appdb", Schema: "app_schema"},
+		Tables: []schemadiff.TableMeta{{
+			Name: "cfg",
+			Columns: []schemadiff.ColumnMeta{
+				{Name: "id", OrdinalPosition: 1, DataType: "bigint"},
+				{Name: "win_path", OrdinalPosition: 2, DataType: "text", Nullable: false, DefaultKind: schemadiff.DefaultLiteral, DefaultValue: `A\B'C`},
+			},
+		}},
+	}
+	pgDst := schemadiff.Snapshot{
+		Endpoint: schemadiff.Endpoint{TargetResourceID: 31, Engine: "postgresql", Database: "appdb", Schema: "app_schema"},
+		Tables: []schemadiff.TableMeta{{
+			Name:    "cfg",
+			Columns: []schemadiff.ColumnMeta{{Name: "id", OrdinalPosition: 1, DataType: "bigint"}},
+		}},
+	}
+	pgRes, err := schemadiff.ComputeWithValidator(pgSrc, pgDst, false, validator)
+	if err != nil {
+		t.Fatalf("PG backslash default diff failed: %v", err)
+	}
+	if len(pgRes.Statements) != 1 || !pgRes.Statements[0].CompileEligible {
+		t.Fatalf("expected 1 compile-eligible PG ADD COLUMN, got %+v", pgRes.Statements)
+	}
+	wantPGSQL := `ALTER TABLE "app_schema"."cfg" ADD COLUMN "win_path" text NOT NULL DEFAULT 'A\B''C'`
+	if pgRes.Statements[0].SQL != wantPGSQL {
+		t.Fatalf("PG backslash default SQL = %q, want %q", pgRes.Statements[0].SQL, wantPGSQL)
+	}
+
+	// P1 #3: MySQL FULLTEXT index and same-name modified index MUST stay preview-only.
+	mySrc := schemadiff.Snapshot{
+		Endpoint: schemadiff.Endpoint{TargetResourceID: 10, Engine: "mysql", Database: "appdb"},
+		Tables: []schemadiff.TableMeta{{
+			Name: "articles",
+			Columns: []schemadiff.ColumnMeta{
+				{Name: "id", OrdinalPosition: 1, DataType: "bigint", ColumnType: "bigint"},
+				{Name: "title", OrdinalPosition: 2, DataType: "varchar", ColumnType: "varchar(128)"},
+				{Name: "slug", OrdinalPosition: 3, DataType: "varchar", ColumnType: "varchar(64)"},
+			},
+			Indexes: []schemadiff.IndexMeta{
+				{Name: "ft_title", Valid: true, IndexMethod: "fulltext", Columns: []schemadiff.IndexColumnMeta{{ColumnName: "title", OrdinalInKey: 1}}},
+				{Name: "idx_slug", Valid: true, Unique: true, IndexMethod: "btree", Columns: []schemadiff.IndexColumnMeta{{ColumnName: "slug", OrdinalInKey: 1}}},
+				{Name: "idx_title_bt", Valid: true, IndexMethod: "btree", Columns: []schemadiff.IndexColumnMeta{{ColumnName: "title", OrdinalInKey: 1}}},
+			},
+		}},
+	}
+	myDst := schemadiff.Snapshot{
+		Endpoint: schemadiff.Endpoint{TargetResourceID: 20, Engine: "mysql", Database: "appdb"},
+		Tables: []schemadiff.TableMeta{{
+			Name: "articles",
+			Columns: []schemadiff.ColumnMeta{
+				{Name: "id", OrdinalPosition: 1, DataType: "bigint", ColumnType: "bigint"},
+				{Name: "title", OrdinalPosition: 2, DataType: "varchar", ColumnType: "varchar(128)"},
+				{Name: "slug", OrdinalPosition: 3, DataType: "varchar", ColumnType: "varchar(64)"},
+			},
+			Indexes: []schemadiff.IndexMeta{
+				{Name: "idx_slug", Valid: true, Unique: false, IndexMethod: "btree", Columns: []schemadiff.IndexColumnMeta{{ColumnName: "slug", OrdinalInKey: 1}}},
+			},
+		}},
+	}
+	myRes, err := schemadiff.ComputeWithValidator(mySrc, myDst, false, validator)
+	if err != nil {
+		t.Fatalf("MySQL index diff failed: %v", err)
+	}
+	var sawFT, sawModIdx, sawPlainBT bool
+	for _, st := range myRes.Statements {
+		switch {
+		case strings.Contains(st.SQL, "ft_title"):
+			sawFT = true
+			if st.CompileEligible {
+				t.Fatalf("FULLTEXT index must NEVER be compileEligible: %+v", st)
+			}
+		case strings.Contains(st.SQL, "idx_slug"):
+			sawModIdx = true
+			if st.CompileEligible {
+				t.Fatalf("modified same-name index replacement must NEVER be compileEligible: %+v", st)
+			}
+		case strings.Contains(st.SQL, "idx_title_bt"):
+			sawPlainBT = true
+			if !st.CompileEligible {
+				t.Fatalf("new plain BTREE index should be compileEligible: %+v", st)
+			}
+		}
+	}
+	if !sawFT || !sawModIdx || !sawPlainBT {
+		t.Fatalf("missing index statements: ft=%v mod=%v bt=%v stmts=%+v", sawFT, sawModIdx, sawPlainBT, myRes.Statements)
+	}
+}

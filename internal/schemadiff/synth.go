@@ -279,7 +279,16 @@ func synthesizeTableAlterations(
 				if includeDestructive {
 					stmts = append(stmts, synthesizeDropIndex(family, targetEP, dst.Name, *id.Target, mode, truncated, validator))
 				}
-				stmts = append(stmts, synthesizeAddIndex(family, targetEP, dst.Name, *id.Source, mode, truncated, validator))
+				// Replacing an existing same-named index cannot run as a standalone single-statement
+				// ADD INDEX while the old index still exists on target; keep the ADD preview-only
+				// until the old index is dropped and Schema Diff is refreshed.
+				addStmt := synthesizeAddIndex(family, targetEP, dst.Name, *id.Source, mode, truncated, validator)
+				addStmt.CompileEligible = false
+				addStmt.SuggestedExecutionMode = ""
+				if addStmt.PreviewOnlyReason == "" {
+					addStmt.PreviewOnlyReason = PreviewUnsupportedAlter
+				}
+				stmts = append(stmts, addStmt)
 			}
 		}
 	}
@@ -296,6 +305,9 @@ func synthesizeAddIndex(family string, targetEP Endpoint, tableName string, idx 
 		return previewOnlyStmt(tableName, "add_index", fmt.Sprintf("-- Index %s is marked invalid on source", idx.Name), false, true, PreviewUnsupportedAlter)
 	}
 	if family == FamilyPostgreSQL {
+		if idx.Primary {
+			return previewOnlyStmt(tableName, "add_primary_key", fmt.Sprintf("-- Primary key %s requires manual staged migration", idx.Name), true, true, PreviewUnsupportedAlter)
+		}
 		tableRef, err := quoteTableRef(family, targetEP, tableName)
 		if err != nil {
 			return previewOnlyStmt(tableName, "add_index", "-- "+err.Error(), false, true, PreviewUnrepresentableDef)
@@ -316,6 +328,12 @@ func synthesizeAddIndex(family string, targetEP Endpoint, tableName string, idx 
 		return gradeSingleStatement(targetEP, tableName, "add_index", sqlText, mode, false, idx.Unique, truncated, validator)
 	}
 
+	if idx.Primary {
+		return previewOnlyStmt(tableName, "add_primary_key", fmt.Sprintf("-- Primary key %s requires manual staged migration", idx.Name), true, true, PreviewUnsupportedAlter)
+	}
+	if idx.IndexMethod != "" && !strings.EqualFold(idx.IndexMethod, "btree") {
+		return previewOnlyStmt(tableName, "add_index", fmt.Sprintf("-- %s index %s requires manual DDL (only BTREE indexes are managed)", strings.ToUpper(idx.IndexMethod), idx.Name), false, true, PreviewUnsupportedAlter)
+	}
 	tableRef, err := quoteTableRef(family, targetEP, tableName)
 	if err != nil {
 		return previewOnlyStmt(tableName, "add_index", "-- "+err.Error(), false, true, PreviewUnrepresentableDef)
@@ -484,8 +502,11 @@ func formatDefaultClause(family string, c ColumnMeta) (string, error) {
 		if isNumericDataType(c.DataType) && isCleanNumericLiteral(c.DefaultValue) {
 			return "DEFAULT " + strings.TrimSpace(c.DefaultValue), nil
 		}
-		// Escape single quotes cleanly and never splice arbitrary text unquoted.
-		return "DEFAULT " + quoteSQLLiteral(c.DefaultValue), nil
+		quoted, err := quoteSQLLiteralForFamily(family, c.DefaultValue)
+		if err != nil {
+			return "", err
+		}
+		return "DEFAULT " + quoted, nil
 	case DefaultExpression:
 		expr := strings.TrimSpace(c.DefaultValue)
 		if isSafeKnownDefaultExpr(expr) {
@@ -497,10 +518,36 @@ func formatDefaultClause(family string, c ColumnMeta) (string, error) {
 	}
 }
 
-func quoteSQLLiteral(s string) string {
-	escaped := strings.ReplaceAll(s, `\`, `\\`)
-	escaped = strings.ReplaceAll(escaped, "'", "''")
-	return "'" + escaped + "'"
+func quoteSQLLiteralForFamily(family, s string) (string, error) {
+	if strings.ContainsRune(s, '\x00') {
+		return "", fmt.Errorf("NUL byte not supported in SQL string literal")
+	}
+	if family == FamilyPostgreSQL {
+		if strings.ContainsAny(s, "\r\n") {
+			return "", fmt.Errorf("control newline not supported in single-line PostgreSQL default literal")
+		}
+		// Standard PostgreSQL string literals treat backslashes literally; only single quotes double.
+		return "'" + strings.ReplaceAll(s, "'", "''") + "'", nil
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('\'')
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			b.WriteString(`\\`)
+		case '\'':
+			b.WriteString(`''`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	b.WriteByte('\'')
+	return b.String(), nil
 }
 
 func isNumericDataType(dt string) bool {
@@ -541,8 +588,11 @@ func isSafeKnownDefaultExpr(expr string) bool {
 	case "CURRENT_TIMESTAMP", "CURRENT_TIMESTAMP()", "NOW()", "CURRENT_DATE", "UUID()", "(UUID())", "GEN_RANDOM_UUID()", "TRUE", "FALSE":
 		return true
 	}
-	if strings.HasPrefix(upper, "CURRENT_TIMESTAMP(") && strings.HasSuffix(upper, ")") && len(upper) <= 22 {
-		return true
+	if strings.HasPrefix(upper, "CURRENT_TIMESTAMP(") && strings.HasSuffix(upper, ")") {
+		inner := strings.TrimSpace(upper[len("CURRENT_TIMESTAMP(") : len(upper)-1])
+		if inner == "" || (len(inner) == 1 && inner[0] >= '0' && inner[0] <= '6') {
+			return true
+		}
 	}
 	return false
 }

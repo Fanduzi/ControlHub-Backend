@@ -13,14 +13,14 @@ const RuleVersion = "v1"
 
 // Closed rule identifiers matching ColumnClassification.RuleID.
 const (
-	RulePIIEmail        = "pii_email"
-	RulePIIPhone        = "pii_phone"
-	RulePIINationalID   = "pii_national_id"
-	RulePIIPersonName   = "pii_person_name"
-	RulePIIAddress      = "pii_address"
-	RuleFinancial       = "financial_account"
-	RuleCredential      = "credential_secret"
-	RuleAuthIdentifier  = "auth_identifier"
+	RulePIIEmail       = "pii_email"
+	RulePIIPhone       = "pii_phone"
+	RulePIINationalID  = "pii_national_id"
+	RulePIIPersonName  = "pii_person_name"
+	RulePIIAddress     = "pii_address"
+	RuleFinancial      = "financial_account"
+	RuleCredential     = "credential_secret"
+	RuleAuthIdentifier = "auth_identifier"
 )
 
 // Closed classification categories.

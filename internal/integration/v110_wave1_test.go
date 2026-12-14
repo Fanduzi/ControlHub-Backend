@@ -118,7 +118,8 @@ func TestV110Wave1_MySQL80_MariaDB114_SchemaDiff_And_DraftCreate(t *testing.T) {
 	`, srcSchema))
 
 	// Seed target MariaDB 11.4 schema missing region_code + uq_tenant_region + audit_trail_new,
-	// while keeping identical_tbl unchanged and having an extra column legacy_note.
+	// while keeping identical_tbl unchanged and having MariaDB-specific quoted/NULL/apostrophe defaults
+	// plus an extra column legacy_note and a FULLTEXT index for reverse MariaDB -> MySQL verification.
 	mustExec(t, mariaDB, fmt.Sprintf(`
 		CREATE TABLE %s.identical_tbl (
 			id BIGINT NOT NULL PRIMARY KEY,
@@ -131,7 +132,11 @@ func TestV110Wave1_MySQL80_MariaDB114_SchemaDiff_And_DraftCreate(t *testing.T) {
 			tenant_id BIGINT NOT NULL,
 			%s VARCHAR(32) NOT NULL DEFAULT 'open',
 			created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-			legacy_note VARCHAR(64) NULL
+			legacy_note VARCHAR(64) NULL DEFAULT NULL,
+			literal_null_str VARCHAR(16) NOT NULL DEFAULT 'NULL',
+			empty_str VARCHAR(16) NOT NULL DEFAULT '',
+			owner_quote VARCHAR(32) NOT NULL DEFAULT 'O''Brien',
+			FULLTEXT KEY ft_legacy_note (legacy_note)
 		) ENGINE=InnoDB
 	`, dstSchema, "`app-items`", "`order-state`"))
 
@@ -396,15 +401,70 @@ func TestV110Wave1_MySQL80_MariaDB114_SchemaDiff_And_DraftCreate(t *testing.T) {
 	}
 
 	planRec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/execution-plans", created.Change.ID), editorToken, map[string]any{
-		"sql": addColSQL, "execCredentialId": execCred.ID, "databaseName": dstSchema, "executionMode": created.SuggestedExecutionMode,
+		"precheckId": created.Precheck.ID, "execCredentialId": execCred.ID, "databaseName": dstSchema, "executionMode": created.SuggestedExecutionMode,
 	})
 	if planRec.Code != http.StatusCreated {
-		t.Fatalf("compile v1.9.0 plan from Schema Diff DDL = %d %s", planRec.Code, planRec.Body.String())
+		t.Fatalf("compile v1.9.0 plan from Schema Diff precheckId = %d %s", planRec.Code, planRec.Body.String())
 	}
 	var plan model.ChangeSQLExecutionPlan
 	_ = json.Unmarshal(planRec.Body.Bytes(), &plan)
 	if plan.ExecutionMode != created.SuggestedExecutionMode || len(plan.RenderedSteps) != 1 {
 		t.Fatalf("expected %s plan with 1 rendered step, got %+v", created.SuggestedExecutionMode, plan)
+	}
+
+	// 7. Reverse direction (MariaDB 11.4 -> MySQL 8.0) verifies decoded MariaDB defaults:
+	//    - SQL NULL renders DEFAULT NULL (never DEFAULT 'NULL')
+	//    - Literal 'NULL' renders DEFAULT 'NULL'
+	//    - Literal '' renders DEFAULT ''
+	//    - Literal 'O''Brien' renders DEFAULT 'O''Brien'
+	//    - FULLTEXT index stays preview-only (CompileEligible=false).
+	revRec := doWave2JSON(t, router, http.MethodPost, "/query/schema-diff", editorToken, map[string]any{
+		"sourceTargetId": dstCI.ID, "sourceDatabase": dstSchema,
+		"targetTargetId": srcCI.ID, "targetDatabase": srcSchema,
+	})
+	if revRec.Code != http.StatusOK {
+		t.Fatalf("reverse MariaDB->MySQL Schema Diff = %d %s", revRec.Code, revRec.Body.String())
+	}
+	var revDiff model.SchemaDiffResponse
+	if err := json.Unmarshal(revRec.Body.Bytes(), &revDiff); err != nil {
+		t.Fatalf("decode reverse diff: %v", err)
+	}
+	var sawRevNull, sawRevLitNull, sawRevEmpty, sawRevQuote, sawRevFT bool
+	for _, st := range revDiff.Statements {
+		if strings.Contains(st.SQL, "'''") {
+			t.Fatalf("MariaDB default double-quoted in synthesized SQL: %s", st.SQL)
+		}
+		switch {
+		case strings.Contains(st.SQL, "ADD COLUMN `legacy_note`"):
+			sawRevNull = true
+			if !strings.Contains(st.SQL, "DEFAULT NULL") || strings.Contains(st.SQL, "DEFAULT 'NULL'") {
+				t.Fatalf("MariaDB SQL NULL misrendered: %s", st.SQL)
+			}
+		case strings.Contains(st.SQL, "ADD COLUMN `literal_null_str`"):
+			sawRevLitNull = true
+			if !strings.Contains(st.SQL, "DEFAULT 'NULL'") {
+				t.Fatalf("MariaDB literal 'NULL' misrendered: %s", st.SQL)
+			}
+		case strings.Contains(st.SQL, "ADD COLUMN `empty_str`"):
+			sawRevEmpty = true
+			if !strings.Contains(st.SQL, "DEFAULT ''") {
+				t.Fatalf("MariaDB literal empty string misrendered: %s", st.SQL)
+			}
+		case strings.Contains(st.SQL, "ADD COLUMN `owner_quote`"):
+			sawRevQuote = true
+			if !strings.Contains(st.SQL, "DEFAULT 'O''Brien'") {
+				t.Fatalf("MariaDB apostrophe literal misrendered: %s", st.SQL)
+			}
+		case strings.Contains(st.SQL, "ft_legacy_note"):
+			sawRevFT = true
+			if st.CompileEligible {
+				t.Fatalf("FULLTEXT index must remain preview-only in MariaDB->MySQL diff: %+v", st)
+			}
+		}
+	}
+	if !sawRevNull || !sawRevLitNull || !sawRevEmpty || !sawRevQuote || !sawRevFT {
+		t.Fatalf("missing reverse MariaDB->MySQL assertions: null=%v litNull=%v empty=%v quote=%v ft=%v stmts=%+v",
+			sawRevNull, sawRevLitNull, sawRevEmpty, sawRevQuote, sawRevFT, revDiff.Statements)
 	}
 }
 
@@ -455,6 +515,7 @@ func TestV110Wave1_PostgreSQL16_SchemaDiff_And_TighteningDisclosureDiscovery(t *
 			phone VARCHAR(32),
 			national_id VARCHAR(64),
 			home_address VARCHAR(255),
+			win_path TEXT NOT NULL DEFAULT 'A\B',
 			status VARCHAR(32) NOT NULL DEFAULT 'active',
 			active BOOLEAN NOT NULL DEFAULT true,
 			created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -519,13 +580,15 @@ func TestV110Wave1_PostgreSQL16_SchemaDiff_And_TighteningDisclosureDiscovery(t *
 		t.Fatalf("PUT pg secret = %d %s", r.Code, r.Body.String())
 	}
 
-	// 1. PG Schema Diff without explicit schemaName is rejected (zero silent fallback).
-	noSchemaRec := doWave2JSON(t, router, http.MethodPost, "/query/schema-diff", editorToken, map[string]any{
-		"sourceTargetId": pgResID, "sourceDatabase": "pgv110",
-		"targetTargetId": pgResID, "targetDatabase": "pgv110",
-	})
-	if noSchemaRec.Code != http.StatusBadRequest && noSchemaRec.Code != http.StatusUnprocessableEntity {
-		t.Fatalf("PG Schema Diff missing schema = %d %s, want 400/422", noSchemaRec.Code, noSchemaRec.Body.String())
+	// 1. PG Schema Diff without explicit schemaName on EITHER side (using distinct schemas so generic same-endpoint validation is bypassed) is rejected.
+	for _, body := range []map[string]any{
+		{"sourceTargetId": pgResID, "sourceDatabase": "pgv110", "targetTargetId": pgResID, "targetDatabase": "pgv110", "targetSchema": "app_dst"},
+		{"sourceTargetId": pgResID, "sourceDatabase": "pgv110", "sourceSchema": "app_src", "targetTargetId": pgResID, "targetDatabase": "pgv110"},
+	} {
+		noSchemaRec := doWave2JSON(t, router, http.MethodPost, "/query/schema-diff", editorToken, body)
+		if noSchemaRec.Code != http.StatusBadRequest && noSchemaRec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("PG Schema Diff missing one schema = %d %s, want 400/422", noSchemaRec.Code, noSchemaRec.Body.String())
+		}
 	}
 
 	// 2. Live PostgreSQL 16 Schema Diff between app_src and app_dst includes column + composite/partial index DDL.
@@ -546,9 +609,13 @@ func TestV110Wave1_PostgreSQL16_SchemaDiff_And_TighteningDisclosureDiscovery(t *
 	}
 	allPGSQL := strings.Join(joinedSQL, "\n")
 	if !strings.Contains(allPGSQL, `ALTER TABLE "app_dst"."users" ADD COLUMN "api_secret"`) ||
+		!strings.Contains(allPGSQL, `ALTER TABLE "app_dst"."users" ADD COLUMN "win_path" text NOT NULL DEFAULT 'A\B'`) ||
 		!strings.Contains(allPGSQL, `CREATE UNIQUE INDEX CONCURRENTLY "uq_users_email" ON "app_dst"."users"`) ||
 		!strings.Contains(allPGSQL, `idx_users_active_email`) {
-		t.Fatalf("expected PG schema-qualified ADD COLUMN + UNIQUE/partial indexes, got:\n%s", allPGSQL)
+		t.Fatalf("expected PG schema-qualified ADD COLUMN + exact backslash default + UNIQUE/partial indexes, got:\n%s", allPGSQL)
+	}
+	if strings.Contains(allPGSQL, `'A\\B'`) {
+		t.Fatalf("PostgreSQL backslash literal was wrongly doubled in:\n%s", allPGSQL)
 	}
 	for _, st := range pgDiff.Statements {
 		if strings.Contains(st.SQL, "idx_users_active_email") && st.CompileEligible {
@@ -625,6 +692,15 @@ func TestV110Wave1_PostgreSQL16_SchemaDiff_And_TighteningDisclosureDiscovery(t *
 		t.Fatalf("apply on unconfigured_blocked = %d %s, want 400/422", r.Code, r.Body.String())
 	}
 
+	// Refuse whitespace-padded action cleanly with 400 validation_failed (never silently omitted or miscounted).
+	if r := doWave2JSON(t, router, http.MethodPost, "/admin/query-disclosure-policies/apply-suggestions", adminToken, map[string]any{
+		"targetResourceId": pgResID, "databaseName": "pgv110", "schemaName": "app_src",
+		"expectedScanSha256": disc.ScanSHA256,
+		"items":              []map[string]any{{"policyId": emailPolID, "objectName": "users", "columnName": "email", "action": "tighten_to_masked "}},
+	}); r.Code != http.StatusBadRequest {
+		t.Fatalf("whitespace-padded action = %d %s, want 400", r.Code, r.Body.String())
+	}
+
 	// Valid tightening batch: tighten email -> masked_no_copy, delete api_secret -> absent.
 	applyRec := doWave2JSON(t, router, http.MethodPost, "/admin/query-disclosure-policies/apply-suggestions", adminToken, map[string]any{
 		"targetResourceId": pgResID, "databaseName": "pgv110", "schemaName": "app_src",
@@ -680,13 +756,44 @@ func TestV110Wave1_PostgreSQL16_SchemaDiff_And_TighteningDisclosureDiscovery(t *
 		t.Fatalf("expected home_address row to stay absent after 409, got count=%d err=%v", homeCount, err)
 	}
 
-	// Verify counts-only audit_events were recorded without leaking table/column names.
-	var auditCount int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM audit_events WHERE target_resource_id = ? AND event_type IN ('query.disclosure.discovery.scanned', 'query.disclosure.discovery.applied')`, pgResID).Scan(&auditCount); err != nil || auditCount < 2 {
-		t.Fatalf("expected discovery scan/apply audit events, got count=%d err=%v", auditCount, err)
+	// Verify strictly counts-only audit_events were recorded with exact allowlisted keys
+	// (no databaseName, schemaName, scanSha256, table/column names, or sample values).
+	rows, err := db.Query(`SELECT event_type, CAST(changes AS CHAR) FROM audit_events WHERE target_resource_id = ? AND event_type IN ('query.disclosure.discovery.scanned', 'query.disclosure.discovery.applied')`, pgResID)
+	if err != nil {
+		t.Fatalf("query discovery audit events: %v", err)
 	}
-	var auditLeakCount int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM audit_events WHERE target_resource_id = ? AND event_type LIKE 'query.disclosure.discovery.%' AND (CAST(changes AS CHAR) LIKE '%api_secret%' OR CAST(changes AS CHAR) LIKE '%national_id%')`, pgResID).Scan(&auditLeakCount); err != nil || auditLeakCount != 0 {
-		t.Fatalf("counts-only audit leaked column name! count=%d err=%v", auditLeakCount, err)
+	defer rows.Close()
+	allowedByType := map[string]map[string]bool{
+		"query.disclosure.discovery.scanned": {
+			"scannedTables": true, "scannedColumns": true, "sensitiveColumns": true,
+			"exposedRawCount": true, "unconfiguredBlockedCount": true, "alreadyMaskedCount": true, "truncated": true,
+		},
+		"query.disclosure.discovery.applied": {
+			"updatedToMaskedCount": true, "deletedPolicyCount": true, "totalTightenedCount": true,
+		},
+	}
+	seenTypes := map[string]int{}
+	for rows.Next() {
+		var evType, rawJSON string
+		if err := rows.Scan(&evType, &rawJSON); err != nil {
+			t.Fatalf("scan audit row: %v", err)
+		}
+		seenTypes[evType]++
+		var changes []model.AuditChange
+		if err := json.Unmarshal([]byte(rawJSON), &changes); err != nil {
+			t.Fatalf("unmarshal audit changes for %s: %v (%s)", evType, err, rawJSON)
+		}
+		allowed := allowedByType[evType]
+		if len(changes) != len(allowed) {
+			t.Fatalf("unexpected field count for %s: %+v", evType, changes)
+		}
+		for _, ch := range changes {
+			if !allowed[ch.Field] {
+				t.Fatalf("non-count field %q leaked in %s audit: %s", ch.Field, evType, rawJSON)
+			}
+		}
+	}
+	if seenTypes["query.disclosure.discovery.scanned"] < 1 || seenTypes["query.disclosure.discovery.applied"] != 1 {
+		t.Fatalf("expected both discovery audit event types, got %+v", seenTypes)
 	}
 }

@@ -112,7 +112,7 @@ func (i DisclosureDiscoveryApplyItem) Validate() error {
 	if err := ValidateIdentifierShape("columnName", i.ColumnName, true); err != nil {
 		return err
 	}
-	switch strings.TrimSpace(i.Action) {
+	switch i.Action {
 	case DisclosureTightenToMasked, DisclosureTightenDeleteRow:
 		return nil
 	default:

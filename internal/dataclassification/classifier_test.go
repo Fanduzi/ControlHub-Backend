@@ -47,9 +47,9 @@ func TestClassifySensitiveColumnsAndNoiseSuppression(t *testing.T) {
 			wantRule: RulePIIAddress,
 		},
 		{
-			name:     "ip_address excluded from pii_address",
-			col:      ColumnMetadata{TableName: "audit_events", ColumnName: "ip_address", DataType: "varchar(64)"},
-			wantHit:  false,
+			name:    "ip_address excluded from pii_address",
+			col:     ColumnMetadata{TableName: "audit_events", ColumnName: "ip_address", DataType: "varchar(64)"},
+			wantHit: false,
 		},
 		{
 			name:     "password hash triggers credential_secret",
@@ -72,19 +72,19 @@ func TestClassifySensitiveColumnsAndNoiseSuppression(t *testing.T) {
 			wantRule: RuleAuthIdentifier,
 		},
 		{
-			name:     "timestamp and boolean noise suppressed",
-			col:      ColumnMetadata{TableName: "users", ColumnName: "email_verified_at", DataType: "timestamp"},
-			wantHit:  false,
+			name:    "timestamp and boolean noise suppressed",
+			col:     ColumnMetadata{TableName: "users", ColumnName: "email_verified_at", DataType: "timestamp"},
+			wantHit: false,
 		},
 		{
-			name:     "boolean phone flag suppressed",
-			col:      ColumnMetadata{TableName: "users", ColumnName: "has_phone", DataType: "boolean"},
-			wantHit:  false,
+			name:    "boolean phone flag suppressed",
+			col:     ColumnMetadata{TableName: "users", ColumnName: "has_phone", DataType: "boolean"},
+			wantHit: false,
 		},
 		{
-			name:     "generic created_by / status suppressed",
-			col:      ColumnMetadata{TableName: "orders", ColumnName: "created_by", DataType: "bigint"},
-			wantHit:  false,
+			name:    "generic created_by / status suppressed",
+			col:     ColumnMetadata{TableName: "orders", ColumnName: "created_by", DataType: "bigint"},
+			wantHit: false,
 		},
 	}
 

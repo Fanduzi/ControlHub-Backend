@@ -29,7 +29,7 @@ var (
 type DisclosureDiscoveryStore interface {
 	ListPoliciesByScope(ctx context.Context, targetResourceID uint64, database, schema string) ([]model.ResultDisclosurePolicy, error)
 	RecordDiscoveryScanAudit(ctx context.Context, actorUserID, targetResourceID uint64, changes []model.AuditChange) error
-	ApplyTighteningBatchWithAudit(ctx context.Context, actorUserID, targetResourceID uint64, database, schema string, items []model.DisclosureDiscoveryApplyItem, auditChanges []model.AuditChange) (model.DisclosureDiscoveryApplyResponse, error)
+	ApplyTighteningBatchWithAudit(ctx context.Context, actorUserID, targetResourceID uint64, database, schema string, items []model.DisclosureDiscoveryApplyItem) (model.DisclosureDiscoveryApplyResponse, error)
 }
 
 // DisclosureDiscoveryService scans read-only column metadata (zero row reads)
@@ -131,25 +131,7 @@ func (s *DisclosureDiscoveryService) ApplySuggestions(
 		}
 	}
 
-	maskedCnt := 0
-	deletedCnt := 0
-	for _, sel := range req.Items {
-		if sel.Action == model.DisclosureTightenToMasked {
-			maskedCnt++
-		} else {
-			deletedCnt++
-		}
-	}
-	auditChanges := []model.AuditChange{
-		{Field: "databaseName", Operation: model.AuditChangeUpdate, After: scan.DatabaseName},
-		{Field: "scanSha256", Operation: model.AuditChangeAdd, After: scan.ScanSHA256},
-		{Field: "updatedToMaskedCount", Operation: model.AuditChangeAdd, After: maskedCnt},
-		{Field: "deletedPolicyCount", Operation: model.AuditChangeAdd, After: deletedCnt},
-	}
-	if scan.SchemaName != "" {
-		auditChanges = append(auditChanges, model.AuditChange{Field: "schemaName", Operation: model.AuditChangeUpdate, After: scan.SchemaName})
-	}
-	return s.store.ApplyTighteningBatchWithAudit(ctx, actor.ID, req.TargetResourceID, scan.DatabaseName, scan.SchemaName, req.Items, auditChanges)
+	return s.store.ApplyTighteningBatchWithAudit(ctx, actor.ID, req.TargetResourceID, scan.DatabaseName, scan.SchemaName, req.Items)
 }
 
 func (s *DisclosureDiscoveryService) runDiscoveryScan(
@@ -335,14 +317,13 @@ func (s *DisclosureDiscoveryService) runDiscoveryScan(
 		evidenceCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), evidencePersistenceWindow)
 		defer finish()
 		auditChanges := []model.AuditChange{
-			{Field: "databaseName", Operation: model.AuditChangeAdd, After: dbName},
 			{Field: "scannedTables", Operation: model.AuditChangeAdd, After: summary.ScannedTables},
+			{Field: "scannedColumns", Operation: model.AuditChangeAdd, After: summary.ScannedColumns},
 			{Field: "sensitiveColumns", Operation: model.AuditChangeAdd, After: summary.SensitiveColumns},
 			{Field: "exposedRawCount", Operation: model.AuditChangeAdd, After: summary.ExposedRawCount},
+			{Field: "unconfiguredBlockedCount", Operation: model.AuditChangeAdd, After: summary.UnconfiguredBlocked},
+			{Field: "alreadyMaskedCount", Operation: model.AuditChangeAdd, After: summary.AlreadyMaskedCount},
 			{Field: "truncated", Operation: model.AuditChangeAdd, After: truncated},
-		}
-		if schemaName != "" {
-			auditChanges = append(auditChanges, model.AuditChange{Field: "schemaName", Operation: model.AuditChangeAdd, After: schemaName})
 		}
 		if aErr := s.store.RecordDiscoveryScanAudit(evidenceCtx, actor.ID, target.ResourceID, auditChanges); aErr != nil {
 			return empty, ErrSchemaBackendError

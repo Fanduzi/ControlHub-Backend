@@ -390,8 +390,8 @@ func (s *SchemaDiffService) runAuthorizedCompare(
 	srcTierPtr := srcBound.tier
 	dstTierPtr := dstBound.tier
 	resp := model.SchemaDiffResponse{
-		ContractVersion: diffRes.ContractVersion,
-		EngineFamily:    diffRes.EngineFamily,
+		ContractVersion:    diffRes.ContractVersion,
+		EngineFamily:       diffRes.EngineFamily,
 		IncludeDestructive: diffRes.IncludeDestructive,
 		Source: model.SchemaDiffEndpointSummary{
 			TargetResourceID: srcBound.bound.Target.ResourceID,

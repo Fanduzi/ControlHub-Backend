@@ -72,6 +72,12 @@ func (s *SchemaDiffService) readMySQLSnapshot(
 
 	// Verify target database exists when non-empty.
 	var schemaExists int
+	var serverVersion string
+	if err := tx.QueryRowContext(ctx, `SELECT VERSION()`).Scan(&serverVersion); err != nil {
+		return snap, mapDiffTargetError(ctx, err)
+	}
+	isMariaDB := strings.Contains(strings.ToLower(serverVersion), "mariadb")
+
 	err = tx.QueryRowContext(ctx, `
 		SELECT 1
 		FROM information_schema.SCHEMATA
@@ -183,9 +189,9 @@ func (s *SchemaDiffService) readMySQLSnapshot(
 		}
 		nullable := strings.EqualFold(strings.TrimSpace(isNullable), "YES")
 		lowerExtra := strings.ToLower(extra)
-		defKind, defVal := classifyMySQLDefault(colDefault, lowerExtra, nullable)
+		defKind, defVal := classifyMySQLDefault(colDefault, dataType, lowerExtra, nullable, isMariaDB)
 		genExpr := ""
-		if strings.Contains(lowerExtra, "generated") {
+		if isMySQLGeneratedExtra(lowerExtra) {
 			genExpr = "generated"
 		}
 		tm.Columns = append(tm.Columns, schemadiff.ColumnMeta{
@@ -310,25 +316,138 @@ func (s *SchemaDiffService) readMySQLSnapshot(
 	return snap, nil
 }
 
-func classifyMySQLDefault(def sql.NullString, lowerExtra string, nullable bool) (string, string) {
-	if strings.Contains(lowerExtra, "default_generated") {
-		if def.Valid {
-			return schemadiff.DefaultExpression, strings.TrimSpace(def.String)
-		}
-		return schemadiff.DefaultExpression, "expression"
+func isMySQLGeneratedExtra(lowerExtra string) bool {
+	return strings.Contains(lowerExtra, "virtual generated") ||
+		strings.Contains(lowerExtra, "stored generated") ||
+		strings.Contains(lowerExtra, "persistent generated")
+}
+
+func isMySQLTemporalDataType(dataType string) bool {
+	switch strings.ToLower(strings.TrimSpace(dataType)) {
+	case "timestamp", "datetime":
+		return true
+	default:
+		return false
 	}
+}
+
+func normalizeMySQLDefaultExpr(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if strings.EqualFold(trimmed, "current_timestamp()") || strings.EqualFold(trimmed, "current_timestamp") {
+		return "CURRENT_TIMESTAMP"
+	}
+	return trimmed
+}
+
+func decodeMariaDBQuotedDefault(raw string) (string, bool) {
+	if len(raw) < 2 || raw[0] != '\'' || raw[len(raw)-1] != '\'' {
+		return "", false
+	}
+	inner := raw[1 : len(raw)-1]
+	var b strings.Builder
+	b.Grow(len(inner))
+	for i := 0; i < len(inner); i++ {
+		ch := inner[i]
+		if ch == '\'' {
+			if i+1 < len(inner) && inner[i+1] == '\'' {
+				b.WriteByte('\'')
+				i++
+				continue
+			}
+			return "", false
+		}
+		if ch == '\\' {
+			if i+1 >= len(inner) {
+				return "", false
+			}
+			i++
+			switch inner[i] {
+			case '\\':
+				b.WriteByte('\\')
+			case '\'':
+				b.WriteByte('\'')
+			case '"':
+				b.WriteByte('"')
+			case 'n':
+				b.WriteByte('\n')
+			case 'r':
+				b.WriteByte('\r')
+			case 't':
+				b.WriteByte('\t')
+			case '0':
+				b.WriteByte(0)
+			case 'b':
+				b.WriteByte('\b')
+			default:
+				// MariaDB preserves literal unknown escape char in string contexts.
+				b.WriteByte(inner[i])
+			}
+			continue
+		}
+		b.WriteByte(ch)
+	}
+	return b.String(), true
+}
+
+func isCleanMySQLNumericDefault(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if len(s) == 0 || len(s) > 64 {
+		return false
+	}
+	dotSeen := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '-' && i == 0 && len(s) > 1 {
+			continue
+		}
+		if c == '.' && !dotSeen && i > 0 && i < len(s)-1 {
+			dotSeen = true
+			continue
+		}
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func classifyMySQLDefault(def sql.NullString, dataType, lowerExtra string, nullable, isMariaDB bool) (string, string) {
 	if !def.Valid {
 		if nullable {
 			return schemadiff.DefaultNull, ""
 		}
 		return schemadiff.DefaultNone, ""
 	}
-	val := def.String
-	upper := strings.ToUpper(strings.TrimSpace(val))
-	if strings.HasPrefix(upper, "CURRENT_TIMESTAMP") {
-		return schemadiff.DefaultExpression, strings.TrimSpace(val)
+	if isMariaDB {
+		raw := def.String
+		trimmed := strings.TrimSpace(raw)
+		// MariaDB 10.2+ returns unquoted textual "NULL" in COLUMN_DEFAULT for SQL NULL
+		// defaults while quoting real string literals as "'NULL'" or "'open'".
+		if strings.EqualFold(trimmed, "NULL") {
+			return schemadiff.DefaultNull, ""
+		}
+		if len(raw) >= 2 && raw[0] == '\'' && raw[len(raw)-1] == '\'' {
+			if decoded, ok := decodeMariaDBQuotedDefault(raw); ok {
+				return schemadiff.DefaultLiteral, decoded
+			}
+			// Ambiguous or malformed quoting stays preview-only via DefaultExpression.
+			return schemadiff.DefaultExpression, trimmed
+		}
+		if isCleanMySQLNumericDefault(trimmed) {
+			return schemadiff.DefaultLiteral, trimmed
+		}
+		return schemadiff.DefaultExpression, normalizeMySQLDefaultExpr(trimmed)
 	}
-	return schemadiff.DefaultLiteral, val
+	if strings.Contains(lowerExtra, "default_generated") {
+		return schemadiff.DefaultExpression, normalizeMySQLDefaultExpr(def.String)
+	}
+	if isMySQLTemporalDataType(dataType) {
+		upper := strings.ToUpper(strings.TrimSpace(def.String))
+		if strings.HasPrefix(upper, "CURRENT_TIMESTAMP") {
+			return schemadiff.DefaultExpression, normalizeMySQLDefaultExpr(def.String)
+		}
+	}
+	return schemadiff.DefaultLiteral, def.String
 }
 
 func (s *SchemaDiffService) readPGSnapshot(
@@ -514,10 +633,10 @@ func (s *SchemaDiffService) readPGSnapshot(
 		for idxRows.Next() {
 			scannedIdx++
 			var (
-				relOID                              uint32
-				idxName, amName, attName, kd, pred  string
-				isPK, isUnique, isValid             bool
-				nKeyAtts, ord                       int
+				relOID                             uint32
+				idxName, amName, attName, kd, pred string
+				isPK, isUnique, isValid            bool
+				nKeyAtts, ord                      int
 			)
 			if sErr := idxRows.Scan(&relOID, &idxName, &isPK, &isUnique, &isValid, &amName, &nKeyAtts, &ord, &attName, &kd, &pred); sErr != nil {
 				idxRows.Close()

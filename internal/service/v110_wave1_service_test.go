@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
 	"testing"
@@ -77,19 +78,19 @@ func (s *stubManagedDraftStore) CreateManagedSQLDraftWithPrecheck(_ context.Cont
 		UpdatedAt:       now,
 	}
 	pre := model.ChangeSQLPrecheck{
-		ID:              201,
-		ChangeRequestID: 101,
-		Engine:          in.Precheck.Engine,
+		ID:               201,
+		ChangeRequestID:  101,
+		Engine:           in.Precheck.Engine,
 		TargetResourceID: &resID,
-		DatabaseName:    in.Precheck.DatabaseName,
-		SchemaName:      in.Precheck.SchemaName,
-		SQLText:         in.Precheck.SQLText,
-		SQLSHA256:       in.Precheck.SQLSHA256,
-		StatementCount:  in.Precheck.StatementCount,
-		RiskLevel:       in.Precheck.RiskLevel,
-		LiveCheckStatus: in.Precheck.LiveCheckStatus,
-		CreatedByUserID: in.Requester.ID,
-		CreatedAt:       now,
+		DatabaseName:     in.Precheck.DatabaseName,
+		SchemaName:       in.Precheck.SchemaName,
+		SQLText:          in.Precheck.SQLText,
+		SQLSHA256:        in.Precheck.SQLSHA256,
+		StatementCount:   in.Precheck.StatementCount,
+		RiskLevel:        in.Precheck.RiskLevel,
+		LiveCheckStatus:  in.Precheck.LiveCheckStatus,
+		CreatedByUserID:  in.Requester.ID,
+		CreatedAt:        now,
 	}
 	return chg, pre, nil
 }
@@ -296,21 +297,23 @@ func TestSchemaDiffService_TwoSidedAuthzMFACrossFamilyAndStaleTOCTOU(t *testing.
 }
 
 type stubDiscoveryStore struct {
-	policies     []model.ResultDisclosurePolicy
-	scanAudits   int
-	applyCalled  int
-	applyErr     error
-	lastApplyReq []model.DisclosureDiscoveryApplyItem
+	policies        []model.ResultDisclosurePolicy
+	scanAudits      int
+	lastScanChanges []model.AuditChange
+	applyCalled     int
+	applyErr        error
+	lastApplyReq    []model.DisclosureDiscoveryApplyItem
 }
 
 func (s *stubDiscoveryStore) ListPoliciesByScope(_ context.Context, _ uint64, _, _ string) ([]model.ResultDisclosurePolicy, error) {
 	return s.policies, nil
 }
-func (s *stubDiscoveryStore) RecordDiscoveryScanAudit(_ context.Context, _, _ uint64, _ []model.AuditChange) error {
+func (s *stubDiscoveryStore) RecordDiscoveryScanAudit(_ context.Context, _, _ uint64, changes []model.AuditChange) error {
 	s.scanAudits++
+	s.lastScanChanges = changes
 	return nil
 }
-func (s *stubDiscoveryStore) ApplyTighteningBatchWithAudit(_ context.Context, _, _ uint64, _, _ string, items []model.DisclosureDiscoveryApplyItem, _ []model.AuditChange) (model.DisclosureDiscoveryApplyResponse, error) {
+func (s *stubDiscoveryStore) ApplyTighteningBatchWithAudit(_ context.Context, _, _ uint64, _, _ string, items []model.DisclosureDiscoveryApplyItem) (model.DisclosureDiscoveryApplyResponse, error) {
 	s.applyCalled++
 	s.lastApplyReq = items
 	if s.applyErr != nil {
@@ -318,13 +321,16 @@ func (s *stubDiscoveryStore) ApplyTighteningBatchWithAudit(_ context.Context, _,
 	}
 	var resp model.DisclosureDiscoveryApplyResponse
 	for _, it := range items {
-		if it.Action == model.DisclosureTightenToMasked {
+		switch it.Action {
+		case model.DisclosureTightenToMasked:
 			resp.UpdatedToMaskedCount++
-		} else {
+		case model.DisclosureTightenDeleteRow:
 			resp.DeletedPolicyCount++
+		default:
+			return model.DisclosureDiscoveryApplyResponse{}, ErrValidationFailed
 		}
 	}
-	resp.TotalTightenedCount = len(items)
+	resp.TotalTightenedCount = resp.UpdatedToMaskedCount + resp.DeletedPolicyCount
 	return resp, nil
 }
 
@@ -420,6 +426,29 @@ func TestDisclosureDiscoveryService_TighteningOnlyAndStaleConflict(t *testing.T)
 		t.Fatalf("stale scan digest returned %v, want ErrDisclosureDiscoveryStale", err)
 	}
 
+	// Scan audit MUST be strictly counts-only (no databaseName, schemaName, digest, or column names).
+	wantScanKeys := map[string]bool{
+		"scannedTables": true, "scannedColumns": true, "sensitiveColumns": true,
+		"exposedRawCount": true, "unconfiguredBlockedCount": true, "alreadyMaskedCount": true, "truncated": true,
+	}
+	if len(store.lastScanChanges) != len(wantScanKeys) {
+		t.Fatalf("unexpected scan audit fields: %+v", store.lastScanChanges)
+	}
+	for _, ch := range store.lastScanChanges {
+		if !wantScanKeys[ch.Field] {
+			t.Fatalf("unexpected non-count field %q in discovery scan audit", ch.Field)
+		}
+	}
+
+	// Whitespace-padded action MUST be rejected strictly at validation (never miscounted as delete).
+	if _, err := svc.ApplySuggestions(context.Background(), admin, model.DisclosureDiscoveryApplyRequest{
+		TargetResourceID: 22, DatabaseName: "orders", SchemaName: "app",
+		ExpectedScanSHA256: disc.ScanSHA256,
+		Items:              []model.DisclosureDiscoveryApplyItem{{PolicyID: 11, ObjectName: "users", ColumnName: "email", Action: "tighten_to_masked "}},
+	}); !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("whitespace-padded action returned %v, want ErrValidationFailed", err)
+	}
+
 	// Valid tightening: mask email (ID 11) + delete api_secret raw policy (ID 12).
 	applied, err := svc.ApplySuggestions(context.Background(), admin, model.DisclosureDiscoveryApplyRequest{
 		TargetResourceID: 22, DatabaseName: "orders", SchemaName: "app",
@@ -434,5 +463,48 @@ func TestDisclosureDiscoveryService_TighteningOnlyAndStaleConflict(t *testing.T)
 	}
 	if applied.UpdatedToMaskedCount != 1 || applied.DeletedPolicyCount != 1 || applied.TotalTightenedCount != 2 {
 		t.Fatalf("unexpected apply counts: %+v", applied)
+	}
+}
+
+func TestClassifyMySQLDefault_MySQLVsMariaDBAndGeneratedExtra(t *testing.T) {
+	cases := []struct {
+		name      string
+		def       sql.NullString
+		dataType  string
+		extra     string
+		nullable  bool
+		isMariaDB bool
+		wantKind  string
+		wantVal   string
+	}{
+		{"mysql bare literal", sql.NullString{String: "open", Valid: true}, "varchar", "", false, false, schemadiff.DefaultLiteral, "open"},
+		{"mysql literal quotes preserved", sql.NullString{String: "'quoted'", Valid: true}, "varchar", "", false, false, schemadiff.DefaultLiteral, "'quoted'"},
+		{"mysql literal NULL string", sql.NullString{String: "NULL", Valid: true}, "varchar", "", false, false, schemadiff.DefaultLiteral, "NULL"},
+		{"mysql literal empty string", sql.NullString{String: "", Valid: true}, "varchar", "", false, false, schemadiff.DefaultLiteral, ""},
+		{"mysql sql null", sql.NullString{Valid: false}, "varchar", "", true, false, schemadiff.DefaultNull, ""},
+		{"mysql varchar CURRENT_TIMESTAMP literal", sql.NullString{String: "CURRENT_TIMESTAMP", Valid: true}, "varchar", "", false, false, schemadiff.DefaultLiteral, "CURRENT_TIMESTAMP"},
+		{"mysql timestamp CURRENT_TIMESTAMP expr", sql.NullString{String: "CURRENT_TIMESTAMP", Valid: true}, "timestamp", "default_generated on update current_timestamp", false, false, schemadiff.DefaultExpression, "CURRENT_TIMESTAMP"},
+		{"mariadb quoted literal", sql.NullString{String: "'open'", Valid: true}, "varchar", "", false, true, schemadiff.DefaultLiteral, "open"},
+		{"mariadb textual NULL means sql null", sql.NullString{String: "NULL", Valid: true}, "varchar", "", true, true, schemadiff.DefaultNull, ""},
+		{"mariadb quoted NULL means 4-char literal", sql.NullString{String: "'NULL'", Valid: true}, "varchar", "", false, true, schemadiff.DefaultLiteral, "NULL"},
+		{"mariadb empty string literal", sql.NullString{String: "''", Valid: true}, "varchar", "", false, true, schemadiff.DefaultLiteral, ""},
+		{"mariadb apostrophe escape", sql.NullString{String: `'O''Brien'`, Valid: true}, "varchar", "", false, true, schemadiff.DefaultLiteral, "O'Brien"},
+		{"mariadb backslash escape", sql.NullString{String: `'A\\B'`, Valid: true}, "varchar", "", false, true, schemadiff.DefaultLiteral, `A\B`},
+		{"mariadb current_timestamp normalized", sql.NullString{String: "current_timestamp()", Valid: true}, "timestamp", "", false, true, schemadiff.DefaultExpression, "CURRENT_TIMESTAMP"},
+		{"mariadb numeric default", sql.NullString{String: "42", Valid: true}, "int", "", false, true, schemadiff.DefaultLiteral, "42"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			kind, val := classifyMySQLDefault(tc.def, tc.dataType, strings.ToLower(tc.extra), tc.nullable, tc.isMariaDB)
+			if kind != tc.wantKind || val != tc.wantVal {
+				t.Fatalf("classifyMySQLDefault = (%q, %q), want (%q, %q)", kind, val, tc.wantKind, tc.wantVal)
+			}
+		})
+	}
+	if isMySQLGeneratedExtra("default_generated on update current_timestamp") {
+		t.Fatal("DEFAULT_GENERATED must NOT be classified as a virtual/stored generated column")
+	}
+	if !isMySQLGeneratedExtra("virtual generated") || !isMySQLGeneratedExtra("stored generated") || !isMySQLGeneratedExtra("persistent generated") {
+		t.Fatal("virtual/stored/persistent generated columns must be detected")
 	}
 }

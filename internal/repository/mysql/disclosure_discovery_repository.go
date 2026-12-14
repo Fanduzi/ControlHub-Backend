@@ -66,7 +66,6 @@ func (r *MySQLQueryDisclosureRepository) ApplyTighteningBatchWithAudit(
 	actorUserID, targetResourceID uint64,
 	database, schema string,
 	items []model.DisclosureDiscoveryApplyItem,
-	auditChanges []model.AuditChange,
 ) (model.DisclosureDiscoveryApplyResponse, error) {
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
@@ -170,11 +169,19 @@ func (r *MySQLQueryDisclosureRepository) ApplyTighteningBatchWithAudit(
 				return model.DisclosureDiscoveryApplyResponse{}, fmt.Errorf("%w: concurrent deletion on policy %d", service.ErrDisclosureDiscoveryStale, it.PolicyID)
 			}
 			resp.DeletedPolicyCount++
+
+		default:
+			return model.DisclosureDiscoveryApplyResponse{}, fmt.Errorf("%w: unsupported tightening action %q", service.ErrValidationFailed, it.Action)
 		}
 	}
 	resp.TotalTightenedCount = resp.UpdatedToMaskedCount + resp.DeletedPolicyCount
 
-	if err := insertAuditEventWithChanges(ctx, tx, actorUserID, targetResourceID, "query.disclosure.discovery.applied", "success", auditChanges); err != nil {
+	confirmedAuditChanges := []model.AuditChange{
+		{Field: "updatedToMaskedCount", Operation: model.AuditChangeAdd, After: resp.UpdatedToMaskedCount},
+		{Field: "deletedPolicyCount", Operation: model.AuditChangeAdd, After: resp.DeletedPolicyCount},
+		{Field: "totalTightenedCount", Operation: model.AuditChangeAdd, After: resp.TotalTightenedCount},
+	}
+	if err := insertAuditEventWithChanges(ctx, tx, actorUserID, targetResourceID, "query.disclosure.discovery.applied", "success", confirmedAuditChanges); err != nil {
 		return model.DisclosureDiscoveryApplyResponse{}, err
 	}
 	if err := tx.Commit(); err != nil {

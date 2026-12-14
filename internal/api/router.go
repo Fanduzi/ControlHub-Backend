@@ -13,66 +13,66 @@ import (
 )
 
 type Dependencies struct {
-	CHPreview               *service.CHPreview
-	RedisWorksheet          *service.RedisWorksheet
-	MongoWorksheet          *service.MongoWorksheet
-	ResourceService         *service.ResourceService
-	RelationService         *service.RelationService
-	TopologyService         *service.TopologyService
-	AuditService            *service.AuditService
-	AuthService             *service.AuthService
-	UserAdminService        userAdminAPI
-	UserMFAService          userMFAAPI
-	TeamService             teamAPI
-	SecurityPolicyService   securityPolicyAPI
-	WebhookService          webhookAPI
-	AlertIntegrationService alertIntegrationAPI
-	AlertIntakeService      alertIntakeAPI
-	IncidentService         incidentAPI
-	PostmortemDraftService  postmortemDraftAPI
-	OncallService           oncallAPI
-	EscalationPolicyService escalationPolicyAPI
-	BlastRadiusService      blastRadiusAPI
-	ProbeConfigService      probeConfigAPI
-	GovernanceWindowService governanceWindowAPI
-	ChangeRequestService    changeRequestAPI
-	RunbookTargetService    runbookTargetAPI
-	RunbookService          runbookAPI
-	RunbookExecutionService runbookExecutionAPI
-	DiscoveryRunService     discoveryRunAPI
-	SREMetricsService       sreMetricsAPI
-	ServiceSLOService       serviceSLOAPI
-	IMCallbackService       imCallbackAPI
-	CIIntegrationService    ciIntegrationAPI
-	KMSSecurityService      kmsSecurityAPI
-	ComplianceService       complianceAPI
-	ScheduledJobService     scheduledJobAPI
-	ExpiryRadarService      expiryRadarAPI
-	StatusPageService       statusPageAPI
+	CHPreview                  *service.CHPreview
+	RedisWorksheet             *service.RedisWorksheet
+	MongoWorksheet             *service.MongoWorksheet
+	ResourceService            *service.ResourceService
+	RelationService            *service.RelationService
+	TopologyService            *service.TopologyService
+	AuditService               *service.AuditService
+	AuthService                *service.AuthService
+	UserAdminService           userAdminAPI
+	UserMFAService             userMFAAPI
+	TeamService                teamAPI
+	SecurityPolicyService      securityPolicyAPI
+	WebhookService             webhookAPI
+	AlertIntegrationService    alertIntegrationAPI
+	AlertIntakeService         alertIntakeAPI
+	IncidentService            incidentAPI
+	PostmortemDraftService     postmortemDraftAPI
+	OncallService              oncallAPI
+	EscalationPolicyService    escalationPolicyAPI
+	BlastRadiusService         blastRadiusAPI
+	ProbeConfigService         probeConfigAPI
+	GovernanceWindowService    governanceWindowAPI
+	ChangeRequestService       changeRequestAPI
+	RunbookTargetService       runbookTargetAPI
+	RunbookService             runbookAPI
+	RunbookExecutionService    runbookExecutionAPI
+	DiscoveryRunService        discoveryRunAPI
+	SREMetricsService          sreMetricsAPI
+	ServiceSLOService          serviceSLOAPI
+	IMCallbackService          imCallbackAPI
+	CIIntegrationService       ciIntegrationAPI
+	KMSSecurityService         kmsSecurityAPI
+	ComplianceService          complianceAPI
+	ScheduledJobService        scheduledJobAPI
+	ExpiryRadarService         expiryRadarAPI
+	StatusPageService          statusPageAPI
 	SQLPrecheckService         sqlPrecheckAPI
 	TeamSQLSnippetService      teamSnippetAPI
 	SchemaDiffService          schemaDiffAPI
 	DisclosureDiscoveryService disclosureDiscoveryAPI
 	DBDiagnosticsService       dbDiagnosticsAPI
-	DBExecCredentialService dbExecCredentialAPI
-	DBDDLRunnerService      dbDDLRunnerAPI
-	SQLExecPlanService      sqlExecPlanAPI
-	SQLExecService          sqlExecAPI
-	PersonalQueryBudget     service.PersonalQueryBudget
-	ReadinessChecker        readinessChecker
-	MetricsRegistry         *metrics.Registry
-	MetricsEnabled          bool
-	MetricsToken            string
-	EnvironmentService      *service.EnvironmentService
-	OwnerService            *service.OwnerService
-	RoleService             *service.RoleService
-	ResourceTypeService     *service.ResourceTypeService
-	RelationTypeService     *service.RelationTypeService
-	LifecycleStatusService  *service.LifecycleStatusService
-	HealthStatusService     *service.HealthStatusService
-	ResourceSubtypeService  *service.ResourceSubtypeService
-	ProfileService          *service.ProfileService
-	QueryTargetService      *service.QueryTargetService
+	DBExecCredentialService    dbExecCredentialAPI
+	DBDDLRunnerService         dbDDLRunnerAPI
+	SQLExecPlanService         sqlExecPlanAPI
+	SQLExecService             sqlExecAPI
+	PersonalQueryBudget        service.PersonalQueryBudget
+	ReadinessChecker           readinessChecker
+	MetricsRegistry            *metrics.Registry
+	MetricsEnabled             bool
+	MetricsToken               string
+	EnvironmentService         *service.EnvironmentService
+	OwnerService               *service.OwnerService
+	RoleService                *service.RoleService
+	ResourceTypeService        *service.ResourceTypeService
+	RelationTypeService        *service.RelationTypeService
+	LifecycleStatusService     *service.LifecycleStatusService
+	HealthStatusService        *service.HealthStatusService
+	ResourceSubtypeService     *service.ResourceSubtypeService
+	ProfileService             *service.ProfileService
+	QueryTargetService         *service.QueryTargetService
 	// Query execution (Phase 37). QueryExecutionService is the thin interface
 	// the handlers depend on; the concrete *service.QueryExecutionService
 	// satisfies it. QueryExecutionAuth carries the bounded token-freshness TTL.
