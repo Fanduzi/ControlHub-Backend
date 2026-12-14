@@ -14568,16 +14568,16 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
   /admin/security/kms-status:
     get:
-      summary: Inspect active KMS provider status and 9-table vault key hygiene
+      summary: Inspect active KMS provider status and 10-table vault key hygiene
       description: >
         Fresh global admin operator-session-only endpoint (Cache-Control: no-store)
         reporting active envelope KMS metadata, non-mutating provider health, and
-        per-table primary vs legacy secret counts across all 9 Vault-sealed tables.
+        per-table primary vs legacy secret counts across all 10 Vault-sealed tables.
         Never exposes tokens, keys, ciphertexts, or raw URLs.
       operationId: getAdminSecurityKMSStatus
       responses:
         "200":
-          description: Active KMS provider status and 9-table secret inventory
+          description: Active KMS provider status and 10-table secret inventory
           content:
             application/json:
               schema:
@@ -14635,14 +14635,14 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
   /admin/security/vault/rewrap:
     post:
-      summary: Rewrap all 9 Vault-sealed secret tables onto the active KMS primary key
+      summary: Rewrap all 10 Vault-sealed secret tables onto the active KMS primary key
       description: >
         Fresh global admin operator-session-only endpoint (Cache-Control: no-store)
-        performing lock-free optimistic CAS re-encryption across all 9 Vault-sealed
+        performing lock-free optimistic CAS re-encryption across all 10 Vault-sealed
         secret tables (query_credential_secrets, governance_webhooks, user_mfa_totp,
         alert_integrations, runbook_targets, im_callback_configs, ci_integrations,
-        db_diagnostic_credentials, db_execution_credentials) and recording
-        counts-only vault rewrap audit events.
+        db_diagnostic_credentials, db_execution_credentials, gitops_sql_integrations)
+        and recording counts-only vault rewrap audit events.
       operationId: postAdminSecurityVaultRewrap
       responses:
         "200":
@@ -18332,6 +18332,1432 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /api/v1/gitops-sql-webhooks/{integrationKey}:
+    post:
+      summary: Ingest a signed CI/GitOps SQL PR revision envelope (read-only lint, no auto-execution)
+      description: >
+        Public secret/HMAC-authenticated inbound GitOps SQL webhook mounted outside
+        operator JWT middleware. Rejects compressed bodies (415) and bodies > 256 KiB
+        (413), authenticates github_actions (X-Hub-Signature-256), gitlab_ci
+        (X-Gitlab-Token), or generic (X-ControlHub-Signature-256 or Bearer), enforces
+        deliveryId replay/conflict protection, validates relative .sql path prefix and
+        64 KiB SQL size bound, runs pure-Go SQL lint (+ optional DeltaScope audit),
+        persists an immutable gitops_sql_revisions row pending explicit human adoption,
+        emits sanitized gitops.sql_pr.ingested outbox event, and optionally writes back
+        a sanitized HTTPS commit status.
+      operationId: ingestGitOpsSQLWebhook
+      security: []
+      parameters:
+        - in: path
+          name: integrationKey
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GitOpsSQLWebhookPayload"
+      responses:
+        "200":
+          description: GitOps SQL revision ingested or deduplicated idempotently
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitOpsSQLWebhookReceiptResponse"
+        "400":
+          description: Missing delivery header, malformed JSON, path prefix violation, or SQL digest mismatch
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Uniform authentication refusal for unknown/disabled key or invalid signature/token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Delivery ID already recorded with a conflicting payload (gitops_webhook_delivery_conflict)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Webhook payload exceeds 256 KiB limit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "415":
+          description: Compressed Content-Encoding rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: GitOps webhook rate limit exceeded (gitops_webhook_rate_limited)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/gitops-sql-integrations:
+    get:
+      summary: List Vault-sealed GitOps SQL webhook integrations
+      description: "Fresh global admin operator-session-only endpoint (Cache-Control: no-store). Never exposes secrets or ciphertexts."
+      operationId: listAdminGitOpsSQLIntegrations
+      responses:
+        "200":
+          description: Configured GitOps SQL integrations
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitOpsSQLIntegrationListResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global admin operator session required (machine credentials rejected)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      summary: Create a Vault-sealed GitOps SQL integration (Vault table #10)
+      description: Fresh global admin operator-session-only endpoint. Returns the generated webhook signing secret exactly once.
+      operationId: createAdminGitOpsSQLIntegration
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GitOpsSQLIntegrationCreateRequest"
+      responses:
+        "201":
+          description: GitOps SQL integration created with one-time webhook secret
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitOpsSQLIntegrationIssueResponse"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global admin operator session required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Referenced team or default pipeline not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Duplicate integration name (gitops_integration_conflict)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/gitops-sql/rewrap:
+    post:
+      summary: Rewrap GitOps SQL integration secrets (Vault table #10) onto the primary key
+      description: Fresh global admin operator-session-only lock-free CAS rewrap of gitops_sql_integrations secrets and status tokens.
+      operationId: rewrapAdminGitOpsSQLIntegrations
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        "200":
+          description: Vault rewrap summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QueryCredentialSecretRewrapResult"
+        "400":
+          description: Malformed request body
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global admin operator session required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/gitops-sql-integrations/{id}:
+    patch:
+      summary: Update a GitOps SQL integration under optimistic version locking
+      operationId: updateAdminGitOpsSQLIntegration
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GitOpsSQLIntegrationUpdateRequest"
+      responses:
+        "200":
+          description: Updated GitOps SQL integration
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitOpsSQLIntegration"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global admin operator session required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Integration or default pipeline not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Name or optimistic version conflict (gitops_integration_conflict)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      summary: Delete an unused GitOps SQL integration
+      operationId: deleteAdminGitOpsSQLIntegration
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "204":
+          description: Integration deleted
+        "400":
+          description: Invalid integration ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global admin operator session required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Integration not found (gitops_integration_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Integration has recorded revisions or deliveries (gitops_integration_in_use)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/gitops-sql-integrations/{id}/rotate-secret:
+    post:
+      summary: Rotate a GitOps SQL integration webhook signing secret under version CAS
+      operationId: rotateAdminGitOpsSQLIntegrationSecret
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GitOpsSQLRotateSecretRequest"
+      responses:
+        "200":
+          description: Rotated integration with new one-time webhook secret
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitOpsSQLIntegrationIssueResponse"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global admin operator session required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Integration not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Optimistic version conflict (gitops_integration_conflict)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /gitops-sql-revisions:
+    get:
+      summary: List scoped immutable GitOps SQL revisions awaiting or after human adoption
+      operationId: listGitOpsSQLRevisions
+      parameters:
+        - in: query
+          name: status
+          required: false
+          schema:
+            type: string
+            enum: [pending_adoption, adopted, superseded, rejected]
+        - in: query
+          name: integrationId
+          required: false
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: limit
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+      responses:
+        "200":
+          description: Team-scoped GitOps SQL revisions
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitOpsSQLRevisionListResponse"
+        "400":
+          description: Invalid query filter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: MFA enrollment required by active security policy or machine credential rejected (machine_scope_denied)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /gitops-sql-revisions/{id}:
+    get:
+      summary: Get one team-scoped GitOps SQL revision including immutable SQL text
+      operationId: getGitOpsSQLRevision
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: GitOps SQL revision detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitOpsSQLRevision"
+        "400":
+          description: Invalid revision ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: MFA enrollment required by active security policy or machine credential rejected (machine_scope_denied)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Revision not found or outside caller scope (gitops_revision_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /gitops-sql-revisions/{id}/adopt:
+    post:
+      summary: Explicitly adopt a verified GitOps SQL revision into a progressive rollout run
+      description: Fresh non-viewer operator-session-only action. Atomically creates a sql_rollout_runs row and 1:1 draft managed_sql child changes under live AccessScope and production MFA verification.
+      operationId: adoptGitOpsSQLRevision
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GitOpsSQLAdoptRequest"
+      responses:
+        "201":
+          description: Progressive SQL rollout run created from adopted GitOps revision
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SQLRolloutRun"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Non-viewer operator session or production MFA enrollment required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Revision, pipeline, or target resource not found in scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Revision is no longer pending_adoption (gitops_revision_invalid_transition)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /gitops-sql-revisions/{id}/reject:
+    post:
+      summary: Reject a pending_adoption GitOps SQL revision without creating a rollout run
+      operationId: rejectGitOpsSQLRevision
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        "200":
+          description: Revision marked rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitOpsSQLRevision"
+        "400":
+          description: Invalid revision ID or body
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Non-viewer operator session required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Revision not found in scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Revision is not pending_adoption (gitops_revision_invalid_transition)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /sql-rollout-pipelines:
+    get:
+      summary: List team-scoped progressive SQL rollout pipeline templates
+      operationId: listSQLRolloutPipelines
+      parameters:
+        - in: query
+          name: owningTeamId
+          required: false
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Scoped rollout pipeline templates
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SQLRolloutPipelineListResponse"
+        "400":
+          description: Invalid owningTeamId filter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: MFA enrollment required by active security policy or machine credential rejected (machine_scope_denied)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      summary: Create a reusable multi-stage progressive SQL rollout pipeline template
+      operationId: createSQLRolloutPipeline
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SQLRolloutPipelineCreateRequest"
+      responses:
+        "201":
+          description: Rollout pipeline created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SQLRolloutPipeline"
+        "400":
+          description: Validation error or incompatible execution mode/credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Non-viewer operator session or team scope required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Target resource not found in caller scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Duplicate pipeline name or duplicate target database slot within a stage (sql_rollout_pipeline_conflict)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /sql-rollout-pipelines/{id}:
+    get:
+      summary: Get one team-scoped SQL rollout pipeline template
+      operationId: getSQLRolloutPipeline
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: SQL rollout pipeline detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SQLRolloutPipeline"
+        "400":
+          description: Invalid pipeline ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: MFA enrollment required by active security policy or machine credential rejected (machine_scope_denied)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Pipeline not found in scope (sql_rollout_pipeline_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    put:
+      summary: Update a SQL rollout pipeline template under optimistic version locking
+      operationId: updateSQLRolloutPipeline
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SQLRolloutPipelineUpdateRequest"
+      responses:
+        "200":
+          description: Updated rollout pipeline
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SQLRolloutPipeline"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Non-viewer operator session required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Pipeline or target resource not found in scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Name, slot, or version conflict (sql_rollout_pipeline_conflict)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      summary: Delete an unused SQL rollout pipeline template
+      operationId: deleteSQLRolloutPipeline
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "204":
+          description: Pipeline deleted
+        "400":
+          description: Invalid pipeline ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Non-viewer operator session required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Pipeline not found in scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Pipeline referenced by rollout runs or GitOps integrations (sql_rollout_pipeline_in_use)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /sql-rollouts:
+    get:
+      summary: List team-scoped progressive SQL rollout runs
+      operationId: listSQLRollouts
+      parameters:
+        - in: query
+          name: status
+          required: false
+          schema:
+            type: string
+            enum: [draft, in_progress, paused, completed, failed, cancelled]
+        - in: query
+          name: pipelineId
+          required: false
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: limit
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+      responses:
+        "200":
+          description: Scoped rollout runs
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SQLRolloutRunListResponse"
+        "400":
+          description: Invalid filter parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: MFA enrollment required by active security policy or machine credential rejected (machine_scope_denied)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      summary: Create a manual multi-stage progressive SQL rollout run and 1:1 draft child changes
+      operationId: createSQLRollout
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SQLRolloutCreateRequest"
+      responses:
+        "201":
+          description: Progressive SQL rollout run created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SQLRolloutRun"
+        "400":
+          description: Validation error or disabled pipeline
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Non-viewer operator session or production MFA enrollment required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Pipeline or target resource not found in scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /sql-rollouts/{id}:
+    get:
+      summary: Get progressive SQL rollout run detail including live per-stage child changes and digests
+      operationId: getSQLRollout
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: SQL rollout run detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SQLRolloutRun"
+        "400":
+          description: Invalid rollout run ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: MFA enrollment required by active security policy or machine credential rejected (machine_scope_denied)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Rollout run not found in scope (sql_rollout_run_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /sql-rollouts/{id}/stages/{stageOrdinal}/compile:
+    post:
+      summary: Compile immutable v1.9.0 execution plans for every draft target in a rollout stage
+      operationId: compileSQLRolloutStage
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: path
+          name: stageOrdinal
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 10
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SQLRolloutStageCompileRequest"
+      responses:
+        "200":
+          description: Rollout run detail with updated per-target plans and stagePlansDigestSha256
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SQLRolloutRun"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Non-viewer operator session or production MFA enrollment required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Rollout run, credential, or target resource not found in scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Invalid rollout or child change state (sql_rollout_invalid_state)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          description: Plan rejected by SQL/DDL safety compiler or DeltaScope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Execution credential unreachable during live table inspection
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /sql-rollouts/{id}/stages/{stageOrdinal}/submit:
+    post:
+      summary: Atomically submit all compiled draft child changes in a rollout stage for approval
+      operationId: submitSQLRolloutStage
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: path
+          name: stageOrdinal
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 10
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        "200":
+          description: Stage child changes transitioned to pending_approval
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SQLRolloutRun"
+        "400":
+          description: Invalid ID or stageOrdinal
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Non-viewer operator session required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Rollout run not found in scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Missing compiled plans or invalid stage state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /sql-rollouts/{id}/stages/{stageOrdinal}/approve:
+    post:
+      summary: Atomically approve all pending child changes in a rollout stage under expectedStagePlansDigestSha256 and SoD
+      operationId: approveSQLRolloutStage
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: path
+          name: stageOrdinal
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 10
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SQLRolloutStageApproveRequest"
+      responses:
+        "200":
+          description: Stage child changes approved atomically
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SQLRolloutRun"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Self-approval forbidden, insufficient reviewer authority, or production MFA required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Rollout run not found in scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Stale stagePlansDigestSha256 (sql_rollout_stage_digest_stale), critical ack required, or invalid transition
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          description: Plan rejected by external audit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /sql-rollouts/{id}/stages/{stageOrdinal}/execute:
+    post:
+      summary: Admit the single next eligible target in a rollout stage (with canary gate, fail-stop, and per-admission prod Step-Up TOTP)
+      operationId: executeSQLRolloutStage
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: path
+          name: stageOrdinal
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 10
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SQLRolloutStageExecuteRequest"
+      responses:
+        "201":
+          description: Next eligible child target admitted into v1.9.0 execution queue
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SQLRolloutStageExecuteResponse"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized or invalid TOTP code (invalid_mfa_code)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Step-up TOTP required on production (sql_exec_step_up_required), MFA enrollment required, or freeze override denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Rollout run not found in scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Stage gate blocked (sql_rollout_stage_gate_blocked), stale digest, active freeze, or target busy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /sql-rollouts/{id}/pause:
+    post:
+      summary: Pause an active or draft progressive SQL rollout run
+      operationId: pauseSQLRollout
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SQLRolloutPauseRequest"
+      responses:
+        "200":
+          description: Rollout run paused
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SQLRolloutRun"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Non-viewer operator session required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Rollout run not found in scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Invalid rollout state (sql_rollout_invalid_state)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /sql-rollouts/{id}/resume:
+    post:
+      summary: Resume a paused progressive SQL rollout run (refused while any child target is failed or unknown)
+      operationId: resumeSQLRollout
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        "200":
+          description: Rollout run resumed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SQLRolloutRun"
+        "400":
+          description: Invalid rollout run ID or body
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Non-viewer operator session required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Rollout run not found in scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Not paused or blocked by unreconciled failed/unknown child execution
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /sql-rollouts/{id}/cancel:
+    post:
+      summary: Cancel a non-terminal progressive SQL rollout run and its unstarted child changes
+      operationId: cancelSQLRollout
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        "200":
+          description: Rollout run cancelled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SQLRolloutRun"
+        "400":
+          description: Invalid rollout run ID or body
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Non-viewer operator session required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Rollout run not found in scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Already terminal or active child execution in flight
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 components:
   securitySchemes:
     ddlRunnerAuth:
@@ -20966,6 +22392,13 @@ components:
             - execution_already_exists
             - forbidden
             - forbidden_header
+            - gitops_integration_conflict
+            - gitops_integration_in_use
+            - gitops_integration_not_found
+            - gitops_revision_invalid_transition
+            - gitops_revision_not_found
+            - gitops_webhook_delivery_conflict
+            - gitops_webhook_rate_limited
             - governance_window_already_cancelled
             - governance_window_not_found
             - im_actor_forbidden
@@ -21082,6 +22515,13 @@ components:
             - sql_exec_target_busy
             - sql_precheck_not_found
             - sql_precheck_target_unsupported
+            - sql_rollout_invalid_state
+            - sql_rollout_pipeline_conflict
+            - sql_rollout_pipeline_in_use
+            - sql_rollout_pipeline_not_found
+            - sql_rollout_run_not_found
+            - sql_rollout_stage_digest_stale
+            - sql_rollout_stage_gate_blocked
             - status_component_conflict
             - status_component_not_found
             - status_update_not_found
@@ -32925,3 +34365,410 @@ components:
           type: integer
         totalTightenedCount:
           type: integer
+    GitOpsSQLIntegration:
+      type: object
+      additionalProperties: false
+      required:
+        [id, name, integrationKey, webhookPath, provider, repoFullName, sqlPathPrefix, defaultTeamId, secretKeyId, hasStatusToken, enabled, version, createdByUserId, rotatedAt, createdAt, updatedAt]
+      properties:
+        id: {type: integer, format: int64}
+        name: {type: string}
+        integrationKey: {type: string}
+        webhookPath: {type: string}
+        provider: {type: string, enum: [github_actions, gitlab_ci, generic]}
+        repoFullName: {type: string}
+        sqlPathPrefix: {type: string}
+        defaultPipelineId: {type: integer, format: int64, nullable: true}
+        defaultTeamId: {type: integer, format: int64}
+        secretKeyId: {type: string}
+        hasStatusToken: {type: boolean}
+        statusTokenKeyId: {type: string}
+        allowedStatusApiBaseUrl: {type: string, nullable: true}
+        enabled: {type: boolean}
+        version: {type: integer, format: int32}
+        createdByUserId: {type: integer, format: int64}
+        rotatedAt: {type: string, format: date-time}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    GitOpsSQLIntegrationListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/GitOpsSQLIntegration"
+    GitOpsSQLIntegrationCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name, provider, repoFullName, defaultTeamId]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 128}
+        provider: {type: string, enum: [github_actions, gitlab_ci, generic]}
+        repoFullName: {type: string, minLength: 3, maxLength: 255}
+        sqlPathPrefix: {type: string, maxLength: 255}
+        defaultPipelineId: {type: integer, format: int64, minimum: 1, nullable: true}
+        defaultTeamId: {type: integer, format: int64, minimum: 1}
+        statusToken: {type: string, maxLength: 4096, writeOnly: true, nullable: true}
+        allowedStatusApiBaseUrl: {type: string, maxLength: 512, nullable: true}
+        enabled: {type: boolean}
+    GitOpsSQLIntegrationUpdateRequest:
+      type: object
+      additionalProperties: false
+      required: [expectedVersion]
+      properties:
+        expectedVersion: {type: integer, format: int32, minimum: 1}
+        name: {type: string, minLength: 1, maxLength: 128}
+        repoFullName: {type: string, minLength: 3, maxLength: 255}
+        sqlPathPrefix: {type: string, minLength: 1, maxLength: 255}
+        defaultPipelineId: {type: integer, format: int64, minimum: 1, nullable: true}
+        clearDefaultPipeline: {type: boolean}
+        statusToken: {type: string, maxLength: 4096, writeOnly: true, nullable: true}
+        clearStatusToken: {type: boolean}
+        allowedStatusApiBaseUrl: {type: string, maxLength: 512, nullable: true}
+        clearStatusApiBaseUrl: {type: boolean}
+        enabled: {type: boolean}
+    GitOpsSQLIntegrationIssueResponse:
+      type: object
+      additionalProperties: false
+      required: [integration, webhookSecret]
+      properties:
+        integration:
+          $ref: "#/components/schemas/GitOpsSQLIntegration"
+        webhookSecret:
+          type: string
+          description: One-time plaintext signing secret returned only at create or rotate.
+    GitOpsSQLRotateSecretRequest:
+      type: object
+      additionalProperties: false
+      required: [expectedVersion]
+      properties:
+        expectedVersion: {type: integer, format: int32, minimum: 1}
+    GitOpsSQLWebhookPayload:
+      type: object
+      additionalProperties: false
+      required: [repoFullName, branch, commitSha, filePath, sqlDialect, sql]
+      properties:
+        repoFullName: {type: string, minLength: 3, maxLength: 255}
+        branch: {type: string, minLength: 1, maxLength: 255}
+        commitSha: {type: string, minLength: 40, maxLength: 64}
+        prNumber: {type: integer, format: int32, minimum: 1, nullable: true}
+        prUrl: {type: string, maxLength: 512, nullable: true}
+        filePath: {type: string, minLength: 5, maxLength: 512}
+        sqlDialect: {type: string, enum: [mysql, postgresql]}
+        sql: {type: string, minLength: 1, maxLength: 65536}
+        sqlSha256: {type: string, minLength: 64, maxLength: 64}
+    GitOpsSQLLintSummary:
+      type: object
+      additionalProperties: false
+      required: [dialect, statementCount, criticalCount, warningCount, infoCount, hasErrors]
+      properties:
+        dialect: {type: string}
+        statementCount: {type: integer}
+        criticalCount: {type: integer}
+        warningCount: {type: integer}
+        infoCount: {type: integer}
+        hasErrors: {type: boolean}
+    GitOpsSQLWebhookReceiptResponse:
+      type: object
+      additionalProperties: false
+      required: [revisionId, revisionKey, duplicate, sqlSha256, lintSummary, statusWritebackState, consolePath]
+      properties:
+        revisionId: {type: integer, format: int64}
+        revisionKey: {type: string}
+        duplicate: {type: boolean}
+        sqlSha256: {type: string}
+        lintSummary:
+          $ref: "#/components/schemas/GitOpsSQLLintSummary"
+        statusWritebackState: {type: string, enum: [skipped, succeeded, failed]}
+        consolePath: {type: string}
+    GitOpsSQLRevision:
+      type: object
+      additionalProperties: false
+      required:
+        [id, revisionKey, integrationId, owningTeamId, status, gitRepo, gitBranch, gitCommitSha, gitFilePath, sqlDialect, sqlSha256, lintSummary, statusWritebackState, version, createdAt, updatedAt]
+      properties:
+        id: {type: integer, format: int64}
+        revisionKey: {type: string}
+        integrationId: {type: integer, format: int64}
+        owningTeamId: {type: integer, format: int64}
+        defaultPipelineId: {type: integer, format: int64, nullable: true}
+        status: {type: string, enum: [pending_adoption, adopted, superseded, rejected]}
+        gitRepo: {type: string}
+        gitBranch: {type: string}
+        gitCommitSha: {type: string}
+        gitPrNumber: {type: integer, format: int32, nullable: true}
+        gitPrUrl: {type: string, nullable: true}
+        gitFilePath: {type: string}
+        sqlDialect: {type: string, enum: [mysql, postgresql]}
+        sqlText: {type: string}
+        sqlSha256: {type: string}
+        lintSummary:
+          $ref: "#/components/schemas/GitOpsSQLLintSummary"
+        externalAudit:
+          $ref: "#/components/schemas/SQLExecExternalAudit"
+        statusWritebackState: {type: string, enum: [skipped, succeeded, failed]}
+        adoptedRolloutRunId: {type: integer, format: int64, nullable: true}
+        adoptedByUserId: {type: integer, format: int64, nullable: true}
+        adoptedAt: {type: string, format: date-time, nullable: true}
+        version: {type: integer, format: int32}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    GitOpsSQLRevisionListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/GitOpsSQLRevision"
+    GitOpsSQLAdoptRequest:
+      type: object
+      additionalProperties: false
+      required: [changeType]
+      properties:
+        pipelineId: {type: integer, format: int64, minimum: 1, nullable: true}
+        title: {type: string, maxLength: 160}
+        description: {type: string, maxLength: 4000}
+        changeType: {type: string, enum: [database_ddl, database_dml]}
+        riskLevel: {type: string, enum: [low, medium, high, critical]}
+        rollbackPlan: {type: string, maxLength: 4000, nullable: true}
+    SQLRolloutPipelineStageTarget:
+      type: object
+      additionalProperties: false
+      required: [targetResourceId, databaseName, execCredentialId, executionMode]
+      properties:
+        id: {type: integer, format: int64}
+        targetOrdinal: {type: integer, format: int32, minimum: 1, maximum: 50}
+        targetResourceId: {type: integer, format: int64, minimum: 1}
+        databaseName: {type: string, minLength: 1, maxLength: 128}
+        schemaName: {type: string, maxLength: 128}
+        canonicalDbKey: {type: string}
+        execCredentialId: {type: integer, format: int64, minimum: 1}
+        executionMode:
+          type: string
+          enum: [dml_single_tx, dml_batched, mysql_instant, mysql_inplace, mysql_ghost, tidb_native_ddl, pg_safe_ddl]
+    SQLRolloutPipelineStage:
+      type: object
+      additionalProperties: false
+      required: [name, stageMode, targets]
+      properties:
+        id: {type: integer, format: int64}
+        stageOrdinal: {type: integer, format: int32, minimum: 1, maximum: 10}
+        name: {type: string, minLength: 1, maxLength: 64}
+        stageMode: {type: string, enum: [sequential, canary_then_rest]}
+        requireStageApproval: {type: boolean}
+        targets:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items:
+            $ref: "#/components/schemas/SQLRolloutPipelineStageTarget"
+    SQLRolloutPipeline:
+      type: object
+      additionalProperties: false
+      required: [id, name, description, owningTeamId, enabled, version, createdByUserId, createdAt, updatedAt, stages]
+      properties:
+        id: {type: integer, format: int64}
+        name: {type: string}
+        description: {type: string}
+        owningTeamId: {type: integer, format: int64}
+        enabled: {type: boolean}
+        version: {type: integer, format: int32}
+        createdByUserId: {type: integer, format: int64}
+        updatedByUserId: {type: integer, format: int64, nullable: true}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+        stages:
+          type: array
+          items:
+            $ref: "#/components/schemas/SQLRolloutPipelineStage"
+    SQLRolloutPipelineListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/SQLRolloutPipeline"
+    SQLRolloutPipelineCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name, owningTeamId, stages]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 128}
+        description: {type: string, maxLength: 500}
+        owningTeamId: {type: integer, format: int64, minimum: 1}
+        enabled: {type: boolean}
+        stages:
+          type: array
+          minItems: 1
+          maxItems: 10
+          items:
+            $ref: "#/components/schemas/SQLRolloutPipelineStage"
+    SQLRolloutPipelineUpdateRequest:
+      type: object
+      additionalProperties: false
+      required: [expectedVersion, name, enabled, stages]
+      properties:
+        expectedVersion: {type: integer, format: int32, minimum: 1}
+        name: {type: string, minLength: 1, maxLength: 128}
+        description: {type: string, maxLength: 500}
+        enabled: {type: boolean}
+        stages:
+          type: array
+          minItems: 1
+          maxItems: 10
+          items:
+            $ref: "#/components/schemas/SQLRolloutPipelineStage"
+    SQLRolloutCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [pipelineId, title, changeType, sql]
+      properties:
+        pipelineId: {type: integer, format: int64, minimum: 1}
+        title: {type: string, minLength: 1, maxLength: 160}
+        description: {type: string, maxLength: 4000}
+        changeType: {type: string, enum: [database_ddl, database_dml]}
+        riskLevel: {type: string, enum: [low, medium, high, critical]}
+        rollbackPlan: {type: string, maxLength: 4000, nullable: true}
+        sql: {type: string, minLength: 1, maxLength: 65536}
+    SQLRolloutRunTargetView:
+      type: object
+      additionalProperties: false
+      required:
+        [id, stageOrdinal, targetOrdinal, targetResourceId, databaseName, canonicalDbKey, execCredentialId, executionMode, changeRequestId, changeKey, changeStatus]
+      properties:
+        id: {type: integer, format: int64}
+        stageOrdinal: {type: integer, format: int32}
+        targetOrdinal: {type: integer, format: int32}
+        targetResourceId: {type: integer, format: int64}
+        targetDisplayName: {type: string}
+        environmentTier: {type: string, nullable: true}
+        databaseName: {type: string}
+        schemaName: {type: string}
+        canonicalDbKey: {type: string}
+        execCredentialId: {type: integer, format: int64}
+        executionMode: {type: string}
+        changeRequestId: {type: integer, format: int64}
+        changeKey: {type: string}
+        changeStatus: {type: string}
+        latestPrecheckId: {type: integer, format: int64, nullable: true}
+        latestPlanId: {type: integer, format: int64, nullable: true}
+        latestPlanSha256: {type: string}
+        approvedPlanId: {type: integer, format: int64, nullable: true}
+        executionId: {type: integer, format: int64, nullable: true}
+        executionKey: {type: string}
+        executionStatus: {type: string}
+        canaryConfirmedByUserId: {type: integer, format: int64, nullable: true}
+        canaryConfirmedAt: {type: string, format: date-time, nullable: true}
+    SQLRolloutStageView:
+      type: object
+      additionalProperties: false
+      required:
+        [stageOrdinal, stageName, stageMode, touchesProduction, allCompiled, allApproved, allSucceeded, awaitingCanaryConfirm, targets]
+      properties:
+        stageOrdinal: {type: integer, format: int32}
+        stageName: {type: string}
+        stageMode: {type: string, enum: [sequential, canary_then_rest]}
+        touchesProduction: {type: boolean}
+        allCompiled: {type: boolean}
+        allApproved: {type: boolean}
+        allSucceeded: {type: boolean}
+        awaitingCanaryConfirm: {type: boolean}
+        stagePlansDigestSha256: {type: string}
+        targets:
+          type: array
+          items:
+            $ref: "#/components/schemas/SQLRolloutRunTargetView"
+    SQLRolloutRun:
+      type: object
+      additionalProperties: false
+      required:
+        [id, runKey, pipelineId, owningTeamId, title, description, changeType, riskLevel, sqlSha256, sourceKind, status, currentStageOrdinal, stageCount, createdByUserId, version, createdAt, updatedAt]
+      properties:
+        id: {type: integer, format: int64}
+        runKey: {type: string}
+        pipelineId: {type: integer, format: int64}
+        owningTeamId: {type: integer, format: int64}
+        title: {type: string}
+        description: {type: string}
+        changeType: {type: string}
+        riskLevel: {type: string}
+        sqlText: {type: string}
+        sqlSha256: {type: string}
+        sourceKind: {type: string, enum: [manual, gitops_pr]}
+        gitopsRevisionId: {type: integer, format: int64, nullable: true}
+        gitRepo: {type: string, nullable: true}
+        gitBranch: {type: string, nullable: true}
+        gitCommitSha: {type: string, nullable: true}
+        gitPrNumber: {type: integer, format: int32, nullable: true}
+        gitPrUrl: {type: string, nullable: true}
+        gitFilePath: {type: string, nullable: true}
+        status: {type: string, enum: [draft, in_progress, paused, completed, failed, cancelled]}
+        currentStageOrdinal: {type: integer, format: int32}
+        stageCount: {type: integer, format: int32}
+        pausedReason: {type: string, nullable: true}
+        createdByUserId: {type: integer, format: int64}
+        version: {type: integer, format: int32}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+        stages:
+          type: array
+          items:
+            $ref: "#/components/schemas/SQLRolloutStageView"
+    SQLRolloutRunListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/SQLRolloutRun"
+    SQLRolloutStageCompileRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        maxAffectedRows: {type: integer, format: int32, minimum: 1, nullable: true}
+        batchSize: {type: integer, format: int32, minimum: 1, nullable: true}
+        enableLocalRollback: {type: boolean, nullable: true}
+        rollbackTtlHours: {type: integer, format: int32, minimum: 1, maximum: 168, nullable: true}
+    SQLRolloutStageApproveRequest:
+      type: object
+      additionalProperties: false
+      required: [expectedStagePlansDigestSha256]
+      properties:
+        expectedStagePlansDigestSha256: {type: string, minLength: 64, maxLength: 64}
+        acknowledgeCriticalRisk: {type: boolean}
+        comment: {type: string, maxLength: 500}
+    SQLRolloutStageExecuteRequest:
+      type: object
+      additionalProperties: false
+      required: [expectedStagePlansDigestSha256]
+      properties:
+        expectedStagePlansDigestSha256: {type: string, minLength: 64, maxLength: 64}
+        totpCode: {type: string, minLength: 6, maxLength: 16}
+        confirmCanary: {type: boolean}
+        freezeOverride: {type: boolean}
+        freezeOverrideReason: {type: string, maxLength: 500}
+    SQLRolloutStageExecuteResponse:
+      type: object
+      additionalProperties: false
+      required: [rolloutRun, stageOrdinal, targetOrdinal, changeRequestId, execution]
+      properties:
+        rolloutRun:
+          $ref: "#/components/schemas/SQLRolloutRun"
+        stageOrdinal: {type: integer, format: int32}
+        targetOrdinal: {type: integer, format: int32}
+        changeRequestId: {type: integer, format: int64}
+        execution:
+          $ref: "#/components/schemas/ChangeSQLExecution"
+    SQLRolloutPauseRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        reason: {type: string, maxLength: 500}

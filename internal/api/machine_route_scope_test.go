@@ -363,6 +363,31 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"ddl runner claim rejects chmp machine token", http.MethodPost, "/ddl-runner/claim", model.MachineScopeOpsRead, http.StatusUnauthorized, "unauthorized", false},
 		{"ddl runner lease rejects chmp machine token", http.MethodPost, "/ddl-runner/executions/1/lease", model.MachineScopeOpsRead, http.StatusUnauthorized, "unauthorized", false},
 		{"ddl runner complete rejects chmp machine token", http.MethodPost, "/ddl-runner/executions/1/complete", model.MachineScopeOpsRead, http.StatusUnauthorized, "unauthorized", false},
+		{"gitops sql integrations list stays operator session only", http.MethodGet, "/admin/gitops-sql-integrations", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"gitops sql integrations create stays operator session only", http.MethodPost, "/admin/gitops-sql-integrations", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"gitops sql integrations rewrap stays operator session only", http.MethodPost, "/admin/gitops-sql/rewrap", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"gitops sql integration update stays operator session only", http.MethodPatch, "/admin/gitops-sql-integrations/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"gitops sql integration rotate stays operator session only", http.MethodPost, "/admin/gitops-sql-integrations/1/rotate-secret", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"gitops sql integration delete stays operator session only", http.MethodDelete, "/admin/gitops-sql-integrations/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"gitops sql revisions list stays operator session only", http.MethodGet, "/gitops-sql-revisions", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"gitops sql revision detail stays operator session only", http.MethodGet, "/gitops-sql-revisions/1", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"gitops sql revision adopt stays operator session only", http.MethodPost, "/gitops-sql-revisions/1/adopt", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"gitops sql revision reject stays operator session only", http.MethodPost, "/gitops-sql-revisions/1/reject", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"sql rollout pipelines list stays operator session only", http.MethodGet, "/sql-rollout-pipelines", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"sql rollout pipeline detail stays operator session only", http.MethodGet, "/sql-rollout-pipelines/1", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"sql rollout pipeline create stays operator session only", http.MethodPost, "/sql-rollout-pipelines", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"sql rollout pipeline update stays operator session only", http.MethodPut, "/sql-rollout-pipelines/1", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"sql rollout pipeline delete stays operator session only", http.MethodDelete, "/sql-rollout-pipelines/1", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"sql rollouts list stays operator session only", http.MethodGet, "/sql-rollouts", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"sql rollout detail stays operator session only", http.MethodGet, "/sql-rollouts/1", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"sql rollout create stays operator session only", http.MethodPost, "/sql-rollouts", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"sql rollout stage compile stays operator session only", http.MethodPost, "/sql-rollouts/1/stages/1/compile", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"sql rollout stage submit stays operator session only", http.MethodPost, "/sql-rollouts/1/stages/1/submit", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"sql rollout stage approve stays operator session only", http.MethodPost, "/sql-rollouts/1/stages/1/approve", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"sql rollout stage execute stays operator session only", http.MethodPost, "/sql-rollouts/1/stages/1/execute", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"sql rollout pause stays operator session only", http.MethodPost, "/sql-rollouts/1/pause", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"sql rollout resume stays operator session only", http.MethodPost, "/sql-rollouts/1/resume", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"sql rollout cancel stays operator session only", http.MethodPost, "/sql-rollouts/1/cancel", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 	}
 
 	for _, tc := range tests {
@@ -413,6 +438,8 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.DBDDLRunnerService = &stubDBDDLRunnerBoundaryAPI{}
 			server.deps.SQLExecPlanService = &stubSQLExecPlanBoundaryAPI{}
 			server.deps.SQLExecService = &stubSQLExecBoundaryAPI{}
+			server.deps.GitOpsSQLService = &stubGitOpsSQLBoundaryAPI{}
+			server.deps.SQLRolloutService = &stubSQLRolloutBoundaryAPI{}
 			server.deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 			server.deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 			req := httptest.NewRequest(tc.method, tc.path, nil)

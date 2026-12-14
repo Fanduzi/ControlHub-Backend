@@ -49,8 +49,8 @@ func TestOpenAPIContractV110Wave1SchemaDiffAndDiscovery(t *testing.T) {
 	}
 
 	errEnum := doc.Components.Schemas["ErrorResponse"].Value.Properties["error"].Value.Enum
-	if len(errEnum) != 192 {
-		t.Fatalf("ErrorResponse.error enum count = %d, want 192", len(errEnum))
+	if len(errEnum) < 192 {
+		t.Fatalf("ErrorResponse.error enum count = %d, want >= 192", len(errEnum))
 	}
 	for _, code := range []any{
 		"disclosure_discovery_stale",

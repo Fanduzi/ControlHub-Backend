@@ -219,8 +219,13 @@ func (r *SQLExecRepository) FinalizeExecutionWithAudit(ctx context.Context, in s
 	}
 	dbNowStr := formatMySQLUTC(dbNow)
 
-	// Enforce consistent InnoDB lock order across all SQL execution TXs:
-	// ALWAYS lock change_requests FIRST, then change_sql_executions SECOND.
+	// Enforce consistent acyclic InnoDB lock order across all SQL execution TXs:
+	// ALWAYS lock parent sql_rollout_runs FIRST (when linked), change_requests SECOND,
+	// and change_sql_executions THIRD.
+	rolloutRunID, _, rolloutLinked, err := lockParentRolloutForChangeTx(ctx, tx, in.ChangeRequestID)
+	if err != nil {
+		return err
+	}
 	curChange, _, err := scanChangeRequest(tx.QueryRowContext(ctx, `select `+changeRequestSelectCols+changeRequestBaseFrom+` where c.id = ? for update of c`, in.ChangeRequestID))
 	if err != nil {
 		return err
@@ -402,6 +407,11 @@ func (r *SQLExecRepository) FinalizeExecutionWithAudit(ctx context.Context, in s
 		if err := insertOperationalAuditTx(ctx, tx, initiatedBy, &targetResID, "change.sql_execution.unknown", changes); err != nil {
 			return err
 		}
+		if rolloutLinked {
+			if err := syncParentRolloutAfterChildOutcomeTx(ctx, tx, rolloutRunID, model.SQLExecStatusUnknown, in.ErrorSummary, dbNow); err != nil {
+				return err
+			}
+		}
 		return tx.Commit()
 	}
 
@@ -458,6 +468,11 @@ func (r *SQLExecRepository) FinalizeExecutionWithAudit(ctx context.Context, in s
 	}
 	if err := insertOutboxEventWithTypeTx(ctx, tx, "change_request", model.WebhookEventChangeCompleted, curChange.ID, nextChangeVer, fmt.Sprintf("change:%d:completed:v%d", curChange.ID, nextChangeVer), curChange.OwningTeamID, payloadJSON); err != nil {
 		return err
+	}
+	if rolloutLinked {
+		if err := syncParentRolloutAfterChildOutcomeTx(ctx, tx, rolloutRunID, in.Outcome, in.ErrorSummary, dbNow); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -578,8 +593,31 @@ func (r *SQLExecRepository) SweepExpiredRunningExecutions(ctx context.Context) (
 	}
 	for _, er := range expired {
 		r.notifySweptUnknown(er.engine, er.execMode, er.isRollback != 0)
+		// Propagate lease-expired unknown status as fail-stop to any parent rollout run
+		// in a separate short tx so SKIP LOCKED never inverts the rollout->change lock order.
+		r.failStopRolloutForSweptChange(ctx, er.changeID, msg)
 	}
 	return len(expired), nil
+}
+
+func (r *SQLExecRepository) failStopRolloutForSweptChange(ctx context.Context, changeID uint64, reason string) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+	runID, _, linked, err := lockParentRolloutForChangeTx(ctx, tx, changeID)
+	if err != nil || !linked {
+		return
+	}
+	dbNow, err := queryDBUTCNowTx(ctx, tx)
+	if err != nil {
+		return
+	}
+	if err := syncParentRolloutAfterChildOutcomeTx(ctx, tx, runID, model.SQLExecStatusUnknown, reason, dbNow); err != nil {
+		return
+	}
+	_ = tx.Commit()
 }
 
 func loadSQLExecSteps(ctx context.Context, q sqlQuerier, execID uint64) ([]model.ChangeSQLExecutionStep, error) {

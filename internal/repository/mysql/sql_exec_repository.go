@@ -142,6 +142,19 @@ func (r *SQLExecRepository) AdmitExecutionWithAudit(
 		return model.ChangeSQLExecution{}, err
 	}
 
+	// Canonical lock order: if this change belongs to a progressive rollout run,
+	// lock sql_rollout_runs FIRST and enforce stage/canary/fail-stop gates before
+	// locking change_requests (prevents standalone POST /changes/{id}/execution bypass).
+	rolloutRunID, rolloutStageOrd, rolloutLinked, err := lockParentRolloutForChangeTx(ctx, tx, changeID)
+	if err != nil {
+		return model.ChangeSQLExecution{}, err
+	}
+	if rolloutLinked {
+		if _, err := enforceRolloutAdmissionGateTx(ctx, tx, rolloutRunID, changeID); err != nil {
+			return model.ChangeSQLExecution{}, err
+		}
+	}
+
 	cur, storedHash, err := lockScopedChangeRequestTx(ctx, tx, changeID)
 	if err != nil {
 		return model.ChangeSQLExecution{}, err
@@ -411,6 +424,12 @@ func (r *SQLExecRepository) AdmitExecutionWithAudit(
 		return model.ChangeSQLExecution{}, err
 	}
 
+	if rolloutLinked {
+		if err := markRolloutInProgressTx(ctx, tx, rolloutRunID, rolloutStageOrd, dbNow); err != nil {
+			return model.ChangeSQLExecution{}, err
+		}
+	}
+
 	saved, err := scanSQLExec(tx.QueryRowContext(ctx, `select `+sqlExecSelectCols+` from change_sql_executions e where e.id = ?`, execID))
 	if err != nil {
 		return model.ChangeSQLExecution{}, err
@@ -447,6 +466,12 @@ func (r *SQLExecRepository) ReconcileUnknownExecutionWithAudit(
 		return model.ChangeSQLExecution{}, err
 	}
 	dbNowStr := formatMySQLUTC(dbNow)
+
+	// Canonical lock order: lock parent sql_rollout_runs FIRST when linked.
+	rolloutRunID, _, rolloutLinked, err := lockParentRolloutForChangeTx(ctx, tx, changeID)
+	if err != nil {
+		return model.ChangeSQLExecution{}, err
+	}
 
 	curChange, _, err := lockScopedChangeRequestTx(ctx, tx, changeID)
 	if err != nil {
@@ -605,6 +630,12 @@ func (r *SQLExecRepository) ReconcileUnknownExecutionWithAudit(
 	}
 	if err := insertOutboxEventWithTypeTx(ctx, tx, "change_request", model.WebhookEventChangeCompleted, curChange.ID, nextChangeVer, fmt.Sprintf("change:%d:completed:v%d", curChange.ID, nextChangeVer), curChange.OwningTeamID, payloadJSON); err != nil {
 		return model.ChangeSQLExecution{}, err
+	}
+
+	if rolloutLinked {
+		if err := syncParentRolloutAfterChildOutcomeTx(ctx, tx, rolloutRunID, finalOutcome, note, dbNow); err != nil {
+			return model.ChangeSQLExecution{}, err
+		}
 	}
 
 	updated, err := scanSQLExec(tx.QueryRowContext(ctx, `select `+sqlExecSelectCols+` from change_sql_executions e where e.id = ?`, curExec.ID))

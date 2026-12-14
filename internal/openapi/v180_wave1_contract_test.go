@@ -115,14 +115,14 @@ func TestOpenAPIV180Wave1DatabaseDiagnosticsContract(t *testing.T) {
 	if !strings.Contains(yamlText, `enum: ["yes", "no", "connecting", "unknown"]`) || !strings.Contains(yamlText, `enum: ["yes", "no", "unknown"]`) {
 		t.Fatal("DBDiagReplicaChannel ioRunning/sqlRunning enums must quote \"yes\" and \"no\"")
 	}
-	// P2-17: KMS status and vault rewrap descriptions must consistently report 9 Vault-sealed tables (including db_execution_credentials).
+	// P2-17: KMS status and vault rewrap descriptions must consistently report 10 Vault-sealed tables (including gitops_sql_integrations).
 	kmsOp := doc.Paths.Find("/admin/security/kms-status").Get
-	if !strings.Contains(kmsOp.Description, "9 Vault-sealed") || !strings.Contains(*kmsOp.Responses.Value("200").Value.Description, "9-table") {
-		t.Fatalf("/admin/security/kms-status must document 9 Vault-sealed tables, got desc=%q resp=%q", kmsOp.Description, *kmsOp.Responses.Value("200").Value.Description)
+	if !strings.Contains(kmsOp.Description, "10 Vault-sealed") || !strings.Contains(*kmsOp.Responses.Value("200").Value.Description, "10-table") {
+		t.Fatalf("/admin/security/kms-status must document 10 Vault-sealed tables, got desc=%q resp=%q", kmsOp.Description, *kmsOp.Responses.Value("200").Value.Description)
 	}
 	rewrapOp := doc.Paths.Find("/admin/security/vault/rewrap").Post
-	if !strings.Contains(rewrapOp.Summary, "9 Vault-sealed") || !strings.Contains(rewrapOp.Description, "db_diagnostic_credentials") || !strings.Contains(rewrapOp.Description, "db_execution_credentials") {
-		t.Fatalf("/admin/security/vault/rewrap must document 9 Vault-sealed tables including db_diagnostic_credentials and db_execution_credentials, got summary=%q desc=%q", rewrapOp.Summary, rewrapOp.Description)
+	if !strings.Contains(rewrapOp.Summary, "10 Vault-sealed") || !strings.Contains(rewrapOp.Description, "db_diagnostic_credentials") || !strings.Contains(rewrapOp.Description, "db_execution_credentials") || !strings.Contains(rewrapOp.Description, "gitops_sql_integrations") {
+		t.Fatalf("/admin/security/vault/rewrap must document 10 Vault-sealed tables including db_diagnostic_credentials, db_execution_credentials, and gitops_sql_integrations, got summary=%q desc=%q", rewrapOp.Summary, rewrapOp.Description)
 	}
 
 	// P2: POST /admin/db-diagnostic-credentials/{id}/test must document 409 db_diag_credential_conflict.
