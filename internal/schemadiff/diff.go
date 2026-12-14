@@ -36,6 +36,20 @@ func ComputeWithValidator(
 	includeDestructive bool,
 	validator CompileEligibilityValidator,
 ) (Result, error) {
+	return ComputeWithOptions(source, target, ComputeOptions{
+		IncludeDestructive: includeDestructive,
+		Validator:          validator,
+	})
+}
+
+// ComputeWithOptions runs Compute with optional deterministic scope metadata
+// (TablePrefix / TableNames) bound into the canonical diffSha256 digest.
+func ComputeWithOptions(
+	source, target Snapshot,
+	opts ComputeOptions,
+) (Result, error) {
+	includeDestructive := opts.IncludeDestructive
+	validator := opts.Validator
 	srcFam, err := NormalizeEngineFamily(source.Endpoint.Engine)
 	if err != nil {
 		return Result{}, err
@@ -96,9 +110,10 @@ func ComputeWithValidator(
 				Status:          TableStatusMissingInTarget,
 				Truncated:       sTbl.TruncatedCols || sTbl.TruncatedIdxs,
 				SummaryMessages: []string{fmt.Sprintf("table %s exists in source (%d columns, %d indexes) but is missing in target", sTbl.Name, len(sTbl.Columns), len(sTbl.Indexes))},
+				SourceCreateSQL: RenderCreateTable(srcFam, Endpoint{}, sTbl),
 			}
 			out.TableDiffs = append(out.TableDiffs, td)
-			out.Statements = append(out.Statements, synthesizeMissingTable(srcFam, sTbl, out.Truncated || td.Truncated)...)
+			out.Statements = append(out.Statements, synthesizeMissingTable(srcFam, target.Endpoint, sTbl, out.Truncated || td.Truncated)...)
 
 		case !hasSrc && hasDst:
 			out.TablesExtraTarget++
@@ -108,10 +123,11 @@ func ComputeWithValidator(
 				Destructive:     true,
 				Truncated:       tTbl.TruncatedCols || tTbl.TruncatedIdxs,
 				SummaryMessages: []string{fmt.Sprintf("table %s exists in target only (drop requires includeDestructive preview)", tTbl.Name)},
+				TargetCreateSQL: RenderCreateTable(srcFam, Endpoint{}, tTbl),
 			}
 			out.TableDiffs = append(out.TableDiffs, td)
 			if includeDestructive {
-				out.Statements = append(out.Statements, synthesizeExtraTableDrop(srcFam, tTbl, out.Truncated || td.Truncated))
+				out.Statements = append(out.Statements, synthesizeExtraTableDrop(srcFam, target.Endpoint, tTbl, out.Truncated || td.Truncated))
 			}
 
 		case hasSrc && hasDst:
@@ -120,6 +136,22 @@ func ComputeWithValidator(
 				out.TablesModified++
 				out.TableDiffs = append(out.TableDiffs, *td)
 				out.Statements = append(out.Statements, stmts...)
+			}
+		}
+	}
+
+	for i := range out.TableDiffs {
+		if ca := out.TableDiffs[i].CombinedAlter; ca != nil {
+			if out.Truncated {
+				ca.CompileEligible = false
+				ca.SuggestedExecutionMode = ""
+				if ca.PreviewOnlyReason == "" {
+					ca.PreviewOnlyReason = PreviewSnapshotTruncated
+				}
+			} else if len(ca.SQL) > MaxSQLBytesPerStmt {
+				ca.CompileEligible = false
+				ca.SuggestedExecutionMode = ""
+				ca.PreviewOnlyReason = PreviewExceedsSQLSize
 			}
 		}
 	}
@@ -137,7 +169,7 @@ func ComputeWithValidator(
 		}
 	}
 
-	digest, err := computeCanonicalDiffDigest(source.Endpoint, target.Endpoint, out)
+	digest, err := computeCanonicalDiffDigest(source.Endpoint, target.Endpoint, opts, out)
 	if err != nil {
 		return Result{}, err
 	}
@@ -172,8 +204,9 @@ func compareMatchedTables(
 ) (*TableDiff, []SynthesizedStatement) {
 	colDiffs := diffColumns(family, src.Columns, dst.Columns)
 	idxDiffs := diffIndexes(family, src.Indexes, dst.Indexes)
+	tableChanges := compareTableAttrs(family, src, dst)
 	tblTrunc := snapshotTruncated || src.TruncatedCols || src.TruncatedIdxs || dst.TruncatedCols || dst.TruncatedIdxs
-	if len(colDiffs) == 0 && len(idxDiffs) == 0 && !tblTrunc {
+	if len(colDiffs) == 0 && len(idxDiffs) == 0 && len(tableChanges) == 0 && !tblTrunc {
 		return nil, nil
 	}
 	destructive := false
@@ -190,12 +223,18 @@ func compareMatchedTables(
 		}
 	}
 	td := &TableDiff{
-		TableName:   dst.Name,
-		Status:      TableStatusModified,
-		Destructive: destructive,
-		ColumnDiffs: colDiffs,
-		IndexDiffs:  idxDiffs,
-		Truncated:   tblTrunc,
+		TableName:       dst.Name,
+		Status:          TableStatusModified,
+		Destructive:     destructive,
+		ColumnDiffs:     colDiffs,
+		IndexDiffs:      idxDiffs,
+		Truncated:       tblTrunc,
+		SourceCreateSQL: RenderCreateTable(family, Endpoint{}, src),
+		TargetCreateSQL: RenderCreateTable(family, Endpoint{}, dst),
+		CombinedAlter:   synthesizeCombinedAlter(family, targetEP, src, dst, colDiffs, idxDiffs, includeDestructive, tblTrunc, validator),
+	}
+	if len(tableChanges) > 0 {
+		td.SummaryMessages = append(td.SummaryMessages, "table options differ ("+strings.Join(tableChanges, "; ")+"); preview-only")
 	}
 	if tblTrunc {
 		td.SummaryMessages = append(td.SummaryMessages, "table metadata truncated; executable DDL synthesis blocked")
@@ -204,14 +243,41 @@ func compareMatchedTables(
 	return td, stmts
 }
 
+func compareTableAttrs(family string, src, dst TableMeta) []string {
+	var changes []string
+	if strings.TrimSpace(src.TableComment) != strings.TrimSpace(dst.TableComment) {
+		changes = append(changes, "table_comment")
+	}
+	if family == FamilyMySQL {
+		srcEng := strings.TrimSpace(src.StorageEngine)
+		dstEng := strings.TrimSpace(dst.StorageEngine)
+		if !strings.EqualFold(srcEng, dstEng) && (srcEng != "" || dstEng != "") {
+			changes = append(changes, fmt.Sprintf("engine: %s -> %s", dstEng, srcEng))
+		}
+		srcColl := strings.TrimSpace(src.TableCollate)
+		dstColl := strings.TrimSpace(dst.TableCollate)
+		if !strings.EqualFold(srcColl, dstColl) && (srcColl != "" || dstColl != "") {
+			changes = append(changes, fmt.Sprintf("collation: %s -> %s", dstColl, srcColl))
+		}
+	}
+	return changes
+}
+
+func memberIdentKey(family, name string) string {
+	if family == FamilyMySQL {
+		return strings.ToLower(name)
+	}
+	return name
+}
+
 func diffColumns(family string, srcCols, dstCols []ColumnMeta) []ColumnDiff {
 	srcMap := make(map[string]ColumnMeta, len(srcCols))
 	for _, c := range srcCols {
-		srcMap[c.Name] = c
+		srcMap[memberIdentKey(family, c.Name)] = c
 	}
 	dstMap := make(map[string]ColumnMeta, len(dstCols))
 	for _, c := range dstCols {
-		dstMap[c.Name] = c
+		dstMap[memberIdentKey(family, c.Name)] = c
 	}
 
 	var diffs []ColumnDiff
@@ -224,7 +290,7 @@ func diffColumns(family string, srcCols, dstCols []ColumnMeta) []ColumnDiff {
 		return strings.Compare(a.Name, b.Name)
 	})
 	for _, sc := range srcSorted {
-		dc, ok := dstMap[sc.Name]
+		dc, ok := dstMap[memberIdentKey(family, sc.Name)]
 		if !ok {
 			scCopy := sc
 			diffs = append(diffs, ColumnDiff{
@@ -251,7 +317,7 @@ func diffColumns(family string, srcCols, dstCols []ColumnMeta) []ColumnDiff {
 
 	var dropped []ColumnMeta
 	for _, dc := range dstCols {
-		if _, ok := srcMap[dc.Name]; !ok {
+		if _, ok := srcMap[memberIdentKey(family, dc.Name)]; !ok {
 			dropped = append(dropped, dc)
 		}
 	}
@@ -295,6 +361,16 @@ func compareColumnAttrs(family string, src, dst ColumnMeta) ([]string, bool) {
 			changes = append(changes, fmt.Sprintf("collation: %s -> %s", dst.Collation, src.Collation))
 			risky = true
 		}
+		if extractMySQLOnUpdate(src.Extra) != extractMySQLOnUpdate(dst.Extra) {
+			changes = append(changes, fmt.Sprintf("on_update: %s -> %s", extractMySQLOnUpdate(dst.Extra), extractMySQLOnUpdate(src.Extra)))
+		}
+		if hasMySQLInvisible(src.Extra) != hasMySQLInvisible(dst.Extra) {
+			changes = append(changes, fmt.Sprintf("invisible: %t -> %t", hasMySQLInvisible(dst.Extra), hasMySQLInvisible(src.Extra)))
+			risky = true
+		}
+	}
+	if src.Comment != dst.Comment {
+		changes = append(changes, "comment")
 	}
 	if src.AutoIncrement != dst.AutoIncrement || strings.TrimSpace(src.Identity) != strings.TrimSpace(dst.Identity) {
 		changes = append(changes, "identity_or_autoincrement")
@@ -335,38 +411,38 @@ func normalizeDefaultValue(c ColumnMeta) string {
 func diffIndexes(family string, srcIdx, dstIdx []IndexMeta) []IndexDiff {
 	srcMap := make(map[string]IndexMeta, len(srcIdx))
 	for _, idx := range srcIdx {
-		srcMap[idx.Name] = idx
+		srcMap[memberIdentKey(family, idx.Name)] = idx
 	}
 	dstMap := make(map[string]IndexMeta, len(dstIdx))
 	for _, idx := range dstIdx {
-		dstMap[idx.Name] = idx
+		dstMap[memberIdentKey(family, idx.Name)] = idx
 	}
 
-	var names []string
+	var keys []string
 	seen := make(map[string]struct{}, len(srcMap)+len(dstMap))
-	for n := range srcMap {
-		if _, ok := seen[n]; !ok {
-			seen[n] = struct{}{}
-			names = append(names, n)
+	for k := range srcMap {
+		if _, ok := seen[k]; !ok {
+			seen[k] = struct{}{}
+			keys = append(keys, k)
 		}
 	}
-	for n := range dstMap {
-		if _, ok := seen[n]; !ok {
-			seen[n] = struct{}{}
-			names = append(names, n)
+	for k := range dstMap {
+		if _, ok := seen[k]; !ok {
+			seen[k] = struct{}{}
+			keys = append(keys, k)
 		}
 	}
-	slices.Sort(names)
+	slices.Sort(keys)
 
 	var diffs []IndexDiff
-	for _, n := range names {
-		si, hasSrc := srcMap[n]
-		di, hasDst := dstMap[n]
+	for _, k := range keys {
+		si, hasSrc := srcMap[k]
+		di, hasDst := dstMap[k]
 		switch {
 		case hasSrc && !hasDst:
 			siCopy := si
 			diffs = append(diffs, IndexDiff{
-				IndexName:   n,
+				IndexName:   si.Name,
 				Status:      DiffStatusAdded,
 				Source:      &siCopy,
 				Destructive: si.Primary,
@@ -375,7 +451,7 @@ func diffIndexes(family string, srcIdx, dstIdx []IndexMeta) []IndexDiff {
 		case !hasSrc && hasDst:
 			diCopy := di
 			diffs = append(diffs, IndexDiff{
-				IndexName:   n,
+				IndexName:   di.Name,
 				Status:      DiffStatusDropped,
 				Target:      &diCopy,
 				Destructive: true,
@@ -387,7 +463,7 @@ func diffIndexes(family string, srcIdx, dstIdx []IndexMeta) []IndexDiff {
 				siCopy := si
 				diCopy := di
 				diffs = append(diffs, IndexDiff{
-					IndexName:   n,
+					IndexName:   si.Name,
 					Status:      DiffStatusModified,
 					Source:      &siCopy,
 					Target:      &diCopy,
@@ -418,7 +494,7 @@ func compareIndexAttrs(family string, src, dst IndexMeta) ([]string, bool) {
 		changes = append(changes, fmt.Sprintf("method: %s -> %s", dst.IndexMethod, src.IndexMethod))
 		risky = true
 	}
-	if canonicalIndexColumns(src.Columns) != canonicalIndexColumns(dst.Columns) {
+	if canonicalIndexColumns(family, src.Columns) != canonicalIndexColumns(family, dst.Columns) {
 		changes = append(changes, "key_columns_changed")
 		risky = true
 	}
@@ -438,7 +514,7 @@ func compareIndexAttrs(family string, src, dst IndexMeta) ([]string, bool) {
 	return changes, risky
 }
 
-func canonicalIndexColumns(cols []IndexColumnMeta) string {
+func canonicalIndexColumns(family string, cols []IndexColumnMeta) string {
 	if len(cols) == 0 {
 		return ""
 	}
@@ -453,14 +529,17 @@ func canonicalIndexColumns(cols []IndexColumnMeta) string {
 			sp = fmt.Sprintf("(%d)", *c.SubPart)
 		}
 		expr := strings.TrimSpace(c.Expression)
-		col := strings.TrimSpace(c.ColumnName)
+		col := c.ColumnName
+		if family == FamilyMySQL {
+			col = strings.ToLower(col)
+		}
 		dir := strings.ToUpper(strings.TrimSpace(c.Direction))
 		parts = append(parts, fmt.Sprintf("%d:%s|%s%s:%s", c.OrdinalInKey, col, expr, sp, dir))
 	}
 	return strings.Join(parts, ",")
 }
 
-func computeCanonicalDiffDigest(srcEP, dstEP Endpoint, res Result) (string, error) {
+func computeCanonicalDiffDigest(srcEP, dstEP Endpoint, opts ComputeOptions, res Result) (string, error) {
 	payload := struct {
 		ContractVersion     string                 `json:"contractVersion"`
 		SourceTargetID      uint64                 `json:"sourceTargetId"`
@@ -473,6 +552,8 @@ func computeCanonicalDiffDigest(srcEP, dstEP Endpoint, res Result) (string, erro
 		TargetSchema        string                 `json:"targetSchema"`
 		EngineFamily        string                 `json:"engineFamily"`
 		IncludeDestructive  bool                   `json:"includeDestructive"`
+		TablePrefix         string                 `json:"tablePrefix,omitempty"`
+		TableNames          []string               `json:"tableNames,omitempty"`
 		SourceTruncated     bool                   `json:"sourceTruncated"`
 		TargetTruncated     bool                   `json:"targetTruncated"`
 		Truncated           bool                   `json:"truncated"`
@@ -493,6 +574,8 @@ func computeCanonicalDiffDigest(srcEP, dstEP Endpoint, res Result) (string, erro
 		TargetSchema:        dstEP.Schema,
 		EngineFamily:        res.EngineFamily,
 		IncludeDestructive:  res.IncludeDestructive,
+		TablePrefix:         strings.TrimSpace(opts.TablePrefix),
+		TableNames:          opts.TableNames,
 		SourceTruncated:     res.SourceTruncated,
 		TargetTruncated:     res.TargetTruncated,
 		Truncated:           res.Truncated,

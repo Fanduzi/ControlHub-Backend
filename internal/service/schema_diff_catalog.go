@@ -23,6 +23,15 @@ func (s *SchemaDiffService) readEndpointSnapshot(
 	bound BoundTargetAccess,
 	databaseName, schemaName string,
 ) (schemadiff.Snapshot, error) {
+	return s.readEndpointSnapshotWithTables(ctx, bound, databaseName, schemaName, nil)
+}
+
+func (s *SchemaDiffService) readEndpointSnapshotWithTables(
+	ctx context.Context,
+	bound BoundTargetAccess,
+	databaseName, schemaName string,
+	tableNames []string,
+) (schemadiff.Snapshot, error) {
 	ep := schemadiff.Endpoint{
 		TargetResourceID: bound.Target.ResourceID,
 		Engine:           normalizeEngineName(bound.Target.ConnectionContext.Engine),
@@ -30,9 +39,22 @@ func (s *SchemaDiffService) readEndpointSnapshot(
 		Schema:           schemaName,
 	}
 	if bound.pgConfig != nil {
-		return s.readPGSnapshot(ctx, bound, ep)
+		return s.readPGSnapshot(ctx, bound, ep, tableNames)
 	}
-	return s.readMySQLSnapshot(ctx, bound, ep)
+	return s.readMySQLSnapshot(ctx, bound, ep, tableNames)
+}
+
+func mysqlTableNameClause(colExpr string, tableNames []string) (string, []any) {
+	if len(tableNames) == 0 {
+		return "", nil
+	}
+	holders := make([]string, len(tableNames))
+	args := make([]any, len(tableNames))
+	for i, name := range tableNames {
+		holders[i] = "?"
+		args[i] = name
+	}
+	return " AND BINARY " + colExpr + " IN (" + strings.Join(holders, ", ") + ")", args
 }
 
 func (s *SchemaDiffService) openMySQLReadDB(dsn string) (*sql.DB, func(), error) {
@@ -53,6 +75,7 @@ func (s *SchemaDiffService) readMySQLSnapshot(
 	ctx context.Context,
 	bound BoundTargetAccess,
 	ep schemadiff.Endpoint,
+	tableNames []string,
 ) (schemadiff.Snapshot, error) {
 	snap := schemadiff.Snapshot{
 		Endpoint:    ep,
@@ -91,24 +114,30 @@ func (s *SchemaDiffService) readMySQLSnapshot(
 		return snap, mapDiffTargetError(ctx, err)
 	}
 
+	tblFilter, tblFilterArgs := mysqlTableNameClause("TABLE_NAME", tableNames)
+	tblArgs := make([]any, 0, 2+len(tblFilterArgs))
+	tblArgs = append(tblArgs, ep.Database)
+	tblArgs = append(tblArgs, tblFilterArgs...)
+	tblArgs = append(tblArgs, schemadiff.MaxTablesPerSide+1)
 	tblRows, err := tx.QueryContext(ctx, `
 		SELECT BINARY TABLE_NAME,
 		       COALESCE(ENGINE, ''),
-		       COALESCE(TABLE_COLLATION, '')
+		       COALESCE(TABLE_COLLATION, ''),
+		       LEFT(COALESCE(TABLE_COMMENT, ''), 2049)
 		FROM information_schema.TABLES
 		WHERE TABLE_SCHEMA = BINARY ?
-		  AND TABLE_TYPE = 'BASE TABLE'
+		  AND TABLE_TYPE = 'BASE TABLE'`+tblFilter+`
 		ORDER BY BINARY TABLE_NAME
 		LIMIT ?
-	`, ep.Database, schemadiff.MaxTablesPerSide+1)
+	`, tblArgs...)
 	if err != nil {
 		return snap, mapDiffTargetError(ctx, err)
 	}
 	tableMap := make(map[string]*schemadiff.TableMeta)
 	var tableOrder []string
 	for tblRows.Next() {
-		var name, eng, coll string
-		if sErr := tblRows.Scan(&name, &eng, &coll); sErr != nil {
+		var name, eng, coll, comment string
+		if sErr := tblRows.Scan(&name, &eng, &coll, &comment); sErr != nil {
 			_ = tblRows.Close()
 			return snap, mapDiffTargetError(ctx, sErr)
 		}
@@ -121,6 +150,7 @@ func (s *SchemaDiffService) readMySQLSnapshot(
 			Name:          name,
 			StorageEngine: eng,
 			TableCollate:  coll,
+			TableComment:  comment,
 			Columns:       []schemadiff.ColumnMeta{},
 			Indexes:       []schemadiff.IndexMeta{},
 		}
@@ -138,6 +168,11 @@ func (s *SchemaDiffService) readMySQLSnapshot(
 	}
 
 	// Read columns across the schema bounded by safety cap.
+	colFilter, colFilterArgs := mysqlTableNameClause("c.TABLE_NAME", tableNames)
+	colArgs := make([]any, 0, 2+len(colFilterArgs))
+	colArgs = append(colArgs, ep.Database)
+	colArgs = append(colArgs, colFilterArgs...)
+	colArgs = append(colArgs, maxCatalogColumnScanRows)
 	colRows, err := tx.QueryContext(ctx, `
 		SELECT BINARY c.TABLE_NAME,
 		       BINARY c.COLUMN_NAME,
@@ -149,16 +184,16 @@ func (s *SchemaDiffService) readMySQLSnapshot(
 		       COALESCE(c.COLLATION_NAME, ''),
 		       c.COLUMN_DEFAULT,
 		       COALESCE(c.EXTRA, ''),
-		       LEFT(COALESCE(c.COLUMN_COMMENT, ''), 512)
+		       LEFT(COALESCE(c.COLUMN_COMMENT, ''), 1025)
 		FROM information_schema.COLUMNS c
 		JOIN information_schema.TABLES t
 		  ON t.TABLE_SCHEMA = c.TABLE_SCHEMA
 		 AND BINARY t.TABLE_NAME = BINARY c.TABLE_NAME
 		 AND t.TABLE_TYPE = 'BASE TABLE'
-		WHERE c.TABLE_SCHEMA = BINARY ?
+		WHERE c.TABLE_SCHEMA = BINARY ?`+colFilter+`
 		ORDER BY BINARY c.TABLE_NAME, c.ORDINAL_POSITION
 		LIMIT ?
-	`, ep.Database, maxCatalogColumnScanRows)
+	`, colArgs...)
 	if err != nil {
 		return snap, mapDiffTargetError(ctx, err)
 	}
@@ -217,6 +252,11 @@ func (s *SchemaDiffService) readMySQLSnapshot(
 	_ = colRows.Close()
 
 	// Read indexes across the schema bounded by safety cap.
+	idxFilter, idxFilterArgs := mysqlTableNameClause("s.TABLE_NAME", tableNames)
+	idxArgs := make([]any, 0, 2+len(idxFilterArgs))
+	idxArgs = append(idxArgs, ep.Database)
+	idxArgs = append(idxArgs, idxFilterArgs...)
+	idxArgs = append(idxArgs, maxCatalogIndexScanRows)
 	idxRows, err := tx.QueryContext(ctx, `
 		SELECT BINARY s.TABLE_NAME,
 		       BINARY s.INDEX_NAME,
@@ -231,10 +271,10 @@ func (s *SchemaDiffService) readMySQLSnapshot(
 		  ON t.TABLE_SCHEMA = s.TABLE_SCHEMA
 		 AND BINARY t.TABLE_NAME = BINARY s.TABLE_NAME
 		 AND t.TABLE_TYPE = 'BASE TABLE'
-		WHERE s.TABLE_SCHEMA = BINARY ?
+		WHERE s.TABLE_SCHEMA = BINARY ?`+idxFilter+`
 		ORDER BY BINARY s.TABLE_NAME, BINARY s.INDEX_NAME, s.SEQ_IN_INDEX
 		LIMIT ?
-	`, ep.Database, maxCatalogIndexScanRows)
+	`, idxArgs...)
 	if err != nil {
 		return snap, mapDiffTargetError(ctx, err)
 	}
@@ -454,6 +494,7 @@ func (s *SchemaDiffService) readPGSnapshot(
 	ctx context.Context,
 	bound BoundTargetAccess,
 	ep schemadiff.Endpoint,
+	tableNames []string,
 ) (schemadiff.Snapshot, error) {
 	snap := schemadiff.Snapshot{
 		Endpoint:    ep,
@@ -468,16 +509,36 @@ func (s *SchemaDiffService) readPGSnapshot(
 			return err
 		}
 
-		tblRows, err := tx.Query(txCtx, `
-			SELECT c.oid,
-			       c.relname::text COLLATE "C"
-			FROM pg_catalog.pg_class c
-			WHERE c.relnamespace = $1
-			  AND c.relkind IN ('r', 'p')
-			  AND c.relispartition = false
-			ORDER BY c.relname::text COLLATE "C"
-			LIMIT $2
-		`, nsOID, schemadiff.MaxTablesPerSide+1)
+		var (
+			tblRows pgx.Rows
+			err     error
+		)
+		if len(tableNames) > 0 {
+			tblRows, err = tx.Query(txCtx, `
+				SELECT c.oid,
+				       c.relname::text COLLATE "C",
+				       LEFT(COALESCE(pg_catalog.obj_description(c.oid, 'pg_class'), ''), 2049)
+				FROM pg_catalog.pg_class c
+				WHERE c.relnamespace = $1
+				  AND c.relkind IN ('r', 'p')
+				  AND c.relispartition = false
+				  AND c.relname::text = ANY($2::text[])
+				ORDER BY c.relname::text COLLATE "C"
+				LIMIT $3
+			`, nsOID, tableNames, schemadiff.MaxTablesPerSide+1)
+		} else {
+			tblRows, err = tx.Query(txCtx, `
+				SELECT c.oid,
+				       c.relname::text COLLATE "C",
+				       LEFT(COALESCE(pg_catalog.obj_description(c.oid, 'pg_class'), ''), 2049)
+				FROM pg_catalog.pg_class c
+				WHERE c.relnamespace = $1
+				  AND c.relkind IN ('r', 'p')
+				  AND c.relispartition = false
+				ORDER BY c.relname::text COLLATE "C"
+				LIMIT $2
+			`, nsOID, schemadiff.MaxTablesPerSide+1)
+		}
 		if err != nil {
 			return err
 		}
@@ -485,8 +546,8 @@ func (s *SchemaDiffService) readPGSnapshot(
 		var oidOrder []uint32
 		for tblRows.Next() {
 			var oid uint32
-			var name string
-			if sErr := tblRows.Scan(&oid, &name); sErr != nil {
+			var name, comment string
+			if sErr := tblRows.Scan(&oid, &name, &comment); sErr != nil {
 				tblRows.Close()
 				return sErr
 			}
@@ -498,6 +559,7 @@ func (s *SchemaDiffService) readPGSnapshot(
 			tableByOID[oid] = &schemadiff.TableMeta{
 				Name:          name,
 				StorageEngine: "permanent",
+				TableComment:  comment,
 				Columns:       []schemadiff.ColumnMeta{},
 				Indexes:       []schemadiff.IndexMeta{},
 			}
@@ -513,28 +575,55 @@ func (s *SchemaDiffService) readPGSnapshot(
 			return nil
 		}
 
-		colRows, err := tx.Query(txCtx, `
-			SELECT a.attrelid,
-			       a.attname::text,
-			       a.attnum::int,
-			       pg_catalog.format_type(a.atttypid, a.atttypmod),
-			       NOT (a.attnotnull OR (t.typtype = 'd'::"char" AND t.typnotnull)),
-			       a.attidentity::text,
-			       a.attgenerated::text,
-			       pg_catalog.pg_get_expr(d.adbin, d.adrelid),
-			       LEFT(COALESCE(pg_catalog.col_description(a.attrelid, a.attnum), ''), 512)
-			FROM pg_catalog.pg_attribute a
-			JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
-			JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
-			LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
-			WHERE c.relnamespace = $1
-			  AND c.relkind IN ('r', 'p')
-			  AND c.relispartition = false
-			  AND a.attnum > 0
-			  AND NOT a.attisdropped
-			ORDER BY a.attrelid, a.attnum
-			LIMIT $2
-		`, nsOID, maxCatalogColumnScanRows)
+		var colRows pgx.Rows
+		if len(tableNames) > 0 {
+			colRows, err = tx.Query(txCtx, `
+				SELECT a.attrelid,
+				       a.attname::text,
+				       a.attnum::int,
+				       pg_catalog.format_type(a.atttypid, a.atttypmod),
+				       NOT (a.attnotnull OR (t.typtype = 'd'::"char" AND t.typnotnull)),
+				       a.attidentity::text,
+				       a.attgenerated::text,
+				       pg_catalog.pg_get_expr(d.adbin, d.adrelid),
+				       LEFT(COALESCE(pg_catalog.col_description(a.attrelid, a.attnum), ''), 1025)
+				FROM pg_catalog.pg_attribute a
+				JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+				JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+				LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+				WHERE c.relnamespace = $1
+				  AND c.relkind IN ('r', 'p')
+				  AND c.relispartition = false
+				  AND c.relname::text = ANY($2::text[])
+				  AND a.attnum > 0
+				  AND NOT a.attisdropped
+				ORDER BY a.attrelid, a.attnum
+				LIMIT $3
+			`, nsOID, tableNames, maxCatalogColumnScanRows)
+		} else {
+			colRows, err = tx.Query(txCtx, `
+				SELECT a.attrelid,
+				       a.attname::text,
+				       a.attnum::int,
+				       pg_catalog.format_type(a.atttypid, a.atttypmod),
+				       NOT (a.attnotnull OR (t.typtype = 'd'::"char" AND t.typnotnull)),
+				       a.attidentity::text,
+				       a.attgenerated::text,
+				       pg_catalog.pg_get_expr(d.adbin, d.adrelid),
+				       LEFT(COALESCE(pg_catalog.col_description(a.attrelid, a.attnum), ''), 1025)
+				FROM pg_catalog.pg_attribute a
+				JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+				JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+				LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+				WHERE c.relnamespace = $1
+				  AND c.relkind IN ('r', 'p')
+				  AND c.relispartition = false
+				  AND a.attnum > 0
+				  AND NOT a.attisdropped
+				ORDER BY a.attrelid, a.attnum
+				LIMIT $2
+			`, nsOID, maxCatalogColumnScanRows)
+		}
 		if err != nil {
 			return err
 		}
@@ -591,36 +680,71 @@ func (s *SchemaDiffService) readPGSnapshot(
 		}
 		colRows.Close()
 
-		idxRows, err := tx.Query(txCtx, `
-			SELECT ix.indrelid,
-			       ic.relname::text,
-			       ix.indisprimary,
-			       ix.indisunique,
-			       ix.indisvalid,
-			       am.amname::text,
-			       ix.indnkeyatts::int,
-			       cols.ord,
-			       cols.attname,
-			       cols.keydef,
-			       COALESCE(pg_catalog.pg_get_expr(ix.indpred, ix.indrelid), '')
-			FROM pg_catalog.pg_index ix
-			JOIN pg_catalog.pg_class tbl ON tbl.oid = ix.indrelid
-			JOIN pg_catalog.pg_class ic ON ic.oid = ix.indexrelid
-			JOIN pg_catalog.pg_am am ON am.oid = ic.relam
-			JOIN LATERAL (
-				SELECT k.ord::int AS ord,
-				       COALESCE(a.attname::text, '') AS attname,
-				       pg_catalog.pg_get_indexdef(ix.indexrelid, k.ord::int, true) AS keydef
-				FROM unnest(ix.indkey::smallint[]) WITH ORDINALITY AS k(attnum, ord)
-				LEFT JOIN pg_catalog.pg_attribute a
-				  ON a.attrelid = ix.indrelid AND a.attnum = k.attnum AND k.attnum > 0
-			) cols ON true
-			WHERE tbl.relnamespace = $1
-			  AND tbl.relkind IN ('r', 'p')
-			  AND tbl.relispartition = false
-			ORDER BY ix.indrelid, ic.relname::text, cols.ord
-			LIMIT $2
-		`, nsOID, maxCatalogIndexScanRows)
+		var idxRows pgx.Rows
+		if len(tableNames) > 0 {
+			idxRows, err = tx.Query(txCtx, `
+				SELECT ix.indrelid,
+				       ic.relname::text,
+				       ix.indisprimary,
+				       ix.indisunique,
+				       ix.indisvalid,
+				       am.amname::text,
+				       ix.indnkeyatts::int,
+				       cols.ord,
+				       cols.attname,
+				       cols.keydef,
+				       COALESCE(pg_catalog.pg_get_expr(ix.indpred, ix.indrelid), '')
+				FROM pg_catalog.pg_index ix
+				JOIN pg_catalog.pg_class tbl ON tbl.oid = ix.indrelid
+				JOIN pg_catalog.pg_class ic ON ic.oid = ix.indexrelid
+				JOIN pg_catalog.pg_am am ON am.oid = ic.relam
+				JOIN LATERAL (
+					SELECT k.ord::int AS ord,
+					       COALESCE(a.attname::text, '') AS attname,
+					       pg_catalog.pg_get_indexdef(ix.indexrelid, k.ord::int, true) AS keydef
+					FROM unnest(ix.indkey::smallint[]) WITH ORDINALITY AS k(attnum, ord)
+					LEFT JOIN pg_catalog.pg_attribute a
+					  ON a.attrelid = ix.indrelid AND a.attnum = k.attnum AND k.attnum > 0
+				) cols ON true
+				WHERE tbl.relnamespace = $1
+				  AND tbl.relkind IN ('r', 'p')
+				  AND tbl.relispartition = false
+				  AND tbl.relname::text = ANY($2::text[])
+				ORDER BY ix.indrelid, ic.relname::text, cols.ord
+				LIMIT $3
+			`, nsOID, tableNames, maxCatalogIndexScanRows)
+		} else {
+			idxRows, err = tx.Query(txCtx, `
+				SELECT ix.indrelid,
+				       ic.relname::text,
+				       ix.indisprimary,
+				       ix.indisunique,
+				       ix.indisvalid,
+				       am.amname::text,
+				       ix.indnkeyatts::int,
+				       cols.ord,
+				       cols.attname,
+				       cols.keydef,
+				       COALESCE(pg_catalog.pg_get_expr(ix.indpred, ix.indrelid), '')
+				FROM pg_catalog.pg_index ix
+				JOIN pg_catalog.pg_class tbl ON tbl.oid = ix.indrelid
+				JOIN pg_catalog.pg_class ic ON ic.oid = ix.indexrelid
+				JOIN pg_catalog.pg_am am ON am.oid = ic.relam
+				JOIN LATERAL (
+					SELECT k.ord::int AS ord,
+					       COALESCE(a.attname::text, '') AS attname,
+					       pg_catalog.pg_get_indexdef(ix.indexrelid, k.ord::int, true) AS keydef
+					FROM unnest(ix.indkey::smallint[]) WITH ORDINALITY AS k(attnum, ord)
+					LEFT JOIN pg_catalog.pg_attribute a
+					  ON a.attrelid = ix.indrelid AND a.attnum = k.attnum AND k.attnum > 0
+				) cols ON true
+				WHERE tbl.relnamespace = $1
+				  AND tbl.relkind IN ('r', 'p')
+				  AND tbl.relispartition = false
+				ORDER BY ix.indrelid, ic.relname::text, cols.ord
+				LIMIT $2
+			`, nsOID, maxCatalogIndexScanRows)
+		}
 		if err != nil {
 			return err
 		}

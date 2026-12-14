@@ -4,6 +4,15 @@ All notable changes to ControlHub Backend are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.10.1] - 2026-12-15
+
+### Added
+- **GitHub-Style Schema Diff DDL Snapshots, Per-Table Combined Repair `ALTER TABLE` & Table Picker Pushdown**:
+  - Added deterministic normalized `CREATE TABLE` rendering (`sourceCreateSql` / `targetCreateSql`) per diffed table in `internal/schemadiff/render_create.go` (preserving `COMMENT`, `ON UPDATE CURRENT_TIMESTAMP`, inline `PRIMARY KEY` / `UNIQUE KEY` / `FULLTEXT KEY` / `KEY`, `ENGINE` / `DEFAULT CHARSET` / `COLLATE` / `COMMENT`, and PG `CREATE INDEX` / `COMMENT ON`, while omitting volatile `AUTO_INCREMENT=<n>` noise).
+  - Upgraded DDL synthesis (`internal/schemadiff/combined_alter.go` & `synth.go`) with per-table multi-clause `combinedAlter` (`DROP INDEX -> MODIFY COLUMN -> ADD COLUMN [FIRST|AFTER] -> DROP COLUMN -> ADD INDEX` on MySQL/Percona/MariaDB/TiDB; multi-clause `ADD/ALTER/DROP COLUMN` on PostgreSQL, plus `SET/DROP NOT NULL`, `SET/DROP DEFAULT`, and `COMMENT ON COLUMN`), graded through `sqlexec.ParseDDLTarget` and selectable via `selectedCombinedTable` on `POST /query/schema-diff/create-change`.
+  - Added optional `tableNames` (up to 200 tables) to `POST /query/schema-diff`, `POST /query/schema-diff/create-change` (alongside `tablePrefix`), and MCP `diff_database_schema`, pushed directly into read-only MySQL (`BINARY TABLE_NAME IN (...)`) and PostgreSQL (`relname = ANY(...)`) catalog queries so targeted comparisons on large databases avoid the 200-table cap and stay bound into `diffSha256`.
+  - Zero new database migrations (remains schema `64`), zero new `go.mod` dependencies; updated OpenAPI, Helm chart, Compose, `opscli`, and `ddl-runner` pins to `1.10.1`.
+
 ## [1.10.0] - 2026-12-14
 
 ### Added

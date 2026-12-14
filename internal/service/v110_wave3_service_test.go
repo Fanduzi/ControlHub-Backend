@@ -291,6 +291,14 @@ func TestV110Wave3SchemaDiffPersonalVisibilityFilterAndNonProdGate(t *testing.T)
 		if td.TableName == "hidden_secrets_table" {
 			t.Fatalf("hidden_secrets_table leaked into personal schema diff: %+v", td)
 		}
+		if td.SourceCreateSQL == "" || td.TargetCreateSQL == "" || td.CombinedAlter == nil {
+			t.Fatalf("expected populated sourceCreateSql, targetCreateSql, and combinedAlter on visible personal tableDiff: %+v", td)
+		}
+		for _, field := range []string{td.SourceCreateSQL, td.TargetCreateSQL, td.CombinedAlter.SQL} {
+			if strings.Contains(field, "secret_token") || strings.Contains(field, "hidden_secrets_table") || strings.Contains(field, "idx_secret") || strings.Contains(field, "idx_expr") {
+				t.Fatalf("hidden metadata leaked into v1.10.1 preview/combined SQL: %s", field)
+			}
+		}
 	}
 	for _, st := range resp.Statements {
 		if strings.Contains(st.SQL, "secret_token") || strings.Contains(st.SQL, "hidden_secrets_table") || strings.Contains(st.SQL, "idx_secret") || strings.Contains(st.SQL, "idx_expr") {
@@ -501,6 +509,30 @@ func TestV110Wave3Regression_PersonalSchemaDiffOversizedCappedAndTablePrefix(t *
 	}
 	if raw, mErr := json.Marshal(resp); mErr != nil || len(raw) > maxPersonalSchemaDiffBytes {
 		t.Fatalf("marshaled size = %d (err=%v), want <= %d", len(raw), mErr, maxPersonalSchemaDiffBytes)
+	}
+	// P2 #8: truncated personal projection must clear compileEligible/suggestedExecutionMode on retained combinedAlter & statements.
+	for _, td := range resp.TableDiffs {
+		if td.CombinedAlter != nil && (td.CombinedAlter.CompileEligible || td.CombinedAlter.SuggestedExecutionMode != "") {
+			t.Fatalf("truncated personal combinedAlter must clear compileEligible and suggestedExecutionMode: %+v", td.CombinedAlter)
+		}
+	}
+	for _, st := range resp.Statements {
+		if st.CompileEligible || st.SuggestedExecutionMode != "" {
+			t.Fatalf("truncated personal statement must clear compileEligible and suggestedExecutionMode: %+v", st)
+		}
+	}
+
+	// P2 #8: two different oversized scopes that truncate to the same retained prefix must produce distinct diffSha256 digests.
+	prefixedResp, err := svc.Compare(personalCtx, AuthenticatedUser{ID: 7, Role: "editor"}, model.SchemaDiffRequest{
+		SourceTargetID: 10, SourceDatabase: "orders_stg",
+		TargetTargetID: 11, TargetDatabase: "orders_dev",
+		TablePrefix: "tbl_",
+	})
+	if err != nil {
+		t.Fatalf("prefixed large personal Compare failed: %v", err)
+	}
+	if !prefixedResp.Truncated || prefixedResp.DiffSHA256 == resp.DiffSHA256 {
+		t.Fatalf("different oversized scopes must not collide on bounded diffSha256 (a=%s b=%s)", resp.DiffSHA256, prefixedResp.DiffSHA256)
 	}
 
 	// Narrowing via tablePrefix returns exact single table without truncation.

@@ -294,6 +294,212 @@ func TestSchemaDiffService_TwoSidedAuthzMFACrossFamilyAndStaleTOCTOU(t *testing.
 	if createdTiDB.Precheck.Engine != "mysql" || createdTiDB.SuggestedExecutionMode != model.SQLExecModeTiDBNative {
 		t.Fatalf("unexpected TiDB precheck/mode: %+v", createdTiDB)
 	}
+
+	// v1.10.1: tableNames filtering + combined per-table ALTER draft creation + mutual exclusion checks.
+	filteredDiff, err := svc.Compare(mfaCtx, editor, model.SchemaDiffRequest{
+		SourceTargetID: 10, SourceDatabase: "appdb", TargetTargetID: 20, TargetDatabase: "appdb",
+		TableNames: []string{"orders"},
+	})
+	if err != nil {
+		t.Fatalf("Compare(tableNames=[orders]) failed: %v", err)
+	}
+	if len(filteredDiff.TableDiffs) != 1 || filteredDiff.TableDiffs[0].TableName != "orders" {
+		t.Fatalf("expected only orders table diff, got %+v", filteredDiff.TableDiffs)
+	}
+	if filteredDiff.TableDiffs[0].SourceCreateSQL == "" || filteredDiff.TableDiffs[0].TargetCreateSQL == "" {
+		t.Fatalf("expected populated sourceCreateSql and targetCreateSql on modified table")
+	}
+	if filteredDiff.TableDiffs[0].CombinedAlter == nil || !filteredDiff.TableDiffs[0].CombinedAlter.CompileEligible {
+		t.Fatalf("expected compile-eligible combinedAlter on orders, got %+v", filteredDiff.TableDiffs[0].CombinedAlter)
+	}
+	if filteredDiff.DiffSHA256 == diffRes.DiffSHA256 {
+		t.Fatalf("filtered diffSha256 must differ from unfiltered diffSha256")
+	}
+
+	// Mutual exclusion: neither or both selectors rejected with ErrValidationFailed.
+	if _, err := svc.CreateManagedChange(mfaCtx, editor, model.SchemaDiffCreateChangeRequest{
+		SourceTargetID: 10, SourceDatabase: "appdb", TargetTargetID: 20, TargetDatabase: "appdb",
+		ExpectedDiffSHA256: filteredDiff.DiffSHA256,
+	}); !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("missing selector = %v, want ErrValidationFailed", err)
+	}
+	if _, err := svc.CreateManagedChange(mfaCtx, editor, model.SchemaDiffCreateChangeRequest{
+		SourceTargetID: 10, SourceDatabase: "appdb", TargetTargetID: 20, TargetDatabase: "appdb",
+		ExpectedDiffSHA256: filteredDiff.DiffSHA256, SelectedStatementOrdinal: 1, SelectedCombinedTable: "orders",
+	}); !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("both selectors = %v, want ErrValidationFailed", err)
+	}
+
+	// Valid selectedCombinedTable + tableNames creates governed managed_sql draft matching combinedAlter.SQL.
+	createdComb, err := svc.CreateManagedChange(mfaCtx, editor, model.SchemaDiffCreateChangeRequest{
+		SourceTargetID: 10, SourceDatabase: "appdb", TargetTargetID: 20, TargetDatabase: "appdb",
+		TableNames:            []string{"orders"},
+		ExpectedDiffSHA256:    filteredDiff.DiffSHA256,
+		SelectedCombinedTable: "orders",
+	})
+	if err != nil {
+		t.Fatalf("CreateManagedChange(selectedCombinedTable) failed: %v", err)
+	}
+	if createdComb.Precheck.SQLText != filteredDiff.TableDiffs[0].CombinedAlter.SQL {
+		t.Fatalf("combined draft SQL mismatch: got %q want %q", createdComb.Precheck.SQLText, filteredDiff.TableDiffs[0].CombinedAlter.SQL)
+	}
+
+	// P2 #13: 200 names accepted, 201 names rejected; duplicate/unsorted tableNames canonicalize identically.
+	twoHundred := make([]string, 200)
+	for i := range twoHundred {
+		twoHundred[i] = "t_" + string(rune('a'+i/26)) + string(rune('a'+i%26))
+	}
+	if _, err := model.NormalizeSchemaDiffTableNames(twoHundred); err != nil {
+		t.Fatalf("200 tableNames should succeed: %v", err)
+	}
+	if _, err := model.NormalizeSchemaDiffTableNames(append(twoHundred, "t_extra")); err == nil {
+		t.Fatalf("201 tableNames must fail validation")
+	}
+	dupA, err := svc.Compare(mfaCtx, editor, model.SchemaDiffRequest{
+		SourceTargetID: 10, SourceDatabase: "appdb", TargetTargetID: 20, TargetDatabase: "appdb",
+		TableNames: []string{"orders", "orders"},
+	})
+	if err != nil {
+		t.Fatalf("Compare(duplicate tableNames) failed: %v", err)
+	}
+	if dupA.DiffSHA256 != filteredDiff.DiffSHA256 {
+		t.Fatalf("duplicate tableNames must canonicalize to identical diffSha256")
+	}
+}
+
+func TestSchemaDiffService_P1_2_ExactPGIdentifierAndP2_9_HighLintRisk(t *testing.T) {
+	pgSrcTarget := model.QueryTarget{
+		ResourceID: 30, ResourceName: "pg-src", ResourceType: model.ResourceTypeDatabaseInstance,
+		EnvironmentTier:   model.EnvironmentTierDevelopment,
+		ConnectionContext: model.QueryTargetConnectionContext{Environment: "Development", Engine: "postgresql", Host: "127.0.0.1", Port: 5432},
+	}
+	pgDstTarget := model.QueryTarget{
+		ResourceID: 40, ResourceName: "pg-dst", ResourceType: model.ResourceTypeDatabaseInstance,
+		EnvironmentTier:   model.EnvironmentTierDevelopment,
+		ConnectionContext: model.QueryTargetConnectionContext{Environment: "Development", Engine: "postgresql", Host: "127.0.0.1", Port: 5432},
+	}
+	mySrcTarget := model.QueryTarget{
+		ResourceID: 50, ResourceName: "my-src", ResourceType: model.ResourceTypeDatabaseInstance,
+		EnvironmentTier:   model.EnvironmentTierDevelopment,
+		ConnectionContext: model.QueryTargetConnectionContext{Environment: "Development", Engine: "mysql", Host: "127.0.0.1", Port: 3306},
+	}
+	myDstTarget := model.QueryTarget{
+		ResourceID: 60, ResourceName: "my-dst", ResourceType: model.ResourceTypeDatabaseInstance,
+		EnvironmentTier:   model.EnvironmentTierDevelopment,
+		ConnectionContext: model.QueryTargetConnectionContext{Environment: "Development", Engine: "mysql", Host: "127.0.0.1", Port: 3306},
+	}
+	resolver := NewTargetAccessResolver(
+		&stubDiffTargetRepo{targets: []model.QueryTarget{pgSrcTarget, pgDstTarget, mySrcTarget, myDstTarget}},
+		&stubDiffCredStore{creds: map[uint64]model.QueryCredentialMetadata{
+			30: {ResourceID: 30, Engine: "postgresql", DatabaseName: "appdb", DefaultSchema: "public", CredentialRef: "PG_S", Enabled: true, EnvironmentPolicy: model.QueryEnvPolicyAllEnvironments},
+			40: {ResourceID: 40, Engine: "postgresql", DatabaseName: "appdb", DefaultSchema: "public", CredentialRef: "PG_D", Enabled: true, EnvironmentPolicy: model.QueryEnvPolicyAllEnvironments},
+			50: {ResourceID: 50, Engine: "mysql", CredentialRef: "MY_S", Enabled: true, EnvironmentPolicy: model.QueryEnvPolicyAllEnvironments},
+			60: {ResourceID: 60, Engine: "mysql", CredentialRef: "MY_D", Enabled: true, EnvironmentPolicy: model.QueryEnvPolicyAllEnvironments},
+		}},
+		&stubDiffSecretResolver{secrets: map[string]string{
+			"PG_S": "postgres://ro:pw@127.0.0.1:5432/appdb?sslmode=disable",
+			"PG_D": "postgres://ro:pw@127.0.0.1:5432/appdb?sslmode=disable",
+			"MY_S": "ro:pw@tcp(127.0.0.1:3306)/appdb",
+			"MY_D": "ro:pw@tcp(127.0.0.1:3306)/appdb",
+		}},
+	)
+	draftStore := &stubManagedDraftStore{}
+	svc := NewSchemaDiffService(resolver, draftStore, &stubDiffAuditWriter{}, nil)
+	svc.snapshotFn = func(_ context.Context, bound BoundTargetAccess, database, schema string) (schemadiff.Snapshot, error) {
+		switch bound.Target.ResourceID {
+		case 30:
+			return schemadiff.Snapshot{
+				Endpoint: schemadiff.Endpoint{TargetResourceID: 30, Engine: "postgresql", Database: database, Schema: schema},
+				Tables: []schemadiff.TableMeta{
+					{Name: "orders", Columns: []schemadiff.ColumnMeta{{Name: "id", OrdinalPosition: 1, DataType: "bigint"}, {Name: "a", OrdinalPosition: 2, DataType: "text", Nullable: true}}},
+					{Name: " orders", Columns: []schemadiff.ColumnMeta{{Name: "id", OrdinalPosition: 1, DataType: "bigint"}, {Name: "b", OrdinalPosition: 2, DataType: "text", Nullable: true}}},
+				},
+			}, nil
+		case 40:
+			return schemadiff.Snapshot{
+				Endpoint: schemadiff.Endpoint{TargetResourceID: 40, Engine: "postgresql", Database: database, Schema: schema},
+				Tables: []schemadiff.TableMeta{
+					{Name: "orders", Columns: []schemadiff.ColumnMeta{{Name: "id", OrdinalPosition: 1, DataType: "bigint"}}},
+					{Name: " orders", Columns: []schemadiff.ColumnMeta{{Name: "id", OrdinalPosition: 1, DataType: "bigint"}}},
+				},
+			}, nil
+		case 50:
+			return schemadiff.Snapshot{
+				Endpoint: schemadiff.Endpoint{TargetResourceID: 50, Engine: "mysql", Database: database},
+				Tables: []schemadiff.TableMeta{{
+					Name:    "events",
+					Columns: []schemadiff.ColumnMeta{{Name: "id", OrdinalPosition: 1, DataType: "bigint", ColumnType: "bigint"}, {Name: "code", OrdinalPosition: 2, DataType: "varchar", ColumnType: "varchar(32)"}},
+					Indexes: []schemadiff.IndexMeta{{Name: "idx_code", Unique: false, Valid: true, IndexMethod: "btree", Columns: []schemadiff.IndexColumnMeta{{ColumnName: "code", OrdinalInKey: 1}}}},
+				}},
+			}, nil
+		default:
+			return schemadiff.Snapshot{
+				Endpoint: schemadiff.Endpoint{TargetResourceID: 60, Engine: "mysql", Database: database},
+				Tables: []schemadiff.TableMeta{{
+					Name:    "events",
+					Columns: []schemadiff.ColumnMeta{{Name: "id", OrdinalPosition: 1, DataType: "bigint", ColumnType: "bigint"}, {Name: "code", OrdinalPosition: 2, DataType: "varchar", ColumnType: "varchar(32)"}},
+				}},
+			}, nil
+		}
+	}
+
+	ctx := WithActorMFAState(context.Background(), true, true)
+	editor := AuthenticatedUser{ID: 7, Role: "editor"}
+
+	// P1 #2: " orders" and "orders" stay distinct in tableNames and selectedCombinedTable.
+	pgDiff, err := svc.Compare(ctx, editor, model.SchemaDiffRequest{
+		SourceTargetID: 30, SourceDatabase: "appdb", SourceSchema: "public",
+		TargetTargetID: 40, TargetDatabase: "appdb", TargetSchema: "public",
+		TableNames: []string{"orders", " orders"},
+	})
+	if err != nil {
+		t.Fatalf("PG Compare failed: %v", err)
+	}
+	if len(pgDiff.TableDiffs) != 2 {
+		t.Fatalf("expected 2 distinct PG tableDiffs, got %+v", pgDiff.TableDiffs)
+	}
+	createdSpaced, err := svc.CreateManagedChange(ctx, editor, model.SchemaDiffCreateChangeRequest{
+		SourceTargetID: 30, SourceDatabase: "appdb", SourceSchema: "public",
+		TargetTargetID: 40, TargetDatabase: "appdb", TargetSchema: "public",
+		TableNames:            []string{"orders", " orders"},
+		ExpectedDiffSHA256:    pgDiff.DiffSHA256,
+		SelectedCombinedTable: " orders",
+	})
+	if err != nil {
+		t.Fatalf("CreateManagedChange(\" orders\") failed: %v", err)
+	}
+	if !strings.Contains(createdSpaced.Precheck.SQLText, `" orders"`) || !strings.Contains(createdSpaced.Precheck.SQLText, `ADD COLUMN "b"`) {
+		t.Fatalf("expected SQL for \" orders\", got %q", createdSpaced.Precheck.SQLText)
+	}
+
+	// P2 #9: non-unique MySQL ADD INDEX has high lint severity -> default draft riskLevel must be high for both selectors.
+	myDiff, err := svc.Compare(ctx, editor, model.SchemaDiffRequest{
+		SourceTargetID: 50, SourceDatabase: "appdb",
+		TargetTargetID: 60, TargetDatabase: "appdb",
+	})
+	if err != nil {
+		t.Fatalf("MySQL Compare failed: %v", err)
+	}
+	combHigh, err := svc.CreateManagedChange(ctx, editor, model.SchemaDiffCreateChangeRequest{
+		SourceTargetID: 50, SourceDatabase: "appdb", TargetTargetID: 60, TargetDatabase: "appdb",
+		ExpectedDiffSHA256: myDiff.DiffSHA256, SelectedCombinedTable: "events",
+	})
+	if err != nil {
+		t.Fatalf("CreateManagedChange(combined high lint) failed: %v", err)
+	}
+	if combHigh.Precheck.RiskLevel != model.ChangeRiskHigh || combHigh.Change.RiskLevel != model.ChangeRiskHigh {
+		t.Fatalf("expected combined high lint default risk=high, got change=%q precheck=%q", combHigh.Change.RiskLevel, combHigh.Precheck.RiskLevel)
+	}
+	ordHigh, err := svc.CreateManagedChange(ctx, editor, model.SchemaDiffCreateChangeRequest{
+		SourceTargetID: 50, SourceDatabase: "appdb", TargetTargetID: 60, TargetDatabase: "appdb",
+		ExpectedDiffSHA256: myDiff.DiffSHA256, SelectedStatementOrdinal: 1,
+	})
+	if err != nil {
+		t.Fatalf("CreateManagedChange(ordinal high lint) failed: %v", err)
+	}
+	if ordHigh.Precheck.RiskLevel != model.ChangeRiskHigh || ordHigh.Change.RiskLevel != model.ChangeRiskHigh {
+		t.Fatalf("expected ordinal high lint default risk=high, got change=%q precheck=%q", ordHigh.Change.RiskLevel, ordHigh.Precheck.RiskLevel)
+	}
 }
 
 type stubDiscoveryStore struct {

@@ -10,10 +10,11 @@ const (
 	ContractVersion = "v1"
 
 	// Bounded catalog limits (zero row reads).
-	MaxTablesPerSide   = 200
-	MaxColumnsPerTable = 256
-	MaxIndexesPerTable = 64
-	MaxSQLBytesPerStmt = 64 * 1024
+	MaxTablesPerSide      = 200
+	MaxColumnsPerTable    = 256
+	MaxIndexesPerTable    = 64
+	MaxSQLBytesPerStmt    = 64 * 1024
+	MaxColumnCommentRunes = 1024
 )
 
 // EngineFamily represents the normalized relational family for comparison.
@@ -107,6 +108,7 @@ type TableMeta struct {
 	StorageEngine string       `json:"storageEngine,omitempty"`
 	TableCharset  string       `json:"tableCharset,omitempty"`
 	TableCollate  string       `json:"tableCollation,omitempty"`
+	TableComment  string       `json:"tableComment,omitempty"`
 	Columns       []ColumnMeta `json:"columns"`
 	Indexes       []IndexMeta  `json:"indexes"`
 	TruncatedCols bool         `json:"truncatedColumns,omitempty"`
@@ -144,15 +146,40 @@ type IndexDiff struct {
 	Risky       bool       `json:"risky"`
 }
 
+// CombinedAlterStatement captures one per-table multi-clause ALTER TABLE
+// repair statement so operators can inspect, copy, or submit a single combined
+// migration instead of rebuilding large tables once per column/index clause.
+type CombinedAlterStatement struct {
+	SQL                    string `json:"sql"`
+	ClauseCount            int    `json:"clauseCount"`
+	Destructive            bool   `json:"destructive"`
+	Risky                  bool   `json:"risky"`
+	CompileEligible        bool   `json:"compileEligible"`
+	SuggestedExecutionMode string `json:"suggestedExecutionMode,omitempty"`
+	PreviewOnlyReason      string `json:"previewOnlyReason,omitempty"`
+}
+
+// ComputeOptions carries optional deterministic scope filters and validator
+// hooks for ComputeWithOptions.
+type ComputeOptions struct {
+	IncludeDestructive bool
+	Validator          CompileEligibilityValidator
+	TablePrefix        string
+	TableNames         []string
+}
+
 // TableDiff summarizes differences for one table.
 type TableDiff struct {
-	TableName       string       `json:"tableName"`
-	Status          string       `json:"status"` // missing_in_target, modified, extra_in_target
-	Destructive     bool         `json:"destructive"`
-	ColumnDiffs     []ColumnDiff `json:"columnDiffs,omitempty"`
-	IndexDiffs      []IndexDiff  `json:"indexDiffs,omitempty"`
-	Truncated       bool         `json:"truncated,omitempty"`
-	SummaryMessages []string     `json:"summaryMessages,omitempty"`
+	TableName       string                  `json:"tableName"`
+	Status          string                  `json:"status"` // missing_in_target, modified, extra_in_target
+	Destructive     bool                    `json:"destructive"`
+	ColumnDiffs     []ColumnDiff            `json:"columnDiffs,omitempty"`
+	IndexDiffs      []IndexDiff             `json:"indexDiffs,omitempty"`
+	Truncated       bool                    `json:"truncated,omitempty"`
+	SummaryMessages []string                `json:"summaryMessages,omitempty"`
+	SourceCreateSQL string                  `json:"sourceCreateSql,omitempty"`
+	TargetCreateSQL string                  `json:"targetCreateSql,omitempty"`
+	CombinedAlter   *CombinedAlterStatement `json:"combinedAlter,omitempty"`
 }
 
 // SynthesizedStatement is one ordered DDL statement produced from a SchemaDiff.

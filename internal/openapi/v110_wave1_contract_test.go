@@ -63,4 +63,40 @@ func TestOpenAPIContractV110Wave1SchemaDiffAndDiscovery(t *testing.T) {
 			t.Fatalf("ErrorResponse.error enum missing v1.10.0 Wave 1 code %v", code)
 		}
 	}
+
+	// P2 #10: SchemaDiffCreateChangeRequest oneOf enforces mutual exclusion between
+	// selectedStatementOrdinal and selectedCombinedTable across all four shapes.
+	createSchema := doc.Components.Schemas["SchemaDiffCreateChangeRequest"].Value
+	basePayload := func() map[string]any {
+		return map[string]any{
+			"sourceTargetId":     float64(1),
+			"sourceDatabase":     "src_db",
+			"targetTargetId":     float64(2),
+			"targetDatabase":     "dst_db",
+			"expectedDiffSha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		}
+	}
+	// Neither selector -> reject
+	if err := createSchema.VisitJSON(basePayload()); err == nil {
+		t.Fatal("SchemaDiffCreateChangeRequest must reject payload with neither selector")
+	}
+	// Ordinal only -> accept
+	ordOnly := basePayload()
+	ordOnly["selectedStatementOrdinal"] = float64(1)
+	if err := createSchema.VisitJSON(ordOnly); err != nil {
+		t.Fatalf("SchemaDiffCreateChangeRequest must accept selectedStatementOrdinal only: %v", err)
+	}
+	// Combined table only -> accept
+	combOnly := basePayload()
+	combOnly["selectedCombinedTable"] = "orders"
+	if err := createSchema.VisitJSON(combOnly); err != nil {
+		t.Fatalf("SchemaDiffCreateChangeRequest must accept selectedCombinedTable only: %v", err)
+	}
+	// Both selectors -> reject
+	both := basePayload()
+	both["selectedStatementOrdinal"] = float64(1)
+	both["selectedCombinedTable"] = "orders"
+	if err := createSchema.VisitJSON(both); err == nil {
+		t.Fatal("SchemaDiffCreateChangeRequest must reject payload with both selectors")
+	}
 }

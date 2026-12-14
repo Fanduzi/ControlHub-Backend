@@ -467,6 +467,55 @@ func TestV110Wave1_MySQL80_MariaDB114_SchemaDiff_And_DraftCreate(t *testing.T) {
 		t.Fatalf("missing reverse MariaDB->MySQL assertions: null=%v litNull=%v empty=%v quote=%v ft=%v stmts=%+v",
 			sawRevNull, sawRevLitNull, sawRevEmpty, sawRevQuote, sawRevFT, revDiff.Statements)
 	}
+
+	// 8. v1.10.1: tableNames[] SQL pushdown + normalized CREATE TABLE snapshots +
+	//    per-table combined ALTER draft creation & v1.9.0 plan compilation.
+	scopedRec := doWave2JSON(t, router, http.MethodPost, "/query/schema-diff", editorToken, map[string]any{
+		"sourceTargetId": srcCI.ID, "sourceDatabase": srcSchema,
+		"targetTargetId": dstCI.ID, "targetDatabase": dstSchema,
+		"tableNames": []string{"app-items"},
+	})
+	if scopedRec.Code != http.StatusOK {
+		t.Fatalf("tableNames-scoped Schema Diff = %d %s", scopedRec.Code, scopedRec.Body.String())
+	}
+	var scopedDiff model.SchemaDiffResponse
+	if err := json.Unmarshal(scopedRec.Body.Bytes(), &scopedDiff); err != nil {
+		t.Fatalf("decode scoped diff: %v", err)
+	}
+	if len(scopedDiff.TableDiffs) != 1 || scopedDiff.TableDiffs[0].TableName != "app-items" {
+		t.Fatalf("expected exactly 1 scoped table diff (app-items), got %+v", scopedDiff.TableDiffs)
+	}
+	appTD := scopedDiff.TableDiffs[0]
+	if !strings.Contains(appTD.SourceCreateSQL, "CREATE TABLE `app-items`") || !strings.Contains(appTD.TargetCreateSQL, "CREATE TABLE `app-items`") {
+		t.Fatalf("expected normalized CREATE TABLE snapshots on both sides, got src=%q dst=%q", appTD.SourceCreateSQL, appTD.TargetCreateSQL)
+	}
+	if appTD.CombinedAlter == nil || !appTD.CombinedAlter.CompileEligible || !strings.Contains(appTD.CombinedAlter.SQL, "ADD COLUMN `region_code`") {
+		t.Fatalf("expected compileEligible combinedAlter on app-items, got %+v", appTD.CombinedAlter)
+	}
+	combCreateRec := doWave2JSON(t, router, http.MethodPost, "/query/schema-diff/create-change", editorToken, map[string]any{
+		"sourceTargetId": srcCI.ID, "sourceDatabase": srcSchema,
+		"targetTargetId": dstCI.ID, "targetDatabase": dstSchema,
+		"tableNames":            []string{"app-items"},
+		"expectedDiffSha256":    scopedDiff.DiffSHA256,
+		"selectedCombinedTable": "app-items",
+		"title":                 "Combined ALTER sync app-items to MariaDB prod",
+	})
+	if combCreateRec.Code != http.StatusCreated {
+		t.Fatalf("combined create-change = %d %s, want 201", combCreateRec.Code, combCreateRec.Body.String())
+	}
+	var combCreated model.SchemaDiffCreateChangeResponse
+	if err := json.Unmarshal(combCreateRec.Body.Bytes(), &combCreated); err != nil {
+		t.Fatalf("decode combined SchemaDiffCreateChangeResponse: %v", err)
+	}
+	if combCreated.Precheck.SQLText != appTD.CombinedAlter.SQL {
+		t.Fatalf("combined precheck SQL = %q, want %q", combCreated.Precheck.SQLText, appTD.CombinedAlter.SQL)
+	}
+	combPlanRec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/execution-plans", combCreated.Change.ID), editorToken, map[string]any{
+		"precheckId": combCreated.Precheck.ID, "execCredentialId": execCred.ID, "databaseName": dstSchema, "executionMode": combCreated.SuggestedExecutionMode,
+	})
+	if combPlanRec.Code != http.StatusCreated {
+		t.Fatalf("compile v1.9.0 plan from combined ALTER = %d %s", combPlanRec.Code, combPlanRec.Body.String())
+	}
 }
 
 func TestV110Wave1_PostgreSQL16_SchemaDiff_And_TighteningDisclosureDiscovery(t *testing.T) {
