@@ -150,25 +150,26 @@ type SQLPrecheckImpact struct {
 
 // ChangeSQLPrecheck is one append-only immutable SQL precheck evidence record.
 type ChangeSQLPrecheck struct {
-	ID                    uint64               `json:"id"`
-	ChangeRequestID       uint64               `json:"changeRequestId"`
-	ChangeSpecSHA256      string               `json:"changeSpecSha256"`
-	Engine                string               `json:"engine"`
-	TargetResourceID      *uint64              `json:"targetResourceId"`
-	TargetEnvironmentTier *string              `json:"targetEnvironmentTier"`
-	DatabaseName          string               `json:"databaseName"`
-	SchemaName            string               `json:"schemaName"`
-	SQLText               string               `json:"sqlText"`
-	SQLSHA256             string               `json:"sqlSha256"`
-	StatementCount        int                  `json:"statementCount"`
-	RiskLevel             string               `json:"riskLevel"`
-	HasCriticalFindings   bool                 `json:"hasCriticalFindings"`
-	FindingsTruncated     bool                 `json:"findingsTruncated"`
-	Findings              []SQLPrecheckFinding `json:"findings"`
-	LiveCheckStatus       string               `json:"liveCheckStatus"`
-	Impact                *SQLPrecheckImpact   `json:"impact"`
-	CreatedByUserID       uint64               `json:"createdByUserId"`
-	CreatedAt             time.Time            `json:"createdAt"`
+	ID                      uint64               `json:"id"`
+	ChangeRequestID         uint64               `json:"changeRequestId"`
+	ChangeSpecSHA256        string               `json:"changeSpecSha256"`
+	Engine                  string               `json:"engine"`
+	TargetResourceID        *uint64              `json:"targetResourceId"`
+	TargetEnvironmentTier   *string              `json:"targetEnvironmentTier"`
+	DatabaseName            string               `json:"databaseName"`
+	SchemaName              string               `json:"schemaName"`
+	SQLText                 string               `json:"sqlText"`
+	SQLSHA256               string               `json:"sqlSha256"`
+	StatementCount          int                  `json:"statementCount"`
+	RiskLevel               string               `json:"riskLevel"`
+	HasCriticalFindings     bool                 `json:"hasCriticalFindings"`
+	FindingsTruncated       bool                 `json:"findingsTruncated"`
+	Findings                []SQLPrecheckFinding `json:"findings"`
+	LiveCheckStatus         string               `json:"liveCheckStatus"`
+	Impact                  *SQLPrecheckImpact   `json:"impact"`
+	CreatedByUserID         uint64               `json:"createdByUserId"`
+	ActorMachinePrincipalID *uint64              `json:"actorMachinePrincipalId,omitempty"`
+	CreatedAt               time.Time            `json:"createdAt"`
 }
 
 // ChangeSQLPrecheckSummary is the compact latest precheck projection embedded on GET /changes/{id}.

@@ -14,7 +14,7 @@ func TestNewFullServerWithOptionsAllowedTools(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Run("empty AllowedTools registers all 28 tools", func(t *testing.T) {
+	t.Run("empty AllowedTools registers all 36 tools", func(t *testing.T) {
 		srv, err := NewFullServerWithOptions(up, ServerOptions{})
 		if err != nil {
 			t.Fatalf("NewFullServerWithOptions empty: %v", err)
@@ -24,8 +24,8 @@ func TestNewFullServerWithOptionsAllowedTools(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(listed.Tools) != 28 {
-			t.Fatalf("expected 28 tools, got %d", len(listed.Tools))
+		if len(listed.Tools) != 36 {
+			t.Fatalf("expected 36 tools, got %d", len(listed.Tools))
 		}
 	})
 

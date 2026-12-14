@@ -14,34 +14,37 @@ import (
 // ChangePrecheckParent carries scoped parent metadata required before running
 // out-of-transaction live target inspection.
 type ChangePrecheckParent struct {
-	ID                 uint64
-	Status             string
-	ExecutionKind      string
-	SpecSHA256         string
-	ResourceID         *uint64
-	ScopeEnvironmentID *uint64
-	ScopeOwnerID       *uint64
-	EnvironmentTier    *string
-	LatestSQLSHA256    *string
+	ID                      uint64
+	Status                  string
+	ExecutionKind           string
+	SpecSHA256              string
+	RequesterUserID         uint64
+	ActorMachinePrincipalID *uint64
+	ResourceID              *uint64
+	ScopeEnvironmentID      *uint64
+	ScopeOwnerID            *uint64
+	EnvironmentTier         *string
+	LatestSQLSHA256         *string
 }
 
 // AttachSQLPrecheckInput holds the immutable fields persisted by
 // SQLPrecheckRepository.AttachChangeSQLPrecheckWithAudit.
 type AttachSQLPrecheckInput struct {
-	Engine                string
-	TargetResourceID      *uint64
-	TargetEnvironmentTier *string
-	DatabaseName          string
-	SchemaName            string
-	SQLText               string
-	SQLSHA256             string
-	StatementCount        int
-	RiskLevel             string
-	HasCriticalFindings   bool
-	FindingsTruncated     bool
-	FindingsJSON          json.RawMessage
-	LiveCheckStatus       string
-	ImpactJSON            json.RawMessage
+	Engine                  string
+	TargetResourceID        *uint64
+	TargetEnvironmentTier   *string
+	DatabaseName            string
+	SchemaName              string
+	SQLText                 string
+	SQLSHA256               string
+	StatementCount          int
+	RiskLevel               string
+	HasCriticalFindings     bool
+	FindingsTruncated       bool
+	FindingsJSON            json.RawMessage
+	LiveCheckStatus         string
+	ImpactJSON              json.RawMessage
+	ActorMachinePrincipalID *uint64
 }
 
 // SQLPrecheckRepository persists append-only change_sql_prechecks evidence
@@ -230,6 +233,23 @@ func (s *SQLPrecheckService) Attach(
 	if parent.ExecutionKind == model.ChangeExecutionKindManagedSQL && parent.Status != model.ChangeStatusDraft {
 		return model.ChangeSQLPrecheck{}, ErrChangeInvalidTransition
 	}
+	var actorMachineID *uint64
+	if pc, isPersonal := PersonalMachineCallerFromContext(ctx); isPersonal {
+		// Wave 3 hard boundary: personal tokens may ONLY attach prechecks to their
+		// own agent-origin draft changes on verified non-production targets.
+		if parent.Status != model.ChangeStatusDraft {
+			return model.ChangeSQLPrecheck{}, ErrChangeInvalidTransition
+		}
+		if parent.RequesterUserID != pc.OwnerUserID || parent.ActorMachinePrincipalID == nil {
+			return model.ChangeSQLPrecheck{}, ErrChangeRequestNotFound
+		}
+		if !model.IsNonProductionEnvironmentTier(parent.EnvironmentTier) {
+			return model.ChangeSQLPrecheck{}, ErrQueryNotAllowed
+		}
+		mid := pc.MachinePrincipalID
+		actorMachineID = &mid
+		actor = AuthenticatedUser{ID: pc.OwnerUserID, Role: "editor"}
+	}
 	if err := RequireMFAForProductionTier(ctx, parent.EnvironmentTier); err != nil {
 		return model.ChangeSQLPrecheck{}, err
 	}
@@ -314,20 +334,21 @@ func (s *SQLPrecheckService) Attach(
 	}
 
 	saved, err := s.repo.AttachChangeSQLPrecheckWithAudit(ctx, actor, changeID, AttachSQLPrecheckInput{
-		Engine:                lintRes.Engine,
-		TargetResourceID:      req.TargetResourceID,
-		TargetEnvironmentTier: targetTierPtr,
-		DatabaseName:          dbName,
-		SchemaName:            schemaName,
-		SQLText:               req.SQL,
-		SQLSHA256:             lintRes.SQLSHA256,
-		StatementCount:        lintRes.StatementCount,
-		RiskLevel:             riskLevel,
-		HasCriticalFindings:   hasCritical,
-		FindingsTruncated:     truncated,
-		FindingsJSON:          findingsBytes,
-		LiveCheckStatus:       liveStatus,
-		ImpactJSON:            impactBytes,
+		Engine:                  lintRes.Engine,
+		TargetResourceID:        req.TargetResourceID,
+		TargetEnvironmentTier:   targetTierPtr,
+		DatabaseName:            dbName,
+		SchemaName:              schemaName,
+		SQLText:                 req.SQL,
+		SQLSHA256:               lintRes.SQLSHA256,
+		StatementCount:          lintRes.StatementCount,
+		RiskLevel:               riskLevel,
+		HasCriticalFindings:     hasCritical,
+		FindingsTruncated:       truncated,
+		FindingsJSON:            findingsBytes,
+		LiveCheckStatus:         liveStatus,
+		ImpactJSON:              impactBytes,
+		ActorMachinePrincipalID: actorMachineID,
 	})
 	if err != nil {
 		s.recordPrecheck(lintRes.Engine, riskLevel, "rejected", mode, started)

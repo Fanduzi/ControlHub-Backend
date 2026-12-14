@@ -146,6 +146,82 @@ func requireUserOrPersonalAnyCredential(svc machineCredentialAPI, scopes []model
 	}
 }
 
+// requireUserOrPersonalScopeSets admits either an authenticated human session or
+// a personally owned machine credential satisfying at least one AND-set of scopes
+// (e.g. [sql_change:draft] OR [governed-select AND ops:read]). Service machine
+// principals (PersonalOwnerID == 0) and unwired services fail closed.
+func requireUserOrPersonalScopeSets(svc machineCredentialAPI, scopeSets [][]model.MachineScope, requireUser func(http.Handler) http.Handler) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		user := requireUser(next)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			authHeader, ok := singleAuthorizationHeader(r)
+			if !ok {
+				writeJSONError(w, http.StatusUnauthorized, "unauthorized", controlledUnauthorizedMessage)
+				return
+			}
+			if strings.HasPrefix(authHeader, "Bearer chmp_") {
+				if svc == nil || len(scopeSets) == 0 {
+					writeMachineCredentialError(w, service.ErrMachineScopeDenied)
+					return
+				}
+				token := strings.TrimPrefix(authHeader, "Bearer ")
+				var (
+					matched  model.MachinePrincipalIdentity
+					found    bool
+					lastErr  error = service.ErrMachineScopeDenied
+					terminal bool
+				)
+				for _, set := range scopeSets {
+					if len(set) == 0 {
+						continue
+					}
+					identity, err := svc.Authenticate(r.Context(), token, set[0])
+					if err != nil {
+						lastErr = err
+						if !errors.Is(err, service.ErrMachineScopeDenied) {
+							terminal = true
+							break
+						}
+						continue
+					}
+					if identity.PersonalOwnerID == 0 {
+						lastErr = service.ErrMachineScopeDenied
+						terminal = true
+						break
+					}
+					allPresent := true
+					for _, reqScope := range set[1:] {
+						has := false
+						for _, granted := range identity.Scopes {
+							if granted == reqScope {
+								has = true
+								break
+							}
+						}
+						if !has {
+							allPresent = false
+							break
+						}
+					}
+					if allPresent {
+						matched = identity
+						found = true
+						break
+					}
+					lastErr = service.ErrMachineScopeDenied
+				}
+				if terminal || !found {
+					writeMachineCredentialError(w, lastErr)
+					return
+				}
+				next.ServeHTTP(w, r.WithContext(withMachinePrincipalContext(r.Context(), matched)))
+				return
+			}
+			user.ServeHTTP(w, r)
+		})
+	}
+}
+
 func writeMachineCredentialError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, service.ErrMachineScopeDenied):

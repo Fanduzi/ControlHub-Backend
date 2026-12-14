@@ -22,6 +22,7 @@ const selectQueryAccessRequestSQL = `SELECT
 	qar.database_name,
 	qar.requester_user_id,
 	COALESCE(req_u.email, ''),
+	qar.actor_machine_principal_id,
 	qar.reason,
 	qar.requested_duration_minutes,
 	qar.status,
@@ -72,19 +73,46 @@ func (r *QueryAccessRequestRepository) HasQueryTarget(ctx context.Context, targe
 	return true, nil
 }
 
+// GetQueryTargetTier resolves whether targetResourceID refers to an active
+// in-scope database_instance and returns its effective environment tier.
+func (r *QueryAccessRequestRepository) GetQueryTargetTier(ctx context.Context, targetResourceID uint64) (bool, *string, error) {
+	query := `SELECT e.tier FROM resources r LEFT JOIN environments e ON e.id = r.environment_id WHERE r.id = ? AND r.resource_type = 'database_instance' AND r.archived_at IS NULL`
+	args := []any{targetResourceID}
+	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
+		query += " AND (" + pred + ")"
+		args = append(args, predArgs...)
+	}
+	query += " LIMIT 1"
+	var tier sql.NullString
+	err := r.db.QueryRowContext(ctx, query, args...).Scan(&tier)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil, nil
+	}
+	if err != nil {
+		return false, nil, fmt.Errorf("lookup query target tier: %w", err)
+	}
+	return true, nullStringToPtr(tier), nil
+}
+
 // Create inserts a pending query access request and returns the hydrated row.
 func (r *QueryAccessRequestRepository) Create(ctx context.Context, requesterUserID uint64, input model.QueryAccessRequestCreateInput, now time.Time) (model.QueryAccessRequest, error) {
 	ts := now.UTC().Truncate(time.Millisecond)
+	var actorMachineID *uint64
+	if pc, ok := service.PersonalMachineCallerFromContext(ctx); ok {
+		id := pc.MachinePrincipalID
+		actorMachineID = &id
+	}
 	res, err := r.db.ExecContext(
 		ctx,
 		`INSERT INTO query_access_requests (
-			kind, target_resource_id, database_name, requester_user_id,
+			kind, target_resource_id, database_name, requester_user_id, actor_machine_principal_id,
 			reason, requested_duration_minutes, status, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
 		string(input.Kind),
 		input.TargetResourceID,
 		input.DatabaseName,
 		requesterUserID,
+		nullableUint64Ptr(actorMachineID),
 		input.Reason,
 		input.RequestedDurationMinutes,
 		ts,
@@ -361,16 +389,22 @@ func (r *QueryAccessRequestRepository) CreateWithAudit(
 	defer tx.Rollback()
 
 	ts := now.UTC().Truncate(time.Millisecond)
+	var actorMachineID *uint64
+	if pc, ok := service.PersonalMachineCallerFromContext(ctx); ok {
+		id := pc.MachinePrincipalID
+		actorMachineID = &id
+	}
 	res, err := tx.ExecContext(
 		ctx,
 		`INSERT INTO query_access_requests (
-			kind, target_resource_id, database_name, requester_user_id,
+			kind, target_resource_id, database_name, requester_user_id, actor_machine_principal_id,
 			reason, requested_duration_minutes, status, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
 		string(input.Kind),
 		input.TargetResourceID,
 		input.DatabaseName,
 		requesterUserID,
+		nullableUint64Ptr(actorMachineID),
 		input.Reason,
 		input.RequestedDurationMinutes,
 		ts,
@@ -385,8 +419,16 @@ func (r *QueryAccessRequestRepository) CreateWithAudit(
 	}
 	requestID := uint64(id)
 	auditChanges := append([]model.AuditChange{{Field: "requestId", Operation: model.AuditChangeAdd, After: requestID}}, changes...)
-	if err := insertAuditEventWithChanges(ctx, tx, requesterUserID, input.TargetResourceID, eventType, result, auditChanges); err != nil {
-		return model.QueryAccessRequest{}, err
+	if actorMachineID != nil && *actorMachineID > 0 {
+		auditChanges = append(auditChanges, model.AuditChange{Field: "requesterUserId", Operation: model.AuditChangeAdd, After: requesterUserID})
+		targetID := input.TargetResourceID
+		if err := insertOperationalMachineAuditTx(ctx, tx, *actorMachineID, &targetID, eventType, auditChanges); err != nil {
+			return model.QueryAccessRequest{}, err
+		}
+	} else {
+		if err := insertAuditEventWithChanges(ctx, tx, requesterUserID, input.TargetResourceID, eventType, result, auditChanges); err != nil {
+			return model.QueryAccessRequest{}, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return model.QueryAccessRequest{}, fmt.Errorf("commit create query access request tx: %w", err)
@@ -560,6 +602,7 @@ func scanQueryAccessRequest(row queryAccessRequestScanner) (model.QueryAccessReq
 		item                    model.QueryAccessRequest
 		kind                    string
 		status                  string
+		actorMachineID          nullableUint64
 		reviewerUserID          nullableUint64
 		reviewerEmail           sql.NullString
 		approvedDurationMinutes sql.NullInt64
@@ -576,6 +619,7 @@ func scanQueryAccessRequest(row queryAccessRequestScanner) (model.QueryAccessReq
 		&item.DatabaseName,
 		&item.RequesterUserID,
 		&item.RequesterEmail,
+		&actorMachineID,
 		&item.Reason,
 		&item.RequestedDurationMinutes,
 		&status,
@@ -595,6 +639,10 @@ func scanQueryAccessRequest(row queryAccessRequestScanner) (model.QueryAccessReq
 	item.Status = model.QueryAccessRequestStatus(status)
 	item.CreatedAt = item.CreatedAt.UTC()
 	item.UpdatedAt = item.UpdatedAt.UTC()
+	if actorMachineID.Valid {
+		mid := actorMachineID.Uint64
+		item.ActorMachinePrincipalID = &mid
+	}
 	if reviewerUserID.Valid {
 		uid := reviewerUserID.Uint64
 		item.ReviewerUserID = &uid

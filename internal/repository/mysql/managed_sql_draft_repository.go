@@ -64,6 +64,12 @@ func CreateManagedSQLDraftWithPrecheckTx(
 		return model.ChangeRequest{}, model.ChangeSQLPrecheck{}, fmt.Errorf("resolve environment tier %d: %w", *resolved.EnvironmentID, err)
 	}
 	envTier := nullStringToPtr(tierStr)
+	if in.AuditMachineID != nil && *in.AuditMachineID > 0 {
+		// P0-1 hard boundary: personal machine tokens may ONLY draft against non-production targets.
+		if !model.IsNonProductionEnvironmentTier(envTier) {
+			return model.ChangeRequest{}, model.ChangeSQLPrecheck{}, service.ErrQueryNotAllowed
+		}
+	}
 	if in.EnforceMFA {
 		if err := service.RequireMFAForProductionTier(ctx, envTier); err != nil {
 			return model.ChangeRequest{}, model.ChangeSQLPrecheck{}, err
@@ -99,13 +105,14 @@ func CreateManagedSQLDraftWithPrecheckTx(
 		insert into change_requests (
 			change_key, title, description, change_type, execution_kind, risk_level, status,
 			resource_id, scope_environment_id, scope_owner_id, owning_team_id,
-			rollback_plan, spec_sha256, requester_user_id, version, created_at, updated_at
-		) values (?, ?, ?, ?, 'managed_sql', ?, 'draft', ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+			rollback_plan, spec_sha256, requester_user_id, actor_machine_principal_id,
+			version, created_at, updated_at
+		) values (?, ?, ?, ?, 'managed_sql', ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
 	`, tmpKey, in.Title, in.Description, in.ChangeType, in.RiskLevel,
 		nullableUint64Ptr(resolved.ResourceID), nullableUint64Ptr(resolved.EnvironmentID),
 		nullableUint64Ptr(resolved.OwnerID), nullableUint64Ptr(resolved.TeamID),
 		nullableStringPtr(in.RollbackPlan), specHash[:],
-		in.Requester.ID, nowUTC, nowUTC)
+		in.Requester.ID, nullableUint64Ptr(in.AuditMachineID), nowUTC, nowUTC)
 	if err != nil {
 		return model.ChangeRequest{}, model.ChangeSQLPrecheck{}, fmt.Errorf("insert managed sql change request: %w", err)
 	}
@@ -126,14 +133,14 @@ func CreateManagedSQLDraftWithPrecheckTx(
 			target_resource_id, target_environment_tier, database_name, schema_name,
 			sql_text, sql_sha256, statement_count, risk_level,
 			has_critical_findings, findings_truncated, findings_json,
-			live_check_status, impact_json, created_by_user_id, created_at
-		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			live_check_status, impact_json, created_by_user_id, actor_machine_principal_id, created_at
+		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, changeID, specHex, precheck.Engine,
 		nullableUint64Ptr(resolved.ResourceID), nullableStringPtr(envTier),
 		precheck.DatabaseName, precheck.SchemaName,
 		precheck.SQLText, precheck.SQLSHA256, precheck.StatementCount, precheck.RiskLevel,
 		boolToTinyInt(precheck.HasCriticalFindings), boolToTinyInt(precheck.FindingsTruncated), string(precheck.FindingsJSON),
-		precheck.LiveCheckStatus, nil, in.Requester.ID, formatMySQLUTC(nowUTC))
+		precheck.LiveCheckStatus, nil, in.Requester.ID, nullableUint64Ptr(in.AuditMachineID), formatMySQLUTC(nowUTC))
 	if err != nil {
 		return model.ChangeRequest{}, model.ChangeSQLPrecheck{}, fmt.Errorf("insert draft sql precheck: %w", err)
 	}

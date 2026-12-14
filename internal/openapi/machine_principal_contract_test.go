@@ -85,6 +85,14 @@ func TestOpenAPIMachineCredentialContract(t *testing.T) {
 		{"/admin/service-catalog/git-scans", "POST", "inventory:catalog-sync"},
 		{"/admin/service-deployments", "POST", "deployments:write"},
 		{"/resources/{id}/health-observations", "POST", "health:write"},
+		{"/mcp/capabilities", "GET", "any_personal_scope"},
+		{"/changes/sql-lint", "POST", "sql_change:draft"},
+		{"/changes/sql-draft", "POST", "sql_change:draft"},
+		{"/changes/{id}/sql-prechecks", "POST", "sql_change:draft"},
+		{"/query/schema-diff", "POST", "sql_change:draft|(governed-select+ops:read)"},
+		{"/query/disclosure-explain", "GET", "governed-select|query_access:request"},
+		{"/query-access-requests", "GET", "query_access:request"},
+		{"/query-access-requests", "POST", "query_access:request"},
 	}
 	for _, route := range routes {
 		op := operationAt(t, doc, route.path, route.method)
@@ -104,6 +112,15 @@ func TestOpenAPIMachineCredentialContract(t *testing.T) {
 		{"/ops/slos", "POST"},
 		{"/ops/slos/{id}", "PATCH"},
 		{"/ops/slos/{id}", "DELETE"},
+		{"/query/schema-diff/create-change", "POST"},
+		{"/query-access-requests/{id}/approve", "POST"},
+		{"/query-access-requests/{id}/reject", "POST"},
+		{"/query-access-requests/{id}/revoke", "POST"},
+		{"/query-access-requests/{id}/cancel", "POST"},
+		{"/changes/{id}/execution", "POST"},
+		{"/changes/{id}/execution/rollback", "POST"},
+		{"/sql-rollouts/{id}/stages/{stageOrdinal}/approve", "POST"},
+		{"/sql-rollouts/{id}/stages/{stageOrdinal}/execute", "POST"},
 	} {
 		op := operationAt(t, doc, route.path, route.method)
 		if op.Security != nil && hasSecurity(*op.Security, "machineCredential") {
@@ -115,7 +132,7 @@ func TestOpenAPIMachineCredentialContract(t *testing.T) {
 	}
 
 	scopeEnum := doc.Components.Schemas["MachineScope"].Value.Enum
-	for _, want := range []string{"investigations:read", "investigations:draft", "ops:read", "postmortem:draft"} {
+	for _, want := range []string{"investigations:read", "investigations:draft", "ops:read", "postmortem:draft", "sql_change:draft", "query_access:request"} {
 		if !containsEnum(scopeEnum, want) {
 			t.Fatalf("MachineScope enum missing %q", want)
 		}
@@ -123,7 +140,7 @@ func TestOpenAPIMachineCredentialContract(t *testing.T) {
 
 	// ServiceMachineScope must exclude personal-only scopes and drive admin create/rotate.
 	serviceScopeEnum := doc.Components.Schemas["ServiceMachineScope"].Value.Enum
-	for _, forbidden := range []string{"investigations:read", "investigations:draft", "ops:read", "postmortem:draft"} {
+	for _, forbidden := range []string{"investigations:read", "investigations:draft", "ops:read", "postmortem:draft", "sql_change:draft", "query_access:request"} {
 		if containsEnum(serviceScopeEnum, forbidden) {
 			t.Fatalf("ServiceMachineScope must exclude personal-only scope %q", forbidden)
 		}
@@ -145,7 +162,7 @@ func TestOpenAPIMachineCredentialContract(t *testing.T) {
 	if personalScopes.Items.Ref != "#/components/schemas/PersonalMachineScope" {
 		t.Fatalf("PersonalMachinePrincipalCreateRequest.scopes.items ref = %q, want #/components/schemas/PersonalMachineScope", personalScopes.Items.Ref)
 	}
-	for _, want := range []string{"governed-select", "inventory:read", "relations:read", "investigations:read", "investigations:draft", "ops:read", "postmortem:draft"} {
+	for _, want := range []string{"governed-select", "inventory:read", "relations:read", "investigations:read", "investigations:draft", "ops:read", "postmortem:draft", "sql_change:draft", "query_access:request"} {
 		if !containsEnum(personalScopes.Items.Value.Enum, want) {
 			t.Fatalf("PersonalMachineScope enum missing %q", want)
 		}
@@ -166,6 +183,14 @@ func TestOpenAPIMachineCredentialContract(t *testing.T) {
 		{"/me/investigations/{runId}", "GET"},
 		{"/investigations", "GET"},
 		{"/investigations/{runId}", "GET"},
+		{"/mcp/capabilities", "GET"},
+		{"/changes/sql-lint", "POST"},
+		{"/changes/sql-draft", "POST"},
+		{"/changes/{id}/sql-prechecks", "POST"},
+		{"/query/schema-diff", "POST"},
+		{"/query/disclosure-explain", "GET"},
+		{"/query-access-requests", "GET"},
+		{"/query-access-requests", "POST"},
 	} {
 		op := operationAt(t, doc, route.path, route.method)
 		resp429 := op.Responses.Value("429")
@@ -185,6 +210,15 @@ func TestOpenAPIMachineCredentialContract(t *testing.T) {
 		{"/ops/slos", "POST"},
 		{"/ops/slos/{id}", "PATCH"},
 		{"/ops/slos/{id}", "DELETE"},
+		{"/query/schema-diff/create-change", "POST"},
+		{"/query-access-requests/{id}/approve", "POST"},
+		{"/query-access-requests/{id}/reject", "POST"},
+		{"/query-access-requests/{id}/revoke", "POST"},
+		{"/query-access-requests/{id}/cancel", "POST"},
+		{"/changes/{id}/execution", "POST"},
+		{"/changes/{id}/execution/rollback", "POST"},
+		{"/sql-rollouts/{id}/stages/{stageOrdinal}/approve", "POST"},
+		{"/sql-rollouts/{id}/stages/{stageOrdinal}/execute", "POST"},
 	} {
 		op := operationAt(t, doc, route.path, route.method)
 		if op.Responses.Value("403") == nil {

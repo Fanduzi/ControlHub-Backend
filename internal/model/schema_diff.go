@@ -17,6 +17,7 @@ type SchemaDiffRequest struct {
 	TargetDatabase     string `json:"targetDatabase"`
 	TargetSchema       string `json:"targetSchema,omitempty"`
 	IncludeDestructive bool   `json:"includeDestructive,omitempty"`
+	TablePrefix        string `json:"tablePrefix,omitempty"`
 }
 
 // Validate checks shape bounds for SchemaDiffRequest. Engine-conditional PG
@@ -46,6 +47,11 @@ func (r SchemaDiffRequest) Validate() error {
 			return err
 		}
 	}
+	if strings.TrimSpace(r.TablePrefix) != "" {
+		if _, err := ValidatePlainTextInput("tablePrefix", r.TablePrefix, 1, MaxSQLExecDatabaseNameLen, false); err != nil {
+			return err
+		}
+	}
 	if r.SourceTargetID == r.TargetTargetID &&
 		srcDB == dstDB &&
 		strings.TrimSpace(r.SourceSchema) == strings.TrimSpace(r.TargetSchema) {
@@ -71,6 +77,7 @@ type SchemaDiffResponse struct {
 	ContractVersion     string                            `json:"contractVersion"`
 	EngineFamily        string                            `json:"engineFamily"`
 	IncludeDestructive  bool                              `json:"includeDestructive"`
+	VisibilityFiltered  bool                              `json:"visibilityFiltered,omitempty"`
 	Source              SchemaDiffEndpointSummary         `json:"source"`
 	Target              SchemaDiffEndpointSummary         `json:"target"`
 	SourceTruncated     bool                              `json:"sourceTruncated"`

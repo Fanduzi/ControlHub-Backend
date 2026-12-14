@@ -60,6 +60,7 @@ type Dependencies struct {
 	SQLExecService             sqlExecAPI
 	GitOpsSQLService           gitopsSQLAPI
 	SQLRolloutService          sqlRolloutAPI
+	MCPGovernanceService       mcpGovernanceAPI
 	PersonalQueryBudget        service.PersonalQueryBudget
 	ReadinessChecker           readinessChecker
 	MetricsRegistry            *metrics.Registry
@@ -419,12 +420,34 @@ func NewRouter(deps Dependencies) *chi.Mux {
 		})
 	}
 	if deps.SchemaDiffService != nil {
-		router.Group(func(r chi.Router) {
-			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
-			r.Use(requireNonViewerActor(emitter))
-			r.Post("/query/schema-diff", handleSchemaDiffCompare(deps.SchemaDiffService))
-			r.Post("/query/schema-diff/create-change", handleSchemaDiffCreateChange(deps.SchemaDiffService))
-		})
+		fresh := requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter)
+		diffPersonalOrHuman := requireUserOrPersonalScopeSets(
+			deps.MachineCredentialService,
+			[][]model.MachineScope{
+				{model.MachineScopeSQLChangeDraft},
+				{model.MachineScopeGovernedSelect, model.MachineScopeOpsRead},
+			},
+			fresh,
+		)
+		router.With(diffPersonalOrHuman, requireNonViewerActor(emitter)).Post("/query/schema-diff", handleSchemaDiffCompare(deps.SchemaDiffService, deps.PersonalQueryBudget))
+		router.With(fresh, requireNonViewerActor(emitter)).Post("/query/schema-diff/create-change", handleSchemaDiffCreateChange(deps.SchemaDiffService))
+	}
+	// Wave 3 Agent-Ready MCP Capabilities & Governed Draft / Masking Explain routes.
+	router.With(requireUserOrPersonalAnyCredential(deps.MachineCredentialService, allPersonalMCPScopes, requireUser)).
+		Get("/mcp/capabilities", handleMCPCapabilities(deps.PersonalQueryBudget))
+	if deps.MCPGovernanceService != nil {
+		fresh := requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter)
+		router.With(
+			requireUserOrPersonalCredential(deps.MachineCredentialService, model.MachineScopeSQLChangeDraft, fresh),
+			requireNonViewerActor(emitter),
+		).Post("/changes/sql-draft", handleCreateChangeSQLDraft(deps.MCPGovernanceService, deps.PersonalQueryBudget))
+		router.With(
+			requireUserOrPersonalAnyCredential(
+				deps.MachineCredentialService,
+				[]model.MachineScope{model.MachineScopeGovernedSelect, model.MachineScopeQueryAccessRequest},
+				fresh,
+			),
+		).Get("/query/disclosure-explain", handleExplainQueryDisclosure(deps.MCPGovernanceService, deps.PersonalQueryBudget))
 	}
 	// Query disclosure policy routes (Phase 38Q). All four require a fresh
 	// bearer token and the admin role (emitting unified authz.denied audits).
@@ -461,10 +484,12 @@ func NewRouter(deps Dependencies) *chi.Mux {
 		})
 	}
 	if deps.QueryAccessRequestService != nil {
+		fresh := requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter)
+		qarPersonalOrHuman := requireUserOrPersonalCredential(deps.MachineCredentialService, model.MachineScopeQueryAccessRequest, fresh)
+		router.With(qarPersonalOrHuman).Post("/query-access-requests", handleCreateQueryAccessRequest(deps.QueryAccessRequestService, deps.PersonalQueryBudget))
+		router.With(qarPersonalOrHuman).Get("/query-access-requests", handleListQueryAccessRequests(deps.QueryAccessRequestService, deps.PersonalQueryBudget))
 		router.Group(func(r chi.Router) {
-			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
-			r.Post("/query-access-requests", handleCreateQueryAccessRequest(deps.QueryAccessRequestService))
-			r.Get("/query-access-requests", handleListQueryAccessRequests(deps.QueryAccessRequestService))
+			r.Use(fresh)
 			r.Post("/query-access-requests/{id}/cancel", handleCancelQueryAccessRequest(deps.QueryAccessRequestService))
 			r.Group(func(r chi.Router) {
 				r.Use(requireAdminActor(emitter))

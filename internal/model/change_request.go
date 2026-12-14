@@ -191,6 +191,7 @@ type ChangeRequest struct {
 	ApprovedSQLExecutionPlanID *uint64                   `json:"approvedSqlExecutionPlanId,omitempty"`
 	LatestSQLPrecheck          *ChangeSQLPrecheckSummary `json:"latestSqlPrecheck,omitempty"`
 	RequesterUserID            uint64                    `json:"requesterUserId"`
+	ActorMachinePrincipalID    *uint64                   `json:"actorMachinePrincipalId,omitempty"`
 	ApprovedByUserID           *uint64                   `json:"approvedByUserId"`
 	ApprovedAt                 *time.Time                `json:"approvedAt"`
 	ApprovalExpiresAt          *time.Time                `json:"approvalExpiresAt"`

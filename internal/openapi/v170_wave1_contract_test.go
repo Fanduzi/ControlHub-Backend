@@ -20,20 +20,22 @@ func TestOpenAPIV170Wave1SQLPrecheckAndTeamSnippetsContract(t *testing.T) {
 		t.Fatalf("info.version = %v, want 1.9.0", doc.Info)
 	}
 
-	// All 9 Phase 3 routes must exist and require strictly bearerAuth (operator session only).
+	// v1.10.0 Wave 3: POST /changes/sql-lint and POST /changes/{id}/sql-prechecks admit bearerAuth
+	// and personal machineCredential (sql_change:draft); GET prechecks & team snippets stay strictly human-only.
 	expectedRoutes := []struct {
-		path   string
-		method string
+		path         string
+		method       string
+		machineScope string
 	}{
-		{"/changes/sql-lint", "POST"},
-		{"/changes/{id}/sql-prechecks", "GET"},
-		{"/changes/{id}/sql-prechecks", "POST"},
-		{"/changes/{id}/sql-prechecks/{precheckId}", "GET"},
-		{"/query/team-snippets", "GET"},
-		{"/query/team-snippets", "POST"},
-		{"/query/team-snippets/{id}", "GET"},
-		{"/query/team-snippets/{id}", "PATCH"},
-		{"/query/team-snippets/{id}", "DELETE"},
+		{"/changes/sql-lint", "POST", "sql_change:draft"},
+		{"/changes/{id}/sql-prechecks", "GET", ""},
+		{"/changes/{id}/sql-prechecks", "POST", "sql_change:draft"},
+		{"/changes/{id}/sql-prechecks/{precheckId}", "GET", ""},
+		{"/query/team-snippets", "GET", ""},
+		{"/query/team-snippets", "POST", ""},
+		{"/query/team-snippets/{id}", "GET", ""},
+		{"/query/team-snippets/{id}", "PATCH", ""},
+		{"/query/team-snippets/{id}", "DELETE", ""},
 	}
 	for _, rt := range expectedRoutes {
 		pi := doc.Paths.Find(rt.path)
@@ -44,15 +46,24 @@ func TestOpenAPIV170Wave1SQLPrecheckAndTeamSnippetsContract(t *testing.T) {
 		if op == nil {
 			t.Fatalf("missing OpenAPI operation %s %s", rt.method, rt.path)
 		}
-		if op.Security == nil || len(*op.Security) != 1 {
-			t.Fatalf("%s %s must declare strictly single bearerAuth security requirement, got %#v", rt.method, rt.path, op.Security)
-		}
-		req := (*op.Security)[0]
-		if _, ok := req["bearerAuth"]; !ok {
-			t.Fatalf("%s %s must require bearerAuth", rt.method, rt.path)
-		}
-		if _, hasMachine := req["machineCredential"]; hasMachine {
-			t.Fatalf("%s %s must NOT admit machineCredential", rt.method, rt.path)
+		if rt.machineScope != "" {
+			if op.Security == nil || !hasSecurity(*op.Security, "bearerAuth") || !hasSecurity(*op.Security, "machineCredential") {
+				t.Fatalf("%s %s must declare bearerAuth and machineCredential, got %#v", rt.method, rt.path, op.Security)
+			}
+			if op.Extensions["x-machine-scope"] != rt.machineScope {
+				t.Fatalf("%s %s x-machine-scope = %v, want %q", rt.method, rt.path, op.Extensions["x-machine-scope"], rt.machineScope)
+			}
+		} else {
+			if op.Security == nil || len(*op.Security) != 1 {
+				t.Fatalf("%s %s must declare strictly single bearerAuth security requirement, got %#v", rt.method, rt.path, op.Security)
+			}
+			req := (*op.Security)[0]
+			if _, ok := req["bearerAuth"]; !ok {
+				t.Fatalf("%s %s must require bearerAuth", rt.method, rt.path)
+			}
+			if _, hasMachine := req["machineCredential"]; hasMachine {
+				t.Fatalf("%s %s must NOT admit machineCredential", rt.method, rt.path)
+			}
 		}
 	}
 

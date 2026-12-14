@@ -32,7 +32,7 @@ const changeRequestSelectCols = `
 	c.resource_id, c.scope_environment_id, c.scope_owner_id, c.owning_team_id,
 	c.planned_start_at, c.planned_end_at, c.rollback_plan, c.spec_sha256, c.approved_sql_precheck_id,
 	c.approved_sql_execution_plan_id,
-	c.requester_user_id, c.approved_by_user_id, c.approved_at, c.approval_expires_at,
+	c.requester_user_id, c.actor_machine_principal_id, c.approved_by_user_id, c.approved_at, c.approval_expires_at,
 	c.rejected_by_user_id, c.rejection_reason,
 	c.freeze_override, c.freeze_override_window_id, c.freeze_override_by_user_id,
 	c.freeze_override_reason, c.freeze_override_at,
@@ -487,6 +487,7 @@ func scanChangeRequest(s alertRowScanner) (model.ChangeRequest, []byte, error) {
 		resID, envID, ownerID, teamID                  sql.Null[uint64]
 		approvedSQLPrecheckID                          sql.Null[uint64]
 		approvedSQLExecPlanID                          sql.Null[uint64]
+		actorMachinePrincipalID                        sql.Null[uint64]
 		approvedBy, rejectedBy, freezeWinID, freezeBy  sql.Null[uint64]
 		linkedIncID                                    sql.Null[uint64]
 		plannedStart, plannedEnd, approvedAt           sql.NullTime
@@ -501,7 +502,7 @@ func scanChangeRequest(s alertRowScanner) (model.ChangeRequest, []byte, error) {
 		&resID, &envID, &ownerID, &teamID,
 		&plannedStart, &plannedEnd, &rollbackPlan, &specHash, &approvedSQLPrecheckID,
 		&approvedSQLExecPlanID,
-		&c.RequesterUserID, &approvedBy, &approvedAt, &approvalExp,
+		&c.RequesterUserID, &actorMachinePrincipalID, &approvedBy, &approvedAt, &approvalExp,
 		&rejectedBy, &rejReason,
 		&freezeOverrideInt, &freezeWinID, &freezeBy,
 		&freezeReason, &freezeAt,
@@ -521,6 +522,7 @@ func scanChangeRequest(s alertRowScanner) (model.ChangeRequest, []byte, error) {
 	c.SpecSHA256 = hex.EncodeToString(specHash)
 	c.ApprovedSQLPrecheckID = nullUint64ToPtr(approvedSQLPrecheckID)
 	c.ApprovedSQLExecutionPlanID = nullUint64ToPtr(approvedSQLExecPlanID)
+	c.ActorMachinePrincipalID = nullUint64ToPtr(actorMachinePrincipalID)
 	c.ApprovedByUserID = nullUint64ToPtr(approvedBy)
 	c.ApprovedAt = nullTimeToPtr(approvedAt)
 	c.ApprovalExpiresAt = nullTimeToPtr(approvalExp)

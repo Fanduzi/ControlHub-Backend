@@ -68,6 +68,7 @@ type SQLPrecheckInspector struct {
 	pgNormalizer    *PGExplainNormalizer
 	poolCache       *TargetPoolCache
 	activeQueries   *ActiveQueryRegistry
+	pgHTTPEntries   bool
 	clock           Clock
 
 	// Optional test hooks for sqlmock / hermetic pool verification.
@@ -125,6 +126,14 @@ func (s *SQLPrecheckInspector) WithPGExplain(runner PGExplainExecutor, normalize
 	return s
 }
 
+// WithPGHTTPEntries configures whether PostgreSQL targets are eligible for personal machine calls.
+func (s *SQLPrecheckInspector) WithPGHTTPEntries(enabled bool) *SQLPrecheckInspector {
+	if s != nil {
+		s.pgHTTPEntries = enabled
+	}
+	return s
+}
+
 func (s *SQLPrecheckInspector) acquireSlot(actorID uint64) (func(), error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -176,6 +185,11 @@ func (s *SQLPrecheckInspector) Inspect(ctx context.Context, in SQLPrecheckInspec
 	if err := requireMFAForProductionTarget(ctx, target); err != nil {
 		return SQLPrecheckInspectionOutcome{}, err
 	}
+	if IsPersonalMachineContext(ctx) {
+		if !isNonProductionSQLTarget(target) || !eligiblePersonalTarget(target, s.pgHTTPEntries) {
+			return SQLPrecheckInspectionOutcome{}, ErrQueryNotAllowed
+		}
+	}
 
 	if in.LintResult.Engine == sqllint.EnginePostgreSQL {
 		return s.inspectPG(ctx, in, target)
@@ -207,6 +221,9 @@ func (s *SQLPrecheckInspector) inspectMySQL(
 	}
 	if err := requireMFAForProductionTarget(ctx, boundTarget); err != nil {
 		return SQLPrecheckInspectionOutcome{}, err
+	}
+	if IsPersonalMachineContext(ctx) && (!isNonProductionSQLTarget(boundTarget) || !eligiblePersonalTarget(boundTarget, s.pgHTTPEntries)) {
+		return SQLPrecheckInspectionOutcome{}, ErrQueryNotAllowed
 	}
 	targetEngine = boundEngine
 
@@ -376,6 +393,9 @@ func (s *SQLPrecheckInspector) inspectPG(
 	}
 	if err := requireMFAForProductionTarget(ctx, boundTarget); err != nil {
 		return SQLPrecheckInspectionOutcome{}, err
+	}
+	if IsPersonalMachineContext(ctx) && (!isNonProductionSQLTarget(boundTarget) || !eligiblePersonalTarget(boundTarget, s.pgHTTPEntries)) {
+		return SQLPrecheckInspectionOutcome{}, ErrQueryNotAllowed
 	}
 	pinnedSchema := strings.TrimSpace(in.Schema)
 	if pinnedSchema == "" {

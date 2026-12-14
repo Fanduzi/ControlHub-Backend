@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -58,6 +60,14 @@ type SchemaDiffAuditWriter interface {
 	InsertAuditEventWithChanges(ctx context.Context, actorUserID uint64, targetResourceID uint64, eventType string, result string, changes []model.AuditChange) error
 }
 
+type schemaDiffMachineAuditWriter interface {
+	InsertMachineAuditEventWithChanges(ctx context.Context, machinePrincipalID uint64, targetResourceID uint64, eventType string, result string, changes []model.AuditChange) error
+}
+
+type schemaDiffDisclosureReader interface {
+	ListPoliciesByScope(ctx context.Context, targetResourceID uint64, database, schema string) ([]model.ResultDisclosurePolicy, error)
+}
+
 // SchemaDiffService compares two same-family database schemas under strict
 // two-sided authorization and synthesizes governed DDL changes without reading
 // live business rows.
@@ -67,6 +77,8 @@ type SchemaDiffService struct {
 	activeQueries *ActiveQueryRegistry
 	draftStore    ManagedSQLDraftStore
 	auditWriter   SchemaDiffAuditWriter
+	policies      schemaDiffDisclosureReader
+	pgHTTPEntries bool
 	clock         Clock
 
 	mysqlDBOpener func(dsn string) (*sql.DB, func(), error)
@@ -110,6 +122,22 @@ func (s *SchemaDiffService) WithTargetPoolCache(cache *TargetPoolCache) *SchemaD
 func (s *SchemaDiffService) WithActiveQueryRegistry(reg *ActiveQueryRegistry) *SchemaDiffService {
 	if s != nil {
 		s.activeQueries = reg
+	}
+	return s
+}
+
+// WithDisclosurePolicyReader enables personal-token shareable-column filtering on Schema Diff.
+func (s *SchemaDiffService) WithDisclosurePolicyReader(reader schemaDiffDisclosureReader) *SchemaDiffService {
+	if s != nil {
+		s.policies = reader
+	}
+	return s
+}
+
+// WithPGHTTPEntries configures whether PostgreSQL targets are eligible for personal machine calls.
+func (s *SchemaDiffService) WithPGHTTPEntries(enabled bool) *SchemaDiffService {
+	if s != nil {
+		s.pgHTTPEntries = enabled
 	}
 	return s
 }
@@ -307,6 +335,17 @@ func (s *SchemaDiffService) runAuthorizedCompare(
 	if err := requireMFAForProductionTarget(ctx, dstTarget); err != nil {
 		return empty, emptyDst, err
 	}
+	// Wave 3 personal-token non-production hard boundary on BOTH sides.
+	pc, isPersonal := PersonalMachineCallerFromContext(ctx)
+	if isPersonal {
+		if !isNonProductionSQLTarget(srcTarget) || !isNonProductionSQLTarget(dstTarget) ||
+			!eligiblePersonalTarget(srcTarget, s.pgHTTPEntries) || !eligiblePersonalTarget(dstTarget, s.pgHTTPEntries) {
+			return empty, emptyDst, ErrQueryNotAllowed
+		}
+		if s.policies == nil {
+			return empty, emptyDst, ErrSchemaBackendError
+		}
+	}
 
 	srcEngine := normalizeEngineName(srcTarget.ConnectionContext.Engine)
 	dstEngine := normalizeEngineName(dstTarget.ConnectionContext.Engine)
@@ -378,6 +417,20 @@ func (s *SchemaDiffService) runAuthorizedCompare(
 	if err != nil {
 		return empty, emptyDst, err
 	}
+	if isPersonal {
+		srcSnap, err = filterSnapshotToShareableColumns(ctx, s.policies, srcBound.bound.Target.ResourceID, srcBound.database, srcBound.schema, srcSnap)
+		if err != nil {
+			return empty, emptyDst, ErrSchemaBackendError
+		}
+		dstSnap, err = filterSnapshotToShareableColumns(ctx, s.policies, dstBound.bound.Target.ResourceID, dstBound.database, dstBound.schema, dstSnap)
+		if err != nil {
+			return empty, emptyDst, ErrSchemaBackendError
+		}
+	}
+	if prefix := strings.TrimSpace(req.TablePrefix); prefix != "" {
+		srcSnap = filterSnapshotByTablePrefix(srcSnap, prefix)
+		dstSnap = filterSnapshotByTablePrefix(dstSnap, prefix)
+	}
 
 	diffRes, err := schemadiff.ComputeWithValidator(srcSnap, dstSnap, req.IncludeDestructive, func(ep schemadiff.Endpoint, mode, sqlText string) error {
 		_, pErr := sqlexec.ParseDDLTarget(ep.Engine, mode, ep.Database, ep.Schema, sqlText)
@@ -393,6 +446,7 @@ func (s *SchemaDiffService) runAuthorizedCompare(
 		ContractVersion:    diffRes.ContractVersion,
 		EngineFamily:       diffRes.EngineFamily,
 		IncludeDestructive: diffRes.IncludeDestructive,
+		VisibilityFiltered: isPersonal,
 		Source: model.SchemaDiffEndpointSummary{
 			TargetResourceID: srcBound.bound.Target.ResourceID,
 			DisplayName:      srcBound.bound.Target.DisplayName,
@@ -422,6 +476,9 @@ func (s *SchemaDiffService) runAuthorizedCompare(
 		TableDiffs:          diffRes.TableDiffs,
 		Statements:          diffRes.Statements,
 	}
+	if isPersonal {
+		boundPersonalSchemaDiffResponse(&resp)
+	}
 
 	if writeAudit && s.auditWriter != nil {
 		evidenceCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), evidencePersistenceWindow)
@@ -436,12 +493,99 @@ func (s *SchemaDiffService) runAuthorizedCompare(
 			{Field: "statementCount", Operation: model.AuditChangeAdd, After: len(resp.Statements)},
 			{Field: "truncated", Operation: model.AuditChangeAdd, After: resp.Truncated},
 		}
-		if aErr := s.auditWriter.InsertAuditEventWithChanges(evidenceCtx, actor.ID, resp.Target.TargetResourceID, "query.schema.diff.computed", "success", changes); aErr != nil {
+		if isPersonal {
+			changes = append(changes, model.AuditChange{Field: "requesterUserId", Operation: model.AuditChangeAdd, After: pc.OwnerUserID})
+			if mw, ok := s.auditWriter.(schemaDiffMachineAuditWriter); ok {
+				if aErr := mw.InsertMachineAuditEventWithChanges(evidenceCtx, pc.MachinePrincipalID, resp.Target.TargetResourceID, "query.schema.diff.computed", "success", changes); aErr != nil {
+					return empty, emptyDst, ErrSchemaBackendError
+				}
+			} else if aErr := s.auditWriter.InsertAuditEventWithChanges(evidenceCtx, actor.ID, resp.Target.TargetResourceID, "query.schema.diff.computed", "success", changes); aErr != nil {
+				return empty, emptyDst, ErrSchemaBackendError
+			}
+		} else if aErr := s.auditWriter.InsertAuditEventWithChanges(evidenceCtx, actor.ID, resp.Target.TargetResourceID, "query.schema.diff.computed", "success", changes); aErr != nil {
 			return empty, emptyDst, ErrSchemaBackendError
 		}
 	}
 
 	return resp, dstBound, nil
+}
+
+// filterSnapshotToShareableColumns restricts a live schema snapshot strictly to
+// columns explicitly approved as raw_copy_allowed for personal MCP callers,
+// stripping all unapproved/masked/blocked columns, empty tables, expression
+// indexes, partial index predicates, and any index referencing a non-visible column.
+func filterSnapshotToShareableColumns(
+	ctx context.Context,
+	reader schemaDiffDisclosureReader,
+	targetResourceID uint64,
+	database, schema string,
+	snap schemadiff.Snapshot,
+) (schemadiff.Snapshot, error) {
+	policies, err := reader.ListPoliciesByScope(ctx, targetResourceID, database, schema)
+	if err != nil {
+		return schemadiff.Snapshot{}, err
+	}
+	allowed := make(map[string]map[string]struct{})
+	for _, p := range policies {
+		if p.Mode != model.ResultDisclosureRawCopyAllowed {
+			continue
+		}
+		if allowed[p.ObjectName] == nil {
+			allowed[p.ObjectName] = make(map[string]struct{})
+		}
+		allowed[p.ObjectName][p.ColumnName] = struct{}{}
+	}
+	out := snap
+	filteredTables := make([]schemadiff.TableMeta, 0, len(snap.Tables))
+	for _, tbl := range snap.Tables {
+		colsAllowed := allowed[tbl.Name]
+		if len(colsAllowed) == 0 {
+			continue
+		}
+		keptCols := make([]schemadiff.ColumnMeta, 0, len(tbl.Columns))
+		for _, c := range tbl.Columns {
+			if _, ok := colsAllowed[c.Name]; ok {
+				keptCols = append(keptCols, c)
+			}
+		}
+		if len(keptCols) == 0 {
+			continue
+		}
+		keptIdxs := make([]schemadiff.IndexMeta, 0, len(tbl.Indexes))
+		for _, idx := range tbl.Indexes {
+			if strings.TrimSpace(idx.Predicate) != "" || len(idx.Columns) == 0 {
+				continue
+			}
+			visible := true
+			for _, ic := range idx.Columns {
+				if ic.ColumnName == "" || strings.TrimSpace(ic.Expression) != "" {
+					visible = false
+					break
+				}
+				if _, ok := colsAllowed[ic.ColumnName]; !ok {
+					visible = false
+					break
+				}
+			}
+			if visible {
+				for _, inc := range idx.IncludedColumns {
+					if _, ok := colsAllowed[inc]; !ok {
+						visible = false
+						break
+					}
+				}
+			}
+			if visible {
+				keptIdxs = append(keptIdxs, idx)
+			}
+		}
+		tblCopy := tbl
+		tblCopy.Columns = keptCols
+		tblCopy.Indexes = keptIdxs
+		filteredTables = append(filteredTables, tblCopy)
+	}
+	out.Tables = filteredTables
+	return out, nil
 }
 
 func (s *SchemaDiffService) bindEndpoint(
@@ -528,4 +672,103 @@ func (s *SchemaDiffService) registerActive(
 func isPGSystemSchema(schema string) bool {
 	lower := strings.ToLower(strings.TrimSpace(schema))
 	return lower == "pg_catalog" || lower == "information_schema" || strings.HasPrefix(lower, "pg_toast") || strings.HasPrefix(lower, "pg_temp")
+}
+
+// maxPersonalSchemaDiffBytes caps personal-token (MCP) Schema Diff JSON payloads
+// safely below mcpserver's 1 MiB transport cap while preserving usable bounded
+// diffs and signaling truncation via truncated=true + truncationReason.
+const maxPersonalSchemaDiffBytes = 768 * 1024
+
+func filterSnapshotByTablePrefix(snap schemadiff.Snapshot, prefix string) schemadiff.Snapshot {
+	needle := strings.ToLower(strings.TrimSpace(prefix))
+	if needle == "" {
+		return snap
+	}
+	out := snap
+	filtered := make([]schemadiff.TableMeta, 0, len(snap.Tables))
+	for _, tbl := range snap.Tables {
+		if strings.HasPrefix(strings.ToLower(tbl.Name), needle) {
+			filtered = append(filtered, tbl)
+		}
+	}
+	out.Tables = filtered
+	return out
+}
+
+func boundPersonalSchemaDiffResponse(resp *model.SchemaDiffResponse) {
+	if resp == nil {
+		return
+	}
+	raw, err := json.Marshal(resp)
+	if err != nil || len(raw) <= maxPersonalSchemaDiffBytes {
+		return
+	}
+
+	origDiffs := resp.TableDiffs
+	origStmts := resp.Statements
+
+	// Binary search the maximum prefix of tableDiffs (and their matching
+	// statements) whose marshaled response fits within maxPersonalSchemaDiffBytes.
+	buildForCount := func(n int) ([]schemadiff.TableDiff, []schemadiff.SynthesizedStatement) {
+		keptDiffs := make([]schemadiff.TableDiff, n)
+		copy(keptDiffs, origDiffs[:n])
+		allowed := make(map[string]struct{}, n)
+		for _, td := range keptDiffs {
+			allowed[td.TableName] = struct{}{}
+		}
+		keptStmts := make([]schemadiff.SynthesizedStatement, 0, len(origStmts))
+		for _, st := range origStmts {
+			if _, ok := allowed[st.TableName]; ok {
+				keptStmts = append(keptStmts, st)
+			}
+		}
+		return keptDiffs, keptStmts
+	}
+
+	resp.Truncated = true
+	resp.TruncationReason = "response_size_limit_exceeded_use_table_prefix"
+
+	lo, hi, best := 0, len(origDiffs), 0
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		resp.TableDiffs, resp.Statements = buildForCount(mid)
+		if b, mErr := json.Marshal(resp); mErr == nil && len(b) <= maxPersonalSchemaDiffBytes {
+			best = mid
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+
+	if best > 0 {
+		resp.TableDiffs, resp.Statements = buildForCount(best)
+	} else if len(origDiffs) > 0 {
+		// Even a single table's full column/statement list exceeded the budget;
+		// return a compact table-level summary without per-column/statement bloat.
+		summary := make([]schemadiff.TableDiff, 0, len(origDiffs))
+		for _, td := range origDiffs {
+			summary = append(summary, schemadiff.TableDiff{
+				TableName: td.TableName,
+				Status:    td.Status,
+			})
+		}
+		resp.TableDiffs = summary
+		resp.Statements = []schemadiff.SynthesizedStatement{}
+		for len(resp.TableDiffs) > 0 {
+			if b, mErr := json.Marshal(resp); mErr == nil && len(b) <= maxPersonalSchemaDiffBytes {
+				break
+			}
+			resp.TableDiffs = resp.TableDiffs[:len(resp.TableDiffs)/2]
+		}
+	} else {
+		resp.TableDiffs = []schemadiff.TableDiff{}
+		resp.Statements = []schemadiff.SynthesizedStatement{}
+	}
+
+	// Recompute deterministic digest over the bounded response payload.
+	resp.DiffSHA256 = ""
+	if canonical, mErr := json.Marshal(resp); mErr == nil {
+		sum := sha256.Sum256(canonical)
+		resp.DiffSHA256 = hex.EncodeToString(sum[:])
+	}
 }

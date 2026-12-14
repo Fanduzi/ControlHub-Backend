@@ -548,6 +548,31 @@ func (r *QueryExecutionRepository) InsertAuditEventWithChanges(ctx context.Conte
 	return insertAuditEventWithChanges(ctx, r.db, actorUserID, targetResourceID, eventType, result, changes)
 }
 
+// InsertMachineAuditEventWithChanges records a machine-attributed audit event
+// (actor_user_id = NULL, actor_machine_principal_id = machinePrincipalID).
+func (r *QueryExecutionRepository) InsertMachineAuditEventWithChanges(ctx context.Context, machinePrincipalID uint64, targetResourceID uint64, eventType string, result string, changes []model.AuditChange) error {
+	var rawChanges any
+	if len(changes) > 0 {
+		encoded, err := json.Marshal(changes)
+		if err != nil {
+			return fmt.Errorf("marshal machine audit changes: %w", err)
+		}
+		rawChanges = string(encoded)
+	}
+	var targetArg any
+	if targetResourceID != 0 {
+		targetArg = targetResourceID
+	}
+	_, err := r.db.ExecContext(ctx, `
+		insert into audit_events (actor_user_id, actor_machine_principal_id, target_resource_id, event_type, result, changes, created_at)
+		values (null, ?, ?, ?, ?, ?, utc_timestamp())
+	`, machinePrincipalID, targetArg, eventType, result, rawChanges)
+	if err != nil {
+		return fmt.Errorf("insert machine audit event: %w", err)
+	}
+	return nil
+}
+
 func insertAuditEventWithChanges(ctx context.Context, db sqlExecer, actorUserID uint64, targetResourceID uint64, eventType string, result string, changes []model.AuditChange) error {
 	var rawChanges any
 	if len(changes) > 0 {

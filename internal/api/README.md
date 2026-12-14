@@ -182,3 +182,7 @@ deployment configuration.
 
 ## Update Rule
 If routes, handlers, or Dependencies struct change, update this file and root README.md.
+
+## v1.10.0 Wave 3 Governed MCP Surfaces
+- `mcp_governance_handler.go` serves `GET /mcp/capabilities`, `POST /changes/sql-draft`, and `GET /query/disclosure-explain`, mounted alongside personal-token scope sets (`requireUserOrPersonalScopeSets`) on `POST /changes/sql-lint`, `POST /changes/{id}/sql-prechecks`, `POST /query/schema-diff`, and `GET`/`POST /query-access-requests` via `Dependencies.MCPGovernanceService`.
+- `personal_sre_access.go` provides `runPersonalSRECallSplit` so personal budget errors (`Retry-After: 1`) remain cleanly isolated from service concurrency limits (`Retry-After: 5`).

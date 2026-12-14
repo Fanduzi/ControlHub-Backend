@@ -23,12 +23,16 @@ type sqlPrecheckAPI interface {
 	Attach(ctx context.Context, actor service.AuthenticatedUser, changeID uint64, req model.ChangeSQLPrecheckCreateRequest) (model.ChangeSQLPrecheck, error)
 }
 
-func handleSQLLintPreview(svc sqlPrecheckAPI) http.HandlerFunc {
+func handleSQLLintPreview(svc sqlPrecheckAPI, budget ...service.PersonalQueryBudget) http.HandlerFunc {
+	var personalBudget service.PersonalQueryBudget
+	if len(budget) > 0 {
+		personalBudget = budget[0]
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		actor, ok := actorFromContext(r.Context())
+		actor, ok := resolveHumanOrPersonalActor(r.Context())
 		if !ok {
-			writeJSONError(w, http.StatusInternalServerError, "internal_error", "authenticated actor missing")
+			writeMachineCredentialError(w, service.ErrMachineScopeDenied)
 			return
 		}
 		var req model.SQLLintRequest
@@ -36,8 +40,15 @@ func handleSQLLintPreview(svc sqlPrecheckAPI) http.HandlerFunc {
 			writeJSONError(w, status, code, msg)
 			return
 		}
-		resp, err := svc.LintPreview(r.Context(), actor, req)
-		if err != nil {
+		var resp model.SQLLintResponse
+		if err := runPersonalSRECall(r.Context(), personalBudget, func(ctx context.Context) error {
+			var callErr error
+			resp, callErr = svc.LintPreview(ctx, actor, req)
+			return callErr
+		}); err != nil {
+			if writePersonalSREError(w, err) {
+				return
+			}
 			writeSQLPrecheckError(w, err)
 			return
 		}
@@ -95,12 +106,16 @@ func handleGetChangeSQLPrecheck(svc sqlPrecheckAPI) http.HandlerFunc {
 	}
 }
 
-func handleAttachChangeSQLPrecheck(svc sqlPrecheckAPI) http.HandlerFunc {
+func handleAttachChangeSQLPrecheck(svc sqlPrecheckAPI, budget ...service.PersonalQueryBudget) http.HandlerFunc {
+	var personalBudget service.PersonalQueryBudget
+	if len(budget) > 0 {
+		personalBudget = budget[0]
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		actor, ok := actorFromContext(r.Context())
+		actor, ok := resolveHumanOrPersonalActor(r.Context())
 		if !ok {
-			writeJSONError(w, http.StatusInternalServerError, "internal_error", "authenticated actor missing")
+			writeMachineCredentialError(w, service.ErrMachineScopeDenied)
 			return
 		}
 		changeID, err := parseUint64IDParam(chi.URLParam(r, "id"), "change id")
@@ -113,9 +128,19 @@ func handleAttachChangeSQLPrecheck(svc sqlPrecheckAPI) http.HandlerFunc {
 			writeJSONError(w, status, code, msg)
 			return
 		}
-		created, err := svc.Attach(r.Context(), actor, changeID, req)
-		if err != nil {
-			writeSQLPrecheckError(w, err)
+		var created model.ChangeSQLPrecheck
+		if budgetErr, fnErr := runPersonalSRECallSplit(r.Context(), personalBudget, func(ctx context.Context) error {
+			var callErr error
+			created, callErr = svc.Attach(ctx, actor, changeID, req)
+			return callErr
+		}); budgetErr != nil {
+			if writePersonalSREError(w, budgetErr) {
+				return
+			}
+			writeSQLPrecheckError(w, budgetErr)
+			return
+		} else if fnErr != nil {
+			writeSQLPrecheckError(w, fnErr)
 			return
 		}
 		writeJSON(w, http.StatusCreated, created)

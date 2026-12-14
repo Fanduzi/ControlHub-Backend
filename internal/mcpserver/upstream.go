@@ -170,6 +170,7 @@ type requestOptions struct {
 	out            any
 	strict         bool
 	requiredScope  model.MachineScope
+	expectedStatus int
 	unconfirmedErr error
 	allowNotFound  bool
 }
@@ -320,7 +321,11 @@ func (c *client) doRequest(ctx context.Context, opts requestOptions) error {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorResponseBytes))
 		return errUpstreamNotFound
 	}
-	if resp.StatusCode != http.StatusOK {
+	wantStatus := opts.expectedStatus
+	if wantStatus == 0 {
+		wantStatus = http.StatusOK
+	}
+	if resp.StatusCode != wantStatus {
 		return decodeHTTPError(resp.StatusCode, resp.Body, opts.requiredScope, !c.legacyCompat, c.legacyCompat, c.token, opts.unconfirmedErr)
 	}
 

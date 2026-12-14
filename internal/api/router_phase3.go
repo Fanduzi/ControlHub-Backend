@@ -5,6 +5,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/service"
 )
 
@@ -20,13 +21,14 @@ func registerPhase3Routes(
 	fresh := requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter)
 
 	if deps.SQLPrecheckService != nil {
+		sqlDraftPersonalOrHuman := requireUserOrPersonalCredential(deps.MachineCredentialService, model.MachineScopeSQLChangeDraft, fresh)
 		router.With(requireUser).Get("/changes/{id}/sql-prechecks", handleListChangeSQLPrechecks(deps.SQLPrecheckService))
 		router.With(requireUser).Get("/changes/{id}/sql-prechecks/{precheckId}", handleGetChangeSQLPrecheck(deps.SQLPrecheckService))
 		router.Group(func(r chi.Router) {
-			r.Use(fresh)
+			r.Use(sqlDraftPersonalOrHuman)
 			r.Use(requireNonViewerActor(emitter))
-			r.Post("/changes/sql-lint", handleSQLLintPreview(deps.SQLPrecheckService))
-			r.Post("/changes/{id}/sql-prechecks", handleAttachChangeSQLPrecheck(deps.SQLPrecheckService))
+			r.Post("/changes/sql-lint", handleSQLLintPreview(deps.SQLPrecheckService, deps.PersonalQueryBudget))
+			r.Post("/changes/{id}/sql-prechecks", handleAttachChangeSQLPrecheck(deps.SQLPrecheckService, deps.PersonalQueryBudget))
 		})
 	}
 
