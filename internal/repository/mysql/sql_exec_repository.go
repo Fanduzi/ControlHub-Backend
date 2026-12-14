@@ -18,8 +18,9 @@ import (
 // leasing, lease renewal, lease-fenced finalization, expired-lease unknown
 // sweeping, and audited admin reconciliation for change_sql_executions.
 type SQLExecRepository struct {
-	db             *sql.DB
-	onSweptUnknown func(engine, executionMode string, isRollback bool)
+	db               *sql.DB
+	onSweptUnknown   func(engine, executionMode string, isRollback bool)
+	onRolloutOutcome func(outcome string)
 }
 
 // NewSQLExecRepository constructs a MySQL-backed SQLExecRepository.
@@ -36,9 +37,25 @@ func (r *SQLExecRepository) WithSweptUnknownObserver(fn func(engine, executionMo
 	return r
 }
 
+// WithRolloutOutcomeObserver registers a zero-DB-scrape callback invoked
+// post-commit whenever a child execution fail-stops or completes its parent
+// progressive SQL rollout run.
+func (r *SQLExecRepository) WithRolloutOutcomeObserver(fn func(outcome string)) *SQLExecRepository {
+	if r != nil {
+		r.onRolloutOutcome = fn
+	}
+	return r
+}
+
 func (r *SQLExecRepository) notifySweptUnknown(engine, executionMode string, isRollback bool) {
 	if r != nil && r.onSweptUnknown != nil {
 		r.onSweptUnknown(engine, executionMode, isRollback)
+	}
+}
+
+func (r *SQLExecRepository) notifyRolloutOutcome(outcome string) {
+	if r != nil && r.onRolloutOutcome != nil && outcome != "" {
+		r.onRolloutOutcome(outcome)
 	}
 }
 
@@ -671,9 +688,12 @@ func (r *SQLExecRepository) ReconcileUnknownExecutionWithAudit(
 		return model.ChangeSQLExecution{}, err
 	}
 
+	var rolloutTransition string
 	if rolloutLinked {
-		if err := syncParentRolloutAfterChildOutcomeTx(ctx, tx, rolloutRunID, finalOutcome, note, dbNow); err != nil {
-			return model.ChangeSQLExecution{}, err
+		var sErr error
+		rolloutTransition, sErr = syncParentRolloutAfterChildOutcomeTx(ctx, tx, rolloutRunID, finalOutcome, note, dbNow)
+		if sErr != nil {
+			return model.ChangeSQLExecution{}, sErr
 		}
 	}
 
@@ -690,6 +710,7 @@ func (r *SQLExecRepository) ReconcileUnknownExecutionWithAudit(
 	if err := tx.Commit(); err != nil {
 		return model.ChangeSQLExecution{}, fmt.Errorf("commit reconcile sql execution tx: %w", err)
 	}
+	r.notifyRolloutOutcome(rolloutTransition)
 	return updated, nil
 }
 

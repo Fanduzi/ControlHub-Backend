@@ -80,6 +80,7 @@ type SchemaDiffService struct {
 	policies      schemaDiffDisclosureReader
 	pgHTTPEntries bool
 	clock         Clock
+	onDiff        func(engineFamily, outcome string)
 
 	mysqlDBOpener func(dsn string) (*sql.DB, func(), error)
 	snapshotFn    func(ctx context.Context, bound BoundTargetAccess, databaseName, schemaName string) (schemadiff.Snapshot, error)
@@ -142,6 +143,20 @@ func (s *SchemaDiffService) WithPGHTTPEntries(enabled bool) *SchemaDiffService {
 	return s
 }
 
+// WithMetricsObserver attaches a zero-DB-scrape low-cardinality telemetry callback.
+func (s *SchemaDiffService) WithMetricsObserver(fn func(engineFamily, outcome string)) *SchemaDiffService {
+	if s != nil {
+		s.onDiff = fn
+	}
+	return s
+}
+
+func (s *SchemaDiffService) observeDiff(engineFamily, outcome string) {
+	if s != nil && s.onDiff != nil {
+		s.onDiff(engineFamily, outcome)
+	}
+}
+
 type authorizedDiffEndpoint struct {
 	bound    BoundTargetAccess
 	engine   string
@@ -159,10 +174,29 @@ func (s *SchemaDiffService) Compare(
 	req model.SchemaDiffRequest,
 ) (model.SchemaDiffResponse, error) {
 	if actor.ID == 0 || actor.Role == "viewer" {
+		s.observeDiff("mysql", "denied")
 		return model.SchemaDiffResponse{}, ErrQueryCredentialForbidden
 	}
-	out, _, err := s.runAuthorizedCompare(ctx, actor, req, true)
-	return out, err
+	out, dstEP, err := s.runAuthorizedCompare(ctx, actor, req, true)
+	fam := out.EngineFamily
+	if fam == "" {
+		fam = dstEP.engine
+	}
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrQueryCredentialForbidden), errors.Is(err, ErrMFAEnrollmentRequired), errors.Is(err, ErrQueryNotAllowed), errors.Is(err, ErrSchemaNotAllowed):
+			s.observeDiff(fam, "denied")
+		default:
+			s.observeDiff(fam, "error")
+		}
+		return out, err
+	}
+	if out.Truncated {
+		s.observeDiff(fam, "truncated")
+	} else {
+		s.observeDiff(fam, "succeeded")
+	}
+	return out, nil
 }
 
 // CreateManagedChange re-authorizes both endpoints, re-reads fresh live
@@ -290,8 +324,10 @@ func (s *SchemaDiffService) CreateManagedChange(
 		Now: s.clock.Now().UTC(),
 	})
 	if err != nil {
+		s.observeDiff(actual.EngineFamily, "error")
 		return empty, err
 	}
+	s.observeDiff(actual.EngineFamily, "created_change")
 	return model.SchemaDiffCreateChangeResponse{
 		Change:                 chg,
 		Precheck:               precheck,

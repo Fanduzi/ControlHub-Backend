@@ -1,10 +1,10 @@
 {
   "uid": "controlhub-ops",
   "title": "ControlHub Operations, SRE & Compliance",
-  "description": "End-to-end operational telemetry for ControlHub HTTP API, MySQL pool, durable outbox, governance webhooks, SRE incident/change/runbook pipelines, zero-trust integrations, external envelope KMS, compliance exports, built-in HA scheduler, active health probes, TLS scans, expiry radar, SQL change prechecks, team SQL snippets, database diagnostics & controlled remediation, and the v1.9.0 SQL Change Execution Engine & pull-mode DDL runners.",
-  "tags": ["controlhub", "governance", "sre", "kms", "scheduler", "sql-precheck", "db-diagnostics", "sql-execution", "prometheus"],
+  "description": "End-to-end operational telemetry for ControlHub HTTP API, MySQL pool, durable outbox, governance webhooks, SRE incident/change/runbook pipelines, zero-trust integrations, external envelope KMS, compliance exports, built-in HA scheduler, active health probes, TLS scans, expiry radar, SQL change prechecks, team SQL snippets, database diagnostics & controlled remediation, v1.9.0 SQL Change Execution Engine & pull-mode DDL runners, and v1.10.0 Schema Diff, Disclosure Discovery, GitOps SQL Intake, Progressive Rollouts & Governed MCP.",
+  "tags": ["controlhub", "governance", "sre", "kms", "scheduler", "sql-precheck", "db-diagnostics", "sql-execution", "gitops", "rollouts", "mcp", "prometheus"],
   "schemaVersion": 39,
-  "version": 6,
+  "version": 7,
   "refresh": "30s",
   "time": {
     "from": "now-1h",
@@ -798,6 +798,87 @@
           "refId": "B",
           "expr": "sum by (job_kind, outcome) (increase(controlhub_ddl_runner_claims_total[15m]))",
           "legendFormat": "claim {{job_kind}} / {{outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 1000,
+      "type": "row",
+      "title": "Schema Diff, GitOps SQL, Progressive Rollouts & Governed MCP (v1.10.0)",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 133 },
+      "panels": []
+    },
+    {
+      "id": 36,
+      "type": "timeseries",
+      "title": "Cross-Target Schema Diff & Sensitive Disclosure Discovery",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 134 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (engine_family, outcome) (increase(controlhub_schema_diff_total[15m]))",
+          "legendFormat": "diff {{engine_family}} ({{outcome}})"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (engine, action) (increase(controlhub_disclosure_discovery_total[15m]))",
+          "legendFormat": "discovery {{engine}} ({{action}})"
+        }
+      ]
+    },
+    {
+      "id": 37,
+      "type": "timeseries",
+      "title": "GitOps SQL PR Webhook Intake by Provider & Outcome",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 134 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (provider, outcome) (increase(controlhub_gitops_webhooks_total[15m]))",
+          "legendFormat": "{{provider}} ({{outcome}})"
+        }
+      ]
+    },
+    {
+      "id": 38,
+      "type": "timeseries",
+      "title": "Progressive SQL Rollout Lifecycle & Fail-Stops",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 142 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (outcome) (increase(controlhub_rollout_runs_total[1h]))",
+          "legendFormat": "rollout {{outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 39,
+      "type": "timeseries",
+      "title": "Governed MCP Personal-Token Actions by Outcome",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 142 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (action, outcome) (increase(controlhub_mcp_governed_actions_total[15m]))",
+          "legendFormat": "{{action}} ({{outcome}})"
         }
       ]
     }

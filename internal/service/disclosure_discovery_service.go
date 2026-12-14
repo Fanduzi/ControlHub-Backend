@@ -40,6 +40,7 @@ type DisclosureDiscoveryService struct {
 	store         DisclosureDiscoveryStore
 	poolCache     *TargetPoolCache
 	clock         Clock
+	onDiscovery   func(engine, action string)
 	mysqlDBOpener func(dsn string) (*sql.DB, func(), error)
 	catalogFn     func(ctx context.Context, bound BoundTargetAccess, database, schema string) ([]dataclassification.ColumnMetadata, bool, int, error)
 }
@@ -70,6 +71,20 @@ func (s *DisclosureDiscoveryService) WithTargetPoolCache(cache *TargetPoolCache)
 	return s
 }
 
+// WithMetricsObserver attaches a zero-DB-scrape low-cardinality telemetry callback.
+func (s *DisclosureDiscoveryService) WithMetricsObserver(fn func(engine, action string)) *DisclosureDiscoveryService {
+	if s != nil {
+		s.onDiscovery = fn
+	}
+	return s
+}
+
+func (s *DisclosureDiscoveryService) observeDiscovery(engine, action string) {
+	if s != nil && s.onDiscovery != nil {
+		s.onDiscovery(engine, action)
+	}
+}
+
 // Discover performs read-only column metadata classification for an authorized
 // admin actor, cross-references existing query_result_disclosure_policies, and
 // emits a counts-only audit event.
@@ -82,7 +97,12 @@ func (s *DisclosureDiscoveryService) Discover(
 		return model.DisclosureDiscoveryResponse{}, ErrQueryCredentialForbidden
 	}
 	resp, err := s.runDiscoveryScan(ctx, actor, req, true)
-	return resp, err
+	if err != nil {
+		s.observeDiscovery(resp.Engine, "error")
+		return resp, err
+	}
+	s.observeDiscovery(resp.Engine, "scanned")
+	return resp, nil
 }
 
 // ApplySuggestions re-scans live catalog + current policy rows, verifies
@@ -131,7 +151,13 @@ func (s *DisclosureDiscoveryService) ApplySuggestions(
 		}
 	}
 
-	return s.store.ApplyTighteningBatchWithAudit(ctx, actor.ID, req.TargetResourceID, scan.DatabaseName, scan.SchemaName, req.Items)
+	applied, err := s.store.ApplyTighteningBatchWithAudit(ctx, actor.ID, req.TargetResourceID, scan.DatabaseName, scan.SchemaName, req.Items)
+	if err != nil {
+		s.observeDiscovery(scan.Engine, "error")
+		return empty, err
+	}
+	s.observeDiscovery(scan.Engine, "applied")
+	return applied, nil
 }
 
 func (s *DisclosureDiscoveryService) runDiscoveryScan(

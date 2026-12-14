@@ -364,3 +364,33 @@ groups:
         annotations:
           summary: "DDL runner heartbeat authentication, image-digest, or request rejections detected"
           description: "At least 3 pull-mode controlhub-ddl-runner heartbeats were rejected (bad/revoked chdr_* token, X-ControlHub-Runner-Image-Digest mismatch, or malformed payload; excludes internal DB errors recorded under outcome=error) over the last 15 minutes."
+
+  - name: controlhub.gitops_rollout
+    interval: 30s
+    rules:
+      - alert: ControlHubGitOpsWebhookAuthFailures
+        expr: sum by (provider) (increase(controlhub_gitops_webhooks_total{outcome="unauthorized"}[15m])) >= 5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Repeated GitOps SQL webhook authentication failures ({{ $labels.provider }})"
+          description: "At least 5 GitOps SQL PR webhook deliveries failed authentication for {{ $labels.provider }} over the last 15 minutes; check webhook signing secret rotation or unauthorized probing."
+
+      - alert: ControlHubRolloutFailStops
+        expr: sum(increase(controlhub_rollout_runs_total{outcome="failed"}[15m])) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Progressive SQL rollout fail-stop triggered"
+          description: "One or more multi-stage SQL rollout runs fail-stopped due to a failed, unknown, cancelled, or rolled-back child execution over the last 15 minutes; inspect /changes/rollouts before resuming or cancelling remaining targets."
+
+      - alert: ControlHubMCPGovernedDeniedSpike
+        expr: sum by (action) (increase(controlhub_mcp_governed_actions_total{outcome="denied"}[15m])) >= 10
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Spike in denied MCP governed calls on {{ $labels.action }}"
+          description: "At least 10 MCP machine-token calls to {{ $labels.action }} were denied (scope mismatch, non-production boundary, MFA policy, or service principal rejection) over the last 15 minutes; audit agent credentials and scope grants."

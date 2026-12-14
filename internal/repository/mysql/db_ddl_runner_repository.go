@@ -18,12 +18,28 @@ import (
 // DBDDLRunnerRepository persists pull-based external DDL runner registrations
 // in db_ddl_runners and executes lease-fenced runner protocol transitions.
 type DBDDLRunnerRepository struct {
-	db *sql.DB
+	db               *sql.DB
+	onRolloutOutcome func(outcome string)
 }
 
 // NewDBDDLRunnerRepository constructs a MySQL-backed DBDDLRunnerRepository.
 func NewDBDDLRunnerRepository(db *sql.DB) *DBDDLRunnerRepository {
 	return &DBDDLRunnerRepository{db: db}
+}
+
+// WithRolloutOutcomeObserver registers a post-commit callback invoked whenever
+// a pull-mode DDL runner job fail-stops or completes a parent SQL rollout run.
+func (r *DBDDLRunnerRepository) WithRolloutOutcomeObserver(fn func(outcome string)) *DBDDLRunnerRepository {
+	if r != nil {
+		r.onRolloutOutcome = fn
+	}
+	return r
+}
+
+func (r *DBDDLRunnerRepository) notifyRolloutOutcome(outcome string) {
+	if r != nil && r.onRolloutOutcome != nil && outcome != "" {
+		r.onRolloutOutcome(outcome)
+	}
 }
 
 const dbDDLRunnerSelectCols = `

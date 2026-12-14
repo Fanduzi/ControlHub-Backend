@@ -1,10 +1,10 @@
 # ControlHub Observability Pack
 
-Ready-to-import Prometheus alerting rules and Grafana dashboard aligned directly with the zero-DB-scrape metrics exported by `GET /metrics` (`internal/metrics/metrics.go`, `internal/metrics/metrics_ops.go`, `internal/metrics/metrics_scheduler.go`, `internal/metrics/metrics_phase3.go`, `internal/metrics/metrics_dbdiag.go`, and `internal/metrics/metrics_sqlexec.go`).
+Ready-to-import Prometheus alerting rules and Grafana dashboard aligned directly with the zero-DB-scrape metrics exported by `GET /metrics` (`internal/metrics/metrics.go`, `internal/metrics/metrics_ops.go`, `internal/metrics/metrics_scheduler.go`, `internal/metrics/metrics_phase3.go`, `internal/metrics/metrics_dbdiag.go`, `internal/metrics/metrics_sqlexec.go`, and `internal/metrics/metrics_v110.go`).
 
 ## Files
 
-- `prometheus-alerts.yaml`: Prometheus Operator `PrometheusRule` with **10 rule groups / 32 rules**:
+- `prometheus-alerts.yaml`: Prometheus Operator `PrometheusRule` with **11 rule groups / 35 rules**:
   - `controlhub.availability`: instance down, HTTP 5xx error ratio, HTTP P95 latency.
   - `controlhub.database`: control-plane MySQL pool saturation & connection waits.
   - `controlhub.governance`: auth audit / query evidence persistence failures, webhook queue drops & delivery failure rate, compliance evidence pack export failures.
@@ -15,8 +15,9 @@ Ready-to-import Prometheus alerting rules and Grafana dashboard aligned directly
   - `controlhub.sql_precheck`: live read-only SQL change precheck failure bursts and critical-risk SQL precheck spikes.
   - `controlhub.db_diagnostics`: database diagnostics poll failures, slow poll P95 latency, and unknown/unfinalized controlled remediation outcomes (`critical`).
   - `controlhub.sql_execution`: managed SQL change execution `unknown` outcomes (`critical`, lock held until admin reconciliation), rollback `unknown` outcomes (`critical`), execution/rollback high failure rate (`warning`), and pull-mode DDL runner heartbeat authentication/image-digest rejections (`warning`).
+  - `controlhub.gitops_rollout`: GitOps SQL webhook signature/token auth failures (`warning`), progressive SQL rollout fail-stops (`warning`), and agent-governed MCP denied action bursts (`warning`).
 - `prometheus-rules.yml`: Standalone Prometheus `rule_files` mirror of `prometheus-alerts.yaml` (`spec.groups`), mounted directly by `deploy/compose/` (`--profile observability`) and kept in exact structural parity by `internal/opscli/compose_systemd_artifacts_test.go`.
-- `grafana-dashboard.json`: Grafana dashboard (`uid: controlhub-ops`, `version: 6`, 35 visualization panels across 9 collapsible rows) covering Core Availability/HTTP/MySQL, Durable Outbox/Webhooks/Audit, SRE Incident/Escalation/Change/Runbook pipelines, Zero-Trust Integrations & Discovery, External Envelope KMS & Compliance Exports, Built-in Scheduler/Active Probes/TLS Scans/Expiry Radar, SQL Change Prechecks & Team SQL Snippets, Database Diagnostics & Controlled Remediation, and the **SQL Change Execution Engine (`v1.9.0`)**.
+- `grafana-dashboard.json`: Grafana dashboard (`uid: controlhub-ops`, `version: 7`, 39 visualization panels across 10 collapsible rows) covering Core Availability/HTTP/MySQL, Durable Outbox/Webhooks/Audit, SRE Incident/Escalation/Change/Runbook pipelines, Zero-Trust Integrations & Discovery, External Envelope KMS & Compliance Exports, Built-in Scheduler/Active Probes/TLS Scans/Expiry Radar, SQL Change Prechecks & Team SQL Snippets, Database Diagnostics & Controlled Remediation, SQL Change Execution Engine (`v1.9.0`), and **Schema Diff, GitOps SQL, Progressive Rollouts & Governed MCP (`v1.10.0`)**.
 
 ## SQL Change Execution Engine (`v1.9.0`) Metrics & Alerts
 
@@ -33,9 +34,21 @@ All `v1.9.0` execution and pull-mode DDL runner metrics are pre-seeded in-proces
 | `controlhub_ddl_runner_heartbeats_total` | Counter | `outcome` | Pull-mode `controlhub-ddl-runner` heartbeats (`ok`, `rejected`, `error`) |
 | `controlhub_ddl_runner_claims_total` | Counter | `job_kind`, `outcome` | Pull-mode runner claim outcomes (`claimed`, `empty`, `rejected`) |
 
+## Schema Diff, GitOps SQL, Progressive Rollouts & Governed MCP (`v1.10.0`) Metrics & Alerts
+
+All `v1.10.0` governance metrics are pre-seeded in-process atomics with zero SQL queries during `/metrics` scrapes:
+
+| Metric | Type | Labels | Description |
+|--------|------|--------|-------------|
+| `controlhub_schema_diff_total` | Counter | `engine_family`, `outcome` | Read-only live schema diff and change-creation outcomes (`mysql`, `postgresql`; `succeeded`, `truncated`, `created_change`, `denied`, `error`) |
+| `controlhub_disclosure_discovery_total` | Counter | `engine`, `action` | Tightening-only sensitive column auto-discovery scans and tightening applies (`mysql`, `postgresql`, `tidb`; `scanned`, `applied`, `error`) |
+| `controlhub_gitops_webhooks_total` | Counter | `provider`, `outcome` | GitOps SQL webhook deliveries (`github_actions`, `gitlab_ci`, `generic`; `ingested`, `duplicate`, `conflict`, `unauthorized`, `rate_limited`, `rejected`) |
+| `controlhub_rollout_runs_total` | Counter | `outcome` | Progressive multi-environment SQL rollout run lifecycle and terminal fail-stop/completion transitions (`created`, `stage_executed`, `paused`, `resumed`, `cancelled`, `completed`, `failed`) |
+| `controlhub_mcp_governed_actions_total` | Counter | `action`, `outcome` | Personal-token (`Bearer chmp_`) agent-governed MCP actions (`capabilities`, `schema_diff`, `disclosure_explain`, `sql_lint`, `sql_precheck`, `sql_draft`, `query_access_request`; `succeeded`, `denied`, `rate_limited`, `error`) |
+
 ## Cardinality & Scrape Safety
 
-- `GET /metrics` executes **zero SQL queries**; all `v1.2–v1.9` operational metric families are pre-seeded in-process with strictly closed-enum labels (`provider`, `result`, `severity`, `action`, `status`, `aggregate_type`, `source`, `operation`, `job_kind`, `protocol`, `item_kind`, `bucket`, `engine`, `risk_level`, `mode`, `action_kind`, `outcome`, `phase`, `execution_mode`, `environment_tier`, `final_outcome`) and never emit high-cardinality IDs (`resource_id`, `database_name`, `execution_key`, `runner_key`, `user_id`, `team_id`, `key_id`, `incident_key`, etc.).
+- `GET /metrics` executes **zero SQL queries**; all `v1.2–v1.10` operational metric families are pre-seeded in-process with strictly closed-enum labels (`provider`, `result`, `severity`, `action`, `status`, `aggregate_type`, `source`, `operation`, `job_kind`, `protocol`, `item_kind`, `bucket`, `engine`, `engine_family`, `risk_level`, `mode`, `action_kind`, `outcome`, `phase`, `execution_mode`, `environment_tier`, `final_outcome`) and never emit high-cardinality IDs (`resource_id`, `database_name`, `execution_key`, `runner_key`, `user_id`, `team_id`, `key_id`, `incident_key`, `rollout_key`, `commit_sha`, etc.).
 - `internal/opscli/observability_artifacts_test.go` verifies metric-name parity, PromQL label-key parity, balanced syntax, rule metadata, Grafana panel uniqueness, and forbidden high-cardinality label guards on every CI run.
 
 ## Usage

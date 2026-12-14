@@ -24,12 +24,10 @@ func registerPhase3Routes(
 		sqlDraftPersonalOrHuman := requireUserOrPersonalCredential(deps.MachineCredentialService, model.MachineScopeSQLChangeDraft, fresh)
 		router.With(requireUser).Get("/changes/{id}/sql-prechecks", handleListChangeSQLPrechecks(deps.SQLPrecheckService))
 		router.With(requireUser).Get("/changes/{id}/sql-prechecks/{precheckId}", handleGetChangeSQLPrecheck(deps.SQLPrecheckService))
-		router.Group(func(r chi.Router) {
-			r.Use(sqlDraftPersonalOrHuman)
-			r.Use(requireNonViewerActor(emitter))
-			r.Post("/changes/sql-lint", handleSQLLintPreview(deps.SQLPrecheckService, deps.PersonalQueryBudget))
-			r.Post("/changes/{id}/sql-prechecks", handleAttachChangeSQLPrecheck(deps.SQLPrecheckService, deps.PersonalQueryBudget))
-		})
+		router.With(observePersonalMCPAction(deps.MetricsRegistry, "sql_lint"), sqlDraftPersonalOrHuman, requireNonViewerActor(emitter)).
+			Post("/changes/sql-lint", handleSQLLintPreview(deps.SQLPrecheckService, deps.PersonalQueryBudget))
+		router.With(observePersonalMCPAction(deps.MetricsRegistry, "sql_precheck"), sqlDraftPersonalOrHuman, requireNonViewerActor(emitter)).
+			Post("/changes/{id}/sql-prechecks", handleAttachChangeSQLPrecheck(deps.SQLPrecheckService, deps.PersonalQueryBudget))
 	}
 
 	if deps.TeamSQLSnippetService != nil {

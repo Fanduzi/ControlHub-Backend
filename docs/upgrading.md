@@ -1,6 +1,6 @@
 # Upgrading & Operations Recovery Guide
 
-This document defines ControlHub's `v1.x` General Availability (GA) compatibility policy, zero-downtime rolling upgrade procedure (`v0.8.0 -> v0.9.0 -> v1.0.0 -> v1.1.0 -> v1.2.0 -> v1.3.0 -> v1.3.1 -> v1.4.0 -> v1.5.0 -> v1.5.1 -> v1.6.0 -> v1.7.0`), and break-glass operator recovery runbooks.
+This document defines ControlHub's `v1.x` General Availability (GA) compatibility policy, zero-downtime rolling upgrade procedure (`v0.8.0 -> ... -> v1.7.0 -> v1.8.0 -> v1.9.0 -> v1.10.0`), and break-glass operator recovery runbooks.
 
 ## 1. GA Compatibility Policy (`v1.x`)
 
@@ -27,7 +27,19 @@ Starting with `v1.0.0`, ControlHub adheres strictly to [Semantic Versioning 2.0.
 
 ---
 
-## 2. Zero-Downtime Rolling Upgrade Runbook (`v1.6.0 -> v1.7.0`)
+## 2. Zero-Downtime Rolling Upgrade Runbook (`v1.9.0 -> v1.10.0`)
+
+### What Changes in `v1.10.0` (`00064`)
+- **Pre-Upgrade Backup Requirement (Non-Transactional MySQL DDL)**:
+  - Migration `00064_gitops_rollout_pipelines_and_mcp_governance.sql` creates 7 tables (`gitops_sql_integrations`, `gitops_sql_deliveries`, `gitops_sql_revisions`, `sql_rollout_pipelines`, `sql_rollout_pipeline_targets`, `sql_rollout_runs`, `sql_rollout_run_targets`) and adds nullable `actor_machine_principal_id` columns on `change_requests`, `change_sql_prechecks`, and `query_access_requests`. Take a consistent logical/snapshot backup (`mysqldump --single-transaction --routines --triggers`) before running `controlhub migrate up`.
+- **10-Table Credential Vault & KMS Parity**:
+  - `gitops_sql_integrations` is Vault-sealed secret table #10 (webhook signing secret + optional status writeback token). `controlhub doctor --json` Check #4 (`credential_vault`) and `controlhub vault rewrap` automatically cover all 10 tables.
+- **Zero-DB-Scrape Observability**:
+  - Adds 5 closed-cardinality Prometheus metric families (`controlhub_schema_diff_total`, `controlhub_disclosure_discovery_total`, `controlhub_gitops_webhooks_total`, `controlhub_rollout_runs_total`, `controlhub_mcp_governed_actions_total`), alert group `controlhub.gitops_rollout`, and Grafana dashboard `version: 7` (Row 10, 39 panels).
+- **Guarded Rollback (`00064 -> 00063`)**:
+  - Roll all application replicas back to `v1.9.0` **before** attempting schema rollback. `guard_v110_phase6_down` refuses rollback with `SQLSTATE '45000'` while any v1.10.0 GitOps integration, revision, rollout pipeline, rollout run, or agent-attributed row exists.
+
+### Historical Notes: `v1.7.0` (`00061`)
 
 ControlHub supports direct sequential schema upgrades across versions (`v0.8.0` `00048` -> `v0.9.0` `00049` -> `v1.0.0` `00050` -> `v1.1.0` `00051` + `00052` -> `v1.2.0` `00053` + `00054` -> `v1.3.0` `00055` + `00056` -> `v1.3.1` `00056` -> `v1.4.0` `00057` + `00058` -> `v1.5.0` `00059` -> `v1.5.1` `00059` -> `v1.6.0` `00060` -> `v1.7.0` `00061`), verified against real MySQL 8.0/8.4 in `TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback` (including `61 -> 60 -> 61`, `61 -> 59 -> 61`, `61 -> 54 -> 61`, `61 -> 52 -> 61`, `61 -> 50 -> 61`, and `controlhub doctor --json`).
 

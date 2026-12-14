@@ -38,13 +38,14 @@ func buildSQLExecSubsystems(
 	planRepo := mysql.NewSQLExecPlanRepository(db)
 	execRepo := mysql.NewSQLExecRepository(db)
 	if metricsRegistry != nil {
+		runnerRepo.WithRolloutOutcomeObserver(metricsRegistry.RecordRolloutRun)
 		execRepo.WithSweptUnknownObserver(func(engine, executionMode string, isRollback bool) {
 			if isRollback {
 				metricsRegistry.RecordSQLExecRollback(engine, model.SQLExecStatusUnknown)
 				return
 			}
 			metricsRegistry.RecordSQLExecCompleted(engine, executionMode, model.SQLExecStatusUnknown, -1)
-		})
+		}).WithRolloutOutcomeObserver(metricsRegistry.RecordRolloutRun)
 	}
 
 	dsClient := sqlexec.NewDeltaScopeClient(sqlexec.DeltaScopeClientConfig{
@@ -73,6 +74,8 @@ func buildSQLExecSubsystems(
 	if metricsRegistry != nil {
 		runnerSvc.WithMetricsObserver(metricsRegistry)
 		execSvc.WithMetricsObserver(metricsRegistry)
+		gitopsSvc.WithMetricsObserver(metricsRegistry.RecordGitOpsWebhook)
+		rolloutSvc.WithMetricsObserver(metricsRegistry.RecordRolloutRun)
 	}
 
 	var worker *service.SQLExecWorker

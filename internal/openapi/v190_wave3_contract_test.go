@@ -15,8 +15,8 @@ func TestOpenAPIV190Wave3DDLRunnerAndFlashbackContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load openapi.yaml: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.9.0" {
-		t.Fatalf("info.version = %v, want 1.9.0", doc.Info)
+	if doc.Info == nil || doc.Info.Version != "1.10.0" {
+		t.Fatalf("info.version = %v, want 1.10.0", doc.Info)
 	}
 
 	// Dedicated ddlRunnerAuth security scheme must be defined.

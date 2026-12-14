@@ -81,10 +81,10 @@ func TestComposeAndSystemdDeploymentArtifacts(t *testing.T) {
 		}
 	}
 
-	// One-shot migrate service: v1.9.0, restart: "no", hardened non-root read-only.
+	// One-shot migrate service: v1.10.0, restart: "no", hardened non-root read-only.
 	migSvc := composeDoc.Services["migrate"]
-	if !strings.Contains(migSvc.Image, "ghcr.io/fanduzi/controlhub:v1.9.0") {
-		t.Fatalf("migrate image = %q, must pin ghcr.io/fanduzi/controlhub:v1.9.0", migSvc.Image)
+	if !strings.Contains(migSvc.Image, "ghcr.io/fanduzi/controlhub:v1.10.0") {
+		t.Fatalf("migrate image = %q, must pin ghcr.io/fanduzi/controlhub:v1.10.0", migSvc.Image)
 	}
 	if migSvc.Restart != "no" {
 		t.Fatalf("migrate restart = %q, want \"no\"", migSvc.Restart)
@@ -94,10 +94,10 @@ func TestComposeAndSystemdDeploymentArtifacts(t *testing.T) {
 	}
 	assertComposeContainerHardened(t, "migrate", migSvc)
 
-	// ControlHub API/Console service: v1.9.0, depends_on migrate completed, hardened, healthcheck /readyz, zero hardcoded secrets.
+	// ControlHub API/Console service: v1.10.0, depends_on migrate completed, hardened, healthcheck /readyz, zero hardcoded secrets.
 	chSvc := composeDoc.Services["controlhub"]
-	if !strings.Contains(chSvc.Image, "ghcr.io/fanduzi/controlhub:v1.9.0") {
-		t.Fatalf("controlhub image = %q, must pin ghcr.io/fanduzi/controlhub:v1.9.0", chSvc.Image)
+	if !strings.Contains(chSvc.Image, "ghcr.io/fanduzi/controlhub:v1.10.0") {
+		t.Fatalf("controlhub image = %q, must pin ghcr.io/fanduzi/controlhub:v1.10.0", chSvc.Image)
 	}
 	if len(chSvc.Ports) != 0 {
 		t.Fatalf("controlhub should stay internal behind caddy TLS (no public host ports), got %v", chSvc.Ports)
@@ -274,8 +274,8 @@ func TestComposeAndSystemdDeploymentArtifacts(t *testing.T) {
 	if !slices.Contains(runnerSvc.Profiles, "ddl-runner") {
 		t.Fatalf("ddl-runner must belong to profiles: [ddl-runner], got %v", runnerSvc.Profiles)
 	}
-	if !strings.Contains(runnerSvc.Image, "ghcr.io/fanduzi/controlhub-ddl-runner:v1.9.0") {
-		t.Fatalf("ddl-runner image = %q, must pin ghcr.io/fanduzi/controlhub-ddl-runner:v1.9.0", runnerSvc.Image)
+	if !strings.Contains(runnerSvc.Image, "ghcr.io/fanduzi/controlhub-ddl-runner:v1.10.0") {
+		t.Fatalf("ddl-runner image = %q, must pin ghcr.io/fanduzi/controlhub-ddl-runner:v1.10.0", runnerSvc.Image)
 	}
 	if len(runnerSvc.Ports) != 0 {
 		t.Fatalf("ddl-runner must NOT expose host ports (pull-only), got %v", runnerSvc.Ports)
@@ -407,8 +407,8 @@ func TestComposeAndSystemdDeploymentArtifacts(t *testing.T) {
 	composeEnvExamplePath := filepath.Join(composeDir, ".env.example")
 	composeEnvExample := parseEnvFile(t, composeEnvExamplePath)
 	assertEnvFileSourcesInPOSIXShell(t, composeEnvExamplePath, composeEnvExample["DATABASE_DSN"])
-	if composeEnvExample["CONTROLHUB_IMAGE"] != "ghcr.io/fanduzi/controlhub:v1.9.0" {
-		t.Fatalf("deploy/compose/.env.example CONTROLHUB_IMAGE = %q, want ghcr.io/fanduzi/controlhub:v1.9.0", composeEnvExample["CONTROLHUB_IMAGE"])
+	if composeEnvExample["CONTROLHUB_IMAGE"] != "ghcr.io/fanduzi/controlhub:v1.10.0" {
+		t.Fatalf("deploy/compose/.env.example CONTROLHUB_IMAGE = %q, want ghcr.io/fanduzi/controlhub:v1.10.0", composeEnvExample["CONTROLHUB_IMAGE"])
 	}
 	for _, k := range []string{"MYSQL_PASSWORD", "MYSQL_ROOT_PASSWORD", "JWT_SECRET", "CONTROLHUB_BFF_SESSION_KEY", "CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY", "CONTROLHUB_METRICS_TOKEN", "GRAFANA_ADMIN_PASSWORD"} {
 		if !strings.HasPrefix(composeEnvExample[k], "REPLACE_ME") {

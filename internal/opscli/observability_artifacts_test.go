@@ -36,7 +36,7 @@ var forbiddenHighCardinalityLabels = []string{
 func exportedControlHubMetricSchemas(t *testing.T) (string, map[string]map[string]struct{}) {
 	t.Helper()
 	zero := func() int64 { return 0 }
-	reg := metrics.NewRegistry("1.9.0").
+	reg := metrics.NewRegistry("1.10.0").
 		WithDBStats(stubDeployDBStats{}).
 		WithAuditCounters(zero, zero, zero).
 		WithWebhookCounters(zero, zero, zero)
@@ -397,7 +397,7 @@ func TestGrafanaDashboard_StrictVersionRowsPanelsAndPromQLParity(t *testing.T) {
 	if err := json.Unmarshal(raw, &dash); err != nil {
 		t.Fatalf("parse grafana-dashboard.json: %v", err)
 	}
-	if dash.UID != "controlhub-ops" || dash.Version < 6 || dash.Title == "" {
+	if dash.UID != "controlhub-ops" || dash.Version < 7 || dash.Title == "" {
 		t.Fatalf("unexpected dashboard metadata: uid=%q version=%d title=%q", dash.UID, dash.Version, dash.Title)
 	}
 
@@ -445,11 +445,11 @@ func TestGrafanaDashboard_StrictVersionRowsPanelsAndPromQLParity(t *testing.T) {
 	}
 	inspect(dash.Panels)
 
-	if rowCount < 9 {
-		t.Fatalf("expected >= 9 collapsible rows in grafana-dashboard.json, got %d", rowCount)
+	if rowCount < 10 {
+		t.Fatalf("expected >= 10 collapsible rows in grafana-dashboard.json, got %d", rowCount)
 	}
-	if vizCount < 35 {
-		t.Fatalf("expected >= 35 visualization panels in grafana-dashboard.json, got %d", vizCount)
+	if vizCount < 39 {
+		t.Fatalf("expected >= 39 visualization panels in grafana-dashboard.json, got %d", vizCount)
 	}
 
 	// Confirm every v1.2–v1.7 operational metric family is visualized on the dashboard.
@@ -485,6 +485,11 @@ func TestGrafanaDashboard_StrictVersionRowsPanelsAndPromQLParity(t *testing.T) {
 		"controlhub_sql_exec_reconcile_total",
 		"controlhub_ddl_runner_heartbeats_total",
 		"controlhub_ddl_runner_claims_total",
+		"controlhub_schema_diff_total",
+		"controlhub_disclosure_discovery_total",
+		"controlhub_gitops_webhooks_total",
+		"controlhub_rollout_runs_total",
+		"controlhub_mcp_governed_actions_total",
 	} {
 		if _, ok := referencedMetrics[mustVisualize]; !ok {
 			t.Fatalf("grafana-dashboard.json must visualize metric %q", mustVisualize)

@@ -407,12 +407,19 @@ func (r *SQLExecRepository) FinalizeExecutionWithAudit(ctx context.Context, in s
 		if err := insertOperationalAuditTx(ctx, tx, initiatedBy, &targetResID, "change.sql_execution.unknown", changes); err != nil {
 			return err
 		}
+		var rolloutTransition string
 		if rolloutLinked {
-			if err := syncParentRolloutAfterChildOutcomeTx(ctx, tx, rolloutRunID, model.SQLExecStatusUnknown, in.ErrorSummary, dbNow); err != nil {
-				return err
+			var sErr error
+			rolloutTransition, sErr = syncParentRolloutAfterChildOutcomeTx(ctx, tx, rolloutRunID, model.SQLExecStatusUnknown, in.ErrorSummary, dbNow)
+			if sErr != nil {
+				return sErr
 			}
 		}
-		return tx.Commit()
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		r.notifyRolloutOutcome(rolloutTransition)
+		return nil
 	}
 
 	parentOutcome := model.ChangeStatusCompleted
@@ -469,12 +476,19 @@ func (r *SQLExecRepository) FinalizeExecutionWithAudit(ctx context.Context, in s
 	if err := insertOutboxEventWithTypeTx(ctx, tx, "change_request", model.WebhookEventChangeCompleted, curChange.ID, nextChangeVer, fmt.Sprintf("change:%d:completed:v%d", curChange.ID, nextChangeVer), curChange.OwningTeamID, payloadJSON); err != nil {
 		return err
 	}
+	var rolloutTransition string
 	if rolloutLinked {
-		if err := syncParentRolloutAfterChildOutcomeTx(ctx, tx, rolloutRunID, in.Outcome, in.ErrorSummary, dbNow); err != nil {
-			return err
+		var sErr error
+		rolloutTransition, sErr = syncParentRolloutAfterChildOutcomeTx(ctx, tx, rolloutRunID, in.Outcome, in.ErrorSummary, dbNow)
+		if sErr != nil {
+			return sErr
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	r.notifyRolloutOutcome(rolloutTransition)
+	return nil
 }
 
 // SweepExpiredRunningExecutions moves any running execution whose lease has
@@ -688,16 +702,21 @@ func (r *SQLExecRepository) reconcileStaleRolloutFailStops(ctx context.Context) 
 			}
 			continue
 		}
-		if err := syncParentRolloutAfterChildOutcomeTx(ctx, tx, it.runID, childStatus, childReason, dbNow); err != nil {
+		rolloutTransition, err := syncParentRolloutAfterChildOutcomeTx(ctx, tx, it.runID, childStatus, childReason, dbNow)
+		if err != nil {
 			_ = tx.Rollback()
 			if firstErr == nil {
 				firstErr = err
 			}
 			continue
 		}
-		if err := tx.Commit(); err != nil && firstErr == nil {
-			firstErr = err
+		if err := tx.Commit(); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
+		r.notifyRolloutOutcome(rolloutTransition)
 	}
 	return firstErr
 }

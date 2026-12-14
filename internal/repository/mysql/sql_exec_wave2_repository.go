@@ -97,6 +97,7 @@ func (r *SQLExecRepository) ControlExecutionWithAudit(
 		return model.ChangeSQLExecution{}, service.ErrSQLExecInvalidState
 	}
 
+	var rolloutTransition string
 	switch req.Action {
 	case model.SQLExecSignalPause:
 		if curExec.SignalSeq > curExec.AckedSignalSeq && curExec.ControlSignal == model.SQLExecSignalCancel {
@@ -297,8 +298,10 @@ func (r *SQLExecRepository) ControlExecutionWithAudit(
 			if err := insertOutboxEventWithTypeTx(ctx, tx, "change_request", model.WebhookEventChangeCompleted, curChange.ID, nextChangeVer, fmt.Sprintf("change:%d:completed:v%d", curChange.ID, nextChangeVer), curChange.OwningTeamID, payloadJSON); err != nil {
 				return model.ChangeSQLExecution{}, err
 			}
-			if err := syncParentRolloutAfterChildOutcomeTx(ctx, tx, rolloutRunID, model.SQLExecStatusCancelled, cancelSummary, dbNow); err != nil {
-				return model.ChangeSQLExecution{}, err
+			var sErr error
+			rolloutTransition, sErr = syncParentRolloutAfterChildOutcomeTx(ctx, tx, rolloutRunID, model.SQLExecStatusCancelled, cancelSummary, dbNow)
+			if sErr != nil {
+				return model.ChangeSQLExecution{}, sErr
 			}
 		default:
 			return model.ChangeSQLExecution{}, service.ErrSQLExecInvalidState
@@ -399,6 +402,7 @@ func (r *SQLExecRepository) ControlExecutionWithAudit(
 	if err := tx.Commit(); err != nil {
 		return model.ChangeSQLExecution{}, fmt.Errorf("commit control sql execution tx: %w", err)
 	}
+	r.notifyRolloutOutcome(rolloutTransition)
 	return updated, nil
 }
 

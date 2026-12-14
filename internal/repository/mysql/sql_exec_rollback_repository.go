@@ -472,9 +472,12 @@ func (r *SQLExecRepository) FinalizeRollbackWithAudit(
 		}
 	}
 
+	var rolloutTransition string
 	if nextExecStatus == model.SQLExecStatusRolledBack || nextExecStatus == model.SQLExecStatusFailed || nextExecStatus == model.SQLExecStatusUnknown {
-		if err := syncParentRolloutAfterChildOutcomeTx(ctx, tx, rolloutRunID, nextExecStatus, in.ErrorSummary, dbNow); err != nil {
-			return model.ChangeSQLExecution{}, err
+		var sErr error
+		rolloutTransition, sErr = syncParentRolloutAfterChildOutcomeTx(ctx, tx, rolloutRunID, nextExecStatus, in.ErrorSummary, dbNow)
+		if sErr != nil {
+			return model.ChangeSQLExecution{}, sErr
 		}
 	}
 
@@ -491,5 +494,6 @@ func (r *SQLExecRepository) FinalizeRollbackWithAudit(
 	if err := tx.Commit(); err != nil {
 		return model.ChangeSQLExecution{}, fmt.Errorf("commit finalize rollback tx: %w", err)
 	}
+	r.notifyRolloutOutcome(rolloutTransition)
 	return updated, nil
 }

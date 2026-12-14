@@ -458,6 +458,10 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		queryDisclosureRepo,
 		RealClock{},
 	).WithTargetPoolCache(targetPools)
+	if metricsRegistry != nil {
+		schemaDiffSvc.WithMetricsObserver(metricsRegistry.RecordSchemaDiff)
+		disclosureDiscoverySvc.WithMetricsObserver(metricsRegistry.RecordDisclosureDiscovery)
+	}
 	mcpGovernanceSvc := service.NewMCPGovernanceService(
 		accessResolver,
 		mysql.NewChangeRequestRepository(db),
