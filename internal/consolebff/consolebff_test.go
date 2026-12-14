@@ -1420,3 +1420,34 @@ func TestDirectAPIRoutesBypassConsoleSPAForReadyzAndMetrics(t *testing.T) {
 		t.Fatalf("unexpected direct API paths: %v", seen)
 	}
 }
+
+func TestV110PureConsoleRoutesServeSPA(t *testing.T) {
+	cfg := testConfig(t, nil)
+	now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	sealed, err := Seal(SessionPayload{Token: testBearerToken, Role: "admin", Email: "admin@example.com"}, cfg, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("pure Console SPA route %s unexpectedly reached upstream API", r.URL.Path)
+		w.WriteHeader(http.StatusNotFound)
+	})
+	h := NewHandler(api, testConsoleFS(), &cfg, WithNow(func() time.Time { return now }))
+
+	for _, path := range []string{"/databases/schema-diff", "/changes/rollouts", "/changes/rollouts/42", "/settings/gitops-sql"} {
+		// Unauthenticated redirects to /login (Console gate, not API 401/404).
+		recAnon := httptest.NewRecorder()
+		h.ServeHTTP(recAnon, httptest.NewRequest(http.MethodGet, testLocalOrigin+path, nil))
+		if recAnon.Code != http.StatusTemporaryRedirect || !strings.HasPrefix(recAnon.Header().Get("Location"), "/login") {
+			t.Fatalf("anon GET %s = %d loc=%q, want 307 /login", path, recAnon.Code, recAnon.Header().Get("Location"))
+		}
+		// Authenticated serves SPA index.html.
+		reqAuth := httptest.NewRequest(http.MethodGet, testLocalOrigin+path, nil)
+		reqAuth.AddCookie(&http.Cookie{Name: SessionCookieName, Value: sealed})
+		recAuth := httptest.NewRecorder()
+		h.ServeHTTP(recAuth, reqAuth)
+		if recAuth.Code != http.StatusOK || !strings.Contains(recAuth.Body.String(), "controlhub-spa") {
+			t.Fatalf("auth GET %s = %d body=%q, want 200 SPA index.html", path, recAuth.Code, recAuth.Body.String())
+		}
+	}
+}

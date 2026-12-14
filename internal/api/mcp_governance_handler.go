@@ -41,6 +41,61 @@ func resolveHumanOrPersonalActor(ctx context.Context) (service.AuthenticatedUser
 	return actorFromContext(ctx)
 }
 
+type mcpGovernedMetricsRecorder interface {
+	RecordMCPGovernedAction(action, outcome string)
+}
+
+type mcpStatusCaptureWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *mcpStatusCaptureWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *mcpStatusCaptureWriter) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+// observePersonalMCPAction records zero-DB-scrape bounded counters on
+// controlhub_mcp_governed_actions_total strictly when a request authenticates
+// with a chmp_ machine token (human console traffic is excluded).
+func observePersonalMCPAction(rec mcpGovernedMetricsRecorder, action string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		if rec == nil {
+			return next
+		}
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			authHeader, hasSingle := singleAuthorizationHeader(r)
+			if !hasSingle || !strings.HasPrefix(authHeader, "Bearer chmp_") {
+				next.ServeHTTP(w, r)
+				return
+			}
+			cw := &mcpStatusCaptureWriter{ResponseWriter: w}
+			next.ServeHTTP(cw, r)
+			code := cw.status
+			if code == 0 {
+				code = http.StatusOK
+			}
+			switch {
+			case code >= 200 && code < 300:
+				rec.RecordMCPGovernedAction(action, "succeeded")
+			case code == http.StatusTooManyRequests:
+				rec.RecordMCPGovernedAction(action, "rate_limited")
+			case code == http.StatusUnauthorized || code == http.StatusForbidden:
+				rec.RecordMCPGovernedAction(action, "denied")
+			default:
+				rec.RecordMCPGovernedAction(action, "error")
+			}
+		})
+	}
+}
+
 func handleMCPCapabilities(budget service.PersonalQueryBudget) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")

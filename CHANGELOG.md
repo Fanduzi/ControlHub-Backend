@@ -4,6 +4,22 @@ All notable changes to ControlHub Backend are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.10.0] - 2026-12-14
+
+### Added
+- **Cross-Target Schema Diff & Tightening-Only Sensitive Column Auto-Discovery (Wave 1)** (#410):
+  - Added pure-Go `internal/schemadiff/` (MySQL 5.7/8.0/8.4, Percona, MariaDB, TiDB, PostgreSQL 14-17) and `internal/dataclassification/` (8 closed metadata rules, zero row reads).
+  - Added `POST /query/schema-diff`, `POST /query/schema-diff/create-change`, `POST /admin/query-disclosure-policies/discover`, and tightening-only `POST /admin/query-disclosure-policies/apply-suggestions` (`expectedDiffSha256` / `expectedScanSha256` CAS).
+- **GitOps SQL PR Intake/Adoption & Multi-Stage Progressive SQL Rollout Pipelines (Wave 2)** (#411):
+  - Added migration `00064_gitops_rollout_pipelines_and_mcp_governance.sql` adding 8 tables including Vault-sealed secret table #10 (`gitops_sql_integrations`), `gitops_sql_deliveries`, `gitops_sql_revisions`, `sql_rollout_pipelines`, `sql_rollout_pipeline_stages`, `sql_rollout_pipeline_stage_targets`, `sql_rollout_runs`, `sql_rollout_run_targets`, nullable `actor_machine_principal_id` attribution columns, and guarded `Down` procedure `guard_v110_down`.
+  - Added hardened public `POST /api/v1/gitops-sql-webhooks/{integrationKey}`, admin `/admin/gitops-sql-integrations*` & `/admin/gitops-sql/rewrap`, scoped `/gitops-sql-revisions*`, `/sql-rollout-pipelines*`, and `/sql-rollouts*` (`compile -> submit -> approve -> execute`, atomic canary confirmation, Step-Up TOTP, automatic fail-stop, `pause`/`resume`/`cancel`).
+- **Agent-Ready Governed MCP (Wave 3)** (#412):
+  - Added two personal-only scopes (`sql_change:draft`, `query_access:request`; 9 total personal scopes; strictly excluded from service principals and `viewer` accounts).
+  - Added `GET /mcp/capabilities`, `POST /changes/sql-draft`, and non-leaking `GET /query/disclosure-explain` (`shareable_only` vs admin `full_admin`), plus gated personal-token access to `POST /changes/sql-lint`, `POST /changes/{id}/sql-prechecks`, `POST /query/schema-diff` (`visibilityFiltered=true`, 768 KiB cap + `tablePrefix`), and `GET/POST /query-access-requests` (`target_access` only, IM one-click approval hard-blocked for agent-origin changes & JIT requests).
+  - Expanded `controlhub-mcp` from 28 -> 36 tools (`controlhub-query-mcp` unchanged at 5 tools).
+- **Zero-DB-Scrape Observability, Console BFF Routes & `1.10.0` Packaging (Wave 4)** (#413):
+  - Added `internal/metrics/metrics_v110.go` (5 closed-cardinality counters: `controlhub_schema_diff_total`, `controlhub_disclosure_discovery_total`, `controlhub_gitops_webhooks_total`, `controlhub_rollout_runs_total`, `controlhub_mcp_governed_actions_total`), Prometheus alert group `controlhub.gitops_rollout`, Grafana dashboard `version: 7` (Row 10, 39 panels), pure Console SPA routes (`/databases/schema-diff`, `/changes/rollouts`, `/changes/rollouts/{id}`), OpenAPI `1.10.0`, Helm chart `1.10.0`, and ADR `docs/decisions/2026-12-14-v110-schema-diff-gitops-rollouts-and-agent-mcp.md`.
+
 ## [1.7.0] - 2026-12-12
 
 ### Added

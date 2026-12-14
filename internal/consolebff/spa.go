@@ -57,16 +57,38 @@ func isDatabaseDiagnosticsConsoleRoute(p string) bool {
 	return err == nil && id > 0
 }
 
+// isRolloutsConsoleRoute matches ONLY the pure SPA paths /changes/rollouts and
+// /changes/rollouts/<positive-int> (REST API uses /sql-rollouts, so zero overlap).
+func isRolloutsConsoleRoute(p string) bool {
+	if p == "/changes/rollouts" {
+		return true
+	}
+	if !strings.HasPrefix(p, "/changes/rollouts/") {
+		return false
+	}
+	idSeg := strings.TrimPrefix(p, "/changes/rollouts/")
+	if len(idSeg) == 0 || idSeg[0] < '1' || idSeg[0] > '9' {
+		return false
+	}
+	for i := 1; i < len(idSeg); i++ {
+		if idSeg[i] < '0' || idSeg[i] > '9' {
+			return false
+		}
+	}
+	id, err := strconv.ParseUint(idSeg, 10, 64)
+	return err == nil && id > 0
+}
+
 // isPureConsoleRoute names SPA page paths that have zero overlap with ControlHub
 // REST API routes and therefore always enter the Console page gate on
 // unauthenticated GET/HEAD requests regardless of Accept header.
 func isPureConsoleRoute(p string) bool {
 	switch p {
-	case "/", "/login", "/overview", "/cmdb", "/databases", "/query", "/topology", "/audits", "/settings",
+	case "/", "/login", "/overview", "/cmdb", "/databases", "/databases/schema-diff", "/query", "/topology", "/audits", "/settings",
 		"/status", "/schedules", "/expiry-radar":
 		return true
 	}
-	return strings.HasPrefix(p, "/settings/") || isDatabaseDiagnosticsConsoleRoute(p)
+	return strings.HasPrefix(p, "/settings/") || isDatabaseDiagnosticsConsoleRoute(p) || isRolloutsConsoleRoute(p)
 }
 
 // acceptsHTML returns true only when the Accept header explicitly lists

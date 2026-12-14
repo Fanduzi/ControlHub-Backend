@@ -1789,9 +1789,12 @@ func markRolloutInProgressTx(ctx context.Context, tx *sql.Tx, runID uint64, stag
 
 // syncParentRolloutAfterChildOutcomeTx atomically propagates fail-stop or full
 // completion from a child execution back to its locked parent sql_rollout_runs row.
-func syncParentRolloutAfterChildOutcomeTx(ctx context.Context, tx *sql.Tx, runID uint64, childOutcome, reason string, dbNow time.Time) error {
+// Returns the terminal rollout status ("failed" or "completed") only when the
+// parent row actually transitioned into that state, so callers can record
+// post-commit Prometheus counters accurately.
+func syncParentRolloutAfterChildOutcomeTx(ctx context.Context, tx *sql.Tx, runID uint64, childOutcome, reason string, dbNow time.Time) (string, error) {
 	if runID == 0 {
-		return nil
+		return "", nil
 	}
 	nowStr := formatMySQLUTC(dbNow)
 	if childOutcome == model.SQLExecStatusFailed || childOutcome == model.SQLExecStatusUnknown ||
@@ -1799,15 +1802,21 @@ func syncParentRolloutAfterChildOutcomeTx(ctx context.Context, tx *sql.Tx, runID
 		if strings.TrimSpace(reason) == "" {
 			reason = fmt.Sprintf("fail-stop triggered by child execution status %s", childOutcome)
 		}
-		_, err := tx.ExecContext(ctx, `
+		res, err := tx.ExecContext(ctx, `
 			update sql_rollout_runs
 			set status = 'failed',
 			    paused_reason = ?,
 			    version = version + 1,
 			    updated_at = ?
-			where id = ? and status not in ('cancelled','completed')
+			where id = ? and status not in ('cancelled','completed','failed')
 		`, truncateUTF8Runes(reason, 500), nowStr, runID)
-		return err
+		if err != nil {
+			return "", err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			return model.SQLRolloutStatusFailed, nil
+		}
+		return "", nil
 	}
 	if childOutcome == model.SQLExecStatusSucceeded {
 		var pendingCount int
@@ -1818,10 +1827,10 @@ func syncParentRolloutAfterChildOutcomeTx(ctx context.Context, tx *sql.Tx, runID
 			where t.rollout_run_id = ?
 			  and coalesce(ex.status, '') <> 'succeeded'
 		`, runID).Scan(&pendingCount); err != nil {
-			return err
+			return "", err
 		}
 		if pendingCount == 0 {
-			_, err := tx.ExecContext(ctx, `
+			res, err := tx.ExecContext(ctx, `
 				update sql_rollout_runs
 				set status = 'completed',
 				    paused_reason = null,
@@ -1829,10 +1838,15 @@ func syncParentRolloutAfterChildOutcomeTx(ctx context.Context, tx *sql.Tx, runID
 				    updated_at = ?
 				where id = ? and status in ('draft','in_progress')
 			`, nowStr, runID)
-			return err
+			if err != nil {
+				return "", err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				return model.SQLRolloutStatusCompleted, nil
+			}
 		}
 	}
-	return nil
+	return "", nil
 }
 
 func truncateRunes(s string, maxRunes int) string {

@@ -66,7 +66,7 @@ func setupV190Wave3ControlPlane(t *testing.T, dbName string) *v190W3Env {
 		t.Fatalf("find owner: %v", err)
 	}
 
-	clk := &v180StepClock{now: time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)}
+	clk := &v180StepClock{now: time.Now().UTC().Truncate(30 * time.Second).Add(15 * time.Second)}
 	keyBytes := []byte("0123456789abcdef0123456789abcdef")
 	deps, parts := serverboot.Build(db, config.Config{
 		JWTSecret:                 authzIntegrationSecret,
@@ -82,6 +82,7 @@ func setupV190Wave3ControlPlane(t *testing.T, dbName string) *v190W3Env {
 	t.Cleanup(func() { parts.Close() })
 	deps.AuthService.WithClock(clk.Now)
 	parts.UserMFAService.WithClock(clk)
+	deps.QueryExecutionAuth.Clock = clk.Now
 	router := api.NewRouter(deps)
 	srv := httptest.NewServer(router)
 	t.Cleanup(srv.Close)

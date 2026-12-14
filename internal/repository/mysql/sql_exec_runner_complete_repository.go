@@ -128,9 +128,9 @@ func (r *DBDDLRunnerRepository) CompleteRunnerJobWithAudit(
 		resp, err = completeFlashbackPlanTx(ctx, tx, dbNowStr, curChange, execID, execKey, curStatus, initiatedBy, targetResID, runnerID, &ctrlParams, existingCoords, hasExistingCoords, req)
 		resp.Duration = -1
 	case model.DDLRunnerJobKindFlashbackApply:
-		resp, err = completeFlashbackApplyTx(ctx, tx, dbNow, dbNowStr, rolloutRunID, curChange, execID, execKey, curStatus, initiatedBy, targetResID, runnerID, &ctrlParams, req)
+		resp, err = completeFlashbackApplyTx(ctx, tx, dbNow, dbNowStr, rolloutRunID, curChange, execID, execKey, curStatus, initiatedBy, targetResID, runnerID, &ctrlParams, req, r.notifyRolloutOutcome)
 	default:
-		resp, err = completeMySQLGhostTx(ctx, tx, dbNow, dbNowStr, rolloutRunID, curChange, execID, execKey, curStatus, initiatedBy, targetResID, runnerID, existingCoords, hasExistingCoords, req)
+		resp, err = completeMySQLGhostTx(ctx, tx, dbNow, dbNowStr, rolloutRunID, curChange, execID, execKey, curStatus, initiatedBy, targetResID, runnerID, existingCoords, hasExistingCoords, req, r.notifyRolloutOutcome)
 		resp.Duration = ghostDur
 	}
 	if err != nil {
@@ -265,6 +265,7 @@ func completeFlashbackApplyTx(
 	initiatedBy, targetResID, runnerID uint64,
 	ctrlParams *model.SQLExecControlParams,
 	req model.DDLRunnerCompleteRequest,
+	notifyRollout func(string),
 ) (model.DDLRunnerCompleteResponse, error) {
 	if curStatus != model.SQLExecStatusRunning || ctrlParams.RunnerJob == nil || ctrlParams.RunnerJob.JobKind != model.DDLRunnerJobKindFlashbackApply {
 		return model.DDLRunnerCompleteResponse{}, service.ErrSQLExecInvalidState
@@ -452,14 +453,20 @@ func completeFlashbackApplyTx(
 		}
 	}
 
+	var rolloutTransition string
 	if nextExecStatus == model.SQLExecStatusRolledBack || nextExecStatus == model.SQLExecStatusFailed || nextExecStatus == model.SQLExecStatusUnknown {
-		if err := syncParentRolloutAfterChildOutcomeTx(ctx, tx, rolloutRunID, nextExecStatus, req.ErrorSummary, dbNow); err != nil {
-			return model.DDLRunnerCompleteResponse{}, err
+		var sErr error
+		rolloutTransition, sErr = syncParentRolloutAfterChildOutcomeTx(ctx, tx, rolloutRunID, nextExecStatus, req.ErrorSummary, dbNow)
+		if sErr != nil {
+			return model.DDLRunnerCompleteResponse{}, sErr
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
 		return model.DDLRunnerCompleteResponse{}, err
+	}
+	if notifyRollout != nil {
+		notifyRollout(rolloutTransition)
 	}
 	return model.DDLRunnerCompleteResponse{ExecutionID: execID, Status: nextExecStatus, Duration: applyDur}, nil
 }
@@ -477,6 +484,7 @@ func completeMySQLGhostTx(
 	existingCoords model.SQLExecRecoveryCoords,
 	hasExistingCoords bool,
 	req model.DDLRunnerCompleteRequest,
+	notifyRollout func(string),
 ) (model.DDLRunnerCompleteResponse, error) {
 	if curStatus != model.SQLExecStatusRunning && curStatus != model.SQLExecStatusAwaitingCutover && curStatus != model.SQLExecStatusPaused {
 		return model.DDLRunnerCompleteResponse{}, service.ErrSQLExecInvalidState
@@ -598,11 +606,15 @@ func completeMySQLGhostTx(
 		if err := insertOperationalAuditTx(ctx, tx, initiatedBy, &targetResID, "change.sql_execution.unknown", changes); err != nil {
 			return model.DDLRunnerCompleteResponse{}, err
 		}
-		if err := syncParentRolloutAfterChildOutcomeTx(ctx, tx, rolloutRunID, model.SQLExecStatusUnknown, req.ErrorSummary, dbNow); err != nil {
+		rolloutTransition, err := syncParentRolloutAfterChildOutcomeTx(ctx, tx, rolloutRunID, model.SQLExecStatusUnknown, req.ErrorSummary, dbNow)
+		if err != nil {
 			return model.DDLRunnerCompleteResponse{}, err
 		}
 		if err := tx.Commit(); err != nil {
 			return model.DDLRunnerCompleteResponse{}, err
+		}
+		if notifyRollout != nil {
+			notifyRollout(rolloutTransition)
 		}
 		return model.DDLRunnerCompleteResponse{ExecutionID: execID, Status: model.SQLExecStatusUnknown}, nil
 	}
@@ -654,11 +666,15 @@ func completeMySQLGhostTx(
 	if err := insertOutboxEventWithTypeTx(ctx, tx, "change_request", model.WebhookEventChangeCompleted, curChange.ID, nextChangeVer, fmt.Sprintf("change:%d:completed:v%d", curChange.ID, nextChangeVer), curChange.OwningTeamID, payloadJSON); err != nil {
 		return model.DDLRunnerCompleteResponse{}, err
 	}
-	if err := syncParentRolloutAfterChildOutcomeTx(ctx, tx, rolloutRunID, outcome, outcomeSummary, dbNow); err != nil {
+	rolloutTransition, err := syncParentRolloutAfterChildOutcomeTx(ctx, tx, rolloutRunID, outcome, outcomeSummary, dbNow)
+	if err != nil {
 		return model.DDLRunnerCompleteResponse{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return model.DDLRunnerCompleteResponse{}, err
+	}
+	if notifyRollout != nil {
+		notifyRollout(rolloutTransition)
 	}
 	return model.DDLRunnerCompleteResponse{ExecutionID: execID, Status: outcome}, nil
 }

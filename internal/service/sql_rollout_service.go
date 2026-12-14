@@ -94,10 +94,25 @@ func ComputeStagePlansDigest(targets []model.SQLRolloutRunTargetView) string {
 // SQLRolloutService orchestrates multi-stage progressive SQL rollouts strictly
 // as a coordinator over first-class v1.9.0 child ChangeRequests and executions.
 type SQLRolloutService struct {
-	repo    SQLRolloutRepository
-	planSvc SQLRolloutPlanCompiler
-	execSvc SQLRolloutExecAdmitter
-	clock   Clock
+	repo      SQLRolloutRepository
+	planSvc   SQLRolloutPlanCompiler
+	execSvc   SQLRolloutExecAdmitter
+	clock     Clock
+	onRollout func(outcome string)
+}
+
+// WithMetricsObserver attaches a zero-DB-scrape rollout lifecycle telemetry callback.
+func (s *SQLRolloutService) WithMetricsObserver(fn func(outcome string)) *SQLRolloutService {
+	if s != nil {
+		s.onRollout = fn
+	}
+	return s
+}
+
+func (s *SQLRolloutService) observeRollout(outcome string) {
+	if s != nil && s.onRollout != nil {
+		s.onRollout(outcome)
+	}
 }
 
 // NewSQLRolloutService constructs a SQLRolloutService.
@@ -219,7 +234,12 @@ func (s *SQLRolloutService) CreateRun(ctx context.Context, actor AuthenticatedUs
 	}
 	sum := sha256.Sum256([]byte(req.SQL))
 	sqlSHA := hex.EncodeToString(sum[:])
-	return s.repo.CreateRunWithChildrenTx(ctx, actor, req, sqlSHA, s.clock.Now().UTC().Truncate(time.Microsecond))
+	created, err := s.repo.CreateRunWithChildrenTx(ctx, actor, req, sqlSHA, s.clock.Now().UTC().Truncate(time.Microsecond))
+	if err != nil {
+		return model.SQLRolloutRun{}, err
+	}
+	s.observeRollout("created")
+	return created, nil
 }
 
 // CompileStage compiles immutable v1.9.0 execution plans for every draft target in stageOrdinal.
@@ -439,7 +459,12 @@ func (s *SQLRolloutService) PauseRun(ctx context.Context, actor AuthenticatedUse
 	if err := req.Validate(); err != nil {
 		return model.SQLRolloutRun{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
 	}
-	return s.repo.PauseRunTx(ctx, actor, runID, strings.TrimSpace(req.Reason), s.clock.Now().UTC().Truncate(time.Microsecond))
+	paused, err := s.repo.PauseRunTx(ctx, actor, runID, strings.TrimSpace(req.Reason), s.clock.Now().UTC().Truncate(time.Microsecond))
+	if err != nil {
+		return model.SQLRolloutRun{}, err
+	}
+	s.observeRollout("paused")
+	return paused, nil
 }
 
 func (s *SQLRolloutService) ResumeRun(ctx context.Context, actor AuthenticatedUser, runID uint64) (model.SQLRolloutRun, error) {
@@ -449,7 +474,16 @@ func (s *SQLRolloutService) ResumeRun(ctx context.Context, actor AuthenticatedUs
 	if runID == 0 {
 		return model.SQLRolloutRun{}, fmt.Errorf("%w: runId must be positive", ErrValidationFailed)
 	}
-	return s.repo.ResumeRunTx(ctx, actor, runID, s.clock.Now().UTC().Truncate(time.Microsecond))
+	resumed, err := s.repo.ResumeRunTx(ctx, actor, runID, s.clock.Now().UTC().Truncate(time.Microsecond))
+	if err != nil {
+		return model.SQLRolloutRun{}, err
+	}
+	if resumed.Status == model.SQLRolloutStatusCompleted {
+		s.observeRollout("completed")
+	} else {
+		s.observeRollout("resumed")
+	}
+	return resumed, nil
 }
 
 func (s *SQLRolloutService) CancelRun(ctx context.Context, actor AuthenticatedUser, runID uint64) (model.SQLRolloutRun, error) {
@@ -459,7 +493,12 @@ func (s *SQLRolloutService) CancelRun(ctx context.Context, actor AuthenticatedUs
 	if runID == 0 {
 		return model.SQLRolloutRun{}, fmt.Errorf("%w: runId must be positive", ErrValidationFailed)
 	}
-	return s.repo.CancelRunTx(ctx, actor, runID, s.clock.Now().UTC().Truncate(time.Microsecond))
+	cancelled, err := s.repo.CancelRunTx(ctx, actor, runID, s.clock.Now().UTC().Truncate(time.Microsecond))
+	if err != nil {
+		return model.SQLRolloutRun{}, err
+	}
+	s.observeRollout("cancelled")
+	return cancelled, nil
 }
 
 func findRolloutStage(stages []model.SQLRolloutStageView, ordinal uint32) (model.SQLRolloutStageView, bool) {

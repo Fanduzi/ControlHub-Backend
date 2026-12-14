@@ -11,7 +11,7 @@ import (
 )
 
 // checkDoctorCredentialVault executes Check #4 (credential_vault), inspecting
-// all 9 Vault-sealed secret tables for legacy-keyed envelopes while gracefully
+// all 10 Vault-sealed secret tables for legacy-keyed envelopes while gracefully
 // skipping tables absent on older schemas (ADR-6 / C-W1-P0-6).
 func checkDoctorCredentialVault(ctx context.Context, getenv func(string) string, db *sql.DB) DoctorCheck {
 	_, _, legacyKeys, err := config.ParseCredentialEncryptionConfig(

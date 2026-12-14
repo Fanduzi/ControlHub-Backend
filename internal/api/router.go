@@ -429,19 +429,21 @@ func NewRouter(deps Dependencies) *chi.Mux {
 			},
 			fresh,
 		)
-		router.With(diffPersonalOrHuman, requireNonViewerActor(emitter)).Post("/query/schema-diff", handleSchemaDiffCompare(deps.SchemaDiffService, deps.PersonalQueryBudget))
+		router.With(observePersonalMCPAction(deps.MetricsRegistry, "schema_diff"), diffPersonalOrHuman, requireNonViewerActor(emitter)).Post("/query/schema-diff", handleSchemaDiffCompare(deps.SchemaDiffService, deps.PersonalQueryBudget))
 		router.With(fresh, requireNonViewerActor(emitter)).Post("/query/schema-diff/create-change", handleSchemaDiffCreateChange(deps.SchemaDiffService))
 	}
 	// Wave 3 Agent-Ready MCP Capabilities & Governed Draft / Masking Explain routes.
-	router.With(requireUserOrPersonalAnyCredential(deps.MachineCredentialService, allPersonalMCPScopes, requireUser)).
+	router.With(observePersonalMCPAction(deps.MetricsRegistry, "capabilities"), requireUserOrPersonalAnyCredential(deps.MachineCredentialService, allPersonalMCPScopes, requireUser)).
 		Get("/mcp/capabilities", handleMCPCapabilities(deps.PersonalQueryBudget))
 	if deps.MCPGovernanceService != nil {
 		fresh := requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter)
 		router.With(
+			observePersonalMCPAction(deps.MetricsRegistry, "sql_draft"),
 			requireUserOrPersonalCredential(deps.MachineCredentialService, model.MachineScopeSQLChangeDraft, fresh),
 			requireNonViewerActor(emitter),
 		).Post("/changes/sql-draft", handleCreateChangeSQLDraft(deps.MCPGovernanceService, deps.PersonalQueryBudget))
 		router.With(
+			observePersonalMCPAction(deps.MetricsRegistry, "disclosure_explain"),
 			requireUserOrPersonalAnyCredential(
 				deps.MachineCredentialService,
 				[]model.MachineScope{model.MachineScopeGovernedSelect, model.MachineScopeQueryAccessRequest},
@@ -486,8 +488,8 @@ func NewRouter(deps Dependencies) *chi.Mux {
 	if deps.QueryAccessRequestService != nil {
 		fresh := requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter)
 		qarPersonalOrHuman := requireUserOrPersonalCredential(deps.MachineCredentialService, model.MachineScopeQueryAccessRequest, fresh)
-		router.With(qarPersonalOrHuman).Post("/query-access-requests", handleCreateQueryAccessRequest(deps.QueryAccessRequestService, deps.PersonalQueryBudget))
-		router.With(qarPersonalOrHuman).Get("/query-access-requests", handleListQueryAccessRequests(deps.QueryAccessRequestService, deps.PersonalQueryBudget))
+		router.With(observePersonalMCPAction(deps.MetricsRegistry, "query_access_request"), qarPersonalOrHuman).Post("/query-access-requests", handleCreateQueryAccessRequest(deps.QueryAccessRequestService, deps.PersonalQueryBudget))
+		router.With(observePersonalMCPAction(deps.MetricsRegistry, "query_access_request"), qarPersonalOrHuman).Get("/query-access-requests", handleListQueryAccessRequests(deps.QueryAccessRequestService, deps.PersonalQueryBudget))
 		router.Group(func(r chi.Router) {
 			r.Use(fresh)
 			r.Post("/query-access-requests/{id}/cancel", handleCancelQueryAccessRequest(deps.QueryAccessRequestService))

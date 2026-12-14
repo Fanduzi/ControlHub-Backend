@@ -111,7 +111,7 @@ func TestV110Wave3_MySQL80_AgentGovernedMCP_EndToEnd(t *testing.T) {
 		t.Fatalf("find owner: %v", err)
 	}
 
-	clk := &v180StepClock{now: time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC)}
+	clk := &v180StepClock{now: time.Now().UTC().Truncate(30 * time.Second).Add(15 * time.Second)}
 	keyBytes := []byte("0123456789abcdef0123456789abcdef")
 	deps, parts := serverboot.Build(db, config.Config{
 		JWTSecret:                 authzIntegrationSecret,
@@ -127,6 +127,7 @@ func TestV110Wave3_MySQL80_AgentGovernedMCP_EndToEnd(t *testing.T) {
 	defer parts.Close()
 	deps.AuthService.WithClock(clk.Now)
 	parts.UserMFAService.WithClock(clk)
+	deps.QueryExecutionAuth.Clock = clk.Now
 	router := api.NewRouter(deps)
 
 	adminToken := mustLogin(t, router, "v110-w3-admin@example.com", "secret123")

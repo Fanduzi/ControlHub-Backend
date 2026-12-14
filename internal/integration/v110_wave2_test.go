@@ -298,7 +298,7 @@ func TestV110Wave2_GitOpsWebhookAdoptionAndVault10(t *testing.T) {
 	}))
 	defer statusSrv.Close()
 
-	clk := &v180StepClock{now: time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)}
+	clk := &v180StepClock{now: time.Now().UTC().Truncate(30 * time.Second).Add(15 * time.Second)}
 	key1 := []byte("0123456789abcdef0123456789abcdef")
 	deps, parts := serverboot.Build(db, config.Config{
 		JWTSecret:                 authzIntegrationSecret,
@@ -314,6 +314,7 @@ func TestV110Wave2_GitOpsWebhookAdoptionAndVault10(t *testing.T) {
 	defer parts.Close()
 	deps.AuthService.WithClock(clk.Now)
 	parts.UserMFAService.WithClock(clk)
+	deps.QueryExecutionAuth.Clock = clk.Now
 	// Inject a test commit-status client that forwards to our mock TLS server.
 	if gs, ok := deps.GitOpsSQLService.(*service.GitOpsSQLService); ok {
 		gs.WithStatusClient(testStatusClient{client: statusSrv.Client()})
@@ -697,7 +698,7 @@ func TestV110Wave2_ProgressiveRolloutEndToEnd(t *testing.T) {
 		t.Fatalf("find owner: %v", err)
 	}
 
-	clk := &v180StepClock{now: time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)}
+	clk := &v180StepClock{now: time.Now().UTC().Truncate(30 * time.Second).Add(15 * time.Second)}
 	deps, parts := serverboot.Build(db, config.Config{
 		JWTSecret:                 authzIntegrationSecret,
 		CredentialEncryptionKeyID: "k1",
@@ -712,6 +713,7 @@ func TestV110Wave2_ProgressiveRolloutEndToEnd(t *testing.T) {
 	defer parts.Close()
 	deps.AuthService.WithClock(clk.Now)
 	parts.UserMFAService.WithClock(clk)
+	deps.QueryExecutionAuth.Clock = clk.Now
 	router := api.NewRouter(deps)
 
 	adminToken := mustLogin(t, router, adminEmail, "secret123")
