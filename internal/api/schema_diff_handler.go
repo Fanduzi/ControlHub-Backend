@@ -17,12 +17,16 @@ type schemaDiffAPI interface {
 	CreateManagedChange(ctx context.Context, actor service.AuthenticatedUser, req model.SchemaDiffCreateChangeRequest) (model.SchemaDiffCreateChangeResponse, error)
 }
 
-func handleSchemaDiffCompare(svc schemaDiffAPI) http.HandlerFunc {
+func handleSchemaDiffCompare(svc schemaDiffAPI, budget ...service.PersonalQueryBudget) http.HandlerFunc {
+	var personalBudget service.PersonalQueryBudget
+	if len(budget) > 0 {
+		personalBudget = budget[0]
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		actor, ok := actorFromContext(r.Context())
+		actor, ok := resolveHumanOrPersonalActor(r.Context())
 		if !ok {
-			writeJSONError(w, http.StatusInternalServerError, "internal_error", "authenticated actor missing")
+			writeMachineCredentialError(w, service.ErrMachineScopeDenied)
 			return
 		}
 		var req model.SchemaDiffRequest
@@ -30,8 +34,15 @@ func handleSchemaDiffCompare(svc schemaDiffAPI) http.HandlerFunc {
 			writeJSONError(w, status, code, msg)
 			return
 		}
-		resp, err := svc.Compare(r.Context(), actor, req)
-		if err != nil {
+		var resp model.SchemaDiffResponse
+		if err := runPersonalSRECall(r.Context(), personalBudget, func(ctx context.Context) error {
+			var callErr error
+			resp, callErr = svc.Compare(ctx, actor, req)
+			return callErr
+		}); err != nil {
+			if writePersonalSREError(w, err) {
+				return
+			}
 			writeSchemaDiffError(w, err)
 			return
 		}
@@ -98,6 +109,10 @@ func writeSchemaDiffError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusForbidden, "dsn_binding_mismatch", err.Error())
 	case errors.Is(err, service.ErrSchemaConnectionNotFound):
 		writeJSONError(w, http.StatusNotFound, "query_connection_not_found", err.Error())
+	case errors.Is(err, service.ErrQueryTargetNotFound):
+		writeJSONError(w, http.StatusNotFound, "query_target_not_found", err.Error())
+	case errors.Is(err, service.ErrQueryNotAllowed):
+		writeJSONError(w, http.StatusForbidden, "query_not_allowed", err.Error())
 	case errors.Is(err, service.ErrSchemaNotFound):
 		writeJSONError(w, http.StatusNotFound, "schema_not_found", err.Error())
 	case errors.Is(err, service.ErrResourceNotFound):

@@ -26,6 +26,8 @@ var knownFullTools = map[string]struct{}{
 	"list_governance_windows": {}, "list_runbooks": {}, "get_runbook": {}, "dry_run_runbook": {},
 	"get_sre_metrics": {}, "list_service_slos": {}, "list_discovery_runs": {},
 	"get_postmortem_draft": {}, "save_postmortem_draft": {},
+	"get_mcp_capabilities": {}, "lint_sql_change": {}, "create_sql_change_draft": {}, "run_sql_change_precheck": {},
+	"diff_database_schema": {}, "explain_column_masking": {}, "list_my_query_access_requests": {}, "request_query_access": {},
 }
 
 func validateAllowedTools(raw []string) ([]string, map[string]struct{}, error) {
@@ -309,6 +311,7 @@ func buildFullServerInstructions(allowed map[string]struct{}) string {
 		{"inventory", []string{"list_resources", "get_resource_profile"}},
 		{"topology", []string{"traverse_topology", "get_blast_radius"}},
 		{"SRE operations", []string{"list_incidents", "get_incident", "list_changes", "get_change", "list_governance_windows", "list_runbooks", "get_runbook", "dry_run_runbook", "get_sre_metrics", "list_service_slos", "list_discovery_runs", "get_postmortem_draft", "save_postmortem_draft"}},
+		{"SQL change governance and access", []string{"get_mcp_capabilities", "lint_sql_change", "create_sql_change_draft", "run_sql_change_precheck", "diff_database_schema", "explain_column_masking", "list_my_query_access_requests", "request_query_access"}},
 		{"investigation", []string{"get_service_investigation", "get_deployment_investigation", "list_investigations", "get_investigation", "save_investigation_draft"}},
 		{"explain", []string{"explain_query"}},
 		{"governed query", []string{"list_targets", "describe_table", "run_readonly_query", "search_redis_keys", "get_pg_lock_evidence"}},
@@ -345,6 +348,9 @@ func buildFullServerInstructions(allowed map[string]struct{}) string {
 	if has("save_postmortem_draft") {
 		parts = append(parts, "save_postmortem_draft writes strictly to the token owner's private postmortem draft; a human operator must explicitly promote it in ControlHub Console.")
 	}
+	if has("create_sql_change_draft", "run_sql_change_precheck", "request_query_access") {
+		parts = append(parts, "SQL change drafts, prechecks, and query access requests stay draft or pending for human review in ControlHub Console and never approve or execute changes.")
+	}
 	return strings.Join(parts, " ")
 }
 
@@ -365,6 +371,7 @@ func NewFullServerWithOptions(up *Upstream, opts ServerOptions) (*mcp.Server, er
 	registerQueryTools(s, c, allowed)
 	registerFullStackTools(s, c, allowed)
 	registerSRETools(s, c, allowed)
+	registerGovernedTools(s, c, allowed)
 	return s, nil
 }
 

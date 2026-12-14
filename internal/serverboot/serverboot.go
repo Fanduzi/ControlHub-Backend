@@ -449,12 +449,21 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		mysql.NewChangeRequestRepository(db),
 		queryExecutionRepo,
 		RealClock{},
-	).WithTargetPoolCache(targetPools).WithActiveQueryRegistry(queryExecutionSvc.ActiveQueryRegistry())
+	).WithTargetPoolCache(targetPools).
+		WithActiveQueryRegistry(queryExecutionSvc.ActiveQueryRegistry()).
+		WithDisclosurePolicyReader(queryDisclosureRepo).
+		WithPGHTTPEntries(cfg.PGHTTPEntries)
 	disclosureDiscoverySvc := service.NewDisclosureDiscoveryService(
 		accessResolver,
 		queryDisclosureRepo,
 		RealClock{},
 	).WithTargetPoolCache(targetPools)
+	mcpGovernanceSvc := service.NewMCPGovernanceService(
+		accessResolver,
+		mysql.NewChangeRequestRepository(db),
+		queryDisclosureRepo,
+		RealClock{},
+	).WithTargetPoolCache(targetPools).WithPGHTTPEntries(cfg.PGHTTPEntries)
 
 	loginRateLimiter := api.NewLoginRateLimiter(time.Now)
 	if db != nil {
@@ -510,6 +519,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			SQLExecService:                 sqlExec.execSvc,
 			GitOpsSQLService:               sqlExec.gitopsSvc,
 			SQLRolloutService:              sqlExec.rolloutSvc,
+			MCPGovernanceService:           mcpGovernanceSvc,
 			PersonalQueryBudget:            personalBudget,
 			ReadinessChecker:               readinessChecker,
 			MetricsRegistry:                metricsRegistry,

@@ -305,9 +305,15 @@ func TestOpenAPIFuzz(t *testing.T) {
 			mysql.NewChangeRequestRepository(db),
 			queryExecutionRepo,
 			wallClock{},
-		).WithTargetPoolCache(targetPools).WithActiveQueryRegistry(queryExecutionSvc.ActiveQueryRegistry()),
+		).WithTargetPoolCache(targetPools).WithActiveQueryRegistry(queryExecutionSvc.ActiveQueryRegistry()).WithDisclosurePolicyReader(queryDisclosureRepo),
 		DisclosureDiscoveryService: service.NewDisclosureDiscoveryService(
 			accessResolver,
+			queryDisclosureRepo,
+			wallClock{},
+		).WithTargetPoolCache(targetPools),
+		MCPGovernanceService: service.NewMCPGovernanceService(
+			accessResolver,
+			mysql.NewChangeRequestRepository(db),
 			queryDisclosureRepo,
 			wallClock{},
 		).WithTargetPoolCache(targetPools),

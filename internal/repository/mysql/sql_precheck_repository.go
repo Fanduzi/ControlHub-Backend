@@ -28,7 +28,7 @@ const sqlPrecheckSelectCols = `
 	p.target_resource_id, p.target_environment_tier, p.database_name, p.schema_name,
 	p.sql_text, p.sql_sha256, p.statement_count, p.risk_level,
 	p.has_critical_findings, p.findings_truncated, p.findings_json,
-	p.live_check_status, p.impact_json, p.created_by_user_id,
+	p.live_check_status, p.impact_json, p.created_by_user_id, p.actor_machine_principal_id,
 	date_format(p.created_at, '%Y-%m-%d %H:%i:%s.%f')
 `
 
@@ -36,7 +36,8 @@ const sqlPrecheckSelectCols = `
 // running out-of-transaction live target inspection.
 func (r *SQLPrecheckRepository) GetChangeRequestPrecheckParent(ctx context.Context, changeID uint64) (service.ChangePrecheckParent, error) {
 	query := `
-		select c.id, c.status, c.execution_kind, lower(hex(c.spec_sha256)), c.resource_id,
+		select c.id, c.status, c.execution_kind, lower(hex(c.spec_sha256)),
+		       c.requester_user_id, c.actor_machine_principal_id, c.resource_id,
 		       c.scope_environment_id, c.scope_owner_id, e.tier,
 		       (select p.sql_sha256 from change_sql_prechecks p where p.change_request_id = c.id order by p.id desc limit 1)
 		from change_requests c
@@ -51,19 +52,21 @@ func (r *SQLPrecheckRepository) GetChangeRequestPrecheckParent(ctx context.Conte
 	var (
 		out      service.ChangePrecheckParent
 		specHex  string
+		actorMP  sql.Null[uint64]
 		resID    sql.Null[uint64]
 		envID    sql.Null[uint64]
 		ownerID  sql.Null[uint64]
 		envTier  sql.NullString
 		latestSH sql.NullString
 	)
-	if err := r.db.QueryRowContext(ctx, query, args...).Scan(&out.ID, &out.Status, &out.ExecutionKind, &specHex, &resID, &envID, &ownerID, &envTier, &latestSH); err != nil {
+	if err := r.db.QueryRowContext(ctx, query, args...).Scan(&out.ID, &out.Status, &out.ExecutionKind, &specHex, &out.RequesterUserID, &actorMP, &resID, &envID, &ownerID, &envTier, &latestSH); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return service.ChangePrecheckParent{}, service.ErrChangeRequestNotFound
 		}
 		return service.ChangePrecheckParent{}, fmt.Errorf("get change precheck parent: %w", err)
 	}
 	out.SpecSHA256 = specHex
+	out.ActorMachinePrincipalID = nullUint64ToPtr(actorMP)
 	out.ResourceID = nullUint64ToPtr(resID)
 	out.ScopeEnvironmentID = nullUint64ToPtr(envID)
 	out.ScopeOwnerID = nullUint64ToPtr(ownerID)
@@ -221,6 +224,22 @@ func (r *SQLPrecheckRepository) AttachChangeSQLPrecheckWithAudit(
 	if cur.ExecutionKind == model.ChangeExecutionKindManagedSQL && cur.Status != model.ChangeStatusDraft {
 		return model.ChangeSQLPrecheck{}, service.ErrChangeInvalidTransition
 	}
+	if in.ActorMachinePrincipalID != nil && *in.ActorMachinePrincipalID > 0 {
+		// Personal machine tokens may ONLY attach prechecks to their own agent-origin
+		// draft changes on verified non-production targets (P0-1 & Wave 3 contract).
+		if cur.Status != model.ChangeStatusDraft {
+			return model.ChangeSQLPrecheck{}, service.ErrChangeInvalidTransition
+		}
+		if cur.RequesterUserID != actor.ID || cur.ActorMachinePrincipalID == nil {
+			return model.ChangeSQLPrecheck{}, service.ErrChangeRequestNotFound
+		}
+		if !model.IsNonProductionEnvironmentTier(cur.EnvironmentTier) {
+			return model.ChangeSQLPrecheck{}, service.ErrQueryNotAllowed
+		}
+		if in.TargetResourceID != nil && !model.IsNonProductionEnvironmentTier(in.TargetEnvironmentTier) {
+			return model.ChangeSQLPrecheck{}, service.ErrQueryNotAllowed
+		}
+	}
 	if err := service.RequireMFAForProductionTier(ctx, cur.EnvironmentTier); err != nil {
 		return model.ChangeSQLPrecheck{}, err
 	}
@@ -268,14 +287,14 @@ func (r *SQLPrecheckRepository) AttachChangeSQLPrecheckWithAudit(
 			target_resource_id, target_environment_tier, database_name, schema_name,
 			sql_text, sql_sha256, statement_count, risk_level,
 			has_critical_findings, findings_truncated, findings_json,
-			live_check_status, impact_json, created_by_user_id, created_at
-		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			live_check_status, impact_json, created_by_user_id, actor_machine_principal_id, created_at
+		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, cur.ID, cur.SpecSHA256, in.Engine,
 		nullableUint64Ptr(in.TargetResourceID), nullableStringPtr(in.TargetEnvironmentTier),
 		in.DatabaseName, in.SchemaName,
 		in.SQLText, in.SQLSHA256, in.StatementCount, in.RiskLevel,
 		boolToTinyInt(in.HasCriticalFindings), boolToTinyInt(in.FindingsTruncated), string(in.FindingsJSON),
-		in.LiveCheckStatus, impactArg, actor.ID, dbNowStr)
+		in.LiveCheckStatus, impactArg, actor.ID, nullableUint64Ptr(in.ActorMachinePrincipalID), dbNowStr)
 	if err != nil {
 		return model.ChangeSQLPrecheck{}, fmt.Errorf("insert change sql precheck: %w", err)
 	}
@@ -297,8 +316,15 @@ func (r *SQLPrecheckRepository) AttachChangeSQLPrecheckWithAudit(
 		{Field: "precheck.sqlSha256", Operation: model.AuditChangeAdd, After: in.SQLSHA256},
 		{Field: "precheck.liveCheckStatus", Operation: model.AuditChangeAdd, After: in.LiveCheckStatus},
 	}
-	if err := insertOperationalAuditTx(ctx, tx, actor.ID, auditTarget, "change.sql_precheck.attached", changes); err != nil {
-		return model.ChangeSQLPrecheck{}, err
+	if in.ActorMachinePrincipalID != nil && *in.ActorMachinePrincipalID > 0 {
+		changes = append(changes, model.AuditChange{Field: "precheck.createdByUserId", Operation: model.AuditChangeAdd, After: actor.ID})
+		if err := insertOperationalMachineAuditTx(ctx, tx, *in.ActorMachinePrincipalID, auditTarget, "change.sql_precheck.attached", changes); err != nil {
+			return model.ChangeSQLPrecheck{}, err
+		}
+	} else {
+		if err := insertOperationalAuditTx(ctx, tx, actor.ID, auditTarget, "change.sql_precheck.attached", changes); err != nil {
+			return model.ChangeSQLPrecheck{}, err
+		}
 	}
 
 	saved, err := scanChangeSQLPrecheck(tx.QueryRowContext(ctx, `select `+sqlPrecheckSelectCols+` from change_sql_prechecks p where p.id = ?`, precheckID))
@@ -397,6 +423,7 @@ func scanChangeSQLPrecheck(s interface{ Scan(...any) error }) (model.ChangeSQLPr
 		truncInt    int
 		findingsRaw []byte
 		impactRaw   []byte
+		actorMP     sql.Null[uint64]
 		createdRaw  string
 	)
 	if err := s.Scan(
@@ -404,10 +431,11 @@ func scanChangeSQLPrecheck(s interface{ Scan(...any) error }) (model.ChangeSQLPr
 		&targetID, &targetTier, &p.DatabaseName, &p.SchemaName,
 		&p.SQLText, &p.SQLSHA256, &p.StatementCount, &p.RiskLevel,
 		&hasCritInt, &truncInt, &findingsRaw,
-		&p.LiveCheckStatus, &impactRaw, &p.CreatedByUserID, &createdRaw,
+		&p.LiveCheckStatus, &impactRaw, &p.CreatedByUserID, &actorMP, &createdRaw,
 	); err != nil {
 		return model.ChangeSQLPrecheck{}, err
 	}
+	p.ActorMachinePrincipalID = nullUint64ToPtr(actorMP)
 	if err := populateChangeSQLPrecheck(&p, targetID, targetTier, hasCritInt, truncInt, findingsRaw, impactRaw, createdRaw); err != nil {
 		return model.ChangeSQLPrecheck{}, err
 	}
@@ -423,6 +451,7 @@ func scanChangeSQLPrecheckWithTier(s interface{ Scan(...any) error }) (model.Cha
 		truncInt    int
 		findingsRaw []byte
 		impactRaw   []byte
+		actorMP     sql.Null[uint64]
 		createdRaw  string
 		parentTier  sql.NullString
 	)
@@ -431,11 +460,12 @@ func scanChangeSQLPrecheckWithTier(s interface{ Scan(...any) error }) (model.Cha
 		&targetID, &targetTier, &p.DatabaseName, &p.SchemaName,
 		&p.SQLText, &p.SQLSHA256, &p.StatementCount, &p.RiskLevel,
 		&hasCritInt, &truncInt, &findingsRaw,
-		&p.LiveCheckStatus, &impactRaw, &p.CreatedByUserID, &createdRaw,
+		&p.LiveCheckStatus, &impactRaw, &p.CreatedByUserID, &actorMP, &createdRaw,
 		&parentTier,
 	); err != nil {
 		return model.ChangeSQLPrecheck{}, nil, err
 	}
+	p.ActorMachinePrincipalID = nullUint64ToPtr(actorMP)
 	if err := populateChangeSQLPrecheck(&p, targetID, targetTier, hasCritInt, truncInt, findingsRaw, impactRaw, createdRaw); err != nil {
 		return model.ChangeSQLPrecheck{}, nil, err
 	}

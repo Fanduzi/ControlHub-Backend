@@ -22,6 +22,8 @@ const (
 	MachineScopeInvestigationsDraft MachineScope = "investigations:draft"
 	MachineScopeOpsRead             MachineScope = "ops:read"
 	MachineScopePostmortemDraft     MachineScope = "postmortem:draft"
+	MachineScopeSQLChangeDraft      MachineScope = "sql_change:draft"
+	MachineScopeQueryAccessRequest  MachineScope = "query_access:request"
 
 	DefaultMachineCredentialLifetime = 30 * 24 * time.Hour
 	MaxMachineCredentialLifetime     = 90 * 24 * time.Hour
@@ -41,6 +43,8 @@ var machineScopes = []MachineScope{
 	MachineScopeInvestigationsDraft,
 	MachineScopeOpsRead,
 	MachineScopePostmortemDraft,
+	MachineScopeSQLChangeDraft,
+	MachineScopeQueryAccessRequest,
 }
 
 var personalMachineScopes = []MachineScope{
@@ -51,6 +55,8 @@ var personalMachineScopes = []MachineScope{
 	MachineScopeInvestigationsDraft,
 	MachineScopeOpsRead,
 	MachineScopePostmortemDraft,
+	MachineScopeSQLChangeDraft,
+	MachineScopeQueryAccessRequest,
 }
 
 type MachinePrincipal struct {
@@ -140,6 +146,7 @@ type MachinePrincipalIdentity struct {
 	CredentialID               uint64         `json:"credentialId"`
 	Scopes                     []MachineScope `json:"scopes"`
 	AccessScope                AccessScope    `json:"-"`
+	OwnerRole                  string         `json:"-"`
 	OwnerMFAEnrolled           bool           `json:"-"`
 	PolicyRequireMFAProdAccess bool           `json:"-"`
 }
@@ -208,7 +215,9 @@ func IsPersonalOnlyMachineScope(scope MachineScope) bool {
 	return scope == MachineScopeInvestigationsRead ||
 		scope == MachineScopeInvestigationsDraft ||
 		scope == MachineScopeOpsRead ||
-		scope == MachineScopePostmortemDraft
+		scope == MachineScopePostmortemDraft ||
+		scope == MachineScopeSQLChangeDraft ||
+		scope == MachineScopeQueryAccessRequest
 }
 
 func ResolveMachineCredentialExpiry(now time.Time, requested *time.Time) (time.Time, error) {

@@ -117,8 +117,20 @@ func (s *QueryAccessRequestService) now() time.Time {
 	return time.Now().UTC().Truncate(time.Millisecond)
 }
 
+type queryTargetTierStore interface {
+	GetQueryTargetTier(ctx context.Context, targetResourceID uint64) (bool, *string, error)
+}
+
 // Submit validates and creates a new pending query access or export exception request.
 func (s *QueryAccessRequestService) Submit(ctx context.Context, caller AuthenticatedUser, input model.QueryAccessRequestCreateInput) (model.QueryAccessRequest, error) {
+	if pc, isPersonal := PersonalMachineCallerFromContext(ctx); isPersonal {
+		// Personal tokens are restricted to pending target_access requests owned by
+		// PersonalOwnerID; export_exception remains strictly human-session only.
+		if input.Kind != model.QueryAccessRequestKindTargetAccess {
+			return model.QueryAccessRequest{}, ErrMachineScopeDenied
+		}
+		caller = AuthenticatedUser{ID: pc.OwnerUserID, Role: "editor"}
+	}
 	if caller.ID == 0 {
 		return model.QueryAccessRequest{}, fmt.Errorf("%w: invalid actor identity", ErrValidationFailed)
 	}
@@ -140,12 +152,27 @@ func (s *QueryAccessRequestService) Submit(ctx context.Context, caller Authentic
 		return model.QueryAccessRequest{}, fmt.Errorf("%w: requestedDurationMinutes must be 60, 240, or 1440", ErrValidationFailed)
 	}
 
-	exists, err := s.store.HasQueryTarget(ctx, input.TargetResourceID)
-	if err != nil {
-		return model.QueryAccessRequest{}, err
-	}
-	if !exists {
-		return model.QueryAccessRequest{}, ErrQueryTargetNotFound
+	if tierStore, ok := s.store.(queryTargetTierStore); ok {
+		exists, envTier, err := tierStore.GetQueryTargetTier(ctx, input.TargetResourceID)
+		if err != nil {
+			return model.QueryAccessRequest{}, err
+		}
+		if !exists {
+			return model.QueryAccessRequest{}, ErrQueryTargetNotFound
+		}
+		if IsPersonalMachineContext(ctx) {
+			if err := RequireMFAForProductionTier(ctx, envTier); err != nil {
+				return model.QueryAccessRequest{}, err
+			}
+		}
+	} else {
+		exists, err := s.store.HasQueryTarget(ctx, input.TargetResourceID)
+		if err != nil {
+			return model.QueryAccessRequest{}, err
+		}
+		if !exists {
+			return model.QueryAccessRequest{}, ErrQueryTargetNotFound
+		}
 	}
 
 	normalized := model.QueryAccessRequestCreateInput{
@@ -191,12 +218,21 @@ func (s *QueryAccessRequestService) Submit(ctx context.Context, caller Authentic
 // List returns query access requests visible to caller, applying RBAC scoping
 // and computing effectiveStatus against the current time.
 func (s *QueryAccessRequestService) List(ctx context.Context, caller AuthenticatedUser, filter model.QueryAccessRequestListFilter) ([]model.QueryAccessRequest, error) {
+	isPersonal := false
+	if pc, ok := PersonalMachineCallerFromContext(ctx); ok {
+		isPersonal = true
+		caller = AuthenticatedUser{ID: pc.OwnerUserID, Role: "editor"}
+	}
 	if caller.ID == 0 {
 		return nil, fmt.Errorf("%w: invalid actor identity", ErrValidationFailed)
 	}
 	scope := strings.TrimSpace(filter.Scope)
 	if scope != "" && scope != "mine" && scope != "all" {
 		return nil, fmt.Errorf("%w: scope must be mine or all", ErrValidationFailed)
+	}
+	if isPersonal {
+		// Personal tokens are strictly bounded to their own requests regardless of scope=all.
+		scope = "mine"
 	}
 	status := strings.TrimSpace(filter.Status)
 	if status != "" && !isValidQueryAccessStatusFilter(status) {
@@ -207,6 +243,29 @@ func (s *QueryAccessRequestService) List(ctx context.Context, caller Authenticat
 	}
 	if filter.TargetResourceID != nil && *filter.TargetResourceID == 0 {
 		return nil, fmt.Errorf("%w: targetResourceId must be a positive integer", ErrValidationFailed)
+	}
+	if isPersonal {
+		if state, ok := ActorMFAStateFromContext(ctx); ok && state.RequireForProductionAccess && !state.Enrolled {
+			// ADR-2 fail-closed aggregate rule for unenrolled personal owners:
+			// require an explicit verified non-production targetResourceId filter.
+			if filter.TargetResourceID == nil || *filter.TargetResourceID == 0 {
+				return nil, ErrMFAEnrollmentRequired
+			}
+			tierStore, ok := s.store.(queryTargetTierStore)
+			if !ok {
+				return nil, ErrMFAEnrollmentRequired
+			}
+			exists, envTier, err := tierStore.GetQueryTargetTier(ctx, *filter.TargetResourceID)
+			if err != nil {
+				return nil, err
+			}
+			if !exists {
+				return nil, ErrMFAEnrollmentRequired
+			}
+			if err := RequireMFAForProductionTier(ctx, envTier); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	resolved := model.QueryAccessRequestListFilter{

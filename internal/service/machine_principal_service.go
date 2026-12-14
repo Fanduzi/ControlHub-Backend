@@ -278,6 +278,7 @@ func (s *MachinePrincipalService) Authenticate(ctx context.Context, token string
 		CredentialID:               auth.Credential.ID,
 		Scopes:                     append([]model.MachineScope(nil), auth.Credential.Scopes...),
 		AccessScope:                scope,
+		OwnerRole:                  auth.OwnerRole,
 		OwnerMFAEnrolled:           auth.OwnerMFAEnrolled,
 		PolicyRequireMFAProdAccess: auth.OwnerSecurityPolicy.RequireMFAForProductionAccess,
 	}, nil

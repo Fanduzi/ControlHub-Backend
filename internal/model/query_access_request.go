@@ -95,6 +95,7 @@ type QueryAccessRequest struct {
 	DatabaseName             string                            `json:"databaseName"`
 	RequesterUserID          uint64                            `json:"requesterUserId"`
 	RequesterEmail           string                            `json:"requesterEmail"`
+	ActorMachinePrincipalID  *uint64                           `json:"actorMachinePrincipalId,omitempty"`
 	Reason                   string                            `json:"reason"`
 	RequestedDurationMinutes int                               `json:"requestedDurationMinutes"`
 	Status                   QueryAccessRequestStatus          `json:"status"`

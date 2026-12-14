@@ -395,6 +395,10 @@ func All() []Operation {
 		{FreshAnyRole, "POST", "/sql-rollouts/{id}/pause", "/sql-rollouts/1/pause"},
 		{FreshAnyRole, "POST", "/sql-rollouts/{id}/resume", "/sql-rollouts/1/resume"},
 		{FreshAnyRole, "POST", "/sql-rollouts/{id}/cancel", "/sql-rollouts/1/cancel"},
+		// Phase 6 (v1.10.0 Wave 3): Agent-Ready Governed MCP surfaces (human operator sessions + gated personal tokens).
+		{AuthenticatedRead, "GET", "/mcp/capabilities", "/mcp/capabilities"},
+		{FreshAnyRole, "POST", "/changes/sql-draft", "/changes/sql-draft"},
+		{AuthenticatedRead, "GET", "/query/disclosure-explain", "/query/disclosure-explain?targetResourceId=22&databaseName=orders&tableName=users"},
 		// Conditional saved-statement mutations (38R, service-level scope/owner policy).
 		{ConditionalSavedStatementMutation, "POST", "/query-targets/{id}/saved-statements", "/query-targets/22/saved-statements"},
 		{ConditionalSavedStatementMutation, "PUT", "/query-targets/{id}/saved-statements/{statementId}", "/query-targets/22/saved-statements/1"},

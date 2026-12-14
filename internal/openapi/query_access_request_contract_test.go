@@ -17,27 +17,38 @@ func TestOpenAPIQueryAccessRequestContract(t *testing.T) {
 		t.Fatalf("load OpenAPI: %v", err)
 	}
 
-	// All 6 routes must require fresh operator bearerAuth only (never machineCredential).
+	// v1.10.0 Wave 3: POST/GET /query-access-requests admit bearerAuth and personal machineCredential (query_access:request);
+	// cancel/approve/reject/revoke remain strictly operator-session-only (never machineCredential).
 	for _, route := range []struct {
 		path, method string
 		statuses     []string
+		machineScope string
 	}{
-		{"/query-access-requests", "POST", []string{"201", "400", "401", "403", "404"}},
-		{"/query-access-requests", "GET", []string{"200", "400", "401", "403"}},
-		{"/query-access-requests/{id}/cancel", "POST", []string{"200", "400", "401", "403", "404", "409"}},
-		{"/query-access-requests/{id}/approve", "POST", []string{"200", "400", "401", "403", "404", "409"}},
-		{"/query-access-requests/{id}/reject", "POST", []string{"200", "400", "401", "403", "404", "409"}},
-		{"/query-access-requests/{id}/revoke", "POST", []string{"200", "400", "401", "403", "404", "409"}},
+		{"/query-access-requests", "POST", []string{"201", "400", "401", "403", "404", "429", "502"}, "query_access:request"},
+		{"/query-access-requests", "GET", []string{"200", "400", "401", "403", "429", "502"}, "query_access:request"},
+		{"/query-access-requests/{id}/cancel", "POST", []string{"200", "400", "401", "403", "404", "409"}, ""},
+		{"/query-access-requests/{id}/approve", "POST", []string{"200", "400", "401", "403", "404", "409"}, ""},
+		{"/query-access-requests/{id}/reject", "POST", []string{"200", "400", "401", "403", "404", "409"}, ""},
+		{"/query-access-requests/{id}/revoke", "POST", []string{"200", "400", "401", "403", "404", "409"}, ""},
 	} {
 		op := operationAt(t, doc, route.path, route.method)
 		if op.Security == nil || !hasSecurity(*op.Security, "bearerAuth") {
 			t.Fatalf("%s %s must require bearerAuth", route.method, route.path)
 		}
-		if hasSecurity(*op.Security, "machineCredential") {
-			t.Fatalf("%s %s must stay operator-session-only (must not document machineCredential)", route.method, route.path)
-		}
-		if _, hasScope := op.Extensions["x-machine-scope"]; hasScope {
-			t.Fatalf("%s %s must not declare x-machine-scope", route.method, route.path)
+		if route.machineScope != "" {
+			if !hasSecurity(*op.Security, "machineCredential") {
+				t.Fatalf("%s %s must document personal machineCredential", route.method, route.path)
+			}
+			if op.Extensions["x-machine-scope"] != route.machineScope {
+				t.Fatalf("%s %s x-machine-scope = %v, want %q", route.method, route.path, op.Extensions["x-machine-scope"], route.machineScope)
+			}
+		} else {
+			if hasSecurity(*op.Security, "machineCredential") {
+				t.Fatalf("%s %s must stay operator-session-only (must not document machineCredential)", route.method, route.path)
+			}
+			if _, hasScope := op.Extensions["x-machine-scope"]; hasScope {
+				t.Fatalf("%s %s must not declare x-machine-scope", route.method, route.path)
+			}
 		}
 		for _, status := range route.statuses {
 			if op.Responses.Value(status) == nil {

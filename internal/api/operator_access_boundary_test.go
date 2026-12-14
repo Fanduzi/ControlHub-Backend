@@ -88,6 +88,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	deps.SQLExecService = &stubSQLExecBoundaryAPI{}
 	deps.GitOpsSQLService = &stubGitOpsSQLBoundaryAPI{}
 	deps.SQLRolloutService = &stubSQLRolloutBoundaryAPI{}
+	deps.MCPGovernanceService = &stubMCPGovernanceBoundaryAPI{}
 	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 	deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
@@ -349,6 +350,7 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 	deps.SQLExecService = &stubSQLExecBoundaryAPI{}
 	deps.GitOpsSQLService = &stubGitOpsSQLBoundaryAPI{}
 	deps.SQLRolloutService = &stubSQLRolloutBoundaryAPI{}
+	deps.MCPGovernanceService = &stubMCPGovernanceBoundaryAPI{}
 	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 	deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
@@ -854,6 +856,8 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"reason":"boundary pause"}`
 	case "POST /sql-rollouts/{id}/resume", "POST /sql-rollouts/{id}/cancel":
 		return `{}`
+	case "POST /changes/sql-draft":
+		return `{"targetResourceId":22,"databaseName":"appdb","engine":"mysql","title":"Boundary SQL Draft","changeType":"database_ddl","sql":"ALTER TABLE orders ADD COLUMN note VARCHAR(32) NULL"}`
 	default:
 		return ""
 	}
@@ -2193,4 +2197,35 @@ func (s *stubSQLRolloutBoundaryAPI) ResumeRun(ctx context.Context, actor service
 }
 func (s *stubSQLRolloutBoundaryAPI) CancelRun(ctx context.Context, actor service.AuthenticatedUser, runID uint64) (model.SQLRolloutRun, error) {
 	return s.GetRun(ctx, actor, runID)
+}
+
+type stubMCPGovernanceBoundaryAPI struct{}
+
+func (*stubMCPGovernanceBoundaryAPI) CreateSQLDraft(_ context.Context, actor service.AuthenticatedUser, req model.ChangeSQLDraftCreateRequest) (model.ChangeSQLDraftCreateResponse, error) {
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	return model.ChangeSQLDraftCreateResponse{
+		Change: model.ChangeRequest{
+			ID: 1, ChangeKey: "CHG-2026-000001", Title: req.Title, ChangeType: req.ChangeType,
+			RiskLevel: model.ChangeRiskMedium, Status: model.ChangeStatusDraft,
+			ExecutionKind: model.ChangeExecutionKindManagedSQL, RequesterUserID: actor.ID,
+			Version: 1, CreatedAt: now, UpdatedAt: now,
+		},
+		Precheck: model.ChangeSQLPrecheck{
+			ID: 1, ChangeRequestID: 1, Engine: req.Engine, DatabaseName: req.DatabaseName,
+			SQLText: req.SQL, SQLSHA256: strings.Repeat("a", 64), StatementCount: 1,
+			RiskLevel: model.ChangeRiskMedium, LiveCheckStatus: model.LiveCheckStatusNotRequested,
+			Findings: []model.SQLPrecheckFinding{}, CreatedByUserID: actor.ID, CreatedAt: now,
+		},
+		ReviewPath: "/changes/1",
+	}, nil
+}
+
+func (*stubMCPGovernanceBoundaryAPI) ExplainDisclosure(_ context.Context, _ service.AuthenticatedUser, targetResourceID uint64, databaseName, schemaName, tableName string) (model.DisclosureExplainResponse, error) {
+	return model.DisclosureExplainResponse{
+		TargetResourceID: targetResourceID, Engine: "mysql", DatabaseName: databaseName,
+		SchemaName: schemaName, TableName: tableName,
+		VisibilityScope: model.DisclosureExplainVisibilityShareableOnly,
+		DefaultPolicy:   model.DisclosureExplainDefaultPolicyBlocked,
+		Columns:         []model.DisclosureExplainColumn{},
+	}, nil
 }

@@ -71,6 +71,7 @@ type SchemaDiffResponse struct {
 	ContractVersion     string                            `json:"contractVersion"`
 	EngineFamily        string                            `json:"engineFamily"`
 	IncludeDestructive  bool                              `json:"includeDestructive"`
+	VisibilityFiltered  bool                              `json:"visibilityFiltered,omitempty"`
 	Source              SchemaDiffEndpointSummary         `json:"source"`
 	Target              SchemaDiffEndpointSummary         `json:"target"`
 	SourceTruncated     bool                              `json:"sourceTruncated"`

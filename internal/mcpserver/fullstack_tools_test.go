@@ -86,7 +86,7 @@ func TestServerToolSurfacesAndAnnotations(t *testing.T) {
 		}
 	})
 
-	t.Run("controlhub exposes exact 28 tools with expected annotations", func(t *testing.T) {
+	t.Run("controlhub exposes exact 36 tools with expected annotations", func(t *testing.T) {
 		cs := connectInMemory(t, NewFullServer(up))
 		info := cs.InitializeResult().ServerInfo
 		if info.Name != "controlhub" || info.Version != "1.0.0" {
@@ -118,6 +118,10 @@ func TestServerToolSurfacesAndAnnotations(t *testing.T) {
 				if tool.Annotations.ReadOnlyHint || !tool.Annotations.IdempotentHint || tool.Annotations.DestructiveHint == nil || *tool.Annotations.DestructiveHint {
 					t.Fatalf("save_postmortem_draft annotations = %+v", tool.Annotations)
 				}
+			case "create_sql_change_draft", "run_sql_change_precheck", "request_query_access":
+				if tool.Annotations.ReadOnlyHint || tool.Annotations.IdempotentHint || tool.Annotations.DestructiveHint == nil || *tool.Annotations.DestructiveHint {
+					t.Fatalf("%s annotations = %+v", tool.Name, tool.Annotations)
+				}
 			default:
 				if !tool.Annotations.ReadOnlyHint {
 					t.Fatalf("tool %s must advertise ReadOnlyHint=true", tool.Name)
@@ -126,30 +130,38 @@ func TestServerToolSurfacesAndAnnotations(t *testing.T) {
 		}
 		slices.Sort(names)
 		want := []string{
+			"create_sql_change_draft",
 			"describe_table",
+			"diff_database_schema",
 			"dry_run_runbook",
+			"explain_column_masking",
 			"explain_query",
 			"get_blast_radius",
 			"get_change",
 			"get_deployment_investigation",
 			"get_incident",
 			"get_investigation",
+			"get_mcp_capabilities",
 			"get_pg_lock_evidence",
 			"get_postmortem_draft",
 			"get_resource_profile",
 			"get_runbook",
 			"get_service_investigation",
 			"get_sre_metrics",
+			"lint_sql_change",
 			"list_changes",
 			"list_discovery_runs",
 			"list_governance_windows",
 			"list_incidents",
 			"list_investigations",
+			"list_my_query_access_requests",
 			"list_resources",
 			"list_runbooks",
 			"list_service_slos",
 			"list_targets",
+			"request_query_access",
 			"run_readonly_query",
+			"run_sql_change_precheck",
 			"save_investigation_draft",
 			"save_postmortem_draft",
 			"search_redis_keys",

@@ -50,10 +50,25 @@ var (
 	}
 )
 
-func handleCreateQueryAccessRequest(svc queryAccessRequestAPI) http.HandlerFunc {
+func handleCreateQueryAccessRequest(svc queryAccessRequestAPI, budget ...service.PersonalQueryBudget) http.HandlerFunc {
+	var personalBudget service.PersonalQueryBudget
+	if len(budget) > 0 {
+		personalBudget = budget[0]
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		caller, ok := activeQueryCallerFromContext(r.Context())
+		var caller service.AuthenticatedUser
+		var ok bool
+		if machine, isMachine := machinePrincipalFromContext(r.Context()); isMachine {
+			if machine.PersonalOwnerID == 0 {
+				writeMachineCredentialError(w, service.ErrMachineScopeDenied)
+				return
+			}
+			caller = service.AuthenticatedUser{ID: machine.PersonalOwnerID, Role: "editor"}
+			ok = true
+		} else {
+			caller, ok = activeQueryCallerFromContext(r.Context())
+		}
 		if !ok {
 			writeJSONError(w, http.StatusInternalServerError, "internal_error", "authenticated actor missing")
 			return
@@ -69,8 +84,15 @@ func handleCreateQueryAccessRequest(svc queryAccessRequestAPI) http.HandlerFunc 
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
 		}
-		created, err := svc.Submit(r.Context(), caller, req)
-		if err != nil {
+		var created model.QueryAccessRequest
+		if err := runPersonalSRECall(r.Context(), personalBudget, func(ctx context.Context) error {
+			var callErr error
+			created, callErr = svc.Submit(ctx, caller, req)
+			return callErr
+		}); err != nil {
+			if writePersonalSREError(w, err) {
+				return
+			}
 			writeQueryAccessRequestError(w, err)
 			return
 		}
@@ -78,10 +100,25 @@ func handleCreateQueryAccessRequest(svc queryAccessRequestAPI) http.HandlerFunc 
 	}
 }
 
-func handleListQueryAccessRequests(svc queryAccessRequestAPI) http.HandlerFunc {
+func handleListQueryAccessRequests(svc queryAccessRequestAPI, budget ...service.PersonalQueryBudget) http.HandlerFunc {
+	var personalBudget service.PersonalQueryBudget
+	if len(budget) > 0 {
+		personalBudget = budget[0]
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		caller, ok := activeQueryCallerFromContext(r.Context())
+		var caller service.AuthenticatedUser
+		var ok bool
+		if machine, isMachine := machinePrincipalFromContext(r.Context()); isMachine {
+			if machine.PersonalOwnerID == 0 {
+				writeMachineCredentialError(w, service.ErrMachineScopeDenied)
+				return
+			}
+			caller = service.AuthenticatedUser{ID: machine.PersonalOwnerID, Role: "editor"}
+			ok = true
+		} else {
+			caller, ok = activeQueryCallerFromContext(r.Context())
+		}
 		if !ok {
 			writeJSONError(w, http.StatusInternalServerError, "internal_error", "authenticated actor missing")
 			return
@@ -91,8 +128,15 @@ func handleListQueryAccessRequests(svc queryAccessRequestAPI) http.HandlerFunc {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
 		}
-		items, err := svc.List(r.Context(), caller, filter)
-		if err != nil {
+		var items []model.QueryAccessRequest
+		if err := runPersonalSRECall(r.Context(), personalBudget, func(ctx context.Context) error {
+			var callErr error
+			items, callErr = svc.List(ctx, caller, filter)
+			return callErr
+		}); err != nil {
+			if writePersonalSREError(w, err) {
+				return
+			}
 			writeQueryAccessRequestError(w, err)
 			return
 		}

@@ -72,10 +72,10 @@ func (r *IMApprovalRepository) ProcessIMChangeDecision(
 	nowUTC := now.UTC().Truncate(time.Microsecond)
 	switch action {
 	case model.IMCallbackActionApprove:
-		// v1.9.0: Managed SQL execution changes unconditionally require Web Console
-		// plan review & (expectedPrecheckId, expectedPlanSha256) approval.
-		if cur.ExecutionKind == model.ChangeExecutionKindManagedSQL {
-			return "", fmt.Errorf("%w: managed SQL execution changes cannot be approved via IM callback", service.ErrIMCallbackProductionForbidden)
+		// v1.9.0 / v1.10.0: Managed SQL execution changes and agent-origin changes
+		// unconditionally require Web Console review & explicit human approval.
+		if cur.ExecutionKind == model.ChangeExecutionKindManagedSQL || cur.ActorMachinePrincipalID != nil {
+			return "", fmt.Errorf("%w: managed SQL or agent-origin changes cannot be approved via IM callback", service.ErrIMCallbackProductionForbidden)
 		}
 		if latestPlan, pErr := loadLatestSQLExecPlanForShareTx(ctx, tx, cur.ID); pErr != nil {
 			return "", pErr
@@ -362,6 +362,7 @@ func (r *IMApprovalRepository) ProcessIMQueryAccessDecision(
 
 	query := `
 		select qar.id, qar.kind, qar.target_resource_id, qar.requester_user_id,
+		       qar.actor_machine_principal_id,
 		       qar.requested_duration_minutes, qar.status, r.archived_at, e.tier
 		from query_access_requests qar
 		join resources r on r.id = qar.target_resource_id
@@ -380,13 +381,14 @@ func (r *IMApprovalRepository) ProcessIMQueryAccessDecision(
 		kind            string
 		targetResID     uint64
 		requesterID     uint64
+		actorMachineID  sql.Null[uint64]
 		durationMinutes int
 		status          string
 		archivedAt      sql.NullTime
 		envTier         string
 	)
 	if err := tx.QueryRowContext(ctx, query, args...).Scan(
-		&id, &kind, &targetResID, &requesterID, &durationMinutes, &status, &archivedAt, &envTier,
+		&id, &kind, &targetResID, &requesterID, &actorMachineID, &durationMinutes, &status, &archivedAt, &envTier,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", service.ErrQueryAccessRequestNotFound
@@ -396,8 +398,9 @@ func (r *IMApprovalRepository) ProcessIMQueryAccessDecision(
 	if archivedAt.Valid {
 		return "", service.ErrQueryAccessRequestNotFound
 	}
-	// ADR-7 HARD NON-PRODUCTION BOUNDARY (also blocks export_exception via IM):
-	if !model.IsNonProductionEnvironmentTier(&envTier) || kind != string(model.QueryAccessRequestKindTargetAccess) {
+	// ADR-7 & v1.10.0 P0-6 HARD BOUNDARY: blocks production targets, export_exception,
+	// AND agent/MCP-origin JIT requests from IM one-click approval!
+	if !model.IsNonProductionEnvironmentTier(&envTier) || kind != string(model.QueryAccessRequestKindTargetAccess) || actorMachineID.Valid {
 		return "", service.ErrIMCallbackProductionForbidden
 	}
 	if requesterID == actor.ID {

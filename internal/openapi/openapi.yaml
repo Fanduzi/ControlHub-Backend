@@ -2551,10 +2551,16 @@ paths:
       operationId: createQueryAccessRequest
       description: >
         Creates a pending time-bounded query access or export exception request
-        for an existing active database_instance target. Machine credentials
-        cannot call this endpoint.
+        for an existing active database_instance target. Fresh operator sessions
+        may submit target_access or export_exception requests. Personal machine
+        tokens with query_access:request may submit target_access requests only
+        (attributed to the personal credential owner and stamped with
+        actorMachinePrincipalId; export_exception and service principals are
+        denied).
       security:
         - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: query_access:request
       requestBody:
         required: true
         content:
@@ -2575,13 +2581,13 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "401":
-          description: Missing, invalid, or stale operator session token
+          description: Missing, invalid, or stale operator session or machine token
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Machine credentials cannot submit query access requests
+          description: Missing query_access:request scope, service principal forbidden, export_exception forbidden for personal tokens, or production MFA enrollment required (mfa_enrollment_required)
           content:
             application/json:
               schema:
@@ -2592,21 +2598,39 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Personal owner budget reached
+          headers:
+            Retry-After:
+              schema: {type: integer}
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Fail-closed personal budget or audit storage failure
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
     get:
       summary: List controlled query access and export exception requests
       operationId: listQueryAccessRequests
       description: >
         Returns up to 200 query access requests ordered newest first.
-        Non-admin operators always see only their own requests regardless of
-        the scope filter. Administrators see all requests by default or only
-        their own when scope=mine. Machine credentials cannot call this endpoint.
+        Non-admin operators and personal machine tokens with query_access:request
+        always see only the requester's own requests regardless of the scope
+        filter. Administrators see all requests by default or only their own when
+        scope=mine. Service principals are denied.
       security:
         - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: query_access:request
       parameters:
         - name: scope
           in: query
           required: false
-          description: Optional visibility scope (mine or all; non-admins always receive mine).
+          description: Optional visibility scope (mine or all; non-admins and personal tokens always receive mine).
           schema:
             type: string
             enum: [mine, all]
@@ -2645,13 +2669,28 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "401":
-          description: Missing, invalid, or stale operator session token
+          description: Missing, invalid, or stale operator session or machine token
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Machine credentials cannot list query access requests
+          description: Missing query_access:request scope, service principal forbidden, or production MFA enrollment required (mfa_enrollment_required)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Personal owner budget reached
+          headers:
+            Retry-After:
+              schema: {type: integer}
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Fail-closed personal budget or audit storage failure
           content:
             application/json:
               schema:
@@ -4125,14 +4164,20 @@ paths:
       summary: Compare two same-family database schemas (read-only)
       operationId: compareDatabaseSchemas
       description: >
-        v1.10.0 Wave 1. Performs read-only catalog metadata comparison between
-        two authorized same-family targets (MySQL/Percona/MariaDB/TiDB or
-        PostgreSQL 14-17). Resolves both endpoints under live AccessScope before
-        disclosing target metadata, enforces workspace production MFA policy across
-        both tiers, synthesizes bounded DDL with explicit compile-eligibility, and
-        writes a counts-only audit event. Fresh non-viewer operator session required.
+        v1.10.0 Wave 1 / Wave 3. Performs read-only catalog metadata comparison
+        between two authorized same-family targets (MySQL/Percona/MariaDB/TiDB
+        or PostgreSQL 14-17). Resolves both endpoints under live AccessScope
+        before disclosing target metadata, enforces workspace production MFA
+        policy across both tiers, synthesizes bounded DDL with explicit
+        compile-eligibility, and writes a counts-only audit event. Admits fresh
+        non-viewer operator sessions or personal machine tokens carrying
+        sql_change:draft or (governed-select + ops:read); personal tokens are
+        strictly restricted to non-production targets and have columns filtered
+        to raw_copy_allowed disclosure visibility (visibilityFiltered=true).
       security:
         - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: sql_change:draft|(governed-select+ops:read)
       requestBody:
         required: true
         content:
@@ -4159,7 +4204,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Viewer role forbidden, production MFA enrollment required, or target credential policy blocked
+          description: Viewer role forbidden, machine scope denied, personal token production target forbidden, production MFA enrollment required, or target credential policy blocked
           content:
             application/json:
               schema:
@@ -4183,7 +4228,10 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "429":
-          description: Live schema diff concurrency limit reached (query_rate_limited)
+          description: Live schema diff concurrency limit or personal owner budget reached (query_rate_limited)
+          headers:
+            Retry-After:
+              schema: {type: integer}
           content:
             application/json:
               schema:
@@ -15677,11 +15725,13 @@ paths:
       summary: Stateless SQL change lint preview
       description: >
         Runs the pure-Go two-pass SQL change linter (MySQL/TiDB or PostgreSQL)
-        without touching any database or persisting evidence. Operator session
-        only (non-viewer).
+        without touching any database or persisting evidence. Admits non-viewer
+        operator sessions or personal machine tokens carrying sql_change:draft.
       operationId: lintChangeSQL
       security:
         - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: sql_change:draft
       requestBody:
         required: true
         content:
@@ -15702,19 +15752,34 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "401":
-          description: Missing, expired, or invalid operator Bearer token
+          description: Missing, expired, or invalid operator or machine Bearer token
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Non-viewer operator session required
+          description: Non-viewer operator session or personal sql_change:draft token required
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "413":
           description: Request body exceeds size limit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Personal owner budget reached
+          headers:
+            Retry-After:
+              schema: {type: integer}
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Fail-closed personal budget failure
           content:
             application/json:
               schema:
@@ -15791,10 +15856,14 @@ paths:
         then persists an append-only change_sql_prechecks record and atomic
         change.sql_precheck.attached audit event. Allowed for any SQL while change
         status is draft; while pending_approval, allowed strictly to re-run
-        precheck evidence for the latest attached sqlSha256.
+        precheck evidence for the latest attached sqlSha256. Personal machine
+        tokens carrying sql_change:draft may attach prechecks strictly to their
+        own agent-origin non-production drafts.
       operationId: attachChangeSQLPrecheck
       security:
         - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: sql_change:draft
       parameters:
         - in: path
           name: id
@@ -15823,13 +15892,13 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "401":
-          description: Missing, expired, or invalid operator Bearer token
+          description: Missing, expired, or invalid operator or machine Bearer token
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Non-viewer operator session, MFA enrollment, target query policy, query_connection_disabled, or dsn_binding_mismatch denied
+          description: Non-viewer operator session or personal sql_change:draft token required; MFA enrollment, personal non-production boundary, target query policy, query_connection_disabled, or dsn_binding_mismatch denied
           content:
             application/json:
               schema:
@@ -15853,7 +15922,16 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "429":
-          description: Live SQL precheck concurrency limit reached
+          description: Live SQL precheck concurrency limit or personal owner budget reached
+          headers:
+            Retry-After:
+              schema: {type: integer}
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Fail-closed personal budget or audit storage failure
           content:
             application/json:
               schema:
@@ -19767,6 +19845,233 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /mcp/capabilities:
+    get:
+      summary: Introspect MCP credential scopes and permanent safety boundaries
+      operationId: getMCPCapabilities
+      description: >
+        v1.10.0 Wave 3. Returns the deterministic capability matrix of granted
+        personal machine scopes and permanently human-only control-plane actions
+        that no MCP credential can perform. Never discloses target resources,
+        databases, or production access grants. Admits authenticated operator
+        sessions or personal machine tokens carrying any personal scope (service
+        principals are denied).
+      security:
+        - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: any_personal_scope
+      responses:
+        "200":
+          description: Capability matrix and hard-denied control-plane boundaries
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MCPCapabilitiesResponse"
+        "401":
+          description: Missing, invalid, or expired Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Service principal forbidden (machine_scope_denied) or mfa enforcement required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Personal owner budget reached
+          headers:
+            Retry-After:
+              schema: {type: integer}
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Fail-closed personal budget failure
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /changes/sql-draft:
+    post:
+      summary: Create a governed managed_sql change draft with initial lint precheck
+      operationId: createChangeSQLDraft
+      description: >
+        v1.10.0 Wave 3. Atomically creates a draft managed_sql ChangeRequest and
+        pins its initial immutable lint-only ChangeSQLPrecheck (single-statement
+        DDL or DML). Admits fresh non-viewer operator sessions or personal
+        machine tokens carrying sql_change:draft. Personal tokens are strictly
+        restricted to non-production targets, stamp actorMachinePrincipalId on
+        both rows, record machine-attributed audit events, and cannot trigger
+        IM one-click approval or SQL execution.
+      security:
+        - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: sql_change:draft
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangeSQLDraftCreateRequest"
+      responses:
+        "201":
+          description: Draft managed_sql change request and pinned lint precheck created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeSQLDraftCreateResponse"
+        "400":
+          description: Invalid payload, SQL bounds violation, multi-statement SQL, or engine mismatch
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Non-viewer operator session or personal sql_change:draft token required; personal token production target forbidden or production MFA enrollment required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Target database_instance resource not found or outside live AccessScope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Target engine does not support managed SQL changes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Personal owner budget reached
+          headers:
+            Retry-After:
+              schema: {type: integer}
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Fail-closed personal budget or audit storage failure
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /query/disclosure-explain:
+    get:
+      summary: Explain effective column disclosure policy for a database table
+      operationId: explainQueryDisclosure
+      description: >
+        v1.10.0 Wave 3. Explains effective column masking and disclosure policies
+        without reading table rows. For personal machine tokens (governed-select
+        or query_access:request, non-production targets only) and non-admin human
+        sessions, returns visibilityScope=shareable_only listing strictly
+        raw_copy_allowed columns so unapproved or sensitive column names are
+        never disclosed. Authorized human admins receive visibilityScope=full_admin
+        across live table columns (raw_copy_allowed, masked_no_copy, and
+        fail_closed_default blocked).
+      security:
+        - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: governed-select|query_access:request
+      parameters:
+        - name: targetResourceId
+          in: query
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - name: databaseName
+          in: query
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+        - name: schemaName
+          in: query
+          required: false
+          description: Required for PostgreSQL targets; omitted for MySQL/TiDB.
+          schema:
+            type: string
+            maxLength: 128
+        - name: tableName
+          in: query
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+      responses:
+        "200":
+          description: Effective column disclosure policy explanation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DisclosureExplainResponse"
+        "400":
+          description: Invalid or missing query parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Missing scope (machine_scope_denied), personal token non-production restriction, target credential policy blocked, or mfa enrollment required (mfa_enrollment_required)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Target resource or query connection not found or outside live AccessScope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "408":
+          description: Target catalog metadata read timed out
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Personal owner budget reached
+          headers:
+            Retry-After:
+              schema: {type: integer}
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Target catalog metadata read failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 components:
   securitySchemes:
     ddlRunnerAuth:
@@ -22118,15 +22423,15 @@ components:
           description: Optional human-readable reason for archiving. If provided, must be non-blank.
     MachineScope:
       type: string
-      enum: [inventory:read, relations:read, governed-select, audit:read, named-views:read, inventory:ingest, health:write, inventory:catalog-sync, deployments:write, investigations:read, investigations:draft, ops:read, postmortem:draft]
+      enum: [inventory:read, relations:read, governed-select, audit:read, named-views:read, inventory:ingest, health:write, inventory:catalog-sync, deployments:write, investigations:read, investigations:draft, ops:read, postmortem:draft, sql_change:draft, query_access:request]
     ServiceMachineScope:
       type: string
-      description: Scopes grantable on administrator-managed service principals (excludes personal-only investigations:*, ops:read, and postmortem:draft scopes).
+      description: Scopes grantable on administrator-managed service principals (excludes personal-only investigations:*, ops:read, postmortem:draft, sql_change:draft, and query_access:request scopes).
       enum: [inventory:read, relations:read, governed-select, audit:read, named-views:read, inventory:ingest, health:write, inventory:catalog-sync, deployments:write]
     PersonalMachineScope:
       type: string
       description: Closed allowlist of scopes grantable on personally owned machine tokens.
-      enum: [inventory:read, relations:read, governed-select, investigations:read, investigations:draft, ops:read, postmortem:draft]
+      enum: [inventory:read, relations:read, governed-select, investigations:read, investigations:draft, ops:read, postmortem:draft, sql_change:draft, query_access:request]
     MachinePrincipal:
       type: object
       additionalProperties: false
@@ -22171,7 +22476,7 @@ components:
         scopes:
           type: array
           minItems: 1
-          maxItems: 8
+          maxItems: 9
           uniqueItems: true
           items:
             $ref: "#/components/schemas/MachineScope"
@@ -22244,7 +22549,7 @@ components:
           description: Defaults to governed-select when omitted or empty. Only personal-token allowlist scopes are permitted.
           type: array
           minItems: 0
-          maxItems: 5
+          maxItems: 9
           uniqueItems: true
           items:
             $ref: "#/components/schemas/PersonalMachineScope"
@@ -23406,6 +23711,13 @@ components:
           minimum: 1
         requesterEmail:
           type: string
+        actorMachinePrincipalId:
+          description: Personal machine principal ID when submitted via an agent token; omitted for human sessions.
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
         reason:
           type: string
           maxLength: 500
@@ -26727,6 +27039,13 @@ components:
         requesterUserId:
           type: integer
           format: int64
+        actorMachinePrincipalId:
+          description: Personal machine principal ID when created via an agent token; omitted for human sessions.
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
         approvedByUserId:
           type: integer
           format: int64
@@ -30438,6 +30757,13 @@ components:
           type: integer
           format: int64
           minimum: 1
+        actorMachinePrincipalId:
+          description: Personal machine principal ID when attached via an agent token; omitted for human sessions.
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
         createdAt:
           type: string
           format: date-time
@@ -34118,6 +34444,9 @@ components:
           type: string
         includeDestructive:
           type: boolean
+        visibilityFiltered:
+          type: boolean
+          description: True when columns were restricted to shareable raw_copy_allowed visibility for a personal machine caller.
         source:
           $ref: "#/components/schemas/SchemaDiffEndpointSummary"
         target:
@@ -34781,3 +35110,158 @@ components:
       additionalProperties: false
       properties:
         reason: {type: string, maxLength: 500}
+    MCPCapabilityItem:
+      type: object
+      additionalProperties: false
+      required: [action, enabled]
+      properties:
+        action:
+          type: string
+        toolName:
+          type: string
+        requiredScope:
+          type: string
+        enabled:
+          type: boolean
+        notes:
+          type: string
+    MCPHardDeniedItem:
+      type: object
+      additionalProperties: false
+      required: [action, reason]
+      properties:
+        action:
+          type: string
+        reason:
+          type: string
+    MCPCapabilitiesResponse:
+      type: object
+      additionalProperties: false
+      required: [principalId, personalOwnerId, grantedScopes, nonProdSqlOnly, allowedActions, hardDeniedActions, disclaimer]
+      properties:
+        principalId:
+          type: integer
+          format: int64
+          minimum: 0
+        principalName:
+          type: string
+        personalOwnerId:
+          type: integer
+          format: int64
+          minimum: 0
+        grantedScopes:
+          type: array
+          items:
+            $ref: "#/components/schemas/MachineScope"
+        nonProdSqlOnly:
+          type: boolean
+        allowedActions:
+          type: array
+          items:
+            $ref: "#/components/schemas/MCPCapabilityItem"
+        hardDeniedActions:
+          type: array
+          items:
+            $ref: "#/components/schemas/MCPHardDeniedItem"
+        disclaimer:
+          type: string
+    ChangeSQLDraftCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [targetResourceId, databaseName, engine, title, changeType, sql]
+      properties:
+        targetResourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        databaseName:
+          type: string
+          minLength: 1
+          maxLength: 128
+        schemaName:
+          type: string
+          maxLength: 128
+        engine:
+          type: string
+          enum: [mysql, tidb, postgresql]
+        title:
+          type: string
+          minLength: 1
+          maxLength: 160
+        description:
+          type: string
+          maxLength: 2000
+        changeType:
+          type: string
+          enum: [database_ddl, database_dml]
+        riskLevel:
+          type: string
+          enum: [low, medium, high, critical]
+        rollbackPlan:
+          type: string
+          maxLength: 2000
+          nullable: true
+        owningTeamId:
+          type: integer
+          format: int64
+          minimum: 1
+          nullable: true
+        sql:
+          type: string
+          minLength: 1
+          maxLength: 65536
+    ChangeSQLDraftCreateResponse:
+      type: object
+      additionalProperties: false
+      required: [change, precheck, reviewPath]
+      properties:
+        change:
+          $ref: "#/components/schemas/ChangeRequest"
+        precheck:
+          $ref: "#/components/schemas/ChangeSQLPrecheck"
+        reviewPath:
+          type: string
+    DisclosureExplainColumn:
+      type: object
+      additionalProperties: false
+      required: [columnName, mode, copyAllowed, reason]
+      properties:
+        columnName:
+          type: string
+        mode:
+          type: string
+          enum: [raw_copy_allowed, masked_no_copy, blocked]
+        copyAllowed:
+          type: boolean
+        reason:
+          type: string
+          enum: [explicit_policy, fail_closed_default]
+    DisclosureExplainResponse:
+      type: object
+      additionalProperties: false
+      required: [targetResourceId, engine, databaseName, tableName, visibilityScope, defaultPolicy, columns]
+      properties:
+        targetResourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        engine:
+          type: string
+        databaseName:
+          type: string
+        schemaName:
+          type: string
+        tableName:
+          type: string
+        visibilityScope:
+          type: string
+          enum: [full_admin, shareable_only]
+        defaultPolicy:
+          type: string
+          enum: [fail_closed_blocked]
+        hiddenColumnsNotice:
+          type: string
+        columns:
+          type: array
+          items:
+            $ref: "#/components/schemas/DisclosureExplainColumn"

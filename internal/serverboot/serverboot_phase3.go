@@ -33,7 +33,8 @@ func buildPhase3Subsystems(
 		service.NewExplainNormalizer(),
 		RealClock{},
 	).WithTargetPoolCache(targetPools).
-		WithActiveQueryRegistry(activeQueries)
+		WithActiveQueryRegistry(activeQueries).
+		WithPGHTTPEntries(cfg.PGHTTPEntries)
 	if cfg.PGHTTPEntries {
 		inspector.WithPGExplain(
 			service.NewPGExplainRunner().WithTargetPoolCache(targetPools),
