@@ -164,7 +164,8 @@ func TestSchemaUsesBigintPrimaryKeysWithoutForeignKeys(t *testing.T) {
 		"git_service_catalog_dependencies",
 		"query_executions",
 		"query_execution_claims",
-		"query_access_requests",
+		// query_access_requests gained a RESTRICT FK (actor_machine_principal_id ->
+		// machine_principals) in migration 00064 for v1.10.0 MCP attribution.
 		// governance_webhooks (team_id -> teams) and governance_webhook_deliveries
 		// (outbox_event_id -> ops_event_outbox) gained RESTRICT FKs in migration 00053
 		// alongside the v1.2.0 operational tables.
