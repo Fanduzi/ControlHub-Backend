@@ -327,7 +327,7 @@ func TestV190Wave1_MySQL80_NewFreezeBetweenAdmitAndDispatch(t *testing.T) {
 	)
 
 	// Enroll admin TOTP because emergency freeze override requires admin + Step-Up TOTP!
-	clk := &v180StepClock{now: time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)}
+	clk := &v180StepClock{now: time.Now().UTC().Truncate(30 * time.Second).Add(15 * time.Second)}
 	deps.AuthService.WithClock(clk.Now)
 	parts.UserMFAService.WithClock(clk)
 	adminSecret := enrollAdminTOTP(t, router, adminToken, clk)

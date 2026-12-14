@@ -212,7 +212,7 @@ func TestV110Wave1_MySQL80_MariaDB114_SchemaDiff_And_DraftCreate(t *testing.T) {
 	// Require MFA for production target access so mixed prod/non-prod enforcement is exercised live.
 	mustExec(t, db, `UPDATE security_policies SET require_mfa_for_production_access = 1 WHERE id = 1`)
 
-	clk := &v180StepClock{now: time.Date(2026, 12, 14, 2, 0, 0, 0, time.UTC)}
+	clk := &v180StepClock{now: time.Now().UTC().Truncate(30 * time.Second).Add(15 * time.Second)}
 	keyBytes := []byte("0123456789abcdef0123456789abcdef")
 	deps, parts := serverboot.Build(db, config.Config{
 		JWTSecret:                 authzIntegrationSecret,
@@ -231,6 +231,7 @@ func TestV110Wave1_MySQL80_MariaDB114_SchemaDiff_And_DraftCreate(t *testing.T) {
 	defer parts.Close()
 	deps.AuthService.WithClock(clk.Now)
 	parts.UserMFAService.WithClock(clk)
+	deps.QueryExecutionAuth.Clock = clk.Now
 	router := api.NewRouter(deps)
 
 	_ = adminID
