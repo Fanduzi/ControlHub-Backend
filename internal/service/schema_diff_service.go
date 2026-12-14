@@ -1,0 +1,531 @@
+package service
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	mysqldriver "github.com/go-sql-driver/mysql"
+
+	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/schemadiff"
+	"github.com/fan/controlhub/internal/sqlexec"
+	"github.com/fan/controlhub/internal/sqllint"
+)
+
+// Controlled service sentinels for Wave 1 Schema Diff.
+var (
+	ErrSchemaDiffTargetNotFound       = errors.New("schema diff source or target resource not found")
+	ErrSchemaDiffEngineMismatch       = errors.New("schema diff endpoints must belong to the same engine family")
+	ErrSchemaDiffStale                = errors.New("schema diff snapshot changed; refresh comparison before creating a change")
+	ErrSchemaDiffStatementNotEligible = errors.New("selected schema diff statement is preview-only and not eligible for managed execution")
+	ErrSchemaDiffTruncated            = errors.New("schema diff snapshot truncated; cannot safely synthesize managed DDL")
+)
+
+// ManagedSQLDraftCreateInput carries all validated parameters needed by the
+// shared control-plane transaction that creates a managed_sql draft change
+// alongside its initial immutable lint-only precheck row.
+type ManagedSQLDraftCreateInput struct {
+	Requester         AuthenticatedUser
+	TargetResourceID  uint64
+	OwningTeamID      *uint64
+	Title             string
+	Description       string
+	ChangeType        string
+	RiskLevel         string
+	RollbackPlan      *string
+	Precheck          AttachSQLPrecheckInput
+	EnforceMFA        bool
+	AuditMachineID    *uint64
+	AuditEventType    string
+	ExtraAuditChanges []model.AuditChange
+	Now               time.Time
+}
+
+// ManagedSQLDraftStore persists a draft managed_sql ChangeRequest + pinned
+// immutable lint-only ChangeSQLPrecheck atomically.
+type ManagedSQLDraftStore interface {
+	CreateManagedSQLDraftWithPrecheck(ctx context.Context, in ManagedSQLDraftCreateInput) (model.ChangeRequest, model.ChangeSQLPrecheck, error)
+}
+
+// SchemaDiffAuditWriter persists counts-only operational audits for diff reads.
+type SchemaDiffAuditWriter interface {
+	InsertAuditEventWithChanges(ctx context.Context, actorUserID uint64, targetResourceID uint64, eventType string, result string, changes []model.AuditChange) error
+}
+
+// SchemaDiffService compares two same-family database schemas under strict
+// two-sided authorization and synthesizes governed DDL changes without reading
+// live business rows.
+type SchemaDiffService struct {
+	access        *TargetAccessResolver
+	poolCache     *TargetPoolCache
+	activeQueries *ActiveQueryRegistry
+	draftStore    ManagedSQLDraftStore
+	auditWriter   SchemaDiffAuditWriter
+	clock         Clock
+
+	mysqlDBOpener func(dsn string) (*sql.DB, func(), error)
+	snapshotFn    func(ctx context.Context, bound BoundTargetAccess, databaseName, schemaName string) (schemadiff.Snapshot, error)
+
+	mu            sync.Mutex
+	actorInFlight map[uint64]int
+	totalInFlight int
+}
+
+// NewSchemaDiffService constructs a SchemaDiffService.
+func NewSchemaDiffService(
+	access *TargetAccessResolver,
+	draftStore ManagedSQLDraftStore,
+	auditWriter SchemaDiffAuditWriter,
+	clock Clock,
+) *SchemaDiffService {
+	if clock == nil {
+		clock = realSystemClock{}
+	}
+	svc := &SchemaDiffService{
+		access:        access,
+		draftStore:    draftStore,
+		auditWriter:   auditWriter,
+		clock:         clock,
+		actorInFlight: make(map[uint64]int),
+	}
+	svc.snapshotFn = svc.readEndpointSnapshot
+	return svc
+}
+
+// WithTargetPoolCache attaches the shared bounded read-only pool cache.
+func (s *SchemaDiffService) WithTargetPoolCache(cache *TargetPoolCache) *SchemaDiffService {
+	if s != nil {
+		s.poolCache = cache
+	}
+	return s
+}
+
+// WithActiveQueryRegistry registers live diff catalog queries for admin visibility.
+func (s *SchemaDiffService) WithActiveQueryRegistry(reg *ActiveQueryRegistry) *SchemaDiffService {
+	if s != nil {
+		s.activeQueries = reg
+	}
+	return s
+}
+
+type authorizedDiffEndpoint struct {
+	bound    BoundTargetAccess
+	engine   string
+	tier     string
+	database string
+	schema   string
+}
+
+// Compare runs two-sided AccessScope/MFA authorization, binds both endpoints,
+// executes read-only catalog reads, computes canonical Schema Diff, and records
+// a counts-only audit event.
+func (s *SchemaDiffService) Compare(
+	ctx context.Context,
+	actor AuthenticatedUser,
+	req model.SchemaDiffRequest,
+) (model.SchemaDiffResponse, error) {
+	if actor.ID == 0 || actor.Role == "viewer" {
+		return model.SchemaDiffResponse{}, ErrQueryCredentialForbidden
+	}
+	out, _, err := s.runAuthorizedCompare(ctx, actor, req, true)
+	return out, err
+}
+
+// CreateManagedChange re-authorizes both endpoints, re-reads fresh live
+// metadata without caching, verifies expectedDiffSha256 + single compileEligible
+// statement selection, and creates a draft managed_sql ChangeRequest + pinned
+// immutable lint-only precheck in one control-plane transaction.
+func (s *SchemaDiffService) CreateManagedChange(
+	ctx context.Context,
+	actor AuthenticatedUser,
+	req model.SchemaDiffCreateChangeRequest,
+) (model.SchemaDiffCreateChangeResponse, error) {
+	var empty model.SchemaDiffCreateChangeResponse
+	if actor.ID == 0 || actor.Role == "viewer" {
+		return empty, ErrQueryCredentialForbidden
+	}
+	if s == nil || s.draftStore == nil {
+		return empty, ErrSchemaBackendError
+	}
+	if err := req.Validate(); err != nil {
+		return empty, fmt.Errorf("%w: %v", ErrValidationFailed, err)
+	}
+
+	diffReq := model.SchemaDiffRequest{
+		SourceTargetID:     req.SourceTargetID,
+		SourceDatabase:     req.SourceDatabase,
+		SourceSchema:       req.SourceSchema,
+		TargetTargetID:     req.TargetTargetID,
+		TargetDatabase:     req.TargetDatabase,
+		TargetSchema:       req.TargetSchema,
+		IncludeDestructive: req.IncludeDestructive,
+	}
+	actual, dstEP, err := s.runAuthorizedCompare(ctx, actor, diffReq, false)
+	if err != nil {
+		return empty, err
+	}
+	if actual.Truncated {
+		return empty, ErrSchemaDiffTruncated
+	}
+	if actual.DiffSHA256 != strings.TrimSpace(req.ExpectedDiffSHA256) {
+		return empty, ErrSchemaDiffStale
+	}
+
+	var selected *schemadiff.SynthesizedStatement
+	for i := range actual.Statements {
+		if actual.Statements[i].Ordinal == req.SelectedStatementOrdinal {
+			selected = &actual.Statements[i]
+			break
+		}
+	}
+	if selected == nil {
+		return empty, fmt.Errorf("%w: selectedStatementOrdinal %d not found in diff output", ErrValidationFailed, req.SelectedStatementOrdinal)
+	}
+	if !selected.CompileEligible {
+		return empty, fmt.Errorf("%w: %s", ErrSchemaDiffStatementNotEligible, selected.PreviewOnlyReason)
+	}
+
+	// Lint selected statement using mapped dialect (tidb -> mysql for sqllint).
+	lintRes, lErr := sqllint.Lint(sqlLintDialectForExecEngine(dstEP.engine), selected.SQL)
+	if lErr != nil {
+		return empty, fmt.Errorf("%w: %v", ErrSchemaDiffStatementNotEligible, lErr)
+	}
+	findingsBytes, mErr := json.Marshal(toModelFindings(lintRes.Findings))
+	if mErr != nil {
+		return empty, fmt.Errorf("marshal lint findings: %w", mErr)
+	}
+
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		title = fmt.Sprintf("Schema sync %s on %s.%s", selected.TableName, dstEP.database, selected.OperationKind)
+		if len([]rune(title)) > model.MaxChangeTitleRunes {
+			title = string([]rune(title)[:model.MaxChangeTitleRunes])
+		}
+	}
+	desc := strings.TrimSpace(req.Description)
+	if desc == "" {
+		// Never store raw SQL or target metadata secrets in governance description.
+		desc = fmt.Sprintf("Generated from governed schema diff %s (source target %d -> target %d, statement #%d: %s).",
+			actual.DiffSHA256[:12], actual.Source.TargetResourceID, actual.Target.TargetResourceID, selected.Ordinal, selected.OperationKind)
+	}
+	risk := strings.TrimSpace(req.RiskLevel)
+	if risk == "" {
+		switch {
+		case selected.Destructive || lintRes.HasCriticalFindings:
+			risk = model.ChangeRiskHigh
+		case selected.Risky || lintRes.RiskLevel == sqllint.SeverityMedium || dstEP.tier == model.EnvironmentTierProduction:
+			risk = model.ChangeRiskMedium
+		default:
+			risk = model.ChangeRiskLow
+		}
+	}
+
+	resID := dstEP.bound.Target.ResourceID
+	tierCopy := dstEP.tier
+	chg, precheck, err := s.draftStore.CreateManagedSQLDraftWithPrecheck(ctx, ManagedSQLDraftCreateInput{
+		Requester:        actor,
+		TargetResourceID: resID,
+		OwningTeamID:     req.OwningTeamID,
+		Title:            title,
+		Description:      desc,
+		ChangeType:       model.ChangeTypeDatabaseDDL,
+		RiskLevel:        risk,
+		RollbackPlan:     req.RollbackPlan,
+		Precheck: AttachSQLPrecheckInput{
+			Engine:                lintRes.Engine,
+			TargetResourceID:      &resID,
+			TargetEnvironmentTier: &tierCopy,
+			DatabaseName:          dstEP.database,
+			SchemaName:            dstEP.schema,
+			SQLText:               selected.SQL,
+			SQLSHA256:             lintRes.SQLSHA256,
+			StatementCount:        lintRes.StatementCount,
+			RiskLevel:             lintRes.RiskLevel,
+			HasCriticalFindings:   lintRes.HasCriticalFindings,
+			FindingsTruncated:     lintRes.FindingsTruncated,
+			FindingsJSON:          findingsBytes,
+			LiveCheckStatus:       model.LiveCheckStatusNotRequested,
+		},
+		EnforceMFA:     true,
+		AuditEventType: "change.sql_draft.created",
+		ExtraAuditChanges: []model.AuditChange{
+			{Field: "schemaDiff.sha256", Operation: model.AuditChangeAdd, After: actual.DiffSHA256},
+			{Field: "schemaDiff.statementOrdinal", Operation: model.AuditChangeAdd, After: selected.Ordinal},
+			{Field: "schemaDiff.suggestedExecutionMode", Operation: model.AuditChangeAdd, After: selected.SuggestedExecutionMode},
+		},
+		Now: s.clock.Now().UTC(),
+	})
+	if err != nil {
+		return empty, err
+	}
+	return model.SchemaDiffCreateChangeResponse{
+		Change:                 chg,
+		Precheck:               precheck,
+		SuggestedExecutionMode: selected.SuggestedExecutionMode,
+		DiffSHA256:             actual.DiffSHA256,
+	}, nil
+}
+
+func (s *SchemaDiffService) runAuthorizedCompare(
+	ctx context.Context,
+	actor AuthenticatedUser,
+	req model.SchemaDiffRequest,
+	writeAudit bool,
+) (model.SchemaDiffResponse, authorizedDiffEndpoint, error) {
+	var (
+		empty    model.SchemaDiffResponse
+		emptyDst authorizedDiffEndpoint
+	)
+	if s == nil || s.access == nil {
+		return empty, emptyDst, ErrSchemaBackendError
+	}
+	if err := req.Validate(); err != nil {
+		return empty, emptyDst, fmt.Errorf("%w: %v", ErrSchemaValidationFailed, err)
+	}
+
+	// P0-1 step 1: resolve BOTH targets under caller AccessScope before leaking
+	// any engine, tier, connection, or schema detail.
+	srcTarget, srcErr := s.access.ResolveTarget(ctx, req.SourceTargetID)
+	if srcErr != nil {
+		return empty, emptyDst, ErrSchemaDiffTargetNotFound
+	}
+	dstTarget, dstErr := s.access.ResolveTarget(ctx, req.TargetTargetID)
+	if dstErr != nil {
+		return empty, emptyDst, ErrSchemaDiffTargetNotFound
+	}
+
+	// P0-1 step 2: enforce workspace production MFA policy across BOTH effective tiers.
+	if err := requireMFAForProductionTarget(ctx, srcTarget); err != nil {
+		return empty, emptyDst, err
+	}
+	if err := requireMFAForProductionTarget(ctx, dstTarget); err != nil {
+		return empty, emptyDst, err
+	}
+
+	srcEngine := normalizeEngineName(srcTarget.ConnectionContext.Engine)
+	dstEngine := normalizeEngineName(dstTarget.ConnectionContext.Engine)
+	srcFam, fErr := schemadiff.NormalizeEngineFamily(srcEngine)
+	if fErr != nil {
+		return empty, emptyDst, ErrSchemaDiffEngineMismatch
+	}
+	dstFam, fErr2 := schemadiff.NormalizeEngineFamily(dstEngine)
+	if fErr2 != nil {
+		return empty, emptyDst, ErrSchemaDiffEngineMismatch
+	}
+	if srcFam != dstFam {
+		return empty, emptyDst, fmt.Errorf("%w: %s vs %s", ErrSchemaDiffEngineMismatch, srcEngine, dstEngine)
+	}
+
+	srcDB := strings.TrimSpace(req.SourceDatabase)
+	dstDB := strings.TrimSpace(req.TargetDatabase)
+	srcSchema := strings.TrimSpace(req.SourceSchema)
+	dstSchema := strings.TrimSpace(req.TargetSchema)
+
+	if srcFam == schemadiff.FamilyPostgreSQL {
+		if srcSchema == "" || dstSchema == "" {
+			return empty, emptyDst, fmt.Errorf("%w: sourceSchema and targetSchema are required for PostgreSQL schema diff", ErrSchemaValidationFailed)
+		}
+		if isPGSystemSchema(srcSchema) || isPGSystemSchema(dstSchema) {
+			return empty, emptyDst, fmt.Errorf("%w: system schemas cannot be used for PostgreSQL schema diff", ErrSchemaValidationFailed)
+		}
+	} else {
+		if srcSchema != "" || dstSchema != "" {
+			return empty, emptyDst, fmt.Errorf("%w: schema must be empty for %s schema diff", ErrSchemaValidationFailed, srcEngine)
+		}
+		if isMySQLSystemSchema(srcDB) || isMySQLSystemSchema(dstDB) {
+			return empty, emptyDst, fmt.Errorf("%w: system databases cannot be used for schema diff", ErrSchemaValidationFailed)
+		}
+	}
+
+	srcBound, err := s.bindEndpoint(ctx, actor.ID, srcTarget, srcDB, srcSchema)
+	if err != nil {
+		return empty, emptyDst, err
+	}
+	dstBound, err := s.bindEndpoint(ctx, actor.ID, dstTarget, dstDB, dstSchema)
+	if err != nil {
+		return empty, emptyDst, err
+	}
+
+	releaseSlot, err := s.acquireSlot(actor.ID)
+	if err != nil {
+		return empty, emptyDst, err
+	}
+	defer releaseSlot()
+
+	timeout := precheckNonProdTimeout
+	if srcTarget.IsProductionEnvironment() || dstTarget.IsProductionEnvironment() {
+		timeout = precheckProdTimeout
+	}
+	execCtx, execCancel := context.WithTimeout(ctx, timeout)
+	defer execCancel()
+
+	unregSrc := s.registerActive(ctx, srcBound.bound.Target, actor, srcBound.database, srcBound.schema, execCancel)
+	defer unregSrc()
+	unregDst := s.registerActive(ctx, dstBound.bound.Target, actor, dstBound.database, dstBound.schema, execCancel)
+	defer unregDst()
+
+	srcSnap, err := s.snapshotFn(execCtx, srcBound.bound, srcBound.database, srcBound.schema)
+	if err != nil {
+		return empty, emptyDst, err
+	}
+	dstSnap, err := s.snapshotFn(execCtx, dstBound.bound, dstBound.database, dstBound.schema)
+	if err != nil {
+		return empty, emptyDst, err
+	}
+
+	diffRes, err := schemadiff.ComputeWithValidator(srcSnap, dstSnap, req.IncludeDestructive, func(ep schemadiff.Endpoint, mode, sqlText string) error {
+		_, pErr := sqlexec.ParseDDLTarget(ep.Engine, mode, ep.Database, ep.Schema, sqlText)
+		return pErr
+	})
+	if err != nil {
+		return empty, emptyDst, fmt.Errorf("%w: %v", ErrSchemaBackendError, err)
+	}
+
+	srcTierPtr := srcBound.tier
+	dstTierPtr := dstBound.tier
+	resp := model.SchemaDiffResponse{
+		ContractVersion:    diffRes.ContractVersion,
+		EngineFamily:       diffRes.EngineFamily,
+		IncludeDestructive: diffRes.IncludeDestructive,
+		Source: model.SchemaDiffEndpointSummary{
+			TargetResourceID: srcBound.bound.Target.ResourceID,
+			DisplayName:      srcBound.bound.Target.DisplayName,
+			Engine:           srcBound.engine,
+			EnvironmentTier:  &srcTierPtr,
+			Database:         srcBound.database,
+			Schema:           srcBound.schema,
+			TableCount:       len(srcSnap.Tables),
+		},
+		Target: model.SchemaDiffEndpointSummary{
+			TargetResourceID: dstBound.bound.Target.ResourceID,
+			DisplayName:      dstBound.bound.Target.DisplayName,
+			Engine:           dstBound.engine,
+			EnvironmentTier:  &dstTierPtr,
+			Database:         dstBound.database,
+			Schema:           dstBound.schema,
+			TableCount:       len(dstSnap.Tables),
+		},
+		SourceTruncated:     diffRes.SourceTruncated,
+		TargetTruncated:     diffRes.TargetTruncated,
+		Truncated:           diffRes.Truncated,
+		TruncationReason:    diffRes.TruncationReason,
+		TablesMissingTarget: diffRes.TablesMissingTarget,
+		TablesModified:      diffRes.TablesModified,
+		TablesExtraTarget:   diffRes.TablesExtraTarget,
+		DiffSHA256:          diffRes.DiffSHA256,
+		TableDiffs:          diffRes.TableDiffs,
+		Statements:          diffRes.Statements,
+	}
+
+	if writeAudit && s.auditWriter != nil {
+		evidenceCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), evidencePersistenceWindow)
+		defer finish()
+		changes := []model.AuditChange{
+			{Field: "sourceTargetId", Operation: model.AuditChangeAdd, After: resp.Source.TargetResourceID},
+			{Field: "targetTargetId", Operation: model.AuditChangeAdd, After: resp.Target.TargetResourceID},
+			{Field: "engineFamily", Operation: model.AuditChangeAdd, After: resp.EngineFamily},
+			{Field: "tablesMissingTarget", Operation: model.AuditChangeAdd, After: resp.TablesMissingTarget},
+			{Field: "tablesModified", Operation: model.AuditChangeAdd, After: resp.TablesModified},
+			{Field: "tablesExtraTarget", Operation: model.AuditChangeAdd, After: resp.TablesExtraTarget},
+			{Field: "statementCount", Operation: model.AuditChangeAdd, After: len(resp.Statements)},
+			{Field: "truncated", Operation: model.AuditChangeAdd, After: resp.Truncated},
+		}
+		if aErr := s.auditWriter.InsertAuditEventWithChanges(evidenceCtx, actor.ID, resp.Target.TargetResourceID, "query.schema.diff.computed", "success", changes); aErr != nil {
+			return empty, emptyDst, ErrSchemaBackendError
+		}
+	}
+
+	return resp, dstBound, nil
+}
+
+func (s *SchemaDiffService) bindEndpoint(
+	ctx context.Context,
+	actorID uint64,
+	target model.QueryTarget,
+	dbName, schemaName string,
+) (authorizedDiffEndpoint, error) {
+	bound, err := s.access.ResolveMetadata(ctx, actorID, target.ResourceID, dbName)
+	if err != nil {
+		if errors.Is(err, ErrQueryTargetNotFound) {
+			return authorizedDiffEndpoint{}, ErrSchemaDiffTargetNotFound
+		}
+		var accessErr *TargetAccessError
+		if errors.As(err, &accessErr) {
+			return authorizedDiffEndpoint{}, fmt.Errorf("%w: %s", ErrSchemaNotAllowed, accessErr.Error())
+		}
+		return authorizedDiffEndpoint{}, err
+	}
+	if err := requireMFAForProductionTarget(ctx, bound.Target); err != nil {
+		return authorizedDiffEndpoint{}, err
+	}
+	eng := normalizeEngineName(bound.Target.ConnectionContext.Engine)
+	if eng != "postgresql" {
+		dsnCfg, parseErr := mysqldriver.ParseDSN(bound.dsn)
+		if parseErr != nil || dsnCfg.MultiStatements {
+			return authorizedDiffEndpoint{}, fmt.Errorf("%w: target DSN fails multi-statement safety check", ErrSchemaNotAllowed)
+		}
+		if dsnCfg.DBName != "" && dsnCfg.DBName != dbName {
+			return authorizedDiffEndpoint{}, fmt.Errorf("%w: database must match bound MySQL connection database %q", ErrSchemaValidationFailed, dsnCfg.DBName)
+		}
+	}
+	return authorizedDiffEndpoint{
+		bound:    bound,
+		engine:   eng,
+		tier:     targetEnvTierString(bound.Target),
+		database: dbName,
+		schema:   schemaName,
+	}, nil
+}
+
+func (s *SchemaDiffService) acquireSlot(actorID uint64) (func(), error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.totalInFlight >= precheckMaxGlobal || s.actorInFlight[actorID] >= precheckMaxPerActor {
+		return nil, ErrQueryRateLimited
+	}
+	s.totalInFlight++
+	s.actorInFlight[actorID]++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.mu.Lock()
+			s.totalInFlight--
+			if s.actorInFlight[actorID] <= 1 {
+				delete(s.actorInFlight, actorID)
+			} else {
+				s.actorInFlight[actorID]--
+			}
+			s.mu.Unlock()
+		})
+	}, nil
+}
+
+func (s *SchemaDiffService) registerActive(
+	ctx context.Context,
+	target model.QueryTarget,
+	actor AuthenticatedUser,
+	database, schema string,
+	cancel context.CancelFunc,
+) func() {
+	if s.activeQueries == nil {
+		return func() {}
+	}
+	identity := model.QueryExecutionIdentity{
+		Kind: model.QueryExecutionActorUser,
+		ID:   actor.ID,
+	}
+	meta := buildActiveQueryMeta(ctx, target, identity, database, schema, s.clock.Now().UTC())
+	_, unregister := s.activeQueries.Register(meta, cancel)
+	return unregister
+}
+
+func isPGSystemSchema(schema string) bool {
+	lower := strings.ToLower(strings.TrimSpace(schema))
+	return lower == "pg_catalog" || lower == "information_schema" || strings.HasPrefix(lower, "pg_toast") || strings.HasPrefix(lower, "pg_temp")
+}

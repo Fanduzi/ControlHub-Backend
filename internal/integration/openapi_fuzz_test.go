@@ -295,6 +295,17 @@ func TestOpenAPIFuzz(t *testing.T) {
 			service.NewMySQLSchemaInspector(),
 			queryTargetRepo,
 		),
+		SchemaDiffService: service.NewSchemaDiffService(
+			accessResolver,
+			mysql.NewChangeRequestRepository(db),
+			queryExecutionRepo,
+			wallClock{},
+		).WithTargetPoolCache(targetPools).WithActiveQueryRegistry(queryExecutionSvc.ActiveQueryRegistry()),
+		DisclosureDiscoveryService: service.NewDisclosureDiscoveryService(
+			accessResolver,
+			queryDisclosureRepo,
+			wallClock{},
+		).WithTargetPoolCache(targetPools),
 		NamedInventoryViewService: service.NewNamedInventoryViewService(mysql.NewNamedInventoryViewRepository(db)),
 		MachinePrincipalService:   machinePrincipalSvc,
 		MachineCredentialService:  machinePrincipalSvc,

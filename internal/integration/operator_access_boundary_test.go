@@ -87,6 +87,8 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		DBDDLRunnerService:           &boundaryDBDDLRunnerStub{},
 		SQLExecPlanService:           &boundarySQLExecPlanStub{},
 		SQLExecService:               &boundarySQLExecStub{},
+		SchemaDiffService:            &boundarySchemaDiffStub{},
+		DisclosureDiscoveryService:   &boundaryDisclosureDiscoveryStub{},
 		QueryCredentialSecretService: &boundaryQueryCredentialSecretStub{},
 		WorkbookEngineConfigService:  &boundaryWorkbookEngineConfigStub{},
 		EnvironmentService:           service.NewEnvironmentService(dictRepo),
@@ -495,6 +497,14 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"credentialRef":"ORDER_MYSQL_RO","enabled":true,"environmentPolicy":"non_prod_only"}`
 	case "POST /query-disclosure-policies", "PUT /query-disclosure-policies":
 		return `{"targetResourceId":22,"databaseName":"orders","objectName":"users","columnName":"email","mode":"raw_copy_allowed"}`
+	case "POST /query/schema-diff":
+		return `{"sourceTargetId":10,"sourceDatabase":"orders_stg","targetTargetId":20,"targetDatabase":"orders_prod"}`
+	case "POST /query/schema-diff/create-change":
+		return `{"sourceTargetId":10,"sourceDatabase":"orders_stg","targetTargetId":20,"targetDatabase":"orders_prod","expectedDiffSha256":"` + strings.Repeat("a", 64) + `","selectedStatementOrdinal":1}`
+	case "POST /admin/query-disclosure-policies/discover":
+		return `{"targetResourceId":22,"databaseName":"orders"}`
+	case "POST /admin/query-disclosure-policies/apply-suggestions":
+		return `{"targetResourceId":22,"databaseName":"orders","expectedScanSha256":"` + strings.Repeat("a", 64) + `","items":[{"policyId":1,"objectName":"users","columnName":"email","action":"tighten_to_masked"}]}`
 	case "POST /query-targets/{id}/saved-statements":
 		return `{"name":"boundary-saved","statement":"select 1 as v","scope":"personal"}`
 	case "PUT /query-targets/{id}/saved-statements/{statementId}":
@@ -1793,4 +1803,29 @@ func (*boundaryDBDDLRunnerStub) RenewLease(context.Context, model.DBDDLRunner, u
 }
 func (*boundaryDBDDLRunnerStub) CompleteJob(_ context.Context, _ model.DBDDLRunner, execID uint64, req model.DDLRunnerCompleteRequest) (model.DDLRunnerCompleteResponse, error) {
 	return model.DDLRunnerCompleteResponse{ExecutionID: execID, Status: req.Outcome}, nil
+}
+
+type boundarySchemaDiffStub struct{}
+
+func (*boundarySchemaDiffStub) Compare(context.Context, service.AuthenticatedUser, model.SchemaDiffRequest) (model.SchemaDiffResponse, error) {
+	return model.SchemaDiffResponse{ContractVersion: "v1", EngineFamily: "mysql", DiffSHA256: strings.Repeat("a", 64)}, nil
+}
+
+func (*boundarySchemaDiffStub) CreateManagedChange(context.Context, service.AuthenticatedUser, model.SchemaDiffCreateChangeRequest) (model.SchemaDiffCreateChangeResponse, error) {
+	return model.SchemaDiffCreateChangeResponse{
+		Change:                 model.ChangeRequest{ID: 1, ChangeKey: "CHG-2026-000001", Status: model.ChangeStatusDraft, ExecutionKind: model.ChangeExecutionKindManagedSQL},
+		Precheck:               model.ChangeSQLPrecheck{ID: 1},
+		SuggestedExecutionMode: model.SQLExecModeMySQLInplace,
+		DiffSHA256:             strings.Repeat("a", 64),
+	}, nil
+}
+
+type boundaryDisclosureDiscoveryStub struct{}
+
+func (*boundaryDisclosureDiscoveryStub) Discover(context.Context, service.AuthenticatedUser, model.DisclosureDiscoveryRequest) (model.DisclosureDiscoveryResponse, error) {
+	return model.DisclosureDiscoveryResponse{RuleVersion: "v1", TargetResourceID: 22, Engine: "mysql", DatabaseName: "orders", ScanSHA256: strings.Repeat("a", 64)}, nil
+}
+
+func (*boundaryDisclosureDiscoveryStub) ApplySuggestions(context.Context, service.AuthenticatedUser, model.DisclosureDiscoveryApplyRequest) (model.DisclosureDiscoveryApplyResponse, error) {
+	return model.DisclosureDiscoveryApplyResponse{UpdatedToMaskedCount: 1, TotalTightenedCount: 1}, nil
 }

@@ -233,8 +233,9 @@ func (s *SQLExecPlanService) CompileAndAttach(
 		precheckID     uint64
 		autoPrecheck   *AttachSQLPrecheckInput
 	)
+	lintDialect := sqlLintDialectForExecEngine(cred.Engine)
 	if strings.TrimSpace(req.SQL) != "" {
-		lintRes, lErr := sqllint.Lint(cred.Engine, req.SQL)
+		lintRes, lErr := sqllint.Lint(lintDialect, req.SQL)
 		if lErr != nil {
 			if errors.Is(lErr, sqllint.ErrInvalidInput) {
 				return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: %v", ErrValidationFailed, lErr)
@@ -271,7 +272,7 @@ func (s *SQLExecPlanService) CompileAndAttach(
 		if parent.Precheck.ChangeSpecSHA256 != parent.ChangeSpecSHA256 {
 			return model.ChangeSQLExecutionPlan{}, ErrChangeSpecChanged
 		}
-		if !strings.EqualFold(parent.Precheck.Engine, cred.Engine) {
+		if !strings.EqualFold(parent.Precheck.Engine, lintDialect) {
 			return model.ChangeSQLExecutionPlan{}, ErrSQLExecPlanMismatch
 		}
 		if parent.Precheck.TargetResourceID != nil && *parent.Precheck.TargetResourceID != cred.ResourceID {
@@ -392,6 +393,17 @@ func containsFold(items []string, target string) bool {
 		}
 	}
 	return false
+}
+
+func sqlLintDialectForExecEngine(engine string) string {
+	switch strings.ToLower(strings.TrimSpace(engine)) {
+	case model.DBExecEngineMySQL, model.DBExecEngineTiDB:
+		return sqllint.EngineMySQL
+	case model.DBExecEnginePostgreSQL:
+		return sqllint.EnginePostgreSQL
+	default:
+		return strings.ToLower(strings.TrimSpace(engine))
+	}
 }
 
 func auditBlockerCount(a *model.SQLExecExternalAudit) int {

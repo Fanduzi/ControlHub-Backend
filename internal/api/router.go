@@ -13,64 +13,66 @@ import (
 )
 
 type Dependencies struct {
-	CHPreview               *service.CHPreview
-	RedisWorksheet          *service.RedisWorksheet
-	MongoWorksheet          *service.MongoWorksheet
-	ResourceService         *service.ResourceService
-	RelationService         *service.RelationService
-	TopologyService         *service.TopologyService
-	AuditService            *service.AuditService
-	AuthService             *service.AuthService
-	UserAdminService        userAdminAPI
-	UserMFAService          userMFAAPI
-	TeamService             teamAPI
-	SecurityPolicyService   securityPolicyAPI
-	WebhookService          webhookAPI
-	AlertIntegrationService alertIntegrationAPI
-	AlertIntakeService      alertIntakeAPI
-	IncidentService         incidentAPI
-	PostmortemDraftService  postmortemDraftAPI
-	OncallService           oncallAPI
-	EscalationPolicyService escalationPolicyAPI
-	BlastRadiusService      blastRadiusAPI
-	ProbeConfigService      probeConfigAPI
-	GovernanceWindowService governanceWindowAPI
-	ChangeRequestService    changeRequestAPI
-	RunbookTargetService    runbookTargetAPI
-	RunbookService          runbookAPI
-	RunbookExecutionService runbookExecutionAPI
-	DiscoveryRunService     discoveryRunAPI
-	SREMetricsService       sreMetricsAPI
-	ServiceSLOService       serviceSLOAPI
-	IMCallbackService       imCallbackAPI
-	CIIntegrationService    ciIntegrationAPI
-	KMSSecurityService      kmsSecurityAPI
-	ComplianceService       complianceAPI
-	ScheduledJobService     scheduledJobAPI
-	ExpiryRadarService      expiryRadarAPI
-	StatusPageService       statusPageAPI
-	SQLPrecheckService      sqlPrecheckAPI
-	TeamSQLSnippetService   teamSnippetAPI
-	DBDiagnosticsService    dbDiagnosticsAPI
-	DBExecCredentialService dbExecCredentialAPI
-	DBDDLRunnerService      dbDDLRunnerAPI
-	SQLExecPlanService      sqlExecPlanAPI
-	SQLExecService          sqlExecAPI
-	PersonalQueryBudget     service.PersonalQueryBudget
-	ReadinessChecker        readinessChecker
-	MetricsRegistry         *metrics.Registry
-	MetricsEnabled          bool
-	MetricsToken            string
-	EnvironmentService      *service.EnvironmentService
-	OwnerService            *service.OwnerService
-	RoleService             *service.RoleService
-	ResourceTypeService     *service.ResourceTypeService
-	RelationTypeService     *service.RelationTypeService
-	LifecycleStatusService  *service.LifecycleStatusService
-	HealthStatusService     *service.HealthStatusService
-	ResourceSubtypeService  *service.ResourceSubtypeService
-	ProfileService          *service.ProfileService
-	QueryTargetService      *service.QueryTargetService
+	CHPreview                  *service.CHPreview
+	RedisWorksheet             *service.RedisWorksheet
+	MongoWorksheet             *service.MongoWorksheet
+	ResourceService            *service.ResourceService
+	RelationService            *service.RelationService
+	TopologyService            *service.TopologyService
+	AuditService               *service.AuditService
+	AuthService                *service.AuthService
+	UserAdminService           userAdminAPI
+	UserMFAService             userMFAAPI
+	TeamService                teamAPI
+	SecurityPolicyService      securityPolicyAPI
+	WebhookService             webhookAPI
+	AlertIntegrationService    alertIntegrationAPI
+	AlertIntakeService         alertIntakeAPI
+	IncidentService            incidentAPI
+	PostmortemDraftService     postmortemDraftAPI
+	OncallService              oncallAPI
+	EscalationPolicyService    escalationPolicyAPI
+	BlastRadiusService         blastRadiusAPI
+	ProbeConfigService         probeConfigAPI
+	GovernanceWindowService    governanceWindowAPI
+	ChangeRequestService       changeRequestAPI
+	RunbookTargetService       runbookTargetAPI
+	RunbookService             runbookAPI
+	RunbookExecutionService    runbookExecutionAPI
+	DiscoveryRunService        discoveryRunAPI
+	SREMetricsService          sreMetricsAPI
+	ServiceSLOService          serviceSLOAPI
+	IMCallbackService          imCallbackAPI
+	CIIntegrationService       ciIntegrationAPI
+	KMSSecurityService         kmsSecurityAPI
+	ComplianceService          complianceAPI
+	ScheduledJobService        scheduledJobAPI
+	ExpiryRadarService         expiryRadarAPI
+	StatusPageService          statusPageAPI
+	SQLPrecheckService         sqlPrecheckAPI
+	TeamSQLSnippetService      teamSnippetAPI
+	SchemaDiffService          schemaDiffAPI
+	DisclosureDiscoveryService disclosureDiscoveryAPI
+	DBDiagnosticsService       dbDiagnosticsAPI
+	DBExecCredentialService    dbExecCredentialAPI
+	DBDDLRunnerService         dbDDLRunnerAPI
+	SQLExecPlanService         sqlExecPlanAPI
+	SQLExecService             sqlExecAPI
+	PersonalQueryBudget        service.PersonalQueryBudget
+	ReadinessChecker           readinessChecker
+	MetricsRegistry            *metrics.Registry
+	MetricsEnabled             bool
+	MetricsToken               string
+	EnvironmentService         *service.EnvironmentService
+	OwnerService               *service.OwnerService
+	RoleService                *service.RoleService
+	ResourceTypeService        *service.ResourceTypeService
+	RelationTypeService        *service.RelationTypeService
+	LifecycleStatusService     *service.LifecycleStatusService
+	HealthStatusService        *service.HealthStatusService
+	ResourceSubtypeService     *service.ResourceSubtypeService
+	ProfileService             *service.ProfileService
+	QueryTargetService         *service.QueryTargetService
 	// Query execution (Phase 37). QueryExecutionService is the thin interface
 	// the handlers depend on; the concrete *service.QueryExecutionService
 	// satisfies it. QueryExecutionAuth carries the bounded token-freshness TTL.
@@ -414,16 +416,30 @@ func NewRouter(deps Dependencies) *chi.Mux {
 			r.Get("/query-targets/{id}/schema/relationship-map", handleGetRelationshipMap(deps.QuerySchemaService))
 		})
 	}
+	if deps.SchemaDiffService != nil {
+		router.Group(func(r chi.Router) {
+			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
+			r.Use(requireNonViewerActor(emitter))
+			r.Post("/query/schema-diff", handleSchemaDiffCompare(deps.SchemaDiffService))
+			r.Post("/query/schema-diff/create-change", handleSchemaDiffCreateChange(deps.SchemaDiffService))
+		})
+	}
 	// Query disclosure policy routes (Phase 38Q). All four require a fresh
 	// bearer token and the admin role (emitting unified authz.denied audits).
-	if deps.QueryDisclosureService != nil {
+	if deps.QueryDisclosureService != nil || deps.DisclosureDiscoveryService != nil {
 		router.Group(func(r chi.Router) {
 			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
 			r.Use(requireAdminActor(emitter))
-			r.Get("/query-disclosure-policies", handleListPolicies(deps.QueryDisclosureService))
-			r.Post("/query-disclosure-policies", handleCreatePolicy(deps.QueryDisclosureService))
-			r.Put("/query-disclosure-policies", handleUpdatePolicy(deps.QueryDisclosureService))
-			r.Delete("/query-disclosure-policies", handleDeletePolicy(deps.QueryDisclosureService))
+			if deps.QueryDisclosureService != nil {
+				r.Get("/query-disclosure-policies", handleListPolicies(deps.QueryDisclosureService))
+				r.Post("/query-disclosure-policies", handleCreatePolicy(deps.QueryDisclosureService))
+				r.Put("/query-disclosure-policies", handleUpdatePolicy(deps.QueryDisclosureService))
+				r.Delete("/query-disclosure-policies", handleDeletePolicy(deps.QueryDisclosureService))
+			}
+			if deps.DisclosureDiscoveryService != nil {
+				r.Post("/admin/query-disclosure-policies/discover", handleDisclosureDiscover(deps.DisclosureDiscoveryService))
+				r.Post("/admin/query-disclosure-policies/apply-suggestions", handleDisclosureApplySuggestions(deps.DisclosureDiscoveryService))
+			}
 		})
 	}
 	// Query saved statement routes (Phase 38R). All require a fresh

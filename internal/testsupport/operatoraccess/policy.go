@@ -364,6 +364,11 @@ func All() []Operation {
 		{HandlerAdmin, "POST", "/query-disclosure-policies", "/query-disclosure-policies"},
 		{HandlerAdmin, "PUT", "/query-disclosure-policies", "/query-disclosure-policies"},
 		{HandlerAdmin, "DELETE", "/query-disclosure-policies", "/query-disclosure-policies?targetResourceId=22&databaseName=orders&objectName=users&columnName=email"},
+		// Phase 6 (v1.10.0 Wave 1): Cross-Target Schema Diff & Tightening-Only Disclosure Auto-Discovery (operator session only).
+		{FreshAnyRole, "POST", "/query/schema-diff", "/query/schema-diff"},
+		{FreshAnyRole, "POST", "/query/schema-diff/create-change", "/query/schema-diff/create-change"},
+		{RouterAdmin, "POST", "/admin/query-disclosure-policies/discover", "/admin/query-disclosure-policies/discover"},
+		{RouterAdmin, "POST", "/admin/query-disclosure-policies/apply-suggestions", "/admin/query-disclosure-policies/apply-suggestions"},
 		// Conditional saved-statement mutations (38R, service-level scope/owner policy).
 		{ConditionalSavedStatementMutation, "POST", "/query-targets/{id}/saved-statements", "/query-targets/22/saved-statements"},
 		{ConditionalSavedStatementMutation, "PUT", "/query-targets/{id}/saved-statements/{statementId}", "/query-targets/22/saved-statements/1"},
