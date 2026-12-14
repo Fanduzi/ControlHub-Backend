@@ -261,7 +261,7 @@ func (s *SchemaDiffService) CreateManagedChange(
 		selectedAuditValue   any
 		selectedDescFragment string
 	)
-	if combTbl := strings.TrimSpace(req.SelectedCombinedTable); combTbl != "" {
+	if combTbl := req.SelectedCombinedTable; combTbl != "" {
 		var matched *schemadiff.TableDiff
 		for i := range actual.TableDiffs {
 			if actual.TableDiffs[i].TableName == combTbl {
@@ -335,7 +335,7 @@ func (s *SchemaDiffService) CreateManagedChange(
 	risk := strings.TrimSpace(req.RiskLevel)
 	if risk == "" {
 		switch {
-		case selectedDestructive || lintRes.HasCriticalFindings:
+		case selectedDestructive || lintRes.HasCriticalFindings || lintRes.RiskLevel == sqllint.SeverityHigh:
 			risk = model.ChangeRiskHigh
 		case selectedRisky || lintRes.RiskLevel == sqllint.SeverityMedium || dstEP.tier == model.EnvironmentTierProduction:
 			risk = model.ChangeRiskMedium
@@ -838,21 +838,38 @@ func boundPersonalSchemaDiffResponse(resp *model.SchemaDiffResponse) {
 		return
 	}
 
+	origDigest := resp.DiffSHA256
 	origDiffs := resp.TableDiffs
 	origStmts := resp.Statements
 
 	// Binary search the maximum prefix of tableDiffs (and their matching
 	// statements) whose marshaled response fits within maxPersonalSchemaDiffBytes.
+	// Because the returned response is truncated, clear CompileEligible and
+	// SuggestedExecutionMode on retained combinedAlter and statements before measuring.
 	buildForCount := func(n int) ([]schemadiff.TableDiff, []schemadiff.SynthesizedStatement) {
 		keptDiffs := make([]schemadiff.TableDiff, n)
 		copy(keptDiffs, origDiffs[:n])
 		allowed := make(map[string]struct{}, n)
-		for _, td := range keptDiffs {
-			allowed[td.TableName] = struct{}{}
+		for i := range keptDiffs {
+			allowed[keptDiffs[i].TableName] = struct{}{}
+			if keptDiffs[i].CombinedAlter != nil {
+				caCopy := *keptDiffs[i].CombinedAlter
+				caCopy.CompileEligible = false
+				caCopy.SuggestedExecutionMode = ""
+				if caCopy.PreviewOnlyReason == "" {
+					caCopy.PreviewOnlyReason = schemadiff.PreviewSnapshotTruncated
+				}
+				keptDiffs[i].CombinedAlter = &caCopy
+			}
 		}
 		keptStmts := make([]schemadiff.SynthesizedStatement, 0, len(origStmts))
 		for _, st := range origStmts {
 			if _, ok := allowed[st.TableName]; ok {
+				st.CompileEligible = false
+				st.SuggestedExecutionMode = ""
+				if st.PreviewOnlyReason == "" {
+					st.PreviewOnlyReason = schemadiff.PreviewSnapshotTruncated
+				}
 				keptStmts = append(keptStmts, st)
 			}
 		}
@@ -899,9 +916,18 @@ func boundPersonalSchemaDiffResponse(resp *model.SchemaDiffResponse) {
 		resp.Statements = []schemadiff.SynthesizedStatement{}
 	}
 
-	// Recompute deterministic digest over the bounded response payload.
+	// Recompute deterministic digest over both the original scope-bound comparison
+	// digest and the bounded response payload so two different scopes that trim to
+	// the same retained prefix never collide.
 	resp.DiffSHA256 = ""
-	if canonical, mErr := json.Marshal(resp); mErr == nil {
+	digestEnvelope := struct {
+		OriginalDiffSHA256 string                    `json:"originalDiffSha256"`
+		Response           *model.SchemaDiffResponse `json:"response"`
+	}{
+		OriginalDiffSHA256: origDigest,
+		Response:           resp,
+	}
+	if canonical, mErr := json.Marshal(digestEnvelope); mErr == nil {
 		sum := sha256.Sum256(canonical)
 		resp.DiffSHA256 = hex.EncodeToString(sum[:])
 	}

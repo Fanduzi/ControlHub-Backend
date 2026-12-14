@@ -4,16 +4,20 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
-// computeColumnPositionClause returns MySQL's "FIRST" or "AFTER `prev`" suffix
-// for ADD COLUMN, using only columns present in availableCols so the emitted
-// SQL never references a nonexistent column.
+// computeMySQLAddColumnPosition returns MySQL's "FIRST" or "AFTER `prev`" suffix
+// for ADD COLUMN, using only lowercase column keys present in availableCols so
+// emitted SQL never references a nonexistent column. usesNewSibling reports
+// whether the chosen predecessor was added in the same ALTER TABLE (not in
+// originalDstCols), which TiDB 7.5/8.5 rejects in a single multi-clause ALTER.
 func computeMySQLAddColumnPosition(
 	srcCols []ColumnMeta,
 	colName string,
 	availableCols map[string]bool,
-) string {
+	originalDstCols map[string]bool,
+) (string, bool) {
 	ordered := slices.Clone(srcCols)
 	slices.SortFunc(ordered, func(a, b ColumnMeta) int {
 		if a.OrdinalPosition != b.OrdinalPosition {
@@ -21,29 +25,31 @@ func computeMySQLAddColumnPosition(
 		}
 		return strings.Compare(a.Name, b.Name)
 	})
+	needle := strings.ToLower(colName)
 	idx := -1
 	for i, c := range ordered {
-		if c.Name == colName {
+		if strings.ToLower(c.Name) == needle {
 			idx = i
 			break
 		}
 	}
 	if idx < 0 {
-		return ""
+		return "", false
 	}
 	if idx == 0 {
-		return "FIRST"
+		return "FIRST", false
 	}
 	for prev := idx - 1; prev >= 0; prev-- {
-		if availableCols[ordered[prev].Name] {
+		prevKey := strings.ToLower(ordered[prev].Name)
+		if availableCols[prevKey] {
 			qPrev, err := QuoteMySQLIdent(ordered[prev].Name)
 			if err == nil {
-				return "AFTER " + qPrev
+				return "AFTER " + qPrev, !originalDstCols[prevKey]
 			}
-			return ""
+			return "", false
 		}
 	}
-	return "FIRST"
+	return "FIRST", false
 }
 
 func synthesizePGColumnAlterClauses(
@@ -110,6 +116,9 @@ func synthesizePGColumnCommentStmt(
 		sqlText := fmt.Sprintf("COMMENT ON COLUMN %s.%s IS NULL", tableRef, qCol)
 		return previewOnlyStmt(tableName, "comment_column", sqlText, false, false, PreviewUnsupportedAlter)
 	}
+	if utf8.RuneCountInString(src.Comment) > MaxColumnCommentRunes {
+		return previewOnlyStmt(tableName, "comment_column", fmt.Sprintf("-- column %q comment exceeds %d characters and requires manual DDL", src.Name, MaxColumnCommentRunes), false, false, PreviewUnrepresentableDef)
+	}
 	qComment, err := quoteSQLLiteralForFamily(FamilyPostgreSQL, src.Comment)
 	if err != nil {
 		return previewOnlyStmt(tableName, "comment_column", "-- "+err.Error(), false, false, PreviewUnrepresentableDef)
@@ -146,113 +155,149 @@ func synthesizeCombinedAlter(
 	)
 
 	if family == FamilyMySQL {
-		// 1. DROP INDEX for dropped or replaced secondary indexes (when destructive enabled).
-		if includeDestructive {
-			for _, id := range idxDiffs {
-				if id.Target == nil || id.Target.Primary {
-					continue
-				}
-				if id.Status == DiffStatusDropped || (id.Status == DiffStatusModified && !id.PrimaryChangedPreviewOnly()) {
-					if qIdx, qErr := QuoteMySQLIdent(id.Target.Name); qErr == nil {
-						clauses = append(clauses, "DROP INDEX "+qIdx)
-						destructive = true
-						risky = true
-					}
-				}
-			}
+		isTiDB := strings.EqualFold(strings.TrimSpace(targetEP.Engine), "tidb")
+
+		dstColSet := make(map[string]bool, len(dst.Columns))
+		availableCols := make(map[string]bool, len(dst.Columns)+len(colDiffs))
+		for _, dc := range dst.Columns {
+			k := strings.ToLower(dc.Name)
+			dstColSet[k] = true
+			availableCols[k] = true
 		}
 
-		// 2. MODIFY COLUMN for modified columns.
+		var (
+			dropIdxClauses []string
+			modifyClauses  []string
+			addColClauses  []string
+			dropColClauses []string
+			addIdxClauses  []string
+			addedColKeys   = make(map[string]bool)
+			skippedAddCols = make(map[string]bool)
+		)
+
+		// Column phase 1: MODIFY COLUMN for modified columns.
 		for _, cd := range colDiffs {
 			if cd.Status != DiffStatusModified || cd.Source == nil {
 				continue
 			}
 			colDef, cErr := formatColumnDefinition(FamilyMySQL, *cd.Source)
 			if cErr != nil {
+				forcePreview = true
 				continue
 			}
-			clauses = append(clauses, "MODIFY COLUMN "+colDef)
+			modifyClauses = append(modifyClauses, "MODIFY COLUMN "+colDef)
 			if cd.Risky {
 				risky = true
 			}
 		}
 
-		// 3. ADD COLUMN in source ordinal order with accurate FIRST / AFTER positioning.
-		availableCols := make(map[string]bool, len(dst.Columns)+len(colDiffs))
-		for _, dc := range dst.Columns {
-			availableCols[dc.Name] = true
-		}
+		// Column phase 2: ADD COLUMN in source ordinal order with accurate FIRST / AFTER positioning.
 		for _, cd := range colDiffs {
 			if cd.Status != DiffStatusAdded || cd.Source == nil {
 				continue
 			}
+			colKey := strings.ToLower(cd.Source.Name)
 			colDef, cErr := formatColumnDefinition(FamilyMySQL, *cd.Source)
 			if cErr != nil {
+				skippedAddCols[colKey] = true
+				forcePreview = true
 				continue
 			}
-			pos := computeMySQLAddColumnPosition(src.Columns, cd.Source.Name, availableCols)
+			pos, usesNewSibling := computeMySQLAddColumnPosition(src.Columns, cd.Source.Name, availableCols, dstColSet)
+			if isTiDB && usesNewSibling {
+				// TiDB 7.5/8.5 evaluates AFTER references against the pre-ALTER schema and rejects chained siblings.
+				forcePreview = true
+			}
 			clause := "ADD COLUMN " + colDef
 			if pos != "" {
 				clause += " " + pos
 			}
-			clauses = append(clauses, clause)
-			availableCols[cd.Source.Name] = true
+			addColClauses = append(addColClauses, clause)
+			availableCols[colKey] = true
+			addedColKeys[colKey] = true
 		}
 
-		// 4. DROP COLUMN (when destructive enabled).
+		// Column phase 3: DROP COLUMN (when destructive enabled).
 		if includeDestructive {
 			for _, cd := range colDiffs {
 				if cd.Status != DiffStatusDropped {
 					continue
 				}
 				if qCol, qErr := QuoteMySQLIdent(cd.ColumnName); qErr == nil {
-					clauses = append(clauses, "DROP COLUMN "+qCol)
+					dropColClauses = append(dropColClauses, "DROP COLUMN "+qCol)
+					delete(availableCols, strings.ToLower(cd.ColumnName))
 					destructive = true
 					risky = true
 				}
 			}
 		}
 
-		// 5. ADD INDEX for added secondary indexes, and replaced secondary indexes
-		//    ONLY when DROP INDEX was emitted above (includeDestructive=true).
+		// Index phase: pre-validate modified replacements as (DROP, ADD) pairs BEFORE
+		// emitting either clause so an unrenderable replacement (e.g. functional key
+		// part or skipped generated column) never leaves a lone DROP INDEX.
 		for _, id := range idxDiffs {
-			if id.Source == nil || id.Source.Primary || !id.Source.Valid {
-				continue
-			}
-			if id.Status == DiffStatusModified && (!includeDestructive || id.PrimaryChangedPreviewOnly()) {
-				continue
-			}
-			if id.Status != DiffStatusAdded && id.Status != DiffStatusModified {
-				continue
-			}
-			qIdx, qErr := QuoteMySQLIdent(id.Source.Name)
-			if qErr != nil {
-				continue
-			}
-			parts, ok := formatIndexKeyParts(FamilyMySQL, id.Source.Columns)
-			if !ok {
-				continue
-			}
-			method := strings.ToUpper(strings.TrimSpace(id.Source.IndexMethod))
-			switch {
-			case method == "FULLTEXT":
-				clauses = append(clauses, fmt.Sprintf("ADD FULLTEXT INDEX %s (%s)", qIdx, parts))
-				forcePreview = true
+			switch id.Status {
+			case DiffStatusDropped:
+				if !includeDestructive || id.Target == nil || id.Target.Primary {
+					continue
+				}
+				if qIdx, qErr := QuoteMySQLIdent(id.Target.Name); qErr == nil {
+					dropIdxClauses = append(dropIdxClauses, "DROP INDEX "+qIdx)
+					destructive = true
+					risky = true
+				}
+
+			case DiffStatusModified:
+				if !includeDestructive || id.Target == nil || id.Source == nil || id.PrimaryChangedPreviewOnly() {
+					continue
+				}
+				qDrop, dropErr := QuoteMySQLIdent(id.Target.Name)
+				addClause, addRisky, addPreview, refsNewCol, _, addOk := buildMySQLAddIndexClause(*id.Source, availableCols, addedColKeys, skippedAddCols)
+				if dropErr != nil || !addOk {
+					// Omit BOTH DROP and ADD rather than dropping an index we cannot rebuild.
+					forcePreview = true
+					continue
+				}
+				dropIdxClauses = append(dropIdxClauses, "DROP INDEX "+qDrop)
+				addIdxClauses = append(addIdxClauses, addClause)
+				destructive = true
 				risky = true
-			case method == "SPATIAL":
-				clauses = append(clauses, fmt.Sprintf("ADD SPATIAL INDEX %s (%s)", qIdx, parts))
-				forcePreview = true
-				risky = true
-			case method != "" && method != "BTREE":
-				forcePreview = true
-				risky = true
-			case id.Source.Unique:
-				clauses = append(clauses, fmt.Sprintf("ADD UNIQUE INDEX %s (%s)", qIdx, parts))
-				risky = true
-			default:
-				clauses = append(clauses, fmt.Sprintf("ADD INDEX %s (%s)", qIdx, parts))
+				if addRisky {
+					risky = true
+				}
+				if addPreview || (isTiDB && (refsNewCol || strings.EqualFold(id.Target.Name, id.Source.Name))) {
+					// TiDB rejects dropping and re-adding the same index or indexing a newly added column in one ALTER.
+					forcePreview = true
+				}
+
+			case DiffStatusAdded:
+				if id.Source == nil || id.Source.Primary {
+					continue
+				}
+				addClause, addRisky, addPreview, refsNewCol, refsSkippedCol, addOk := buildMySQLAddIndexClause(*id.Source, availableCols, addedColKeys, skippedAddCols)
+				if !addOk {
+					if refsSkippedCol {
+						forcePreview = true
+					}
+					continue
+				}
+				addIdxClauses = append(addIdxClauses, addClause)
+				if addRisky {
+					risky = true
+				}
+				if addPreview || (isTiDB && refsNewCol) {
+					forcePreview = true
+				}
 			}
 		}
+
+		// Assemble in safe MySQL execution order: DROP INDEX -> MODIFY -> ADD COL -> DROP COL -> ADD INDEX.
+		clauses = make([]string, 0, len(dropIdxClauses)+len(modifyClauses)+len(addColClauses)+len(dropColClauses)+len(addIdxClauses))
+		clauses = append(clauses, dropIdxClauses...)
+		clauses = append(clauses, modifyClauses...)
+		clauses = append(clauses, addColClauses...)
+		clauses = append(clauses, dropColClauses...)
+		clauses = append(clauses, addIdxClauses...)
 	} else {
 		// PostgreSQL: merge table-level ADD / ALTER / DROP COLUMN clauses.
 		for _, cd := range colDiffs {
@@ -333,4 +378,48 @@ func synthesizeCombinedAlter(
 	out.CompileEligible = true
 	out.SuggestedExecutionMode = mode
 	return out
+}
+
+func buildMySQLAddIndexClause(
+	idx IndexMeta,
+	availableCols map[string]bool,
+	addedColKeys map[string]bool,
+	skippedAddCols map[string]bool,
+) (clause string, risky bool, forcePreview bool, refsNewCol bool, refsSkippedCol bool, ok bool) {
+	if idx.Primary || !idx.Valid {
+		return "", false, false, false, false, false
+	}
+	qIdx, qErr := QuoteMySQLIdent(idx.Name)
+	if qErr != nil {
+		return "", false, false, false, false, false
+	}
+	parts, partsOk := formatIndexKeyParts(FamilyMySQL, idx.Columns)
+	if !partsOk {
+		return "", false, false, false, false, false
+	}
+	for _, ic := range idx.Columns {
+		k := strings.ToLower(ic.ColumnName)
+		if skippedAddCols[k] {
+			refsSkippedCol = true
+		}
+		if !availableCols[k] {
+			return "", false, false, false, refsSkippedCol, false
+		}
+		if addedColKeys[k] {
+			refsNewCol = true
+		}
+	}
+	method := strings.ToUpper(strings.TrimSpace(idx.IndexMethod))
+	switch {
+	case method == "FULLTEXT":
+		return fmt.Sprintf("ADD FULLTEXT INDEX %s (%s)", qIdx, parts), true, true, refsNewCol, false, true
+	case method == "SPATIAL":
+		return fmt.Sprintf("ADD SPATIAL INDEX %s (%s)", qIdx, parts), true, true, refsNewCol, false, true
+	case method != "" && method != "BTREE":
+		return "", true, true, refsNewCol, false, false
+	case idx.Unique:
+		return fmt.Sprintf("ADD UNIQUE INDEX %s (%s)", qIdx, parts), true, false, refsNewCol, false, true
+	default:
+		return fmt.Sprintf("ADD INDEX %s (%s)", qIdx, parts), false, false, refsNewCol, false, true
+	}
 }

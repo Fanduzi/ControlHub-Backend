@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 // RenderCreateTable deterministically renders a canonical, diff-friendly
@@ -147,6 +148,9 @@ func formatColumnForCreatePreview(family string, c ColumnMeta) string {
 	if c.GeneratedExpr != "" {
 		return fmt.Sprintf("%s %s %s /* generated column */", qCol, typeSQL, nullSQL)
 	}
+	if utf8.RuneCountInString(c.Comment) > MaxColumnCommentRunes {
+		return fmt.Sprintf("%s %s %s /* comment exceeds %d chars; manual review required */", qCol, typeSQL, nullSQL, MaxColumnCommentRunes)
+	}
 	return fmt.Sprintf("%s %s %s /* manual review required */", qCol, typeSQL, nullSQL)
 }
 
@@ -237,4 +241,16 @@ func extractMySQLOnUpdate(extra string) string {
 		}
 	}
 	return "ON UPDATE CURRENT_TIMESTAMP"
+}
+
+// hasMySQLInvisible reports whether MySQL 8+/MariaDB EXTRA metadata marks a
+// column as INVISIBLE so column diffing and DDL synthesis never silently turn
+// an invisible column into a visible column.
+func hasMySQLInvisible(extra string) bool {
+	for _, tok := range strings.Fields(strings.ToLower(extra)) {
+		if tok == "invisible" {
+			return true
+		}
+	}
+	return false
 }

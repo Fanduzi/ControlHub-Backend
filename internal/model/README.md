@@ -83,6 +83,7 @@ Domain structs, taxonomy constants, validation methods, and dictionary definitio
 - `MachinePrincipal`, `MachineCredential`, safe `MachinePrincipalListItem`/`MachineCredentialLifecycle` (with optional read-only `Scopes`) projections, the eleven closed `MachineScope` values (including `deployments:write`, `investigations:read`, `investigations:draft`), `NormalizePersonalMachineScopes`, `IsPersonalOnlyMachineScope`, and bounded expiry normalization
 - `CollectorScan`, `CollectorScanLedgerEntry`, `CollectorCIState`, `CollectorPresence`, `Resource.CollectorPresenceTruncated`, and `ApplyCollectorScan()` for capped complete-scan Missing transitions, truthful bounded per-principal reads, and retry matching
 - `ValidatePagination()`, `QueryExecutePaginationRequest`, `QueryExecutePaginationResponse`, `AllowedPageSizes` (Phase 38S governed query-result paging)
+- `SchemaDiffRequest`, `NormalizeSchemaDiffTableNames()`, `SchemaDiffResponse`, `SchemaDiffCreateChangeRequest` (v1.10.0 / v1.10.1): preserves exact identifier bytes (including leading/trailing whitespace in quoted PostgreSQL identifiers) while rejecting empty, control, invisible-format, or oversized names; enforces bounded `<= 200` `tableNames[]` and strict mutual exclusion between `selectedStatementOrdinal` and `selectedCombinedTable`.
 
 ## Phase 38S governed query-result paging
 

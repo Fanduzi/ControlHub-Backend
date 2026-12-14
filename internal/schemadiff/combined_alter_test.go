@@ -182,3 +182,389 @@ func TestRenderCreateTableAndCombinedAlter_MySQLAndPG(t *testing.T) {
 		t.Fatalf("expected preview-only PG comment_column statement")
 	}
 }
+
+func TestCombinedAlter_P1AndP2ReviewRegressions(t *testing.T) {
+	validator := func(ep schemadiff.Endpoint, mode, sqlText string) error {
+		_, err := sqlexec.ParseDDLTarget(ep.Engine, mode, ep.Database, ep.Schema, sqlText)
+		return err
+	}
+
+	t.Run("P1_1_functional_index_replacement_never_emits_lone_drop", func(t *testing.T) {
+		src := schemadiff.Snapshot{
+			Endpoint: schemadiff.Endpoint{TargetResourceID: 1, Engine: "mysql", Database: "app"},
+			Tables: []schemadiff.TableMeta{{
+				Name: "users",
+				Columns: []schemadiff.ColumnMeta{
+					{Name: "id", OrdinalPosition: 1, DataType: "bigint", ColumnType: "bigint"},
+					{Name: "email", OrdinalPosition: 2, DataType: "varchar", ColumnType: "varchar(128)"},
+				},
+				Indexes: []schemadiff.IndexMeta{
+					{Name: "uq_email", Unique: true, Valid: true, IndexMethod: "btree", Columns: []schemadiff.IndexColumnMeta{{Expression: "expression", OrdinalInKey: 1}}},
+				},
+			}},
+		}
+		dst := schemadiff.Snapshot{
+			Endpoint: schemadiff.Endpoint{TargetResourceID: 2, Engine: "mysql", Database: "app"},
+			Tables: []schemadiff.TableMeta{{
+				Name: "users",
+				Columns: []schemadiff.ColumnMeta{
+					{Name: "id", OrdinalPosition: 1, DataType: "bigint", ColumnType: "bigint"},
+					{Name: "email", OrdinalPosition: 2, DataType: "varchar", ColumnType: "varchar(128)"},
+				},
+				Indexes: []schemadiff.IndexMeta{
+					{Name: "uq_email", Unique: true, Valid: true, IndexMethod: "btree", Columns: []schemadiff.IndexColumnMeta{{ColumnName: "email", OrdinalInKey: 1}}},
+				},
+			}},
+		}
+		res, err := schemadiff.ComputeWithValidator(src, dst, true, validator)
+		if err != nil {
+			t.Fatalf("Compute failed: %v", err)
+		}
+		if res.TableDiffs[0].CombinedAlter != nil {
+			t.Fatalf("expected nil CombinedAlter when only change is unrenderable unique replacement, got %+v", res.TableDiffs[0].CombinedAlter)
+		}
+
+		// Alongside an unrelated ADD COLUMN, CombinedAlter must omit DROP INDEX and stay preview-only.
+		src.Tables[0].Columns = append(src.Tables[0].Columns, schemadiff.ColumnMeta{
+			Name: "nickname", OrdinalPosition: 3, DataType: "varchar", ColumnType: "varchar(64)", Nullable: true, DefaultKind: schemadiff.DefaultNull,
+		})
+		resWithCol, err := schemadiff.ComputeWithValidator(src, dst, true, validator)
+		if err != nil {
+			t.Fatalf("Compute with col failed: %v", err)
+		}
+		ca := resWithCol.TableDiffs[0].CombinedAlter
+		if ca == nil || strings.Contains(ca.SQL, "DROP INDEX") || ca.CompileEligible {
+			t.Fatalf("expected preview-only CombinedAlter without lone DROP INDEX, got %+v", ca)
+		}
+	})
+
+	t.Run("P1_1_index_on_skipped_generated_column_omitted", func(t *testing.T) {
+		src := schemadiff.Snapshot{
+			Endpoint: schemadiff.Endpoint{TargetResourceID: 1, Engine: "mysql", Database: "app"},
+			Tables: []schemadiff.TableMeta{{
+				Name: "items",
+				Columns: []schemadiff.ColumnMeta{
+					{Name: "id", OrdinalPosition: 1, DataType: "bigint", ColumnType: "bigint"},
+					{Name: "norm_name", OrdinalPosition: 2, DataType: "varchar", ColumnType: "varchar(64)", GeneratedExpr: "generated"},
+					{Name: "note", OrdinalPosition: 3, DataType: "varchar", ColumnType: "varchar(64)", Nullable: true},
+				},
+				Indexes: []schemadiff.IndexMeta{
+					{Name: "idx_norm", Valid: true, IndexMethod: "btree", Columns: []schemadiff.IndexColumnMeta{{ColumnName: "norm_name", OrdinalInKey: 1}}},
+				},
+			}},
+		}
+		dst := schemadiff.Snapshot{
+			Endpoint: schemadiff.Endpoint{TargetResourceID: 2, Engine: "mysql", Database: "app"},
+			Tables: []schemadiff.TableMeta{{
+				Name:    "items",
+				Columns: []schemadiff.ColumnMeta{{Name: "id", OrdinalPosition: 1, DataType: "bigint", ColumnType: "bigint"}},
+			}},
+		}
+		res, err := schemadiff.ComputeWithValidator(src, dst, false, validator)
+		if err != nil {
+			t.Fatalf("Compute failed: %v", err)
+		}
+		ca := res.TableDiffs[0].CombinedAlter
+		if ca == nil || strings.Contains(ca.SQL, "idx_norm") || ca.CompileEligible {
+			t.Fatalf("expected CombinedAlter to omit idx_norm on skipped generated column and stay preview-only, got %+v", ca)
+		}
+	})
+
+	t.Run("P1_3_tidb_chained_add_column_and_index_replacement_preview_only", func(t *testing.T) {
+		src := schemadiff.Snapshot{
+			Endpoint: schemadiff.Endpoint{TargetResourceID: 1, Engine: "tidb", Database: "app"},
+			Tables: []schemadiff.TableMeta{{
+				Name: "orders",
+				Columns: []schemadiff.ColumnMeta{
+					{Name: "id", OrdinalPosition: 1, DataType: "bigint", ColumnType: "bigint"},
+					{Name: "a", OrdinalPosition: 2, DataType: "int", ColumnType: "int", Nullable: true},
+					{Name: "b", OrdinalPosition: 3, DataType: "int", ColumnType: "int", Nullable: true},
+				},
+			}},
+		}
+		dst := schemadiff.Snapshot{
+			Endpoint: schemadiff.Endpoint{TargetResourceID: 2, Engine: "tidb", Database: "app"},
+			Tables: []schemadiff.TableMeta{{
+				Name:    "orders",
+				Columns: []schemadiff.ColumnMeta{{Name: "id", OrdinalPosition: 1, DataType: "bigint", ColumnType: "bigint"}},
+			}},
+		}
+		res, err := schemadiff.ComputeWithValidator(src, dst, false, validator)
+		if err != nil {
+			t.Fatalf("TiDB Compute failed: %v", err)
+		}
+		ca := res.TableDiffs[0].CombinedAlter
+		if ca == nil || ca.CompileEligible || ca.PreviewOnlyReason != schemadiff.PreviewUnsupportedAlter {
+			t.Fatalf("TiDB consecutive ADD COLUMN chain must stay preview-only, got %+v", ca)
+		}
+
+		// Same-name index replacement on TiDB must also remain preview-only.
+		srcIdx := schemadiff.Snapshot{
+			Endpoint: schemadiff.Endpoint{TargetResourceID: 1, Engine: "tidb", Database: "app"},
+			Tables: []schemadiff.TableMeta{{
+				Name:    "orders",
+				Columns: []schemadiff.ColumnMeta{{Name: "id", OrdinalPosition: 1, DataType: "bigint", ColumnType: "bigint"}, {Name: "code", OrdinalPosition: 2, DataType: "varchar", ColumnType: "varchar(32)"}},
+				Indexes: []schemadiff.IndexMeta{{Name: "idx_code", Unique: true, Valid: true, IndexMethod: "btree", Columns: []schemadiff.IndexColumnMeta{{ColumnName: "code", OrdinalInKey: 1}}}},
+			}},
+		}
+		dstIdx := schemadiff.Snapshot{
+			Endpoint: schemadiff.Endpoint{TargetResourceID: 2, Engine: "tidb", Database: "app"},
+			Tables: []schemadiff.TableMeta{{
+				Name:    "orders",
+				Columns: []schemadiff.ColumnMeta{{Name: "id", OrdinalPosition: 1, DataType: "bigint", ColumnType: "bigint"}, {Name: "code", OrdinalPosition: 2, DataType: "varchar", ColumnType: "varchar(32)"}},
+				Indexes: []schemadiff.IndexMeta{{Name: "idx_code", Unique: false, Valid: true, IndexMethod: "btree", Columns: []schemadiff.IndexColumnMeta{{ColumnName: "code", OrdinalInKey: 1}}}},
+			}},
+		}
+		resIdx, err := schemadiff.ComputeWithValidator(srcIdx, dstIdx, true, validator)
+		if err != nil {
+			t.Fatalf("TiDB idx Compute failed: %v", err)
+		}
+		if resIdx.TableDiffs[0].CombinedAlter == nil || resIdx.TableDiffs[0].CombinedAlter.CompileEligible {
+			t.Fatalf("TiDB same-name index replacement must stay preview-only, got %+v", resIdx.TableDiffs[0].CombinedAlter)
+		}
+	})
+
+	t.Run("P1_4_mysql_case_insensitive_vs_pg_case_sensitive_members", func(t *testing.T) {
+		mySrc := schemadiff.Snapshot{
+			Endpoint: schemadiff.Endpoint{TargetResourceID: 1, Engine: "mysql", Database: "app"},
+			Tables: []schemadiff.TableMeta{{
+				Name:    "users",
+				Columns: []schemadiff.ColumnMeta{{Name: "EMAIL", OrdinalPosition: 1, DataType: "varchar", ColumnType: "varchar(128)"}},
+				Indexes: []schemadiff.IndexMeta{{Name: "IDX_EMAIL", Unique: false, Valid: true, IndexMethod: "btree", Columns: []schemadiff.IndexColumnMeta{{ColumnName: "EMAIL", OrdinalInKey: 1}}}},
+			}},
+		}
+		myDst := schemadiff.Snapshot{
+			Endpoint: schemadiff.Endpoint{TargetResourceID: 2, Engine: "mysql", Database: "app"},
+			Tables: []schemadiff.TableMeta{{
+				Name:    "users",
+				Columns: []schemadiff.ColumnMeta{{Name: "email", OrdinalPosition: 1, DataType: "varchar", ColumnType: "varchar(128)"}},
+				Indexes: []schemadiff.IndexMeta{{Name: "idx_email", Unique: false, Valid: true, IndexMethod: "btree", Columns: []schemadiff.IndexColumnMeta{{ColumnName: "email", OrdinalInKey: 1}}}},
+			}},
+		}
+		myEq, err := schemadiff.ComputeWithValidator(mySrc, myDst, false, validator)
+		if err != nil {
+			t.Fatalf("MySQL equal case-only Compute failed: %v", err)
+		}
+		if len(myEq.TableDiffs) != 0 {
+			t.Fatalf("MySQL case-only column/index names must compare equal, got %+v", myEq.TableDiffs)
+		}
+
+		// Changed uniqueness on case-only index name must classify as modified (NOT duplicate ADD INDEX).
+		mySrc.Tables[0].Indexes[0].Unique = true
+		myMod, err := schemadiff.ComputeWithValidator(mySrc, myDst, false, validator)
+		if err != nil {
+			t.Fatalf("MySQL changed case-only Compute failed: %v", err)
+		}
+		if len(myMod.TableDiffs) != 1 || len(myMod.TableDiffs[0].IndexDiffs) != 1 || myMod.TableDiffs[0].IndexDiffs[0].Status != schemadiff.DiffStatusModified {
+			t.Fatalf("expected single modified index diff, got %+v", myMod.TableDiffs)
+		}
+		if myMod.TableDiffs[0].CombinedAlter != nil {
+			t.Fatalf("includeDestructive=false must not emit duplicate ADD INDEX in CombinedAlter, got %+v", myMod.TableDiffs[0].CombinedAlter)
+		}
+		for _, st := range myMod.Statements {
+			if st.CompileEligible || strings.HasPrefix(strings.ToUpper(strings.TrimSpace(st.SQL)), "ALTER TABLE") {
+				t.Fatalf("includeDestructive=false modified index must emit explanatory preview comment, got %+v", st)
+			}
+		}
+
+		// PostgreSQL keeps exact case sensitivity.
+		pgSrc := schemadiff.Snapshot{
+			Endpoint: schemadiff.Endpoint{TargetResourceID: 3, Engine: "postgresql", Database: "app", Schema: "public"},
+			Tables: []schemadiff.TableMeta{{
+				Name:    "users",
+				Columns: []schemadiff.ColumnMeta{{Name: "EMAIL", OrdinalPosition: 1, DataType: "text"}},
+			}},
+		}
+		pgDst := schemadiff.Snapshot{
+			Endpoint: schemadiff.Endpoint{TargetResourceID: 4, Engine: "postgresql", Database: "app", Schema: "public"},
+			Tables: []schemadiff.TableMeta{{
+				Name:    "users",
+				Columns: []schemadiff.ColumnMeta{{Name: "email", OrdinalPosition: 1, DataType: "text"}},
+			}},
+		}
+		pgRes, err := schemadiff.ComputeWithValidator(pgSrc, pgDst, false, validator)
+		if err != nil {
+			t.Fatalf("PG case-sensitive Compute failed: %v", err)
+		}
+		if len(pgRes.TableDiffs) != 1 || len(pgRes.TableDiffs[0].ColumnDiffs) != 2 {
+			t.Fatalf("PG must treat EMAIL and email as distinct columns, got %+v", pgRes.TableDiffs)
+		}
+	})
+
+	t.Run("P1_5_long_comments_and_invisible_columns", func(t *testing.T) {
+		for _, n := range []int{512, 513, 1024} {
+			cmt := strings.Repeat("a", n)
+			src := schemadiff.Snapshot{
+				Endpoint: schemadiff.Endpoint{TargetResourceID: 1, Engine: "mysql", Database: "app"},
+				Tables: []schemadiff.TableMeta{{
+					Name: "docs",
+					Columns: []schemadiff.ColumnMeta{
+						{Name: "id", OrdinalPosition: 1, DataType: "bigint", ColumnType: "bigint"},
+						{Name: "body", OrdinalPosition: 2, DataType: "text", ColumnType: "text", Nullable: true, Comment: cmt},
+					},
+				}},
+			}
+			dst := schemadiff.Snapshot{
+				Endpoint: schemadiff.Endpoint{TargetResourceID: 2, Engine: "mysql", Database: "app"},
+				Tables: []schemadiff.TableMeta{{
+					Name: "docs",
+					Columns: []schemadiff.ColumnMeta{
+						{Name: "id", OrdinalPosition: 1, DataType: "bigint", ColumnType: "bigint"},
+					},
+				}},
+			}
+			res, err := schemadiff.ComputeWithValidator(src, dst, false, validator)
+			if err != nil {
+				t.Fatalf("comment len %d Compute failed: %v", n, err)
+			}
+			if res.TableDiffs[0].CombinedAlter == nil || !res.TableDiffs[0].CombinedAlter.CompileEligible || !strings.Contains(res.TableDiffs[0].CombinedAlter.SQL, cmt) {
+				t.Fatalf("comment len %d must synthesize intact and stay compileEligible: %+v", n, res.TableDiffs[0].CombinedAlter)
+			}
+		}
+
+		// 1025-char overflow sentinel must withhold eligibility and never silently truncate.
+		overflow := strings.Repeat("b", 1025)
+		srcOver := schemadiff.Snapshot{
+			Endpoint: schemadiff.Endpoint{TargetResourceID: 1, Engine: "mysql", Database: "app"},
+			Tables: []schemadiff.TableMeta{{
+				Name: "docs",
+				Columns: []schemadiff.ColumnMeta{
+					{Name: "id", OrdinalPosition: 1, DataType: "bigint", ColumnType: "bigint"},
+					{Name: "body", OrdinalPosition: 2, DataType: "text", ColumnType: "text", Nullable: true, Comment: overflow},
+				},
+			}},
+		}
+		dstOver := schemadiff.Snapshot{
+			Endpoint: schemadiff.Endpoint{TargetResourceID: 2, Engine: "mysql", Database: "app"},
+			Tables: []schemadiff.TableMeta{{
+				Name:    "docs",
+				Columns: []schemadiff.ColumnMeta{{Name: "id", OrdinalPosition: 1, DataType: "bigint", ColumnType: "bigint"}},
+			}},
+		}
+		resOver, err := schemadiff.ComputeWithValidator(srcOver, dstOver, false, validator)
+		if err != nil {
+			t.Fatalf("overflow Compute failed: %v", err)
+		}
+		if resOver.TableDiffs[0].CombinedAlter != nil {
+			t.Fatalf("overflow comment must not emit truncated CombinedAlter, got %+v", resOver.TableDiffs[0].CombinedAlter)
+		}
+		if len(resOver.Statements) != 1 || resOver.Statements[0].CompileEligible || resOver.Statements[0].PreviewOnlyReason != schemadiff.PreviewUnrepresentableDef {
+			t.Fatalf("overflow comment atomic stmt must be PreviewUnrepresentableDef, got %+v", resOver.Statements)
+		}
+
+		// MySQL 8+ INVISIBLE column must preserve INVISIBLE in DDL and detect visibility-only drift.
+		srcInv := schemadiff.Snapshot{
+			Endpoint: schemadiff.Endpoint{TargetResourceID: 1, Engine: "mysql", Database: "app"},
+			Tables: []schemadiff.TableMeta{{
+				Name: "secrets",
+				Columns: []schemadiff.ColumnMeta{
+					{Name: "id", OrdinalPosition: 1, DataType: "bigint", ColumnType: "bigint"},
+					{Name: "internal_tag", OrdinalPosition: 2, DataType: "varchar", ColumnType: "varchar(32)", Nullable: true, Extra: "INVISIBLE"},
+				},
+			}},
+		}
+		dstInv := schemadiff.Snapshot{
+			Endpoint: schemadiff.Endpoint{TargetResourceID: 2, Engine: "mysql", Database: "app"},
+			Tables: []schemadiff.TableMeta{{
+				Name: "secrets",
+				Columns: []schemadiff.ColumnMeta{
+					{Name: "id", OrdinalPosition: 1, DataType: "bigint", ColumnType: "bigint"},
+					{Name: "internal_tag", OrdinalPosition: 2, DataType: "varchar", ColumnType: "varchar(32)", Nullable: true, Extra: ""},
+				},
+			}},
+		}
+		resInv, err := schemadiff.ComputeWithValidator(srcInv, dstInv, false, validator)
+		if err != nil {
+			t.Fatalf("invisible Compute failed: %v", err)
+		}
+		if len(resInv.TableDiffs) != 1 || !strings.Contains(resInv.TableDiffs[0].SourceCreateSQL, "INVISIBLE") {
+			t.Fatalf("expected visibility drift and INVISIBLE in SourceCreateSQL, got %+v", resInv.TableDiffs)
+		}
+		if resInv.TableDiffs[0].CombinedAlter == nil || !strings.Contains(resInv.TableDiffs[0].CombinedAlter.SQL, "INVISIBLE") {
+			t.Fatalf("CombinedAlter must preserve INVISIBLE keyword, got %+v", resInv.TableDiffs[0].CombinedAlter)
+		}
+	})
+
+	t.Run("P2_6_table_only_drift_and_P2_7_pg_schema_previews", func(t *testing.T) {
+		src := schemadiff.Snapshot{
+			Endpoint: schemadiff.Endpoint{TargetResourceID: 1, Engine: "mysql", Database: "app"},
+			Tables: []schemadiff.TableMeta{{
+				Name:          "events",
+				StorageEngine: "InnoDB",
+				TableCollate:  "utf8mb4_0900_ai_ci",
+				TableComment:  "New table comment",
+				Columns:       []schemadiff.ColumnMeta{{Name: "id", OrdinalPosition: 1, DataType: "bigint", ColumnType: "bigint"}},
+			}},
+		}
+		dst := schemadiff.Snapshot{
+			Endpoint: schemadiff.Endpoint{TargetResourceID: 2, Engine: "mysql", Database: "app"},
+			Tables: []schemadiff.TableMeta{{
+				Name:          "events",
+				StorageEngine: "InnoDB",
+				TableCollate:  "utf8mb4_0900_ai_ci",
+				TableComment:  "Old table comment",
+				Columns:       []schemadiff.ColumnMeta{{Name: "id", OrdinalPosition: 1, DataType: "bigint", ColumnType: "bigint"}},
+			}},
+		}
+		res, err := schemadiff.ComputeWithValidator(src, dst, false, validator)
+		if err != nil {
+			t.Fatalf("table-only Compute failed: %v", err)
+		}
+		if len(res.TableDiffs) != 1 || res.TableDiffs[0].Status != schemadiff.TableStatusModified {
+			t.Fatalf("expected table-only drift to surface modified TableDiff, got %+v", res.TableDiffs)
+		}
+		if !strings.Contains(res.TableDiffs[0].SourceCreateSQL, "New table comment") || !strings.Contains(res.TableDiffs[0].TargetCreateSQL, "Old table comment") {
+			t.Fatalf("expected CREATE snapshots on table-only drift: %+v", res.TableDiffs[0])
+		}
+
+		// PG missing-table index preview, extra-table DROP preview, and newly-added column COMMENT must all qualify target schema.
+		pgSrc := schemadiff.Snapshot{
+			Endpoint: schemadiff.Endpoint{TargetResourceID: 10, Engine: "postgresql", Database: "appdb", Schema: "src_ns"},
+			Tables: []schemadiff.TableMeta{
+				{
+					Name:    "new_tbl",
+					Columns: []schemadiff.ColumnMeta{{Name: "id", OrdinalPosition: 1, DataType: "bigint"}},
+					Indexes: []schemadiff.IndexMeta{{Name: "idx_new_id", Valid: true, IndexMethod: "btree", Columns: []schemadiff.IndexColumnMeta{{ColumnName: "id", OrdinalInKey: 1}}}},
+				},
+				{
+					Name: "existing_tbl",
+					Columns: []schemadiff.ColumnMeta{
+						{Name: "id", OrdinalPosition: 1, DataType: "bigint"},
+						{Name: "label", OrdinalPosition: 2, DataType: "text", Nullable: true, Comment: "Added label comment"},
+					},
+				},
+			},
+		}
+		pgDst := schemadiff.Snapshot{
+			Endpoint: schemadiff.Endpoint{TargetResourceID: 20, Engine: "postgresql", Database: "appdb", Schema: "dst_ns"},
+			Tables: []schemadiff.TableMeta{
+				{
+					Name:    "existing_tbl",
+					Columns: []schemadiff.ColumnMeta{{Name: "id", OrdinalPosition: 1, DataType: "bigint"}},
+				},
+				{
+					Name:    "extra_tbl",
+					Columns: []schemadiff.ColumnMeta{{Name: "id", OrdinalPosition: 1, DataType: "bigint"}},
+				},
+			},
+		}
+		pgRes, err := schemadiff.ComputeWithValidator(pgSrc, pgDst, true, validator)
+		if err != nil {
+			t.Fatalf("PG schema-qualified Compute failed: %v", err)
+		}
+		var sawDrop, sawIdx, sawAddComment bool
+		for _, st := range pgRes.Statements {
+			switch st.OperationKind {
+			case "drop_table":
+				sawDrop = strings.Contains(st.SQL, `DROP TABLE "dst_ns"."extra_tbl"`)
+			case "create_index":
+				sawIdx = strings.Contains(st.SQL, `ON "dst_ns"."new_tbl"`)
+			case "comment_column":
+				sawAddComment = strings.Contains(st.SQL, `COMMENT ON COLUMN "dst_ns"."existing_tbl"."label" IS 'Added label comment'`)
+			}
+		}
+		if !sawDrop || !sawIdx || !sawAddComment {
+			t.Fatalf("PG schema-qualified previews incomplete: drop=%v idx=%v addComment=%v stmts=%+v", sawDrop, sawIdx, sawAddComment, pgRes.Statements)
+		}
+	})
+}

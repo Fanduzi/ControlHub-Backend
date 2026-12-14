@@ -123,7 +123,7 @@ func (s *SchemaDiffService) readMySQLSnapshot(
 		SELECT BINARY TABLE_NAME,
 		       COALESCE(ENGINE, ''),
 		       COALESCE(TABLE_COLLATION, ''),
-		       LEFT(COALESCE(TABLE_COMMENT, ''), 512)
+		       LEFT(COALESCE(TABLE_COMMENT, ''), 2049)
 		FROM information_schema.TABLES
 		WHERE TABLE_SCHEMA = BINARY ?
 		  AND TABLE_TYPE = 'BASE TABLE'`+tblFilter+`
@@ -184,7 +184,7 @@ func (s *SchemaDiffService) readMySQLSnapshot(
 		       COALESCE(c.COLLATION_NAME, ''),
 		       c.COLUMN_DEFAULT,
 		       COALESCE(c.EXTRA, ''),
-		       LEFT(COALESCE(c.COLUMN_COMMENT, ''), 512)
+		       LEFT(COALESCE(c.COLUMN_COMMENT, ''), 1025)
 		FROM information_schema.COLUMNS c
 		JOIN information_schema.TABLES t
 		  ON t.TABLE_SCHEMA = c.TABLE_SCHEMA
@@ -517,7 +517,7 @@ func (s *SchemaDiffService) readPGSnapshot(
 			tblRows, err = tx.Query(txCtx, `
 				SELECT c.oid,
 				       c.relname::text COLLATE "C",
-				       LEFT(COALESCE(pg_catalog.obj_description(c.oid, 'pg_class'), ''), 512)
+				       LEFT(COALESCE(pg_catalog.obj_description(c.oid, 'pg_class'), ''), 2049)
 				FROM pg_catalog.pg_class c
 				WHERE c.relnamespace = $1
 				  AND c.relkind IN ('r', 'p')
@@ -530,7 +530,7 @@ func (s *SchemaDiffService) readPGSnapshot(
 			tblRows, err = tx.Query(txCtx, `
 				SELECT c.oid,
 				       c.relname::text COLLATE "C",
-				       LEFT(COALESCE(pg_catalog.obj_description(c.oid, 'pg_class'), ''), 512)
+				       LEFT(COALESCE(pg_catalog.obj_description(c.oid, 'pg_class'), ''), 2049)
 				FROM pg_catalog.pg_class c
 				WHERE c.relnamespace = $1
 				  AND c.relkind IN ('r', 'p')
@@ -586,7 +586,7 @@ func (s *SchemaDiffService) readPGSnapshot(
 				       a.attidentity::text,
 				       a.attgenerated::text,
 				       pg_catalog.pg_get_expr(d.adbin, d.adrelid),
-				       LEFT(COALESCE(pg_catalog.col_description(a.attrelid, a.attnum), ''), 512)
+				       LEFT(COALESCE(pg_catalog.col_description(a.attrelid, a.attnum), ''), 1025)
 				FROM pg_catalog.pg_attribute a
 				JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
 				JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
@@ -610,7 +610,7 @@ func (s *SchemaDiffService) readPGSnapshot(
 				       a.attidentity::text,
 				       a.attgenerated::text,
 				       pg_catalog.pg_get_expr(d.adbin, d.adrelid),
-				       LEFT(COALESCE(pg_catalog.col_description(a.attrelid, a.attnum), ''), 512)
+				       LEFT(COALESCE(pg_catalog.col_description(a.attrelid, a.attnum), ''), 1025)
 				FROM pg_catalog.pg_attribute a
 				JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
 				JOIN pg_catalog.pg_type t ON t.oid = a.atttypid

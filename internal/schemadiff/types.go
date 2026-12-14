@@ -10,10 +10,11 @@ const (
 	ContractVersion = "v1"
 
 	// Bounded catalog limits (zero row reads).
-	MaxTablesPerSide   = 200
-	MaxColumnsPerTable = 256
-	MaxIndexesPerTable = 64
-	MaxSQLBytesPerStmt = 64 * 1024
+	MaxTablesPerSide      = 200
+	MaxColumnsPerTable    = 256
+	MaxIndexesPerTable    = 64
+	MaxSQLBytesPerStmt    = 64 * 1024
+	MaxColumnCommentRunes = 1024
 )
 
 // EngineFamily represents the normalized relational family for comparison.

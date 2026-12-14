@@ -4253,11 +4253,11 @@ paths:
       summary: Create a governed managed_sql DDL draft from a Schema Diff statement
       operationId: createChangeFromSchemaDiff
       description: >
-        v1.10.0 Wave 1. Re-authorizes both targets, re-reads fresh catalog
+        v1.10.0 Wave 1 / v1.10.1. Re-authorizes both targets, re-reads fresh catalog
         metadata without caching, verifies expectedDiffSha256 (409 schema_diff_stale
-        on drift) and compileEligible=true on selectedStatementOrdinal, and atomically
-        creates one draft managed_sql ChangeRequest alongside its pinned immutable
-        lint-only SQL precheck.
+        on drift) and compileEligible=true on either selectedStatementOrdinal or
+        selectedCombinedTable (mutually exclusive), and atomically creates one draft
+        managed_sql ChangeRequest alongside its pinned immutable lint-only SQL precheck.
       security:
         - bearerAuth: []
       requestBody:
@@ -34521,6 +34521,9 @@ components:
       type: object
       additionalProperties: false
       required: [sourceTargetId, sourceDatabase, targetTargetId, targetDatabase, expectedDiffSha256]
+      oneOf:
+        - required: [selectedStatementOrdinal]
+        - required: [selectedCombinedTable]
       properties:
         sourceTargetId:
           type: integer

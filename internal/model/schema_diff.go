@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/fan/controlhub/internal/schemadiff"
 )
@@ -22,8 +24,42 @@ type SchemaDiffRequest struct {
 	TableNames         []string `json:"tableNames,omitempty"`
 }
 
+// validateExactTableIdentifier validates a SQL table identifier without
+// trimming leading or trailing spaces so PostgreSQL quoted identifiers such as
+// " orders" and "orders" never alias onto one another.
+func validateExactTableIdentifier(field, raw string) error {
+	if !utf8.ValidString(raw) {
+		return fmt.Errorf("%s must be valid UTF-8", field)
+	}
+	n := utf8.RuneCountInString(raw)
+	if n == 0 || strings.TrimSpace(raw) == "" {
+		return fmt.Errorf("%s must not be empty", field)
+	}
+	if n > MaxSQLExecDatabaseNameLen {
+		return fmt.Errorf("%s must be at most %d characters", field, MaxSQLExecDatabaseNameLen)
+	}
+	hasVisible := false
+	for _, r := range raw {
+		if unicode.IsControl(r) {
+			return fmt.Errorf("%s must not contain control characters", field)
+		}
+		if unicode.Is(unicode.Cf, r) {
+			return fmt.Errorf("%s must not contain invisible format characters", field)
+		}
+		if unicode.IsLetter(r) || unicode.IsNumber(r) || unicode.IsPunct(r) || unicode.IsSymbol(r) {
+			hasVisible = true
+		}
+	}
+	if !hasVisible {
+		return fmt.Errorf("%s must contain at least one visible character", field)
+	}
+	return nil
+}
+
 // NormalizeSchemaDiffTableNames validates, deduplicates, and canonically sorts
-// an optional explicit list of table names for bounded Schema Diff comparison.
+// an optional explicit list of table names for bounded Schema Diff comparison
+// while preserving exact identifier bytes (including leading/trailing spaces
+// in quoted PostgreSQL identifiers).
 func NormalizeSchemaDiffTableNames(names []string) ([]string, error) {
 	if len(names) == 0 {
 		return nil, nil
@@ -34,16 +70,12 @@ func NormalizeSchemaDiffTableNames(names []string) ([]string, error) {
 	seen := make(map[string]struct{}, len(names))
 	out := make([]string, 0, len(names))
 	for _, raw := range names {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
-			return nil, fmt.Errorf("tableNames must not contain empty entries")
-		}
-		if _, err := ValidatePlainTextInput("tableNames", trimmed, 1, MaxSQLExecDatabaseNameLen, false); err != nil {
+		if err := validateExactTableIdentifier("tableNames", raw); err != nil {
 			return nil, err
 		}
-		if _, dup := seen[trimmed]; !dup {
-			seen[trimmed] = struct{}{}
-			out = append(out, trimmed)
+		if _, dup := seen[raw]; !dup {
+			seen[raw] = struct{}{}
+			out = append(out, raw)
 		}
 	}
 	slices.Sort(out)
@@ -172,13 +204,12 @@ func (r SchemaDiffCreateChangeRequest) Validate() error {
 		return fmt.Errorf("selectedStatementOrdinal must be a positive 1-based statement ordinal")
 	}
 	hasOrd := r.SelectedStatementOrdinal > 0
-	combTbl := strings.TrimSpace(r.SelectedCombinedTable)
-	hasComb := combTbl != ""
+	hasComb := r.SelectedCombinedTable != ""
 	if hasOrd == hasComb {
 		return fmt.Errorf("exactly one of selectedStatementOrdinal or selectedCombinedTable must be provided")
 	}
 	if hasComb {
-		if _, err := ValidatePlainTextInput("selectedCombinedTable", combTbl, 1, MaxSQLExecDatabaseNameLen, false); err != nil {
+		if err := validateExactTableIdentifier("selectedCombinedTable", r.SelectedCombinedTable); err != nil {
 			return err
 		}
 	}
