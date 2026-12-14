@@ -33,6 +33,7 @@ const (
 	WebhookEventExpiryWarning               = "expiry.warning"
 	WebhookEventExpiryCritical              = "expiry.critical"
 	WebhookEventDBRemediationExecuted       = "db.remediation.executed"
+	WebhookEventGitOpsSQLPRIngested         = "gitops.sql_pr.ingested"
 	WebhookEventTestPing                    = "webhook.test"
 )
 
@@ -69,6 +70,7 @@ func SupportedGovernanceWebhookEvents() []string {
 		WebhookEventExpiryWarning,
 		WebhookEventExpiryCritical,
 		WebhookEventDBRemediationExecuted,
+		WebhookEventGitOpsSQLPRIngested,
 	}
 }
 
@@ -104,7 +106,8 @@ func IsSupportedGovernanceWebhookEvent(eventType string) bool {
 		WebhookEventGovernanceWindowCancelled,
 		WebhookEventExpiryWarning,
 		WebhookEventExpiryCritical,
-		WebhookEventDBRemediationExecuted:
+		WebhookEventDBRemediationExecuted,
+		WebhookEventGitOpsSQLPRIngested:
 		return true
 	default:
 		return false

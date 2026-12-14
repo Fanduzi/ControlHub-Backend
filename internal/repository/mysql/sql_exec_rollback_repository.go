@@ -273,7 +273,12 @@ func (r *SQLExecRepository) FinalizeRollbackWithAudit(
 	dbNowStr := formatMySQLUTC(dbNow)
 
 	// Consistent lock order across all SQL execution TXs:
-	// change_requests FIRST, then change_sql_executions SECOND.
+	// sql_rollout_runs FIRST (if rollout-linked), change_requests SECOND,
+	// then change_sql_executions THIRD.
+	rolloutRunID, _, _, err := lockParentRolloutForChangeTx(ctx, tx, in.ChangeRequestID)
+	if err != nil {
+		return model.ChangeSQLExecution{}, err
+	}
 	curChange, _, err := scanChangeRequest(tx.QueryRowContext(ctx, `select `+changeRequestSelectCols+changeRequestBaseFrom+` where c.id = ? for update of c`, in.ChangeRequestID))
 	if err != nil {
 		return model.ChangeSQLExecution{}, err
@@ -463,6 +468,12 @@ func (r *SQLExecRepository) FinalizeRollbackWithAudit(
 			{Field: "execution.errorCode", Operation: model.AuditChangeAdd, After: in.ErrorCode},
 		}
 		if err := insertOperationalAuditTx(ctx, tx, actor.ID, &targetResID, "change.sql_execution.rollback_failed", changes); err != nil {
+			return model.ChangeSQLExecution{}, err
+		}
+	}
+
+	if nextExecStatus == model.SQLExecStatusRolledBack || nextExecStatus == model.SQLExecStatusFailed || nextExecStatus == model.SQLExecStatusUnknown {
+		if err := syncParentRolloutAfterChildOutcomeTx(ctx, tx, rolloutRunID, nextExecStatus, in.ErrorSummary, dbNow); err != nil {
 			return model.ChangeSQLExecution{}, err
 		}
 	}

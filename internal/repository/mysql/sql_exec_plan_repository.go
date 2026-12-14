@@ -373,7 +373,14 @@ type latestSQLExecPlanRow struct {
 	ID                   uint64
 	PrecheckID           uint64
 	ChangeSpecSHA256     string
+	OriginalSQLSHA256    string
 	PlanSHA256           string
+	PhysicalEngine       string
+	TargetResourceID     uint64
+	DatabaseName         string
+	SchemaName           string
+	ExecCredentialID     uint64
+	ExecutionMode        string
 	ExternalAuditVerdict string
 	CreatedByUserID      uint64
 	CreatedAt            time.Time
@@ -386,14 +393,21 @@ func loadLatestSQLExecPlanForShareTx(ctx context.Context, tx *sql.Tx, changeID u
 		createdRaw string
 	)
 	err := tx.QueryRowContext(ctx, `
-		select id, precheck_id, change_spec_sha256, plan_sha256, external_audit_json,
+		select id, precheck_id, change_spec_sha256, original_sql_sha256, plan_sha256,
+		       physical_engine, target_resource_id, database_name, schema_name,
+		       exec_credential_id, execution_mode, external_audit_json,
 		       created_by_user_id, date_format(created_at, '%Y-%m-%d %H:%i:%s.%f')
 		from change_sql_execution_plans
 		where change_request_id = ?
 		order by id desc
 		limit 1
 		for share
-	`, changeID).Scan(&row.ID, &row.PrecheckID, &row.ChangeSpecSHA256, &row.PlanSHA256, &extRaw, &row.CreatedByUserID, &createdRaw)
+	`, changeID).Scan(
+		&row.ID, &row.PrecheckID, &row.ChangeSpecSHA256, &row.OriginalSQLSHA256, &row.PlanSHA256,
+		&row.PhysicalEngine, &row.TargetResourceID, &row.DatabaseName, &row.SchemaName,
+		&row.ExecCredentialID, &row.ExecutionMode, &extRaw,
+		&row.CreatedByUserID, &createdRaw,
+	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil

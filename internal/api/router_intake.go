@@ -15,4 +15,7 @@ func registerPublicIntakeRoutes(router *chi.Mux, deps Dependencies) {
 	if deps.CIIntegrationService != nil {
 		router.Post("/api/v1/ci-webhooks/{integrationKey}", handleCIWebhook(deps.CIIntegrationService))
 	}
+	if deps.GitOpsSQLService != nil {
+		router.Post("/api/v1/gitops-sql-webhooks/{integrationKey}", handleGitOpsSQLWebhook(deps.GitOpsSQLService))
+	}
 }

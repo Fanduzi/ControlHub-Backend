@@ -79,6 +79,8 @@ func TestSweepExpiredRunningExecutions_DistinguishesRollbackVsForwardUnknown(t *
 		mock.ExpectExec(`insert into audit_events`).WillReturnResult(sqlmock.NewResult(1, 1))
 	}
 	mock.ExpectCommit()
+	mock.ExpectQuery(`select distinct r\.id.*from sql_rollout_runs`).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "status", "error_summary"}))
 
 	type sweptEvent struct {
 		engine     string

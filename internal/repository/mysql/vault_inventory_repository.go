@@ -11,7 +11,7 @@ import (
 	"github.com/fan/controlhub/internal/model"
 )
 
-// VaultSecretTableInventory inspects all 9 Vault-sealed secret tables in MySQL
+// VaultSecretTableInventory inspects all 10 Vault-sealed secret tables in MySQL
 // using server-side exact prefix matching without transferring ciphertext bytes.
 // When ignoreMissingTables is true (e.g. controlhub doctor on older schemas),
 // tables returning MySQL error 1146 are omitted gracefully.
@@ -123,6 +123,19 @@ func InspectVaultSecretInventory(
 				from db_execution_credentials
 			`,
 			args: []any{primaryKeyID, prefixLen, prefix},
+		},
+		{
+			table: "gitops_sql_integrations",
+			query: `
+				select count(*),
+				       coalesce(sum(case when secret_key_id = ?
+				                         and left(secret_ciphertext, ?) collate utf8mb4_0900_bin = ? collate utf8mb4_0900_bin
+				                         and (status_token_ciphertext is null or status_token_ciphertext = ''
+				                              or (status_token_key_id = ? and left(status_token_ciphertext, ?) collate utf8mb4_0900_bin = ? collate utf8mb4_0900_bin))
+				                         then 1 else 0 end), 0)
+				from gitops_sql_integrations
+			`,
+			args: []any{primaryKeyID, prefixLen, prefix, primaryKeyID, prefixLen, prefix},
 		},
 	}
 

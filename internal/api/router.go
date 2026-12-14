@@ -58,6 +58,8 @@ type Dependencies struct {
 	DBDDLRunnerService         dbDDLRunnerAPI
 	SQLExecPlanService         sqlExecPlanAPI
 	SQLExecService             sqlExecAPI
+	GitOpsSQLService           gitopsSQLAPI
+	SQLRolloutService          sqlRolloutAPI
 	PersonalQueryBudget        service.PersonalQueryBudget
 	ReadinessChecker           readinessChecker
 	MetricsRegistry            *metrics.Registry

@@ -164,7 +164,8 @@ func TestSchemaUsesBigintPrimaryKeysWithoutForeignKeys(t *testing.T) {
 		"git_service_catalog_dependencies",
 		"query_executions",
 		"query_execution_claims",
-		"query_access_requests",
+		// query_access_requests gained a RESTRICT FK (actor_machine_principal_id ->
+		// machine_principals) in migration 00064 for v1.10.0 MCP attribution.
 		// governance_webhooks (team_id -> teams) and governance_webhook_deliveries
 		// (outbox_event_id -> ops_event_outbox) gained RESTRICT FKs in migration 00053
 		// alongside the v1.2.0 operational tables.
@@ -220,8 +221,8 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 	if err != nil {
 		t.Fatalf("query max version: %v", err)
 	}
-	if maxVersion != 63 {
-		t.Fatalf("migration version = %d, want 63", maxVersion)
+	if maxVersion != 64 {
+		t.Fatalf("migration version = %d, want 64", maxVersion)
 	}
 	for _, idx := range []struct{ table, name string }{
 		{"audit_events", "idx_audit_created"},
@@ -266,6 +267,19 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 		{"change_sql_executions", "uk_cse_active_target_db"},
 		{"change_sql_execution_steps", "uk_cses_exec_step_attempt"},
 		{"change_requests", "idx_cr_approved_sql_exec_plan"},
+		{"change_requests", "idx_cr_actor_machine"},
+		{"change_sql_prechecks", "idx_csp_actor_machine"},
+		{"query_access_requests", "idx_qar_actor_machine"},
+		{"sql_rollout_pipelines", "uk_srp_team_name"},
+		{"sql_rollout_pipeline_stages", "uk_srps_pipeline_ord"},
+		{"sql_rollout_pipeline_stage_targets", "uk_srpst_stage_target_db"},
+		{"gitops_sql_integrations", "uk_gsi_name"},
+		{"gitops_sql_integrations", "uk_gsi_key"},
+		{"gitops_sql_revisions", "uk_gsr_key"},
+		{"gitops_sql_deliveries", "uk_gsd_integration_delivery"},
+		{"sql_rollout_runs", "uk_srr_key"},
+		{"sql_rollout_runs", "uk_srr_gitops_revision"},
+		{"sql_rollout_run_targets", "uk_srrt_change_request"},
 	} {
 		if !indexExists(t, db, idx.table, idx.name) {
 			t.Fatalf("expected index %s.%s after migration chain", idx.table, idx.name)
@@ -288,6 +302,11 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 	}
 	if !columnExists(t, db, "change_requests", "approved_sql_execution_plan_id") {
 		t.Fatal("expected column change_requests.approved_sql_execution_plan_id after migration 00063")
+	}
+	for _, tbl := range []string{"change_requests", "change_sql_prechecks", "query_access_requests"} {
+		if !columnExists(t, db, tbl, "actor_machine_principal_id") {
+			t.Fatalf("expected column %s.actor_machine_principal_id after migration 00064", tbl)
+		}
 	}
 	if !columnExists(t, db, "team_sql_snippets", "scope_uniqueness_key") {
 		t.Fatal("expected generated column team_sql_snippets.scope_uniqueness_key after migration 00061")
@@ -336,6 +355,9 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 		"db_diagnostic_snapshots", "db_remediation_actions",
 		"db_execution_credentials", "change_sql_execution_plans",
 		"db_ddl_runners", "change_sql_executions", "change_sql_execution_steps",
+		"sql_rollout_pipelines", "sql_rollout_pipeline_stages", "sql_rollout_pipeline_stage_targets",
+		"gitops_sql_integrations", "gitops_sql_revisions", "gitops_sql_deliveries",
+		"sql_rollout_runs", "sql_rollout_run_targets",
 	}
 	for _, table := range expectedTables {
 		if !tableExists(t, db, table) {

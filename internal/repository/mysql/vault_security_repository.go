@@ -15,7 +15,7 @@ import (
 
 const kmsSelfTestAuditEvent = "security.kms.self_test"
 
-// VaultSecurityRepository coordinates 9-table secret inventory inspection,
+// VaultSecurityRepository coordinates 10-table secret inventory inspection,
 // lock-free CAS vault rewrap, and KMS self-test auditing in MySQL.
 type VaultSecurityRepository struct {
 	db *sql.DB
@@ -67,10 +67,10 @@ func (r *VaultSecurityRepository) RecordKMSSelfTestAudit(
 	return nil
 }
 
-// RewrapAllVaultTables executes lock-free CAS rewrap across ALL 9 Vault-sealed
+// RewrapAllVaultTables executes lock-free CAS rewrap across ALL 10 Vault-sealed
 // secret tables (query_credential_secrets, governance_webhooks, user_mfa_totp,
 // alert_integrations, runbook_targets, im_callback_configs, ci_integrations,
-// db_diagnostic_credentials, db_execution_credentials).
+// db_diagnostic_credentials, db_execution_credentials, gitops_sql_integrations).
 func (r *VaultSecurityRepository) RewrapAllVaultTables(
 	ctx context.Context,
 	keyring *credvault.Keyring,
@@ -85,7 +85,7 @@ func (r *VaultSecurityRepository) RewrapAllVaultTables(
 		Provider:              keyring.ProviderName(),
 		ActiveEnvelopeVersion: keyring.ActiveEnvelopeVersion(),
 		PrimaryKeyID:          primaryKeyID,
-		Tables:                make([]model.VaultTableRewrapResult, 0, 9),
+		Tables:                make([]model.VaultTableRewrapResult, 0, 10),
 	}
 	appendTable := func(name string, sub model.QueryCredentialSecretRewrapResult) {
 		agg.TotalCount += sub.TotalCount
@@ -246,6 +246,16 @@ func (r *VaultSecurityRepository) RewrapAllVaultTables(
 		return model.UnifiedVaultRewrapResult{}, err
 	}
 	appendTable("db_execution_credentials", dbExecRes)
+
+	// 10. gitops_sql_integrations (secret_ciphertext + optional status_token_ciphertext)
+	gitOpsRepo := NewGitOpsSQLRepository(r.db)
+	gitOpsRes, err := gitOpsRepo.RewrapGitOpsSQLSecretsWithAudit(ctx, primaryKeyID, actorUserID, func(row service.GitOpsSQLRewrapRow) (string, string, string, string, bool, error) {
+		return service.RewrapGitOpsSQLRowContext(ctx, keyring, row)
+	})
+	if err != nil {
+		return model.UnifiedVaultRewrapResult{}, err
+	}
+	appendTable("gitops_sql_integrations", gitOpsRes)
 
 	return agg, nil
 }

@@ -461,6 +461,12 @@ func writeSQLExecError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusConflict, "sql_exec_target_busy", err.Error())
 	case errors.Is(err, service.ErrSQLExecRollbackUnavailable):
 		writeJSONError(w, http.StatusConflict, "sql_exec_rollback_unavailable", err.Error())
+	case errors.Is(err, service.ErrSQLRolloutStageGateBlocked):
+		writeJSONError(w, http.StatusConflict, "sql_rollout_stage_gate_blocked", err.Error())
+	case errors.Is(err, service.ErrSQLRolloutStageDigestStale):
+		writeJSONError(w, http.StatusConflict, "sql_rollout_stage_digest_stale", err.Error())
+	case errors.Is(err, service.ErrSQLRolloutInvalidState):
+		writeJSONError(w, http.StatusConflict, "sql_rollout_invalid_state", err.Error())
 	case errors.Is(err, service.ErrConflict):
 		writeJSONError(w, http.StatusConflict, "conflict", err.Error())
 	case errors.Is(err, service.ErrSQLExecDDLAlgorithmUnsupported):

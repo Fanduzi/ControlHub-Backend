@@ -652,6 +652,56 @@ func TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback(t *testing.T) {
 	verifyV080Rows("after v1.9.0 Wave 1 upgrade (63)")
 	verifyV090Rows("after v1.9.0 Wave 1 upgrade (63)")
 
+	// Step 3m (v1.10.0 Wave 2): migrate up to 00064 (GitOps SQL PR intake, rollout pipelines, and MCP attribution).
+	if err := goose.UpTo(upgradeDB, ".", 64); err != nil {
+		t.Fatalf("goose up to v1.10.0 Wave 2 (64): %v", err)
+	}
+	assertUpgradeSchemaVersion(t, upgradeDB, 64)
+
+	v110Wave2Tables := []string{
+		"sql_rollout_pipelines",
+		"sql_rollout_pipeline_stages",
+		"sql_rollout_pipeline_stage_targets",
+		"gitops_sql_integrations",
+		"gitops_sql_revisions",
+		"gitops_sql_deliveries",
+		"sql_rollout_runs",
+		"sql_rollout_run_targets",
+	}
+	v110Wave2Indexes := []struct{ table, name string }{
+		{"change_requests", "idx_cr_actor_machine"},
+		{"change_sql_prechecks", "idx_csp_actor_machine"},
+		{"query_access_requests", "idx_qar_actor_machine"},
+		{"sql_rollout_pipelines", "uk_srp_team_name"},
+		{"sql_rollout_pipeline_stage_targets", "uk_srpst_stage_target_db"},
+		{"gitops_sql_integrations", "uk_gsi_key"},
+		{"gitops_sql_revisions", "uk_gsr_key"},
+		{"gitops_sql_deliveries", "uk_gsd_integration_delivery"},
+		{"sql_rollout_runs", "uk_srr_gitops_revision"},
+		{"sql_rollout_run_targets", "uk_srrt_change_request"},
+	}
+	verifyV110Wave2Schema := func(stage string) {
+		t.Helper()
+		for _, tbl := range v110Wave2Tables {
+			if !tableExists(t, upgradeDB, tbl) {
+				t.Fatalf("%s: expected v1.10.0 Wave 2 table %s to exist", stage, tbl)
+			}
+		}
+		for _, idx := range v110Wave2Indexes {
+			if !indexExists(t, upgradeDB, idx.table, idx.name) {
+				t.Fatalf("%s: expected v1.10.0 Wave 2 index %s.%s to exist", stage, idx.table, idx.name)
+			}
+		}
+		for _, tbl := range []string{"change_requests", "change_sql_prechecks", "query_access_requests"} {
+			if !columnExists(t, upgradeDB, tbl, "actor_machine_principal_id") {
+				t.Fatalf("%s: expected v1.10.0 column %s.actor_machine_principal_id", stage, tbl)
+			}
+		}
+	}
+	verifyV110Wave2Schema("after v1.10.0 Wave 2 upgrade (64)")
+	verifyV080Rows("after v1.10.0 Wave 2 upgrade (64)")
+	verifyV090Rows("after v1.10.0 Wave 2 upgrade (64)")
+
 	bffKeyB64 := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789ABCDEF"))
 	doctorEnv := map[string]string{
 		"CONTROLHUB_ENVIRONMENT":                  "nonproduction",
@@ -694,7 +744,41 @@ func TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback(t *testing.T) {
 			t.Fatalf("%s: expected schema, ha_readiness, security_policy, kms_provider, and builtin_scheduler checks ok (schema=%v ha=%v sec=%v kms=%v sched=%v): %+v", stage, schemaOK, haOK, secOK, kmsOK, schedOK, report.Checks)
 		}
 	}
-	verifyDoctorOK("after v1.9.0 Wave 1 upgrade (63)")
+	verifyDoctorOK("after v1.10.0 Wave 2 upgrade (64)")
+
+	// Guarded Down refusal on 00064 -> 00063 -> 00064.
+	var guardTeamID uint64
+	if err := upgradeDB.QueryRow(`SELECT id FROM teams ORDER BY id ASC LIMIT 1`).Scan(&guardTeamID); err != nil {
+		res, iErr := upgradeDB.Exec(`INSERT INTO teams (slug, name, description, created_at, updated_at) VALUES ('upgrade-v110-team', 'Upgrade V110 Team', '', ?, ?)`, now, now)
+		if iErr != nil {
+			t.Fatalf("seed team for 00064 down guard: %v", iErr)
+		}
+		tid, _ := res.LastInsertId()
+		guardTeamID = uint64(tid)
+		t.Cleanup(func() { _, _ = upgradeDB.Exec(`DELETE FROM teams WHERE id = ?`, guardTeamID) })
+	}
+	if _, err := upgradeDB.Exec(`
+		INSERT INTO sql_rollout_pipelines (
+			name, description, owning_team_id, enabled, version, created_by_user_id, created_at, updated_at
+		) VALUES ('upgrade-guard-pipeline', '', ?, 1, 1, ?, ?, ?)
+	`, guardTeamID, adminUserID, now, now); err != nil {
+		t.Fatalf("seed sql_rollout_pipelines for down guard: %v", err)
+	}
+	if err := goose.DownTo(upgradeDB, ".", 63); err == nil || !strings.Contains(err.Error(), "sql_rollout_pipelines") {
+		t.Fatalf("expected DownTo(63) blocked by guard_v110_down for sql_rollout_pipelines, got %v", err)
+	}
+	if _, err := upgradeDB.Exec(`DELETE FROM sql_rollout_pipelines`); err != nil {
+		t.Fatalf("cleanup sql_rollout_pipelines after guard check: %v", err)
+	}
+	if err := goose.DownTo(upgradeDB, ".", 63); err != nil {
+		t.Fatalf("clean goose down 64 -> 63: %v", err)
+	}
+	assertUpgradeSchemaVersion(t, upgradeDB, 63)
+	for _, tbl := range v110Wave2Tables {
+		if tableExists(t, upgradeDB, tbl) {
+			t.Fatalf("table %s must be dropped on DownTo(63)", tbl)
+		}
+	}
 
 	// Guarded Down refusal on 00063 -> 00062 -> 00063.
 	if _, err := upgradeDB.Exec(`
@@ -832,52 +916,54 @@ func TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback(t *testing.T) {
 	verifyV080Rows("after rollback 61 -> 54")
 	verifyV090Rows("after rollback 61 -> 54")
 
-	if err := goose.UpTo(upgradeDB, ".", 63); err != nil {
-		t.Fatalf("goose re-up 54 -> 63: %v", err)
+	if err := goose.UpTo(upgradeDB, ".", 64); err != nil {
+		t.Fatalf("goose re-up 54 -> 64: %v", err)
 	}
-	assertUpgradeSchemaVersion(t, upgradeDB, 63)
-	verifyV130Wave1Schema("after re-up 54 -> 63")
-	verifyV130Wave2Schema("after re-up 54 -> 63")
-	verifyV140Wave1Schema("after re-up 54 -> 63")
-	verifyV140Wave2Schema("after re-up 54 -> 63")
-	verifyV150Wave1Schema("after re-up 54 -> 63")
-	verifyV160Phase2Schema("after re-up 54 -> 63")
-	verifyV170Phase3Schema("after re-up 54 -> 63")
-	verifyV180Wave1Schema("after re-up 54 -> 63")
-	verifyV190Wave1Schema("after re-up 54 -> 63")
-	verifyDoctorOK("after re-up 54 -> 63")
+	assertUpgradeSchemaVersion(t, upgradeDB, 64)
+	verifyV130Wave1Schema("after re-up 54 -> 64")
+	verifyV130Wave2Schema("after re-up 54 -> 64")
+	verifyV140Wave1Schema("after re-up 54 -> 64")
+	verifyV140Wave2Schema("after re-up 54 -> 64")
+	verifyV150Wave1Schema("after re-up 54 -> 64")
+	verifyV160Phase2Schema("after re-up 54 -> 64")
+	verifyV170Phase3Schema("after re-up 54 -> 64")
+	verifyV180Wave1Schema("after re-up 54 -> 64")
+	verifyV190Wave1Schema("after re-up 54 -> 64")
+	verifyV110Wave2Schema("after re-up 54 -> 64")
+	verifyDoctorOK("after re-up 54 -> 64")
 
-	// Step 4b (Rollback 63 -> 52 & Re-up 52 -> 63): verify v1.9.0..v1.2.0 rollback to v1.1.0 leaves v1.1.0 intact.
+	// Step 4b (Rollback 64 -> 52 & Re-up 52 -> 64): verify v1.10.0..v1.2.0 rollback to v1.1.0 leaves v1.1.0 intact.
 	if err := goose.DownTo(upgradeDB, ".", 52); err != nil {
-		t.Fatalf("goose down 63 -> 52: %v", err)
+		t.Fatalf("goose down 64 -> 52: %v", err)
 	}
 	assertUpgradeSchemaVersion(t, upgradeDB, 52)
-	for _, tbl := range append(append(append(append(append(append(append(append(append(append([]string{}, v190Wave1Tables...), v180Wave1Tables...), v170Phase3Tables...), v160Phase2Tables...), v150Wave1Tables...), v140Wave2Tables...), v140Wave1Tables...), v130Wave2Tables...), v130Wave1Tables...), v120AllTables...) {
+	for _, tbl := range append(append(append(append(append(append(append(append(append(append(append([]string{}, v110Wave2Tables...), v190Wave1Tables...), v180Wave1Tables...), v170Phase3Tables...), v160Phase2Tables...), v150Wave1Tables...), v140Wave2Tables...), v140Wave1Tables...), v130Wave2Tables...), v130Wave1Tables...), v120AllTables...) {
 		if tableExists(t, upgradeDB, tbl) {
 			t.Fatalf("table %s must be dropped on DownTo(52)", tbl)
 		}
 	}
-	verifyV110Schema("after rollback 63 -> 52")
-	verifyV080Rows("after rollback 63 -> 52")
-	verifyV090Rows("after rollback 63 -> 52")
+	verifyV110Schema("after rollback 64 -> 52")
+	verifyV080Rows("after rollback 64 -> 52")
+	verifyV090Rows("after rollback 64 -> 52")
 
-	if err := goose.UpTo(upgradeDB, ".", 63); err != nil {
-		t.Fatalf("goose re-up 52 -> 63: %v", err)
+	if err := goose.UpTo(upgradeDB, ".", 64); err != nil {
+		t.Fatalf("goose re-up 52 -> 64: %v", err)
 	}
-	assertUpgradeSchemaVersion(t, upgradeDB, 63)
-	verifyV120Schema("after re-up 52 -> 63")
-	verifyV130Wave1Schema("after re-up 52 -> 63")
-	verifyV130Wave2Schema("after re-up 52 -> 63")
-	verifyV140Wave1Schema("after re-up 52 -> 63")
-	verifyV140Wave2Schema("after re-up 52 -> 63")
-	verifyV150Wave1Schema("after re-up 52 -> 63")
-	verifyV160Phase2Schema("after re-up 52 -> 63")
-	verifyV170Phase3Schema("after re-up 52 -> 63")
-	verifyV180Wave1Schema("after re-up 52 -> 63")
-	verifyV190Wave1Schema("after re-up 52 -> 63")
-	verifyDoctorOK("after re-up 52 -> 63")
+	assertUpgradeSchemaVersion(t, upgradeDB, 64)
+	verifyV120Schema("after re-up 52 -> 64")
+	verifyV130Wave1Schema("after re-up 52 -> 64")
+	verifyV130Wave2Schema("after re-up 52 -> 64")
+	verifyV140Wave1Schema("after re-up 52 -> 64")
+	verifyV140Wave2Schema("after re-up 52 -> 64")
+	verifyV150Wave1Schema("after re-up 52 -> 64")
+	verifyV160Phase2Schema("after re-up 52 -> 64")
+	verifyV170Phase3Schema("after re-up 52 -> 64")
+	verifyV180Wave1Schema("after re-up 52 -> 64")
+	verifyV190Wave1Schema("after re-up 52 -> 64")
+	verifyV110Wave2Schema("after re-up 52 -> 64")
+	verifyDoctorOK("after re-up 52 -> 64")
 
-	// Step 4c (Rollback 63 -> 50 & Re-up 50 -> 63): verify full rollback to v1.0.0 and clean re-up to 63.
+	// Step 4c (Rollback 64 -> 50 & Re-up 50 -> 64): verify full rollback to v1.0.0 and clean re-up to 64.
 	if err := goose.DownTo(upgradeDB, ".", 50); err != nil {
 		t.Fatalf("goose down to v1.0.0 (50): %v", err)
 	}
@@ -892,33 +978,35 @@ func TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback(t *testing.T) {
 	allDropped = append(allDropped, v170Phase3Tables...)
 	allDropped = append(allDropped, v180Wave1Tables...)
 	allDropped = append(allDropped, v190Wave1Tables...)
+	allDropped = append(allDropped, v110Wave2Tables...)
 	for _, tbl := range allDropped {
 		if tableExists(t, upgradeDB, tbl) {
 			t.Fatalf("table %s must be dropped on DownTo(50)", tbl)
 		}
 	}
 	if !tableExists(t, upgradeDB, "user_mfa_recovery_codes") || !tableExists(t, upgradeDB, "auth_login_rate_limits") {
-		t.Fatal("v1.0.0 tables must remain intact after rollback 63 -> 50")
+		t.Fatal("v1.0.0 tables must remain intact after rollback 64 -> 50")
 	}
-	verifyV080Rows("after rollback 63 -> 50")
-	verifyV090Rows("after rollback 63 -> 50")
+	verifyV080Rows("after rollback 64 -> 50")
+	verifyV090Rows("after rollback 64 -> 50")
 
 	if err := goose.Up(upgradeDB, "."); err != nil {
-		t.Fatalf("goose re-up to latest (63): %v", err)
+		t.Fatalf("goose re-up to latest (64): %v", err)
 	}
-	assertUpgradeSchemaVersion(t, upgradeDB, 63)
-	verifyV110Schema("after re-up 50 -> 63")
-	verifyV120Schema("after re-up 50 -> 63")
-	verifyV130Wave1Schema("after re-up 50 -> 63")
-	verifyV130Wave2Schema("after re-up 50 -> 63")
-	verifyV140Wave1Schema("after re-up 50 -> 63")
-	verifyV140Wave2Schema("after re-up 50 -> 63")
-	verifyV150Wave1Schema("after re-up 50 -> 63")
-	verifyV160Phase2Schema("after re-up 50 -> 63")
-	verifyV170Phase3Schema("after re-up 50 -> 63")
-	verifyV180Wave1Schema("after re-up 50 -> 63")
-	verifyV190Wave1Schema("after re-up 50 -> 63")
-	verifyV080Rows("after re-up 50 -> 63")
-	verifyV090Rows("after re-up 50 -> 63")
-	verifyDoctorOK("after re-up 50 -> 63")
+	assertUpgradeSchemaVersion(t, upgradeDB, 64)
+	verifyV110Schema("after re-up 50 -> 64")
+	verifyV120Schema("after re-up 50 -> 64")
+	verifyV130Wave1Schema("after re-up 50 -> 64")
+	verifyV130Wave2Schema("after re-up 50 -> 64")
+	verifyV140Wave1Schema("after re-up 50 -> 64")
+	verifyV140Wave2Schema("after re-up 50 -> 64")
+	verifyV150Wave1Schema("after re-up 50 -> 64")
+	verifyV160Phase2Schema("after re-up 50 -> 64")
+	verifyV170Phase3Schema("after re-up 50 -> 64")
+	verifyV180Wave1Schema("after re-up 50 -> 64")
+	verifyV190Wave1Schema("after re-up 50 -> 64")
+	verifyV110Wave2Schema("after re-up 50 -> 64")
+	verifyV080Rows("after re-up 50 -> 64")
+	verifyV090Rows("after re-up 50 -> 64")
+	verifyDoctorOK("after re-up 50 -> 64")
 }

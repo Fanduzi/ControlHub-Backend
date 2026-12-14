@@ -69,4 +69,47 @@ func registerSQLExecRoutes(
 			r.Post("/changes/{id}/execution/reconcile", handleReconcileChangeSQLExecution(deps.SQLExecService))
 		})
 	}
+
+	if deps.GitOpsSQLService != nil {
+		router.Group(func(r chi.Router) {
+			r.Use(fresh)
+			r.Use(requireAdminActor(emitter))
+			r.Get("/admin/gitops-sql-integrations", handleListGitOpsSQLIntegrations(deps.GitOpsSQLService))
+			r.Post("/admin/gitops-sql-integrations", handleCreateGitOpsSQLIntegration(deps.GitOpsSQLService))
+			r.Post("/admin/gitops-sql/rewrap", handleRewrapGitOpsSQLIntegrations(deps.GitOpsSQLService))
+			r.Patch("/admin/gitops-sql-integrations/{id}", handleUpdateGitOpsSQLIntegration(deps.GitOpsSQLService))
+			r.Post("/admin/gitops-sql-integrations/{id}/rotate-secret", handleRotateGitOpsSQLSecret(deps.GitOpsSQLService))
+			r.Delete("/admin/gitops-sql-integrations/{id}", handleDeleteGitOpsSQLIntegration(deps.GitOpsSQLService))
+		})
+		router.With(requireUser).Get("/gitops-sql-revisions", handleListGitOpsSQLRevisions(deps.GitOpsSQLService))
+		router.With(requireUser).Get("/gitops-sql-revisions/{id}", handleGetGitOpsSQLRevision(deps.GitOpsSQLService))
+		router.Group(func(r chi.Router) {
+			r.Use(fresh)
+			r.Use(requireNonViewerActor(emitter))
+			r.Post("/gitops-sql-revisions/{id}/adopt", handleAdoptGitOpsSQLRevision(deps.GitOpsSQLService))
+			r.Post("/gitops-sql-revisions/{id}/reject", handleRejectGitOpsSQLRevision(deps.GitOpsSQLService))
+		})
+	}
+
+	if deps.SQLRolloutService != nil {
+		router.With(requireUser).Get("/sql-rollout-pipelines", handleListSQLRolloutPipelines(deps.SQLRolloutService))
+		router.With(requireUser).Get("/sql-rollout-pipelines/{id}", handleGetSQLRolloutPipeline(deps.SQLRolloutService))
+		router.With(requireUser).Get("/sql-rollouts", handleListSQLRollouts(deps.SQLRolloutService))
+		router.With(requireUser).Get("/sql-rollouts/{id}", handleGetSQLRollout(deps.SQLRolloutService))
+		router.Group(func(r chi.Router) {
+			r.Use(fresh)
+			r.Use(requireNonViewerActor(emitter))
+			r.Post("/sql-rollout-pipelines", handleCreateSQLRolloutPipeline(deps.SQLRolloutService))
+			r.Put("/sql-rollout-pipelines/{id}", handleUpdateSQLRolloutPipeline(deps.SQLRolloutService))
+			r.Delete("/sql-rollout-pipelines/{id}", handleDeleteSQLRolloutPipeline(deps.SQLRolloutService))
+			r.Post("/sql-rollouts", handleCreateSQLRollout(deps.SQLRolloutService))
+			r.Post("/sql-rollouts/{id}/stages/{stageOrdinal}/compile", handleCompileSQLRolloutStage(deps.SQLRolloutService))
+			r.Post("/sql-rollouts/{id}/stages/{stageOrdinal}/submit", handleSubmitSQLRolloutStage(deps.SQLRolloutService))
+			r.Post("/sql-rollouts/{id}/stages/{stageOrdinal}/approve", handleApproveSQLRolloutStage(deps.SQLRolloutService))
+			r.Post("/sql-rollouts/{id}/stages/{stageOrdinal}/execute", handleExecuteSQLRolloutStage(deps.SQLRolloutService))
+			r.Post("/sql-rollouts/{id}/pause", handlePauseSQLRollout(deps.SQLRolloutService))
+			r.Post("/sql-rollouts/{id}/resume", handleResumeSQLRollout(deps.SQLRolloutService))
+			r.Post("/sql-rollouts/{id}/cancel", handleCancelSQLRollout(deps.SQLRolloutService))
+		})
+	}
 }

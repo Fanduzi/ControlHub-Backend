@@ -13,11 +13,13 @@ import (
 )
 
 type sqlExecSubsystems struct {
-	credSvc   *service.DBExecCredentialService
-	runnerSvc *service.DBDDLRunnerService
-	planSvc   *service.SQLExecPlanService
-	execSvc   *service.SQLExecService
-	worker    *service.SQLExecWorker
+	credSvc    *service.DBExecCredentialService
+	runnerSvc  *service.DBDDLRunnerService
+	planSvc    *service.SQLExecPlanService
+	execSvc    *service.SQLExecService
+	gitopsSvc  *service.GitOpsSQLService
+	rolloutSvc *service.SQLRolloutService
+	worker     *service.SQLExecWorker
 }
 
 func buildSQLExecSubsystems(
@@ -59,6 +61,15 @@ func buildSQLExecSubsystems(
 		WithBinlogServerAuth(cfg.DBDiagnostics.BinlogServerAuthToken, cfg.DBDiagnostics.BinlogServerAuthHeader)
 	planSvc := service.NewSQLExecPlanService(planRepo, credRepo, keyring, cfg.SQLExec, dsClient, RealClock{})
 	execSvc := service.NewSQLExecService(execRepo, stepUp, RealClock{}).WithRollbackSupport(keyring, cfg.SQLExec)
+	gitopsRepo := mysql.NewGitOpsSQLRepository(db)
+	alertRateLimitRepo := mysql.NewAlertIngestRateLimitRepository(db)
+	gitopsSvc := service.NewGitOpsSQLService(gitopsRepo, alertRateLimitRepo, keyring, dsClient, RealClock{}).
+		WithSSRFPolicy(cfg.SQLExec.SSRFPolicy(), false)
+	if cfg.ConsoleOrigin != "" {
+		gitopsSvc.WithConsoleBaseURL(cfg.ConsoleOrigin)
+	}
+	rolloutRepo := mysql.NewSQLRolloutRepository(db, 0)
+	rolloutSvc := service.NewSQLRolloutService(rolloutRepo, planSvc, execSvc, RealClock{})
 	if metricsRegistry != nil {
 		runnerSvc.WithMetricsObserver(metricsRegistry)
 		execSvc.WithMetricsObserver(metricsRegistry)
@@ -76,10 +87,12 @@ func buildSQLExecSubsystems(
 	}
 
 	return sqlExecSubsystems{
-		credSvc:   credSvc,
-		runnerSvc: runnerSvc,
-		planSvc:   planSvc,
-		execSvc:   execSvc,
-		worker:    worker,
+		credSvc:    credSvc,
+		runnerSvc:  runnerSvc,
+		planSvc:    planSvc,
+		execSvc:    execSvc,
+		gitopsSvc:  gitopsSvc,
+		rolloutSvc: rolloutSvc,
+		worker:     worker,
 	}
 }

@@ -508,6 +508,8 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			DBDDLRunnerService:             sqlExec.runnerSvc,
 			SQLExecPlanService:             sqlExec.planSvc,
 			SQLExecService:                 sqlExec.execSvc,
+			GitOpsSQLService:               sqlExec.gitopsSvc,
+			SQLRolloutService:              sqlExec.rolloutSvc,
 			PersonalQueryBudget:            personalBudget,
 			ReadinessChecker:               readinessChecker,
 			MetricsRegistry:                metricsRegistry,

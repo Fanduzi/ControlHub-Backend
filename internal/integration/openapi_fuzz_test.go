@@ -212,6 +212,9 @@ func TestOpenAPIFuzz(t *testing.T) {
 	dbDDLRunnerSvc := service.NewDBDDLRunnerService(sqlExecRunnerRepo, credKeyring, wallClock{})
 	sqlExecPlanSvc := service.NewSQLExecPlanService(sqlExecPlanRepo, sqlExecCredRepo, credKeyring, sqlExecCfg, nil, wallClock{})
 	sqlExecSvc := service.NewSQLExecService(sqlExecRepo, userMFAService, wallClock{}).WithRollbackSupport(credKeyring, sqlExecCfg)
+	gitopsSQLSvc := service.NewGitOpsSQLService(mysql.NewGitOpsSQLRepository(db), alertRateLimitRepo, credKeyring, nil, wallClock{}).
+		WithSSRFPolicy(sqlExecCfg.SSRFPolicy(), false)
+	sqlRolloutSvc := service.NewSQLRolloutService(mysql.NewSQLRolloutRepository(db, 0), sqlExecPlanSvc, sqlExecSvc, wallClock{})
 	personalBudget := mysql.NewPersonalQueryBudget(db, 30, 1000)
 	alertIntakeSvc.WithMaintenanceWindowReader(govWindowRepo)
 	incidentSvc.WithRunbookSuggester(runbookRepo)
@@ -260,6 +263,8 @@ func TestOpenAPIFuzz(t *testing.T) {
 		DBDDLRunnerService:             dbDDLRunnerSvc,
 		SQLExecPlanService:             sqlExecPlanSvc,
 		SQLExecService:                 sqlExecSvc,
+		GitOpsSQLService:               gitopsSQLSvc,
+		SQLRolloutService:              sqlRolloutSvc,
 		PersonalQueryBudget:            personalBudget,
 		ReadinessChecker:               readinessChecker,
 		ProfileService:                 profileSvc,

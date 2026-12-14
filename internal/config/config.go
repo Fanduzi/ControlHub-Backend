@@ -40,6 +40,7 @@ type Config struct {
 	RedisWorksheetPath              string
 	MongoWorksheetPath              string
 	ConsoleDir                      string
+	ConsoleOrigin                   string
 	MetricsEnabled                  bool
 	MetricsToken                    string
 	WebhookAllowPrivateURLs         bool
@@ -239,6 +240,7 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 		MongoWorksheetPath:              mongoPath,
 		CHPreviewDir:                    previewDir,
 		ConsoleDir:                      consoleDir,
+		ConsoleOrigin:                   strings.TrimRight(strings.TrimSpace(getenv("CONTROLHUB_BFF_CONSOLE_ORIGIN")), "/"),
 		MetricsEnabled:                  metricsEnabledRaw == "on",
 		MetricsToken:                    metricsScrapeToken,
 		WebhookAllowPrivateURLs:         webhookAllowPrivate == "on",

@@ -86,6 +86,8 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	deps.DBDDLRunnerService = &stubDBDDLRunnerBoundaryAPI{}
 	deps.SQLExecPlanService = &stubSQLExecPlanBoundaryAPI{}
 	deps.SQLExecService = &stubSQLExecBoundaryAPI{}
+	deps.GitOpsSQLService = &stubGitOpsSQLBoundaryAPI{}
+	deps.SQLRolloutService = &stubSQLRolloutBoundaryAPI{}
 	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 	deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
@@ -345,6 +347,8 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 	deps.DBDDLRunnerService = &stubDBDDLRunnerBoundaryAPI{}
 	deps.SQLExecPlanService = &stubSQLExecPlanBoundaryAPI{}
 	deps.SQLExecService = &stubSQLExecBoundaryAPI{}
+	deps.GitOpsSQLService = &stubGitOpsSQLBoundaryAPI{}
+	deps.SQLRolloutService = &stubSQLRolloutBoundaryAPI{}
 	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 	deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
@@ -419,6 +423,12 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 		{http.MethodGet, "/databases/22/diagnostics/history", ""},
 		{http.MethodPost, "/query-targets/22/execute", `{"statement":"select 1 as value","maxRows":100}`},
 		{http.MethodPost, "/query-access-requests", `{"kind":"target_access","targetResourceId":22,"reason":"viewer read access","requestedDurationMinutes":60}`},
+		{http.MethodGet, "/gitops-sql-revisions", ""},
+		{http.MethodGet, "/gitops-sql-revisions/1", ""},
+		{http.MethodGet, "/sql-rollout-pipelines", ""},
+		{http.MethodGet, "/sql-rollout-pipelines/1", ""},
+		{http.MethodGet, "/sql-rollouts", ""},
+		{http.MethodGet, "/sql-rollouts/1", ""},
 	}
 	for _, tc := range allowedReads {
 		t.Run("viewer allows "+tc.method+" "+tc.path, func(t *testing.T) {
@@ -490,6 +500,19 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 		{http.MethodPost, "/query/team-snippets", `{"name":"Viewer Snippet","engineType":"mysql","statement":"SELECT 1","owningTeamId":1}`},
 		{http.MethodPatch, "/query/team-snippets/1", `{"expectedVersion":1,"name":"Viewer Patch"}`},
 		{http.MethodDelete, "/query/team-snippets/1", ""},
+		{http.MethodPost, "/gitops-sql-revisions/1/adopt", `{"pipelineId":1,"changeType":"database_ddl"}`},
+		{http.MethodPost, "/gitops-sql-revisions/1/reject", `{}`},
+		{http.MethodPost, "/sql-rollout-pipelines", `{"name":"Viewer Pipe","owningTeamId":1,"stages":[{"stageOrdinal":1,"name":"dev","stageMode":"sequential","targets":[{"targetOrdinal":1,"targetResourceId":22,"databaseName":"appdb","execCredentialId":1,"executionMode":"mysql_inplace"}]}]}`},
+		{http.MethodPut, "/sql-rollout-pipelines/1", `{"expectedVersion":1,"name":"Viewer Pipe","enabled":true,"stages":[{"stageOrdinal":1,"name":"dev","stageMode":"sequential","targets":[{"targetOrdinal":1,"targetResourceId":22,"databaseName":"appdb","execCredentialId":1,"executionMode":"mysql_inplace"}]}]}`},
+		{http.MethodDelete, "/sql-rollout-pipelines/1", ""},
+		{http.MethodPost, "/sql-rollouts", `{"pipelineId":1,"title":"Viewer Rollout","changeType":"database_ddl","sql":"ALTER TABLE orders ADD COLUMN note VARCHAR(32) NULL"}`},
+		{http.MethodPost, "/sql-rollouts/1/stages/1/compile", `{}`},
+		{http.MethodPost, "/sql-rollouts/1/stages/1/submit", `{}`},
+		{http.MethodPost, "/sql-rollouts/1/stages/1/approve", `{"expectedStagePlansDigestSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`},
+		{http.MethodPost, "/sql-rollouts/1/stages/1/execute", `{"expectedStagePlansDigestSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`},
+		{http.MethodPost, "/sql-rollouts/1/pause", `{"reason":"viewer pause"}`},
+		{http.MethodPost, "/sql-rollouts/1/resume", `{}`},
+		{http.MethodPost, "/sql-rollouts/1/cancel", `{}`},
 	}
 	for _, tc := range blockedMutations {
 		t.Run("viewer blocks "+tc.method+" "+tc.path, func(t *testing.T) {
@@ -801,6 +824,36 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"reason":"Revert unintended backfill update"}`
 	case "POST /changes/{id}/execution/reconcile":
 		return `{"finalOutcome":"succeeded","note":"Verified committed on primary via binlog"}`
+	case "POST /admin/gitops-sql-integrations":
+		return `{"name":"Boundary GitOps","provider":"github_actions","repoFullName":"acme/orders","sqlPathPrefix":"migrations/","defaultTeamId":1}`
+	case "POST /admin/gitops-sql/rewrap":
+		return `{}`
+	case "PATCH /admin/gitops-sql-integrations/{id}":
+		return `{"expectedVersion":1,"name":"Boundary GitOps Updated"}`
+	case "POST /admin/gitops-sql-integrations/{id}/rotate-secret":
+		return `{"expectedVersion":1}`
+	case "POST /gitops-sql-revisions/{id}/adopt":
+		return `{"pipelineId":1,"changeType":"database_ddl"}`
+	case "POST /gitops-sql-revisions/{id}/reject":
+		return `{}`
+	case "POST /sql-rollout-pipelines":
+		return `{"name":"Boundary Pipe","owningTeamId":1,"stages":[{"stageOrdinal":1,"name":"dev","stageMode":"sequential","targets":[{"targetOrdinal":1,"targetResourceId":22,"databaseName":"appdb","execCredentialId":1,"executionMode":"mysql_inplace"}]}]}`
+	case "PUT /sql-rollout-pipelines/{id}":
+		return `{"expectedVersion":1,"name":"Boundary Pipe v2","enabled":true,"stages":[{"stageOrdinal":1,"name":"dev","stageMode":"sequential","targets":[{"targetOrdinal":1,"targetResourceId":22,"databaseName":"appdb","execCredentialId":1,"executionMode":"mysql_inplace"}]}]}`
+	case "POST /sql-rollouts":
+		return `{"pipelineId":1,"title":"Boundary Rollout","changeType":"database_ddl","sql":"ALTER TABLE orders ADD COLUMN note VARCHAR(32) NULL"}`
+	case "POST /sql-rollouts/{id}/stages/{stageOrdinal}/compile":
+		return `{}`
+	case "POST /sql-rollouts/{id}/stages/{stageOrdinal}/submit":
+		return `{}`
+	case "POST /sql-rollouts/{id}/stages/{stageOrdinal}/approve":
+		return `{"expectedStagePlansDigestSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`
+	case "POST /sql-rollouts/{id}/stages/{stageOrdinal}/execute":
+		return `{"expectedStagePlansDigestSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`
+	case "POST /sql-rollouts/{id}/pause":
+		return `{"reason":"boundary pause"}`
+	case "POST /sql-rollouts/{id}/resume", "POST /sql-rollouts/{id}/cancel":
+		return `{}`
 	default:
 		return ""
 	}
@@ -2005,4 +2058,139 @@ func (*stubDisclosureDiscoveryBoundaryAPI) Discover(_ context.Context, _ service
 
 func (*stubDisclosureDiscoveryBoundaryAPI) ApplySuggestions(_ context.Context, _ service.AuthenticatedUser, _ model.DisclosureDiscoveryApplyRequest) (model.DisclosureDiscoveryApplyResponse, error) {
 	return model.DisclosureDiscoveryApplyResponse{UpdatedToMaskedCount: 1, TotalTightenedCount: 1}, nil
+}
+
+type stubGitOpsSQLBoundaryAPI struct{}
+
+func (*stubGitOpsSQLBoundaryAPI) ListIntegrations(context.Context, service.AuthenticatedUser) (model.GitOpsSQLIntegrationListResponse, error) {
+	return model.GitOpsSQLIntegrationListResponse{Items: []model.GitOpsSQLIntegration{}}, nil
+}
+func (*stubGitOpsSQLBoundaryAPI) CreateIntegration(_ context.Context, actor service.AuthenticatedUser, req model.GitOpsSQLIntegrationCreateRequest) (model.GitOpsSQLIntegrationIssueResponse, error) {
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	return model.GitOpsSQLIntegrationIssueResponse{
+		Integration: model.GitOpsSQLIntegration{
+			ID: 1, Name: req.Name, IntegrationKey: "chgo_boundary", WebhookPath: "/api/v1/gitops-sql-webhooks/chgo_boundary",
+			Provider: req.Provider, RepoFullName: req.RepoFullName, SQLPathPrefix: "migrations/", DefaultTeamID: req.DefaultTeamID,
+			SecretKeyID: "k1", Enabled: true, Version: 1, CreatedByUserID: actor.ID, RotatedAt: now, CreatedAt: now, UpdatedAt: now,
+		},
+		WebhookSecret: "chgo_sec_" + strings.Repeat("a", 32),
+	}, nil
+}
+func (*stubGitOpsSQLBoundaryAPI) UpdateIntegration(_ context.Context, _ service.AuthenticatedUser, id uint64, _ model.GitOpsSQLIntegrationUpdateRequest) (model.GitOpsSQLIntegration, error) {
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	return model.GitOpsSQLIntegration{
+		ID: id, Name: "Boundary GitOps Updated", IntegrationKey: "chgo_boundary", WebhookPath: "/api/v1/gitops-sql-webhooks/chgo_boundary",
+		Provider: model.GitOpsSQLProviderGitHubActions, RepoFullName: "acme/orders", SQLPathPrefix: "migrations/", DefaultTeamID: 1,
+		SecretKeyID: "k1", Enabled: true, Version: 2, CreatedByUserID: 1, RotatedAt: now, CreatedAt: now, UpdatedAt: now,
+	}, nil
+}
+func (*stubGitOpsSQLBoundaryAPI) RotateSecret(_ context.Context, _ service.AuthenticatedUser, id uint64, _ model.GitOpsSQLRotateSecretRequest) (model.GitOpsSQLIntegrationIssueResponse, error) {
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	return model.GitOpsSQLIntegrationIssueResponse{
+		Integration: model.GitOpsSQLIntegration{
+			ID: id, Name: "Boundary GitOps", IntegrationKey: "chgo_boundary", WebhookPath: "/api/v1/gitops-sql-webhooks/chgo_boundary",
+			Provider: model.GitOpsSQLProviderGitHubActions, RepoFullName: "acme/orders", SQLPathPrefix: "migrations/", DefaultTeamID: 1,
+			SecretKeyID: "k1", Enabled: true, Version: 2, CreatedByUserID: 1, RotatedAt: now, CreatedAt: now, UpdatedAt: now,
+		},
+		WebhookSecret: "chgo_sec_" + strings.Repeat("b", 32),
+	}, nil
+}
+func (*stubGitOpsSQLBoundaryAPI) DeleteIntegration(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
+}
+func (*stubGitOpsSQLBoundaryAPI) RewrapAll(context.Context, service.AuthenticatedUser) (model.QueryCredentialSecretRewrapResult, error) {
+	return model.QueryCredentialSecretRewrapResult{PrimaryKeyID: "k1", TotalCount: 1, RewrappedCount: 1}, nil
+}
+func (*stubGitOpsSQLBoundaryAPI) ProcessWebhook(context.Context, string, string, service.GitOpsSQLWebhookHeaders, []byte) (model.GitOpsSQLWebhookReceiptResponse, error) {
+	return model.GitOpsSQLWebhookReceiptResponse{RevisionID: 1, RevisionKey: "GSR-000001", SQLSHA256: strings.Repeat("a", 64), StatusWritebackState: model.GitOpsStatusWritebackSkipped}, nil
+}
+func (*stubGitOpsSQLBoundaryAPI) ListRevisions(context.Context, service.AuthenticatedUser, string, uint64, int) (model.GitOpsSQLRevisionListResponse, error) {
+	return model.GitOpsSQLRevisionListResponse{Items: []model.GitOpsSQLRevision{}}, nil
+}
+func (*stubGitOpsSQLBoundaryAPI) GetRevision(_ context.Context, _ service.AuthenticatedUser, id uint64) (model.GitOpsSQLRevision, error) {
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	return model.GitOpsSQLRevision{
+		ID: id, RevisionKey: "GSR-000001", IntegrationID: 1, OwningTeamID: 1, Status: model.GitOpsSQLRevisionPendingAdoption,
+		GitRepo: "acme/orders", GitBranch: "main", GitCommitSHA: strings.Repeat("a", 40), GitFilePath: "migrations/001.sql",
+		SQLDialect: "mysql", SQLSHA256: strings.Repeat("b", 64), StatusWritebackState: model.GitOpsStatusWritebackSkipped,
+		Version: 1, CreatedAt: now, UpdatedAt: now,
+	}, nil
+}
+func (*stubGitOpsSQLBoundaryAPI) RejectRevision(_ context.Context, _ service.AuthenticatedUser, id uint64) (model.GitOpsSQLRevision, error) {
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	return model.GitOpsSQLRevision{
+		ID: id, RevisionKey: "GSR-000001", IntegrationID: 1, OwningTeamID: 1, Status: model.GitOpsSQLRevisionRejected,
+		GitRepo: "acme/orders", GitBranch: "main", GitCommitSHA: strings.Repeat("a", 40), GitFilePath: "migrations/001.sql",
+		SQLDialect: "mysql", SQLSHA256: strings.Repeat("b", 64), StatusWritebackState: model.GitOpsStatusWritebackSkipped,
+		Version: 2, CreatedAt: now, UpdatedAt: now,
+	}, nil
+}
+func (*stubGitOpsSQLBoundaryAPI) AdoptRevision(_ context.Context, actor service.AuthenticatedUser, id uint64, req model.GitOpsSQLAdoptRequest) (model.SQLRolloutRun, error) {
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	revID := id
+	return model.SQLRolloutRun{
+		ID: 1, RunKey: "ROL-000001", PipelineID: 1, OwningTeamID: 1, Title: "Adopted", ChangeType: req.ChangeType,
+		RiskLevel: model.ChangeRiskMedium, SQLSHA256: strings.Repeat("b", 64), SourceKind: model.SQLRolloutSourceGitOpsPR,
+		GitOpsRevisionID: &revID, Status: model.SQLRolloutStatusDraft, CurrentStageOrdinal: 1, StageCount: 1,
+		CreatedByUserID: actor.ID, Version: 1, CreatedAt: now, UpdatedAt: now, Stages: []model.SQLRolloutStageView{},
+	}, nil
+}
+
+type stubSQLRolloutBoundaryAPI struct{}
+
+func (*stubSQLRolloutBoundaryAPI) ListPipelines(context.Context, service.AuthenticatedUser, uint64) (model.SQLRolloutPipelineListResponse, error) {
+	return model.SQLRolloutPipelineListResponse{Items: []model.SQLRolloutPipeline{}}, nil
+}
+func (*stubSQLRolloutBoundaryAPI) GetPipeline(_ context.Context, _ service.AuthenticatedUser, id uint64) (model.SQLRolloutPipeline, error) {
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	return model.SQLRolloutPipeline{ID: id, Name: "Boundary Pipe", OwningTeamID: 1, Enabled: true, Version: 1, CreatedByUserID: 7, CreatedAt: now, UpdatedAt: now, Stages: []model.SQLRolloutPipelineStage{}}, nil
+}
+func (*stubSQLRolloutBoundaryAPI) CreatePipeline(_ context.Context, actor service.AuthenticatedUser, req model.SQLRolloutPipelineCreateRequest) (model.SQLRolloutPipeline, error) {
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	return model.SQLRolloutPipeline{ID: 1, Name: req.Name, OwningTeamID: req.OwningTeamID, Enabled: true, Version: 1, CreatedByUserID: actor.ID, CreatedAt: now, UpdatedAt: now, Stages: req.Stages}, nil
+}
+func (*stubSQLRolloutBoundaryAPI) UpdatePipeline(_ context.Context, actor service.AuthenticatedUser, id uint64, req model.SQLRolloutPipelineUpdateRequest) (model.SQLRolloutPipeline, error) {
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	u := actor.ID
+	return model.SQLRolloutPipeline{ID: id, Name: req.Name, OwningTeamID: 1, Enabled: req.Enabled, Version: req.ExpectedVersion + 1, CreatedByUserID: 7, UpdatedByUserID: &u, CreatedAt: now, UpdatedAt: now, Stages: req.Stages}, nil
+}
+func (*stubSQLRolloutBoundaryAPI) DeletePipeline(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
+}
+func (*stubSQLRolloutBoundaryAPI) ListRuns(context.Context, service.AuthenticatedUser, string, uint64, int) (model.SQLRolloutRunListResponse, error) {
+	return model.SQLRolloutRunListResponse{Items: []model.SQLRolloutRun{}}, nil
+}
+func (*stubSQLRolloutBoundaryAPI) GetRun(_ context.Context, _ service.AuthenticatedUser, id uint64) (model.SQLRolloutRun, error) {
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	return model.SQLRolloutRun{ID: id, RunKey: "ROL-000001", PipelineID: 1, OwningTeamID: 1, Title: "Boundary Rollout", ChangeType: "database_ddl", RiskLevel: model.ChangeRiskMedium, SQLSHA256: strings.Repeat("a", 64), SourceKind: model.SQLRolloutSourceManual, Status: model.SQLRolloutStatusDraft, CurrentStageOrdinal: 1, StageCount: 1, CreatedByUserID: 7, Version: 1, CreatedAt: now, UpdatedAt: now, Stages: []model.SQLRolloutStageView{}}, nil
+}
+func (*stubSQLRolloutBoundaryAPI) CreateRun(_ context.Context, actor service.AuthenticatedUser, req model.SQLRolloutCreateRequest) (model.SQLRolloutRun, error) {
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	return model.SQLRolloutRun{ID: 1, RunKey: "ROL-000001", PipelineID: req.PipelineID, OwningTeamID: 1, Title: req.Title, ChangeType: req.ChangeType, RiskLevel: model.ChangeRiskMedium, SQLSHA256: strings.Repeat("a", 64), SourceKind: model.SQLRolloutSourceManual, Status: model.SQLRolloutStatusDraft, CurrentStageOrdinal: 1, StageCount: 1, CreatedByUserID: actor.ID, Version: 1, CreatedAt: now, UpdatedAt: now, Stages: []model.SQLRolloutStageView{}}, nil
+}
+func (s *stubSQLRolloutBoundaryAPI) CompileStage(ctx context.Context, actor service.AuthenticatedUser, runID uint64, _ uint32, _ model.SQLRolloutStageCompileRequest) (model.SQLRolloutRun, error) {
+	return s.GetRun(ctx, actor, runID)
+}
+func (s *stubSQLRolloutBoundaryAPI) SubmitStage(ctx context.Context, actor service.AuthenticatedUser, runID uint64, _ uint32) (model.SQLRolloutRun, error) {
+	return s.GetRun(ctx, actor, runID)
+}
+func (s *stubSQLRolloutBoundaryAPI) ApproveStage(ctx context.Context, actor service.AuthenticatedUser, runID uint64, _ uint32, _ model.SQLRolloutStageApproveRequest) (model.SQLRolloutRun, error) {
+	return s.GetRun(ctx, actor, runID)
+}
+func (s *stubSQLRolloutBoundaryAPI) ExecuteStage(ctx context.Context, actor service.AuthenticatedUser, runID uint64, stageOrdinal uint32, _ model.SQLRolloutStageExecuteRequest) (model.SQLRolloutStageExecuteResponse, error) {
+	run, _ := s.GetRun(ctx, actor, runID)
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	return model.SQLRolloutStageExecuteResponse{
+		RolloutRun: run, StageOrdinal: stageOrdinal, TargetOrdinal: 1, ChangeRequestID: 1,
+		Execution: model.ChangeSQLExecution{ID: 1, ExecutionKey: "SQE-2026-000001", ChangeRequestID: 1, PlanID: 1, TargetResourceID: 22, CanonicalDBKey: "appdb", Status: model.SQLExecStatusQueued, ExecCredentialID: 1, ExecCredentialPolicyVersion: 1, Engine: model.DBExecEngineMySQL, ExecutionMode: model.SQLExecModeMySQLInplace, InitiatedByUserID: actor.ID, Version: 1, CreatedAt: now, UpdatedAt: now, Steps: []model.ChangeSQLExecutionStep{}},
+	}, nil
+}
+func (s *stubSQLRolloutBoundaryAPI) PauseRun(ctx context.Context, actor service.AuthenticatedUser, runID uint64, _ model.SQLRolloutPauseRequest) (model.SQLRolloutRun, error) {
+	return s.GetRun(ctx, actor, runID)
+}
+func (s *stubSQLRolloutBoundaryAPI) ResumeRun(ctx context.Context, actor service.AuthenticatedUser, runID uint64) (model.SQLRolloutRun, error) {
+	return s.GetRun(ctx, actor, runID)
+}
+func (s *stubSQLRolloutBoundaryAPI) CancelRun(ctx context.Context, actor service.AuthenticatedUser, runID uint64) (model.SQLRolloutRun, error) {
+	return s.GetRun(ctx, actor, runID)
 }
