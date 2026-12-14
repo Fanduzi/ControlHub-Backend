@@ -75,6 +75,7 @@ func buildSQLExecSubsystems(
 		runnerSvc.WithMetricsObserver(metricsRegistry)
 		execSvc.WithMetricsObserver(metricsRegistry)
 		gitopsSvc.WithMetricsObserver(metricsRegistry.RecordGitOpsWebhook)
+		gitopsSvc.WithRolloutMetricsObserver(metricsRegistry.RecordRolloutRun)
 		rolloutSvc.WithMetricsObserver(metricsRegistry.RecordRolloutRun)
 	}
 

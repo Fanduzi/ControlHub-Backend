@@ -11,10 +11,10 @@ import (
 // MCP Actions. Sorted lexicographically so /metrics renders deterministically with
 // zero DB queries during scrapes.
 var (
-	v110SchemaDiffFamilies = []string{"mysql", "postgresql"}
+	v110SchemaDiffFamilies = []string{"mysql", "postgresql", "unknown"}
 	v110SchemaDiffOutcomes = []string{"created_change", "denied", "error", "succeeded", "truncated"}
 
-	v110DiscoveryEngines = []string{"mysql", "postgresql", "tidb"}
+	v110DiscoveryEngines = []string{"mysql", "postgresql", "tidb", "unknown"}
 	v110DiscoveryActions = []string{"applied", "error", "scanned"}
 
 	v110GitOpsProviders = []string{"generic", "github_actions", "gitlab_ci"}
@@ -135,21 +135,25 @@ func (r *Registry) RecordMCPGovernedAction(action, outcome string) {
 
 func normalizeSchemaDiffFamily(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "mysql", "mariadb", "percona", "tidb":
+		return "mysql"
 	case "postgresql", "postgres", "pg":
 		return "postgresql"
 	default:
-		return "mysql"
+		return "unknown"
 	}
 }
 
 func normalizeDiscoveryEngine(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "mysql", "mariadb", "percona":
+		return "mysql"
 	case "postgresql", "postgres", "pg":
 		return "postgresql"
 	case "tidb":
 		return "tidb"
 	default:
-		return "mysql"
+		return "unknown"
 	}
 }
 

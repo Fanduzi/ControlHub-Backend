@@ -499,6 +499,9 @@ func (r *SQLExecRepository) AdmitExecutionWithAudit(
 	if err := tx.Commit(); err != nil {
 		return model.ChangeSQLExecution{}, fmt.Errorf("commit admit sql execution tx: %w", err)
 	}
+	if rolloutLinked {
+		r.notifyRolloutOutcome("stage_executed")
+	}
 	return saved, nil
 }
 

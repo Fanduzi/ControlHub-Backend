@@ -410,6 +410,9 @@ func TestComposeAndSystemdDeploymentArtifacts(t *testing.T) {
 	if composeEnvExample["CONTROLHUB_IMAGE"] != "ghcr.io/fanduzi/controlhub:v1.10.0" {
 		t.Fatalf("deploy/compose/.env.example CONTROLHUB_IMAGE = %q, want ghcr.io/fanduzi/controlhub:v1.10.0", composeEnvExample["CONTROLHUB_IMAGE"])
 	}
+	if DefaultInitImage != composeEnvExample["CONTROLHUB_IMAGE"] {
+		t.Fatalf("DefaultInitImage = %q, want %q matching deploy/compose/.env.example", DefaultInitImage, composeEnvExample["CONTROLHUB_IMAGE"])
+	}
 	for _, k := range []string{"MYSQL_PASSWORD", "MYSQL_ROOT_PASSWORD", "JWT_SECRET", "CONTROLHUB_BFF_SESSION_KEY", "CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY", "CONTROLHUB_METRICS_TOKEN", "GRAFANA_ADMIN_PASSWORD"} {
 		if !strings.HasPrefix(composeEnvExample[k], "REPLACE_ME") {
 			t.Fatalf("deploy/compose/.env.example %s must be a REPLACE_ME placeholder, got %q", k, composeEnvExample[k])

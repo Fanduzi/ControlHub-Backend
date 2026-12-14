@@ -11,7 +11,7 @@ func TestV110Metrics_BoundedCardinalityAndDeterministicExposition(t *testing.T) 
 	reg.RecordSchemaDiff("mysql", "succeeded")
 	reg.RecordSchemaDiff("postgres", "truncated")
 	reg.RecordSchemaDiff("mariadb", "created_change")
-	reg.RecordSchemaDiff("unknown-engine-drop-table", "unknown-outcome") // normalizes to mysql / error
+	reg.RecordSchemaDiff("unknown-engine-drop-table", "unknown-outcome") // normalizes to unknown / error
 
 	reg.RecordDisclosureDiscovery("tidb", "scanned")
 	reg.RecordDisclosureDiscovery("postgresql", "applied")
@@ -46,7 +46,7 @@ func TestV110Metrics_BoundedCardinalityAndDeterministicExposition(t *testing.T) 
 	for _, want := range []string{
 		`controlhub_schema_diff_total{engine_family="mysql",outcome="succeeded"} 1`,
 		`controlhub_schema_diff_total{engine_family="mysql",outcome="created_change"} 1`,
-		`controlhub_schema_diff_total{engine_family="mysql",outcome="error"} 1`,
+		`controlhub_schema_diff_total{engine_family="unknown",outcome="error"} 1`,
 		`controlhub_schema_diff_total{engine_family="postgresql",outcome="truncated"} 1`,
 		`controlhub_disclosure_discovery_total{engine="tidb",action="scanned"} 1`,
 		`controlhub_disclosure_discovery_total{engine="postgresql",action="applied"} 1`,

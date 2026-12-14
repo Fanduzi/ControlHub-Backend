@@ -174,7 +174,7 @@ func (s *SchemaDiffService) Compare(
 	req model.SchemaDiffRequest,
 ) (model.SchemaDiffResponse, error) {
 	if actor.ID == 0 || actor.Role == "viewer" {
-		s.observeDiff("mysql", "denied")
+		s.observeDiff("unknown", "denied")
 		return model.SchemaDiffResponse{}, ErrQueryCredentialForbidden
 	}
 	out, dstEP, err := s.runAuthorizedCompare(ctx, actor, req, true)
@@ -230,6 +230,16 @@ func (s *SchemaDiffService) CreateManagedChange(
 	}
 	actual, dstEP, err := s.runAuthorizedCompare(ctx, actor, diffReq, false)
 	if err != nil {
+		fam := actual.EngineFamily
+		if fam == "" {
+			fam = dstEP.engine
+		}
+		switch {
+		case errors.Is(err, ErrQueryCredentialForbidden), errors.Is(err, ErrMFAEnrollmentRequired), errors.Is(err, ErrQueryNotAllowed), errors.Is(err, ErrSchemaNotAllowed):
+			s.observeDiff(fam, "denied")
+		default:
+			s.observeDiff(fam, "error")
+		}
 		return empty, err
 	}
 	if actual.Truncated {
@@ -396,6 +406,8 @@ func (s *SchemaDiffService) runAuthorizedCompare(
 	if srcFam != dstFam {
 		return empty, emptyDst, fmt.Errorf("%w: %s vs %s", ErrSchemaDiffEngineMismatch, srcEngine, dstEngine)
 	}
+	empty.EngineFamily = string(dstFam)
+	emptyDst.engine = dstEngine
 
 	srcDB := strings.TrimSpace(req.SourceDatabase)
 	dstDB := strings.TrimSpace(req.TargetDatabase)

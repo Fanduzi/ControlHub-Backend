@@ -384,7 +384,7 @@ groups:
           severity: critical
         annotations:
           summary: "Progressive SQL rollout fail-stop triggered"
-          description: "One or more multi-stage SQL rollout runs fail-stopped due to a failed, unknown, cancelled, or rolled-back child execution over the last 15 minutes; inspect /changes/rollouts before resuming or cancelling remaining targets."
+          description: "One or more multi-stage SQL rollout runs fail-stopped due to a failed, unknown, cancelled, or rolled-back child execution over the last 15 minutes; inspect /changes/rollouts and reconcile the affected child change execution."
 
       - alert: ControlHubMCPGovernedDeniedSpike
         expr: sum by (action) (increase(controlhub_mcp_governed_actions_total{outcome="denied"}[15m])) >= 10

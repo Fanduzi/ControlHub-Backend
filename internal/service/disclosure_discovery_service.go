@@ -128,6 +128,7 @@ func (s *DisclosureDiscoveryService) ApplySuggestions(
 		SchemaName:       req.SchemaName,
 	}, false)
 	if err != nil {
+		s.observeDiscovery(scan.Engine, "error")
 		return empty, err
 	}
 	if scan.ScanSHA256 != strings.TrimSpace(req.ExpectedScanSHA256) {
@@ -186,6 +187,7 @@ func (s *DisclosureDiscoveryService) runDiscoveryScan(
 	if engine != "mysql" && engine != "tidb" && !isPGEngine(engine) {
 		return empty, fmt.Errorf("%w: sensitive column discovery supports mysql, tidb, and postgresql targets", ErrValidationFailed)
 	}
+	empty.Engine = engine
 
 	dbName := strings.TrimSpace(req.DatabaseName)
 	schemaName := strings.TrimSpace(req.SchemaName)

@@ -15,7 +15,7 @@ Ready-to-import Prometheus alerting rules and Grafana dashboard aligned directly
   - `controlhub.sql_precheck`: live read-only SQL change precheck failure bursts and critical-risk SQL precheck spikes.
   - `controlhub.db_diagnostics`: database diagnostics poll failures, slow poll P95 latency, and unknown/unfinalized controlled remediation outcomes (`critical`).
   - `controlhub.sql_execution`: managed SQL change execution `unknown` outcomes (`critical`, lock held until admin reconciliation), rollback `unknown` outcomes (`critical`), execution/rollback high failure rate (`warning`), and pull-mode DDL runner heartbeat authentication/image-digest rejections (`warning`).
-  - `controlhub.gitops_rollout`: GitOps SQL webhook signature/token auth failures (`warning`), progressive SQL rollout fail-stops (`warning`), and agent-governed MCP denied action bursts (`warning`).
+  - `controlhub.gitops_rollout`: GitOps SQL webhook signature/token auth failures (`warning`), progressive SQL rollout fail-stops (`critical`), and agent-governed MCP denied action bursts (`warning`).
 - `prometheus-rules.yml`: Standalone Prometheus `rule_files` mirror of `prometheus-alerts.yaml` (`spec.groups`), mounted directly by `deploy/compose/` (`--profile observability`) and kept in exact structural parity by `internal/opscli/compose_systemd_artifacts_test.go`.
 - `grafana-dashboard.json`: Grafana dashboard (`uid: controlhub-ops`, `version: 7`, 39 visualization panels across 10 collapsible rows) covering Core Availability/HTTP/MySQL, Durable Outbox/Webhooks/Audit, SRE Incident/Escalation/Change/Runbook pipelines, Zero-Trust Integrations & Discovery, External Envelope KMS & Compliance Exports, Built-in Scheduler/Active Probes/TLS Scans/Expiry Radar, SQL Change Prechecks & Team SQL Snippets, Database Diagnostics & Controlled Remediation, SQL Change Execution Engine (`v1.9.0`), and **Schema Diff, GitOps SQL, Progressive Rollouts & Governed MCP (`v1.10.0`)**.
 
@@ -40,11 +40,11 @@ All `v1.10.0` governance metrics are pre-seeded in-process atomics with zero SQL
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
-| `controlhub_schema_diff_total` | Counter | `engine_family`, `outcome` | Read-only live schema diff and change-creation outcomes (`mysql`, `postgresql`; `succeeded`, `truncated`, `created_change`, `denied`, `error`) |
-| `controlhub_disclosure_discovery_total` | Counter | `engine`, `action` | Tightening-only sensitive column auto-discovery scans and tightening applies (`mysql`, `postgresql`, `tidb`; `scanned`, `applied`, `error`) |
+| `controlhub_schema_diff_total` | Counter | `engine_family`, `outcome` | Read-only live schema diff and change-creation outcomes (`mysql`, `postgresql`, `unknown`; `succeeded`, `truncated`, `created_change`, `denied`, `error`) |
+| `controlhub_disclosure_discovery_total` | Counter | `engine`, `action` | Tightening-only sensitive column auto-discovery scans and tightening applies (`mysql`, `postgresql`, `tidb`, `unknown`; `scanned`, `applied`, `error`) |
 | `controlhub_gitops_webhooks_total` | Counter | `provider`, `outcome` | GitOps SQL webhook deliveries (`github_actions`, `gitlab_ci`, `generic`; `ingested`, `duplicate`, `conflict`, `unauthorized`, `rate_limited`, `rejected`) |
 | `controlhub_rollout_runs_total` | Counter | `outcome` | Progressive multi-environment SQL rollout run lifecycle and terminal fail-stop/completion transitions (`created`, `stage_executed`, `paused`, `resumed`, `cancelled`, `completed`, `failed`) |
-| `controlhub_mcp_governed_actions_total` | Counter | `action`, `outcome` | Personal-token (`Bearer chmp_`) agent-governed MCP actions (`capabilities`, `schema_diff`, `disclosure_explain`, `sql_lint`, `sql_precheck`, `sql_draft`, `query_access_request`; `succeeded`, `denied`, `rate_limited`, `error`) |
+| `controlhub_mcp_governed_actions_total` | Counter | `action`, `outcome` | Machine-token (`Bearer chmp_`, personal tokens and rejected service/unverified machine credentials; browser human sessions excluded) calls on MCP-governed routes (`capabilities`, `schema_diff`, `disclosure_explain`, `sql_lint`, `sql_precheck`, `sql_draft`, `query_access_request`; `succeeded`, `denied`, `rate_limited`, `error`) |
 
 ## Cardinality & Scrape Safety
 

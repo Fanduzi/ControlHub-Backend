@@ -141,6 +141,7 @@ type GitOpsSQLService struct {
 	allowHTTPTests bool
 	clock          Clock
 	onWebhook      func(provider, outcome string)
+	onRollout      func(outcome string)
 }
 
 // NewGitOpsSQLService constructs a GitOpsSQLService.
@@ -193,6 +194,15 @@ func (s *GitOpsSQLService) WithConsoleBaseURL(baseURL string) *GitOpsSQLService 
 func (s *GitOpsSQLService) WithMetricsObserver(fn func(provider, outcome string)) *GitOpsSQLService {
 	if s != nil {
 		s.onWebhook = fn
+	}
+	return s
+}
+
+// WithRolloutMetricsObserver attaches a low-cardinality rollout run outcome hook
+// emitted after a GitOps revision is adopted into a new rollout run.
+func (s *GitOpsSQLService) WithRolloutMetricsObserver(fn func(outcome string)) *GitOpsSQLService {
+	if s != nil {
+		s.onRollout = fn
 	}
 	return s
 }
@@ -804,7 +814,7 @@ func (s *GitOpsSQLService) AdoptRevision(
 	if risk == "" {
 		risk = model.ChangeRiskMedium
 	}
-	return s.repo.AdoptGitOpsSQLRevisionTx(ctx, GitOpsSQLAdoptInput{
+	run, err := s.repo.AdoptGitOpsSQLRevisionTx(ctx, GitOpsSQLAdoptInput{
 		Actor:        actor,
 		RevisionID:   id,
 		PipelineID:   pipelineID,
@@ -815,6 +825,13 @@ func (s *GitOpsSQLService) AdoptRevision(
 		RollbackPlan: req.RollbackPlan,
 		Now:          s.clock.Now().UTC().Truncate(time.Microsecond),
 	})
+	if err != nil {
+		return model.SQLRolloutRun{}, err
+	}
+	if s.onRollout != nil {
+		s.onRollout("created")
+	}
+	return run, nil
 }
 
 func isPrintableASCIINoSpace(s string) bool {

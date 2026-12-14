@@ -46,8 +46,8 @@ func TestV110Wave4ServiceMetricsObservers(t *testing.T) {
 	_, _ = diffSvc.Compare(context.Background(), AuthenticatedUser{ID: 9, Role: "viewer"}, model.SchemaDiffRequest{
 		SourceTargetID: 10, SourceDatabase: "orders_stg", TargetTargetID: 11, TargetDatabase: "orders_dev",
 	})
-	if len(diffCalls) != 2 || diffCalls[0] != "mysql:succeeded" || diffCalls[1] != "mysql:denied" {
-		t.Fatalf("diff observer calls = %v, want [mysql:succeeded mysql:denied]", diffCalls)
+	if len(diffCalls) != 2 || diffCalls[0] != "mysql:succeeded" || diffCalls[1] != "unknown:denied" {
+		t.Fatalf("diff observer calls = %v, want [mysql:succeeded unknown:denied]", diffCalls)
 	}
 
 	// 2. DisclosureDiscoveryService observer records scanned.

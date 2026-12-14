@@ -440,7 +440,6 @@ func (s *SQLRolloutService) ExecuteStage(
 	if err != nil {
 		return model.SQLRolloutStageExecuteResponse{}, err
 	}
-	s.observeRollout("stage_executed")
 	return model.SQLRolloutStageExecuteResponse{
 		RolloutRun:      *refreshed,
 		StageOrdinal:    stageOrdinal,
