@@ -64,8 +64,33 @@ func defaultDDLMode(targetEngine string) string {
 	}
 }
 
-func synthesizeMissingTable(family string, src TableMeta, truncated bool) []SynthesizedStatement {
-	qTbl, err := quoteIdentForFamily(family, src.Name)
+func synthesizeMissingTable(family string, targetEP Endpoint, src TableMeta, truncated bool) []SynthesizedStatement {
+	if _, err := quoteIdentForFamily(family, src.Name); err != nil {
+		return []SynthesizedStatement{{
+			TableName:         src.Name,
+			OperationKind:     "create_table",
+			SQL:               "-- unrepresentable table identifier",
+			CompileEligible:   false,
+			PreviewOnlyReason: PreviewUnrepresentableDef,
+		}}
+	}
+	reason := PreviewCreateTable
+	if truncated {
+		reason = PreviewSnapshotTruncated
+	}
+	if family == FamilyMySQL {
+		return []SynthesizedStatement{{
+			TableName:         src.Name,
+			OperationKind:     "create_table",
+			SQL:               RenderCreateTable(FamilyMySQL, Endpoint{}, src),
+			Destructive:       false,
+			Risky:             false,
+			CompileEligible:   false,
+			PreviewOnlyReason: reason,
+		}}
+	}
+
+	tableRef, err := quoteTableRef(family, targetEP, src.Name)
 	if err != nil {
 		return []SynthesizedStatement{{
 			TableName:         src.Name,
@@ -75,7 +100,6 @@ func synthesizeMissingTable(family string, src TableMeta, truncated bool) []Synt
 			PreviewOnlyReason: PreviewUnrepresentableDef,
 		}}
 	}
-
 	colLines := make([]string, 0, len(src.Columns)+1)
 	var pkCols []string
 	for _, c := range src.Columns {
@@ -106,11 +130,7 @@ func synthesizeMissingTable(family string, src TableMeta, truncated bool) []Synt
 		colLines = append(colLines, "  PRIMARY KEY ("+strings.Join(pkCols, ", ")+")")
 	}
 
-	sqlText := fmt.Sprintf("CREATE TABLE %s (\n%s\n)", qTbl, strings.Join(colLines, ",\n"))
-	reason := PreviewCreateTable
-	if truncated {
-		reason = PreviewSnapshotTruncated
-	}
+	sqlText := fmt.Sprintf("CREATE TABLE %s (\n%s\n)", tableRef, strings.Join(colLines, ",\n"))
 	stmts := []SynthesizedStatement{{
 		TableName:         src.Name,
 		OperationKind:     "create_table",
@@ -186,6 +206,10 @@ func synthesizeTableAlterations(
 	}
 
 	// Column changes
+	dstColSet := make(map[string]bool, len(dst.Columns))
+	for _, dc := range dst.Columns {
+		dstColSet[dc.Name] = true
+	}
 	for _, cd := range colDiffs {
 		switch cd.Status {
 		case DiffStatusAdded:
@@ -198,6 +222,11 @@ func synthesizeTableAlterations(
 				continue
 			}
 			sqlText := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s", tableRef, colDef)
+			if family == FamilyMySQL {
+				if pos := computeMySQLAddColumnPosition(src.Columns, cd.Source.Name, dstColSet); pos != "" {
+					sqlText += " " + pos
+				}
+			}
 			stmt := gradeSingleStatement(targetEP, dst.Name, "add_column", sqlText, mode, false, false, truncated, validator)
 			stmts = append(stmts, stmt)
 
@@ -214,17 +243,28 @@ func synthesizeTableAlterations(
 				sqlText := fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s", tableRef, colDef)
 				stmts = append(stmts, gradeSingleStatement(targetEP, dst.Name, "modify_column", sqlText, mode, false, cd.Risky, truncated, validator))
 			} else {
-				// PostgreSQL type/nullability/default rewrites stay preview-only unless matching safe DDL rules.
-				qCol, qErr := QuotePGIdent(cd.ColumnName)
-				if qErr != nil {
-					stmts = append(stmts, previewOnlyStmt(dst.Name, "alter_column", "-- "+qErr.Error(), false, true, PreviewUnrepresentableDef))
-					continue
+				if cd.Target != nil {
+					pgClauses, pgRisky, _, aErr := synthesizePGColumnAlterClauses(*cd.Source, *cd.Target)
+					if aErr != nil {
+						stmts = append(stmts, previewOnlyStmt(dst.Name, "alter_column", "-- "+aErr.Error(), false, true, PreviewUnrepresentableDef))
+					} else {
+						for _, cl := range pgClauses {
+							sqlText := fmt.Sprintf("ALTER TABLE %s %s", tableRef, cl)
+							stmts = append(stmts, gradeSingleStatement(targetEP, dst.Name, "alter_column", sqlText, mode, false, pgRisky || cd.Risky, truncated, validator))
+						}
+					}
+					if cd.Source.Comment != cd.Target.Comment {
+						stmts = append(stmts, synthesizePGColumnCommentStmt(targetEP, dst.Name, *cd.Source))
+					}
+				} else {
+					qCol, qErr := QuotePGIdent(cd.ColumnName)
+					if qErr != nil {
+						stmts = append(stmts, previewOnlyStmt(dst.Name, "alter_column", "-- "+qErr.Error(), false, true, PreviewUnrepresentableDef))
+						continue
+					}
+					sqlText := fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s TYPE %s", tableRef, qCol, cd.Source.DataType)
+					stmts = append(stmts, gradeSingleStatement(targetEP, dst.Name, "alter_column", sqlText, mode, false, cd.Risky, truncated, validator))
 				}
-				sqlText := fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s TYPE %s", tableRef, qCol, cd.Source.DataType)
-				if cd.Source.Nullable && cd.Target != nil && !cd.Target.Nullable && canonicalColumnType(family, *cd.Source) == canonicalColumnType(family, *cd.Target) {
-					sqlText = fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s DROP NOT NULL", tableRef, qCol)
-				}
-				stmts = append(stmts, gradeSingleStatement(targetEP, dst.Name, "alter_column", sqlText, mode, false, cd.Risky, truncated, validator))
 			}
 
 		case DiffStatusDropped:
@@ -487,6 +527,18 @@ func formatColumnDefinition(family string, c ColumnMeta) (string, error) {
 	}
 	if defClause != "" {
 		parts = append(parts, defClause)
+	}
+	if family == FamilyMySQL {
+		if onUpd := extractMySQLOnUpdate(c.Extra); onUpd != "" {
+			parts = append(parts, onUpd)
+		}
+		if c.Comment != "" {
+			qComment, cErr := quoteSQLLiteralForFamily(FamilyMySQL, c.Comment)
+			if cErr != nil {
+				return "", cErr
+			}
+			parts = append(parts, "COMMENT "+qComment)
+		}
 	}
 	return strings.Join(parts, " "), nil
 }

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ControlHub API
-  version: 1.10.0
+  version: 1.10.1
   description: >
     The Operator Access Boundary requires a Backend Bearer Credential for all
     operational APIs. Authenticated editors can read Inventory and use governed
@@ -34248,6 +34248,14 @@ components:
           type: string
           maxLength: 128
           description: Optional case-insensitive table name prefix filter to narrow large schema comparisons.
+        tableNames:
+          type: array
+          maxItems: 200
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+          description: Optional explicit list of table names pushed into catalog reads to compare specific tables without truncation on large schemas.
     SchemaDiffEndpointSummary:
       type: object
       additionalProperties: false
@@ -34387,6 +34395,26 @@ components:
           type: boolean
         risky:
           type: boolean
+    SchemaDiffCombinedAlter:
+      type: object
+      additionalProperties: false
+      required: [sql, clauseCount, destructive, risky, compileEligible]
+      properties:
+        sql:
+          type: string
+        clauseCount:
+          type: integer
+          minimum: 1
+        destructive:
+          type: boolean
+        risky:
+          type: boolean
+        compileEligible:
+          type: boolean
+        suggestedExecutionMode:
+          type: string
+        previewOnlyReason:
+          type: string
     SchemaDiffTableDiff:
       type: object
       additionalProperties: false
@@ -34413,6 +34441,14 @@ components:
           type: array
           items:
             type: string
+        sourceCreateSql:
+          type: string
+          description: Deterministic normalized CREATE TABLE preview of the source table (omitting volatile runtime values such as AUTO_INCREMENT).
+        targetCreateSql:
+          type: string
+          description: Deterministic normalized CREATE TABLE preview of the target table.
+        combinedAlter:
+          $ref: "#/components/schemas/SchemaDiffCombinedAlter"
     SchemaDiffSynthesizedStatement:
       type: object
       additionalProperties: false
@@ -34484,7 +34520,7 @@ components:
     SchemaDiffCreateChangeRequest:
       type: object
       additionalProperties: false
-      required: [sourceTargetId, sourceDatabase, targetTargetId, targetDatabase, expectedDiffSha256, selectedStatementOrdinal]
+      required: [sourceTargetId, sourceDatabase, targetTargetId, targetDatabase, expectedDiffSha256]
       properties:
         sourceTargetId:
           type: integer
@@ -34510,6 +34546,16 @@ components:
           maxLength: 128
         includeDestructive:
           type: boolean
+        tablePrefix:
+          type: string
+          maxLength: 128
+        tableNames:
+          type: array
+          maxItems: 200
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
         expectedDiffSha256:
           type: string
           minLength: 64
@@ -34517,6 +34563,12 @@ components:
         selectedStatementOrdinal:
           type: integer
           minimum: 1
+          description: 1-based ordinal from statements[]; mutually exclusive with selectedCombinedTable.
+        selectedCombinedTable:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Table name whose compile-eligible combinedAlter statement should be converted into a single governed draft; mutually exclusive with selectedStatementOrdinal.
         title:
           type: string
           maxLength: 240

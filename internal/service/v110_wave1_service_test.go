@@ -294,6 +294,55 @@ func TestSchemaDiffService_TwoSidedAuthzMFACrossFamilyAndStaleTOCTOU(t *testing.
 	if createdTiDB.Precheck.Engine != "mysql" || createdTiDB.SuggestedExecutionMode != model.SQLExecModeTiDBNative {
 		t.Fatalf("unexpected TiDB precheck/mode: %+v", createdTiDB)
 	}
+
+	// v1.10.1: tableNames filtering + combined per-table ALTER draft creation + mutual exclusion checks.
+	filteredDiff, err := svc.Compare(mfaCtx, editor, model.SchemaDiffRequest{
+		SourceTargetID: 10, SourceDatabase: "appdb", TargetTargetID: 20, TargetDatabase: "appdb",
+		TableNames: []string{"orders"},
+	})
+	if err != nil {
+		t.Fatalf("Compare(tableNames=[orders]) failed: %v", err)
+	}
+	if len(filteredDiff.TableDiffs) != 1 || filteredDiff.TableDiffs[0].TableName != "orders" {
+		t.Fatalf("expected only orders table diff, got %+v", filteredDiff.TableDiffs)
+	}
+	if filteredDiff.TableDiffs[0].SourceCreateSQL == "" || filteredDiff.TableDiffs[0].TargetCreateSQL == "" {
+		t.Fatalf("expected populated sourceCreateSql and targetCreateSql on modified table")
+	}
+	if filteredDiff.TableDiffs[0].CombinedAlter == nil || !filteredDiff.TableDiffs[0].CombinedAlter.CompileEligible {
+		t.Fatalf("expected compile-eligible combinedAlter on orders, got %+v", filteredDiff.TableDiffs[0].CombinedAlter)
+	}
+	if filteredDiff.DiffSHA256 == diffRes.DiffSHA256 {
+		t.Fatalf("filtered diffSha256 must differ from unfiltered diffSha256")
+	}
+
+	// Mutual exclusion: neither or both selectors rejected with ErrValidationFailed.
+	if _, err := svc.CreateManagedChange(mfaCtx, editor, model.SchemaDiffCreateChangeRequest{
+		SourceTargetID: 10, SourceDatabase: "appdb", TargetTargetID: 20, TargetDatabase: "appdb",
+		ExpectedDiffSHA256: filteredDiff.DiffSHA256,
+	}); !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("missing selector = %v, want ErrValidationFailed", err)
+	}
+	if _, err := svc.CreateManagedChange(mfaCtx, editor, model.SchemaDiffCreateChangeRequest{
+		SourceTargetID: 10, SourceDatabase: "appdb", TargetTargetID: 20, TargetDatabase: "appdb",
+		ExpectedDiffSHA256: filteredDiff.DiffSHA256, SelectedStatementOrdinal: 1, SelectedCombinedTable: "orders",
+	}); !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("both selectors = %v, want ErrValidationFailed", err)
+	}
+
+	// Valid selectedCombinedTable + tableNames creates governed managed_sql draft matching combinedAlter.SQL.
+	createdComb, err := svc.CreateManagedChange(mfaCtx, editor, model.SchemaDiffCreateChangeRequest{
+		SourceTargetID: 10, SourceDatabase: "appdb", TargetTargetID: 20, TargetDatabase: "appdb",
+		TableNames:            []string{"orders"},
+		ExpectedDiffSHA256:    filteredDiff.DiffSHA256,
+		SelectedCombinedTable: "orders",
+	})
+	if err != nil {
+		t.Fatalf("CreateManagedChange(selectedCombinedTable) failed: %v", err)
+	}
+	if createdComb.Precheck.SQLText != filteredDiff.TableDiffs[0].CombinedAlter.SQL {
+		t.Fatalf("combined draft SQL mismatch: got %q want %q", createdComb.Precheck.SQLText, filteredDiff.TableDiffs[0].CombinedAlter.SQL)
+	}
 }
 
 type stubDiscoveryStore struct {

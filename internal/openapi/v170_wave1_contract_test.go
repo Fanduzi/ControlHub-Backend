@@ -16,8 +16,8 @@ func TestOpenAPIV170Wave1SQLPrecheckAndTeamSnippetsContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load openapi.yaml: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.10.0" {
-		t.Fatalf("info.version = %v, want 1.10.0", doc.Info)
+	if doc.Info == nil || doc.Info.Version != "1.10.1" {
+		t.Fatalf("info.version = %v, want 1.10.1", doc.Info)
 	}
 
 	// v1.10.0 Wave 3: POST /changes/sql-lint and POST /changes/{id}/sql-prechecks admit bearerAuth

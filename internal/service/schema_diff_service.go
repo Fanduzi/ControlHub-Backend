@@ -107,7 +107,6 @@ func NewSchemaDiffService(
 		clock:         clock,
 		actorInFlight: make(map[uint64]int),
 	}
-	svc.snapshotFn = svc.readEndpointSnapshot
 	return svc
 }
 
@@ -227,6 +226,8 @@ func (s *SchemaDiffService) CreateManagedChange(
 		TargetDatabase:     req.TargetDatabase,
 		TargetSchema:       req.TargetSchema,
 		IncludeDestructive: req.IncludeDestructive,
+		TablePrefix:        req.TablePrefix,
+		TableNames:         req.TableNames,
 	}
 	actual, dstEP, err := s.runAuthorizedCompare(ctx, actor, diffReq, false)
 	if err != nil {
@@ -249,22 +250,67 @@ func (s *SchemaDiffService) CreateManagedChange(
 		return empty, ErrSchemaDiffStale
 	}
 
-	var selected *schemadiff.SynthesizedStatement
-	for i := range actual.Statements {
-		if actual.Statements[i].Ordinal == req.SelectedStatementOrdinal {
-			selected = &actual.Statements[i]
-			break
+	var (
+		selectedSQL          string
+		selectedTable        string
+		selectedOpKind       string
+		selectedMode         string
+		selectedDestructive  bool
+		selectedRisky        bool
+		selectedAuditField   string
+		selectedAuditValue   any
+		selectedDescFragment string
+	)
+	if combTbl := strings.TrimSpace(req.SelectedCombinedTable); combTbl != "" {
+		var matched *schemadiff.TableDiff
+		for i := range actual.TableDiffs {
+			if actual.TableDiffs[i].TableName == combTbl {
+				matched = &actual.TableDiffs[i]
+				break
+			}
 		}
-	}
-	if selected == nil {
-		return empty, fmt.Errorf("%w: selectedStatementOrdinal %d not found in diff output", ErrValidationFailed, req.SelectedStatementOrdinal)
-	}
-	if !selected.CompileEligible {
-		return empty, fmt.Errorf("%w: %s", ErrSchemaDiffStatementNotEligible, selected.PreviewOnlyReason)
+		if matched == nil || matched.CombinedAlter == nil {
+			return empty, fmt.Errorf("%w: selectedCombinedTable %q has no combined ALTER statement in diff output", ErrValidationFailed, combTbl)
+		}
+		if !matched.CombinedAlter.CompileEligible {
+			return empty, fmt.Errorf("%w: %s", ErrSchemaDiffStatementNotEligible, matched.CombinedAlter.PreviewOnlyReason)
+		}
+		selectedSQL = matched.CombinedAlter.SQL
+		selectedTable = matched.TableName
+		selectedOpKind = "alter_table_combined"
+		selectedMode = matched.CombinedAlter.SuggestedExecutionMode
+		selectedDestructive = matched.CombinedAlter.Destructive
+		selectedRisky = matched.CombinedAlter.Risky
+		selectedAuditField = "schemaDiff.combinedTable"
+		selectedAuditValue = matched.TableName
+		selectedDescFragment = fmt.Sprintf("combined ALTER on %s (%d clauses)", matched.TableName, matched.CombinedAlter.ClauseCount)
+	} else {
+		var selected *schemadiff.SynthesizedStatement
+		for i := range actual.Statements {
+			if actual.Statements[i].Ordinal == req.SelectedStatementOrdinal {
+				selected = &actual.Statements[i]
+				break
+			}
+		}
+		if selected == nil {
+			return empty, fmt.Errorf("%w: selectedStatementOrdinal %d not found in diff output", ErrValidationFailed, req.SelectedStatementOrdinal)
+		}
+		if !selected.CompileEligible {
+			return empty, fmt.Errorf("%w: %s", ErrSchemaDiffStatementNotEligible, selected.PreviewOnlyReason)
+		}
+		selectedSQL = selected.SQL
+		selectedTable = selected.TableName
+		selectedOpKind = selected.OperationKind
+		selectedMode = selected.SuggestedExecutionMode
+		selectedDestructive = selected.Destructive
+		selectedRisky = selected.Risky
+		selectedAuditField = "schemaDiff.statementOrdinal"
+		selectedAuditValue = selected.Ordinal
+		selectedDescFragment = fmt.Sprintf("statement #%d: %s", selected.Ordinal, selected.OperationKind)
 	}
 
 	// Lint selected statement using mapped dialect (tidb -> mysql for sqllint).
-	lintRes, lErr := sqllint.Lint(sqlLintDialectForExecEngine(dstEP.engine), selected.SQL)
+	lintRes, lErr := sqllint.Lint(sqlLintDialectForExecEngine(dstEP.engine), selectedSQL)
 	if lErr != nil {
 		return empty, fmt.Errorf("%w: %v", ErrSchemaDiffStatementNotEligible, lErr)
 	}
@@ -275,7 +321,7 @@ func (s *SchemaDiffService) CreateManagedChange(
 
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
-		title = fmt.Sprintf("Schema sync %s on %s.%s", selected.TableName, dstEP.database, selected.OperationKind)
+		title = fmt.Sprintf("Schema sync %s on %s.%s", selectedTable, dstEP.database, selectedOpKind)
 		if len([]rune(title)) > model.MaxChangeTitleRunes {
 			title = string([]rune(title)[:model.MaxChangeTitleRunes])
 		}
@@ -283,15 +329,15 @@ func (s *SchemaDiffService) CreateManagedChange(
 	desc := strings.TrimSpace(req.Description)
 	if desc == "" {
 		// Never store raw SQL or target metadata secrets in governance description.
-		desc = fmt.Sprintf("Generated from governed schema diff %s (source target %d -> target %d, statement #%d: %s).",
-			actual.DiffSHA256[:12], actual.Source.TargetResourceID, actual.Target.TargetResourceID, selected.Ordinal, selected.OperationKind)
+		desc = fmt.Sprintf("Generated from governed schema diff %s (source target %d -> target %d, %s).",
+			actual.DiffSHA256[:12], actual.Source.TargetResourceID, actual.Target.TargetResourceID, selectedDescFragment)
 	}
 	risk := strings.TrimSpace(req.RiskLevel)
 	if risk == "" {
 		switch {
-		case selected.Destructive || lintRes.HasCriticalFindings:
+		case selectedDestructive || lintRes.HasCriticalFindings:
 			risk = model.ChangeRiskHigh
-		case selected.Risky || lintRes.RiskLevel == sqllint.SeverityMedium || dstEP.tier == model.EnvironmentTierProduction:
+		case selectedRisky || lintRes.RiskLevel == sqllint.SeverityMedium || dstEP.tier == model.EnvironmentTierProduction:
 			risk = model.ChangeRiskMedium
 		default:
 			risk = model.ChangeRiskLow
@@ -315,7 +361,7 @@ func (s *SchemaDiffService) CreateManagedChange(
 			TargetEnvironmentTier: &tierCopy,
 			DatabaseName:          dstEP.database,
 			SchemaName:            dstEP.schema,
-			SQLText:               selected.SQL,
+			SQLText:               selectedSQL,
 			SQLSHA256:             lintRes.SQLSHA256,
 			StatementCount:        lintRes.StatementCount,
 			RiskLevel:             lintRes.RiskLevel,
@@ -328,8 +374,8 @@ func (s *SchemaDiffService) CreateManagedChange(
 		AuditEventType: "change.sql_draft.created",
 		ExtraAuditChanges: []model.AuditChange{
 			{Field: "schemaDiff.sha256", Operation: model.AuditChangeAdd, After: actual.DiffSHA256},
-			{Field: "schemaDiff.statementOrdinal", Operation: model.AuditChangeAdd, After: selected.Ordinal},
-			{Field: "schemaDiff.suggestedExecutionMode", Operation: model.AuditChangeAdd, After: selected.SuggestedExecutionMode},
+			{Field: selectedAuditField, Operation: model.AuditChangeAdd, After: selectedAuditValue},
+			{Field: "schemaDiff.suggestedExecutionMode", Operation: model.AuditChangeAdd, After: selectedMode},
 		},
 		Now: s.clock.Now().UTC(),
 	})
@@ -341,7 +387,7 @@ func (s *SchemaDiffService) CreateManagedChange(
 	return model.SchemaDiffCreateChangeResponse{
 		Change:                 chg,
 		Precheck:               precheck,
-		SuggestedExecutionMode: selected.SuggestedExecutionMode,
+		SuggestedExecutionMode: selectedMode,
 		DiffSHA256:             actual.DiffSHA256,
 	}, nil
 }
@@ -457,11 +503,27 @@ func (s *SchemaDiffService) runAuthorizedCompare(
 	unregDst := s.registerActive(ctx, dstBound.bound.Target, actor, dstBound.database, dstBound.schema, execCancel)
 	defer unregDst()
 
-	srcSnap, err := s.snapshotFn(execCtx, srcBound.bound, srcBound.database, srcBound.schema)
+	normTableNames, err := model.NormalizeSchemaDiffTableNames(req.TableNames)
+	if err != nil {
+		return empty, emptyDst, fmt.Errorf("%w: %v", ErrSchemaValidationFailed, err)
+	}
+
+	readSnap := func(bound BoundTargetAccess, dbName, scName string) (schemadiff.Snapshot, error) {
+		if s.snapshotFn != nil {
+			snap, sErr := s.snapshotFn(execCtx, bound, dbName, scName)
+			if sErr != nil {
+				return snap, sErr
+			}
+			return filterSnapshotByTableNames(snap, normTableNames), nil
+		}
+		return s.readEndpointSnapshotWithTables(execCtx, bound, dbName, scName, normTableNames)
+	}
+
+	srcSnap, err := readSnap(srcBound.bound, srcBound.database, srcBound.schema)
 	if err != nil {
 		return empty, emptyDst, err
 	}
-	dstSnap, err := s.snapshotFn(execCtx, dstBound.bound, dstBound.database, dstBound.schema)
+	dstSnap, err := readSnap(dstBound.bound, dstBound.database, dstBound.schema)
 	if err != nil {
 		return empty, emptyDst, err
 	}
@@ -480,9 +542,14 @@ func (s *SchemaDiffService) runAuthorizedCompare(
 		dstSnap = filterSnapshotByTablePrefix(dstSnap, prefix)
 	}
 
-	diffRes, err := schemadiff.ComputeWithValidator(srcSnap, dstSnap, req.IncludeDestructive, func(ep schemadiff.Endpoint, mode, sqlText string) error {
-		_, pErr := sqlexec.ParseDDLTarget(ep.Engine, mode, ep.Database, ep.Schema, sqlText)
-		return pErr
+	diffRes, err := schemadiff.ComputeWithOptions(srcSnap, dstSnap, schemadiff.ComputeOptions{
+		IncludeDestructive: req.IncludeDestructive,
+		TablePrefix:        strings.TrimSpace(req.TablePrefix),
+		TableNames:         normTableNames,
+		Validator: func(ep schemadiff.Endpoint, mode, sqlText string) error {
+			_, pErr := sqlexec.ParseDDLTarget(ep.Engine, mode, ep.Database, ep.Schema, sqlText)
+			return pErr
+		},
 	})
 	if err != nil {
 		return empty, emptyDst, fmt.Errorf("%w: %v", ErrSchemaBackendError, err)
@@ -726,6 +793,25 @@ func isPGSystemSchema(schema string) bool {
 // safely below mcpserver's 1 MiB transport cap while preserving usable bounded
 // diffs and signaling truncation via truncated=true + truncationReason.
 const maxPersonalSchemaDiffBytes = 768 * 1024
+
+func filterSnapshotByTableNames(snap schemadiff.Snapshot, names []string) schemadiff.Snapshot {
+	if len(names) == 0 {
+		return snap
+	}
+	allowed := make(map[string]struct{}, len(names))
+	for _, n := range names {
+		allowed[n] = struct{}{}
+	}
+	out := snap
+	filtered := make([]schemadiff.TableMeta, 0, len(names))
+	for _, tbl := range snap.Tables {
+		if _, ok := allowed[tbl.Name]; ok {
+			filtered = append(filtered, tbl)
+		}
+	}
+	out.Tables = filtered
+	return out
+}
 
 func filterSnapshotByTablePrefix(snap schemadiff.Snapshot, prefix string) schemadiff.Snapshot {
 	needle := strings.ToLower(strings.TrimSpace(prefix))

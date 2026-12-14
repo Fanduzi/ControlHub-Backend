@@ -70,6 +70,11 @@ func registerGovernedTools(s *mcp.Server, c *client, allowed map[string]struct{}
 			"targetSchema":       stringProp("Target schema name (required for PostgreSQL, omit for MySQL/TiDB)"),
 			"includeDestructive": boolProp("When true, include destructive drop statements marked preview-only"),
 			"tablePrefix":        stringProp("Optional case-insensitive table name prefix filter to narrow large schema comparisons"),
+			"tableNames": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "Optional explicit list of table names (up to 200) pushed into catalog reads to compare specific tables without truncation",
+			},
 		}, "sourceTargetId", "sourceDatabase", "targetTargetId", "targetDatabase"),
 	}, c.diffDatabaseSchema)
 
