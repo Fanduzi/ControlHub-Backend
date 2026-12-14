@@ -152,14 +152,15 @@ type SQLExecPlanRepository interface {
 // service can evaluate production Step-Up TOTP requirements before burning a
 // single-use TOTP step on malformed or out-of-scope requests.
 type SQLExecAdmitPreflight struct {
-	ChangeID              uint64
-	ChangeStatus          string
-	ExecutionKind         string
-	ParentEnvironmentTier *string
-	ApprovedPlanID        *uint64
-	ApprovedPlanSHA256    string
-	TargetEnvironmentTier string
-	ExecutionStatus       string
+	ChangeID                      uint64
+	ChangeStatus                  string
+	ExecutionKind                 string
+	ParentEnvironmentTier         *string
+	ApprovedPlanID                *uint64
+	ApprovedPlanSHA256            string
+	TargetEnvironmentTier         string
+	ExecutionStatus               string
+	RolloutStageTouchesProduction bool
 }
 
 // SQLExecClaimedRun describes one execution row atomically leased by a worker.

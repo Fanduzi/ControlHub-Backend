@@ -437,7 +437,7 @@ func (r GitOpsSQLAdoptRequest) Validate() error {
 		return fmt.Errorf("changeType must be database_ddl or database_dml")
 	}
 	if strings.TrimSpace(r.Title) != "" {
-		if _, err := ValidatePlainTextInput("title", r.Title, 1, MaxChangeTitleRunes, false); err != nil {
+		if _, err := ValidatePlainTextInput("title", r.Title, 1, MaxSQLRolloutTitleRunes, false); err != nil {
 			return err
 		}
 	}

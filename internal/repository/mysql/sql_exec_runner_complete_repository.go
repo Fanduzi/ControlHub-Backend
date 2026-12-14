@@ -42,7 +42,12 @@ func (r *DBDDLRunnerRepository) CompleteRunnerJobWithAudit(
 		return model.DDLRunnerCompleteResponse{}, err
 	}
 
-	// Consistent InnoDB lock order: change_requests FIRST, change_sql_executions SECOND.
+	// Consistent InnoDB lock order: sql_rollout_runs FIRST (if rollout-linked),
+	// change_requests SECOND, change_sql_executions THIRD.
+	rolloutRunID, _, _, err := lockParentRolloutForChangeTx(ctx, tx, changeID)
+	if err != nil {
+		return model.DDLRunnerCompleteResponse{}, err
+	}
 	curChange, _, err := scanChangeRequest(tx.QueryRowContext(ctx, `select `+changeRequestSelectCols+changeRequestBaseFrom+` where c.id = ? for update of c`, changeID))
 	if err != nil {
 		return model.DDLRunnerCompleteResponse{}, err
@@ -123,9 +128,9 @@ func (r *DBDDLRunnerRepository) CompleteRunnerJobWithAudit(
 		resp, err = completeFlashbackPlanTx(ctx, tx, dbNowStr, curChange, execID, execKey, curStatus, initiatedBy, targetResID, runnerID, &ctrlParams, existingCoords, hasExistingCoords, req)
 		resp.Duration = -1
 	case model.DDLRunnerJobKindFlashbackApply:
-		resp, err = completeFlashbackApplyTx(ctx, tx, dbNow, dbNowStr, curChange, execID, execKey, curStatus, initiatedBy, targetResID, runnerID, &ctrlParams, req)
+		resp, err = completeFlashbackApplyTx(ctx, tx, dbNow, dbNowStr, rolloutRunID, curChange, execID, execKey, curStatus, initiatedBy, targetResID, runnerID, &ctrlParams, req)
 	default:
-		resp, err = completeMySQLGhostTx(ctx, tx, dbNow, dbNowStr, curChange, execID, execKey, curStatus, initiatedBy, targetResID, runnerID, existingCoords, hasExistingCoords, req)
+		resp, err = completeMySQLGhostTx(ctx, tx, dbNow, dbNowStr, rolloutRunID, curChange, execID, execKey, curStatus, initiatedBy, targetResID, runnerID, existingCoords, hasExistingCoords, req)
 		resp.Duration = ghostDur
 	}
 	if err != nil {
@@ -253,6 +258,7 @@ func completeFlashbackApplyTx(
 	tx *sql.Tx,
 	dbNow time.Time,
 	dbNowStr string,
+	rolloutRunID uint64,
 	curChange model.ChangeRequest,
 	execID uint64,
 	execKey, curStatus string,
@@ -446,6 +452,12 @@ func completeFlashbackApplyTx(
 		}
 	}
 
+	if nextExecStatus == model.SQLExecStatusRolledBack || nextExecStatus == model.SQLExecStatusFailed || nextExecStatus == model.SQLExecStatusUnknown {
+		if err := syncParentRolloutAfterChildOutcomeTx(ctx, tx, rolloutRunID, nextExecStatus, req.ErrorSummary, dbNow); err != nil {
+			return model.DDLRunnerCompleteResponse{}, err
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		return model.DDLRunnerCompleteResponse{}, err
 	}
@@ -457,6 +469,7 @@ func completeMySQLGhostTx(
 	tx *sql.Tx,
 	dbNow time.Time,
 	dbNowStr string,
+	rolloutRunID uint64,
 	curChange model.ChangeRequest,
 	execID uint64,
 	execKey, curStatus string,
@@ -585,6 +598,9 @@ func completeMySQLGhostTx(
 		if err := insertOperationalAuditTx(ctx, tx, initiatedBy, &targetResID, "change.sql_execution.unknown", changes); err != nil {
 			return model.DDLRunnerCompleteResponse{}, err
 		}
+		if err := syncParentRolloutAfterChildOutcomeTx(ctx, tx, rolloutRunID, model.SQLExecStatusUnknown, req.ErrorSummary, dbNow); err != nil {
+			return model.DDLRunnerCompleteResponse{}, err
+		}
 		if err := tx.Commit(); err != nil {
 			return model.DDLRunnerCompleteResponse{}, err
 		}
@@ -636,6 +652,9 @@ func completeMySQLGhostTx(
 		return model.DDLRunnerCompleteResponse{}, pErr
 	}
 	if err := insertOutboxEventWithTypeTx(ctx, tx, "change_request", model.WebhookEventChangeCompleted, curChange.ID, nextChangeVer, fmt.Sprintf("change:%d:completed:v%d", curChange.ID, nextChangeVer), curChange.OwningTeamID, payloadJSON); err != nil {
+		return model.DDLRunnerCompleteResponse{}, err
+	}
+	if err := syncParentRolloutAfterChildOutcomeTx(ctx, tx, rolloutRunID, outcome, outcomeSummary, dbNow); err != nil {
 		return model.DDLRunnerCompleteResponse{}, err
 	}
 	if err := tx.Commit(); err != nil {

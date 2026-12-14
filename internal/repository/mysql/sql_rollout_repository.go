@@ -78,10 +78,10 @@ func (r *SQLRolloutRepository) ListPipelines(ctx context.Context, owningTeamID u
 }
 
 func (r *SQLRolloutRepository) GetPipelineByID(ctx context.Context, id uint64) (*model.SQLRolloutPipeline, error) {
-	return loadScopedPipelineByID(ctx, r.db, id, false)
+	return loadScopedPipelineByID(ctx, r.db, id, "")
 }
 
-func loadScopedPipelineByID(ctx context.Context, q sqlQueryer, id uint64, forUpdate bool) (*model.SQLRolloutPipeline, error) {
+func loadScopedPipelineByID(ctx context.Context, q sqlQueryer, id uint64, lockMode string) (*model.SQLRolloutPipeline, error) {
 	stmt := `
 		select p.id, p.name, p.description, p.owning_team_id, p.enabled, p.version,
 		       p.created_by_user_id, p.updated_by_user_id, p.created_at, p.updated_at
@@ -93,8 +93,8 @@ func loadScopedPipelineByID(ctx context.Context, q sqlQueryer, id uint64, forUpd
 		stmt += " and " + pred
 		args = append(args, predArgs...)
 	}
-	if forUpdate {
-		stmt += " for update"
+	if lockMode != "" {
+		stmt += " " + lockMode
 	}
 	p, err := scanRolloutPipelineHeader(q.QueryRowContext(ctx, stmt, args...))
 	if err != nil {
@@ -345,7 +345,7 @@ func (r *SQLRolloutRepository) CreatePipelineWithAudit(
 	}); err != nil {
 		return model.SQLRolloutPipeline{}, err
 	}
-	created, err := loadScopedPipelineByID(ctx, tx, pipeID, false)
+	created, err := loadScopedPipelineByID(ctx, tx, pipeID, "")
 	if err != nil {
 		return model.SQLRolloutPipeline{}, err
 	}
@@ -368,7 +368,7 @@ func (r *SQLRolloutRepository) UpdatePipelineWithAudit(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	cur, err := loadScopedPipelineByID(ctx, tx, id, true)
+	cur, err := loadScopedPipelineByID(ctx, tx, id, "for update")
 	if err != nil {
 		return model.SQLRolloutPipeline{}, err
 	}
@@ -412,7 +412,7 @@ func (r *SQLRolloutRepository) UpdatePipelineWithAudit(
 	}); err != nil {
 		return model.SQLRolloutPipeline{}, err
 	}
-	updated, err := loadScopedPipelineByID(ctx, tx, id, false)
+	updated, err := loadScopedPipelineByID(ctx, tx, id, "")
 	if err != nil {
 		return model.SQLRolloutPipeline{}, err
 	}
@@ -429,7 +429,7 @@ func (r *SQLRolloutRepository) DeletePipelineWithAudit(ctx context.Context, acto
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := loadScopedPipelineByID(ctx, tx, id, true); err != nil {
+	if _, err := loadScopedPipelineByID(ctx, tx, id, "for update"); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `
@@ -524,12 +524,19 @@ func createRolloutRunWithChildrenInTx(
 	actor service.AuthenticatedUser,
 	p rolloutCreateParams,
 ) (model.SQLRolloutRun, error) {
-	pipe, err := loadScopedPipelineByID(ctx, tx, p.PipelineID, false)
+	// Lock the pipeline header FOR SHARE so concurrent UpdatePipelineWithAudit
+	// cannot replace stage IDs between reading stages and reading targets.
+	pipe, err := loadScopedPipelineByID(ctx, tx, p.PipelineID, "for share")
 	if err != nil {
 		return model.SQLRolloutRun{}, err
 	}
 	if !pipe.Enabled || len(pipe.Stages) == 0 {
 		return model.SQLRolloutRun{}, fmt.Errorf("%w: pipeline %d is disabled or has no stages", service.ErrValidationFailed, pipe.ID)
+	}
+	for _, st := range pipe.Stages {
+		if len(st.Targets) == 0 {
+			return model.SQLRolloutRun{}, fmt.Errorf("%w: pipeline %d stage %d has no targets", service.ErrValidationFailed, pipe.ID, st.StageOrdinal)
+		}
 	}
 	if p.RequiredTeamID != nil && pipe.OwningTeamID != *p.RequiredTeamID {
 		return model.SQLRolloutRun{}, fmt.Errorf("%w: selected pipeline does not belong to revision team", service.ErrValidationFailed)
@@ -754,7 +761,7 @@ func loadScopedRolloutRunDetail(ctx context.Context, q sqlQueryer, id uint64, fo
 		}
 		return nil, err
 	}
-	stages, err := loadRolloutRunStages(ctx, q, run.ID)
+	stages, err := loadRolloutRunStages(ctx, q, run.ID, run.SQLSHA256)
 	if err != nil {
 		return nil, err
 	}
@@ -762,16 +769,58 @@ func loadScopedRolloutRunDetail(ctx context.Context, q sqlQueryer, id uint64, fo
 	return &run, nil
 }
 
-func loadRolloutRunStages(ctx context.Context, q sqlQueryer, runID uint64) ([]model.SQLRolloutStageView, error) {
+type rolloutTargetBinding struct {
+	RunSQLSHA256     string
+	TargetResourceID uint64
+	DatabaseName     string
+	SchemaName       string
+	CanonicalDBKey   string
+	ExecCredentialID uint64
+	ExecutionMode    string
+}
+
+func bindingFromTargetView(runSQLSHA256 string, tv model.SQLRolloutRunTargetView) rolloutTargetBinding {
+	return rolloutTargetBinding{
+		RunSQLSHA256:     runSQLSHA256,
+		TargetResourceID: tv.TargetResourceID,
+		DatabaseName:     tv.DatabaseName,
+		SchemaName:       tv.SchemaName,
+		CanonicalDBKey:   tv.CanonicalDBKey,
+		ExecCredentialID: tv.ExecCredentialID,
+		ExecutionMode:    tv.ExecutionMode,
+	}
+}
+
+func planMatchesRolloutBinding(
+	bind rolloutTargetBinding,
+	originalSQLSHA256 string,
+	targetResID uint64,
+	physicalEngine, dbName, schemaName string,
+	execCredID uint64,
+	execMode string,
+) bool {
+	if !strings.EqualFold(strings.TrimSpace(originalSQLSHA256), strings.TrimSpace(bind.RunSQLSHA256)) {
+		return false
+	}
+	if targetResID != bind.TargetResourceID || execCredID != bind.ExecCredentialID || execMode != bind.ExecutionMode {
+		return false
+	}
+	if strings.TrimSpace(dbName) != strings.TrimSpace(bind.DatabaseName) || strings.TrimSpace(schemaName) != strings.TrimSpace(bind.SchemaName) {
+		return false
+	}
+	if model.CanonicalDBLockKey(physicalEngine, dbName, schemaName) != bind.CanonicalDBKey {
+		return false
+	}
+	return true
+}
+
+func loadRolloutRunStages(ctx context.Context, q sqlQueryer, runID uint64, runSQLSHA256 string) ([]model.SQLRolloutStageView, error) {
 	rows, err := q.QueryContext(ctx, `
 		select t.id, t.stage_ordinal, t.stage_name, t.stage_mode, t.target_ordinal,
 		       t.target_resource_id, coalesce(res.display_name, res.name, ''), env.tier,
 		       t.database_name, t.schema_name, t.canonical_db_key,
 		       t.exec_credential_id, t.execution_mode,
-		       t.change_request_id, c.change_key, c.status,
-		       (select p.id from change_sql_prechecks p where p.change_request_id = c.id order by p.id desc limit 1),
-		       (select pl.id from change_sql_execution_plans pl where pl.change_request_id = c.id order by pl.id desc limit 1),
-		       coalesce((select pl.plan_sha256 from change_sql_execution_plans pl where pl.change_request_id = c.id order by pl.id desc limit 1), ''),
+		       t.change_request_id, c.change_key, c.status, lower(hex(c.spec_sha256)),
 		       c.approved_sql_execution_plan_id,
 		       ex.id, coalesce(ex.execution_key, ''), coalesce(ex.status, ''),
 		       t.canary_confirmed_by_user_id, t.canary_confirmed_at
@@ -788,24 +837,31 @@ func loadRolloutRunStages(ctx context.Context, q sqlQueryer, runID uint64) ([]mo
 	}
 	defer rows.Close()
 
+	type targetWithSpec struct {
+		stageIdx int
+		tgtIdx   int
+		specSHA  string
+	}
 	stages := make([]model.SQLRolloutStageView, 0)
 	stageIdx := make(map[uint32]int)
+	changeIDs := make([]uint64, 0)
+	byChange := make(map[uint64]targetWithSpec)
 	for rows.Next() {
 		var (
-			tv                   model.SQLRolloutRunTargetView
-			stName, stMode       string
-			envTier              sql.NullString
-			preID, plID, appPlID sql.Null[uint64]
-			exID, canaryBy       sql.Null[uint64]
-			canaryAt             sql.NullTime
+			tv             model.SQLRolloutRunTargetView
+			stName, stMode string
+			specSHA        string
+			envTier        sql.NullString
+			appPlID        sql.Null[uint64]
+			exID, canaryBy sql.Null[uint64]
+			canaryAt       sql.NullTime
 		)
 		if err := rows.Scan(
 			&tv.ID, &tv.StageOrdinal, &stName, &stMode, &tv.TargetOrdinal,
 			&tv.TargetResourceID, &tv.TargetDisplayName, &envTier,
 			&tv.DatabaseName, &tv.SchemaName, &tv.CanonicalDBKey,
 			&tv.ExecCredentialID, &tv.ExecutionMode,
-			&tv.ChangeRequestID, &tv.ChangeKey, &tv.ChangeStatus,
-			&preID, &plID, &tv.LatestPlanSHA256,
+			&tv.ChangeRequestID, &tv.ChangeKey, &tv.ChangeStatus, &specSHA,
 			&appPlID,
 			&exID, &tv.ExecutionKey, &tv.ExecutionStatus,
 			&canaryBy, &canaryAt,
@@ -813,8 +869,6 @@ func loadRolloutRunStages(ctx context.Context, q sqlQueryer, runID uint64) ([]mo
 			return nil, err
 		}
 		tv.EnvironmentTier = nullStringToPtr(envTier)
-		tv.LatestPrecheckID = nullUint64ToPtr(preID)
-		tv.LatestPlanID = nullUint64ToPtr(plID)
 		tv.ApprovedPlanID = nullUint64ToPtr(appPlID)
 		tv.ExecutionID = nullUint64ToPtr(exID)
 		tv.CanaryConfirmedByID = nullUint64ToPtr(canaryBy)
@@ -833,10 +887,111 @@ func loadRolloutRunStages(ctx context.Context, q sqlQueryer, runID uint64) ([]mo
 				Targets:      []model.SQLRolloutRunTargetView{},
 			})
 		}
+		tIdx := len(stages[idx].Targets)
 		stages[idx].Targets = append(stages[idx].Targets, tv)
+		changeIDs = append(changeIDs, tv.ChangeRequestID)
+		byChange[tv.ChangeRequestID] = targetWithSpec{stageIdx: idx, tgtIdx: tIdx, specSHA: specSHA}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+
+	if len(changeIDs) > 0 {
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(changeIDs)), ",")
+		inArgs := make([]any, len(changeIDs))
+		for i, id := range changeIDs {
+			inArgs[i] = id
+		}
+
+		// Load latest prechecks and verify SQL digest matches immutable run SQL.
+		type latestPreInfo struct {
+			id        uint64
+			sqlSHA256 string
+		}
+		preByChange := make(map[uint64]latestPreInfo, len(changeIDs))
+		preRows, err := q.QueryContext(ctx, `
+			select change_request_id, id, sql_sha256
+			from change_sql_prechecks
+			where id in (
+				select max(id) from change_sql_prechecks where change_request_id in (`+placeholders+`) group by change_request_id
+			)
+		`, inArgs...)
+		if err != nil {
+			return nil, fmt.Errorf("load latest rollout prechecks: %w", err)
+		}
+		for preRows.Next() {
+			var cid uint64
+			var pi latestPreInfo
+			if err := preRows.Scan(&cid, &pi.id, &pi.sqlSHA256); err != nil {
+				_ = preRows.Close()
+				return nil, err
+			}
+			preByChange[cid] = pi
+		}
+		if err := preRows.Err(); err != nil {
+			_ = preRows.Close()
+			return nil, err
+		}
+		_ = preRows.Close()
+
+		// Load latest plans and ONLY bind plans matching the rollout's immutable SQL + target binding.
+		plRows, err := q.QueryContext(ctx, `
+			select change_request_id, id, precheck_id, change_spec_sha256, original_sql_sha256, plan_sha256,
+			       physical_engine, target_resource_id, database_name, schema_name, exec_credential_id, execution_mode
+			from change_sql_execution_plans
+			where id in (
+				select max(id) from change_sql_execution_plans where change_request_id in (`+placeholders+`) group by change_request_id
+			)
+		`, inArgs...)
+		if err != nil {
+			return nil, fmt.Errorf("load latest rollout plans: %w", err)
+		}
+		for plRows.Next() {
+			var (
+				cid, plID, preID, tgtResID, credID                                uint64
+				specSHA, origSQLSHA, planSHA, engine, dbName, schemaName, modeStr string
+			)
+			if err := plRows.Scan(
+				&cid, &plID, &preID, &specSHA, &origSQLSHA, &planSHA,
+				&engine, &tgtResID, &dbName, &schemaName, &credID, &modeStr,
+			); err != nil {
+				_ = plRows.Close()
+				return nil, err
+			}
+			loc, ok := byChange[cid]
+			if !ok {
+				continue
+			}
+			tv := &stages[loc.stageIdx].Targets[loc.tgtIdx]
+			pre, hasPre := preByChange[cid]
+			if hasPre && strings.EqualFold(pre.sqlSHA256, runSQLSHA256) {
+				pid := pre.id
+				tv.LatestPrecheckID = &pid
+				if preID == pre.id &&
+					strings.EqualFold(specSHA, loc.specSHA) &&
+					planMatchesRolloutBinding(bindingFromTargetView(runSQLSHA256, *tv), origSQLSHA, tgtResID, engine, dbName, schemaName, credID, modeStr) {
+					idCopy := plID
+					tv.LatestPlanID = &idCopy
+					tv.LatestPlanSHA256 = planSHA
+				}
+			}
+		}
+		if err := plRows.Err(); err != nil {
+			_ = plRows.Close()
+			return nil, err
+		}
+		_ = plRows.Close()
+		for cid, pre := range preByChange {
+			loc, ok := byChange[cid]
+			if !ok {
+				continue
+			}
+			tv := &stages[loc.stageIdx].Targets[loc.tgtIdx]
+			if tv.LatestPrecheckID == nil && strings.EqualFold(pre.sqlSHA256, runSQLSHA256) {
+				pid := pre.id
+				tv.LatestPrecheckID = &pid
+			}
+		}
 	}
 
 	for i := range stages {
@@ -902,8 +1057,10 @@ func (r *SQLRolloutRepository) SubmitStageTx(
 		return model.SQLRolloutRun{}, fmt.Errorf("%w: stage %d not found", service.ErrValidationFailed, stageOrdinal)
 	}
 
+	byChildID := make(map[uint64]model.SQLRolloutRunTargetView, len(stageTargets))
 	childIDs := make([]uint64, len(stageTargets))
 	for i, t := range stageTargets {
+		byChildID[t.ChangeRequestID] = t
 		childIDs[i] = t.ChangeRequestID
 	}
 	slices.Sort(childIDs)
@@ -934,7 +1091,17 @@ func (r *SQLRolloutRepository) SubmitStageTx(
 		if pre == nil || pl == nil || pl.PrecheckID != pre.ID || pl.ChangeSpecSHA256 != cur.SpecSHA256 {
 			return model.SQLRolloutRun{}, service.ErrSQLExecPlanMismatch
 		}
-		if pre.SQLSHA256 != run.SQLSHA256 {
+		if !strings.EqualFold(pre.SQLSHA256, run.SQLSHA256) ||
+			!planMatchesRolloutBinding(
+				bindingFromTargetView(run.SQLSHA256, byChildID[cid]),
+				pl.OriginalSQLSHA256,
+				pl.TargetResourceID,
+				pl.PhysicalEngine,
+				pl.DatabaseName,
+				pl.SchemaName,
+				pl.ExecCredentialID,
+				pl.ExecutionMode,
+			) {
 			return model.SQLRolloutRun{}, service.ErrSQLExecPlanMismatch
 		}
 		ts := nowUTC
@@ -1073,6 +1240,19 @@ func (r *SQLRolloutRepository) ApproveStageTx(
 		if pre == nil || pl == nil || pl.PrecheckID != pre.ID || pl.ChangeSpecSHA256 != cur.SpecSHA256 {
 			return model.SQLRolloutRun{}, service.ErrSQLExecPlanMismatch
 		}
+		if !strings.EqualFold(pre.SQLSHA256, run.SQLSHA256) ||
+			!planMatchesRolloutBinding(
+				bindingFromTargetView(run.SQLSHA256, byChildID[cid]),
+				pl.OriginalSQLSHA256,
+				pl.TargetResourceID,
+				pl.PhysicalEngine,
+				pl.DatabaseName,
+				pl.SchemaName,
+				pl.ExecCredentialID,
+				pl.ExecutionMode,
+			) {
+			return model.SQLRolloutRun{}, service.ErrSQLExecPlanMismatch
+		}
 		if pre.CreatedByUserID == actor.ID || pl.CreatedByUserID == actor.ID {
 			return model.SQLRolloutRun{}, service.ErrSelfApprovalForbidden
 		}
@@ -1178,58 +1358,6 @@ func (r *SQLRolloutRepository) ApproveStageTx(
 	return *updated, nil
 }
 
-func (r *SQLRolloutRepository) ConfirmStageCanaryTx(
-	ctx context.Context,
-	actor service.AuthenticatedUser,
-	runID uint64,
-	stageOrdinal uint32,
-	expectedDigest string,
-	now time.Time,
-) error {
-	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	run, err := loadScopedRolloutRunDetail(ctx, tx, runID, true)
-	if err != nil {
-		return err
-	}
-	var stage *model.SQLRolloutStageView
-	for i := range run.Stages {
-		if run.Stages[i].StageOrdinal == stageOrdinal {
-			stage = &run.Stages[i]
-			break
-		}
-	}
-	if stage == nil || stage.StageMode != model.SQLRolloutStageModeCanaryThenRest || len(stage.Targets) < 2 {
-		return service.ErrSQLRolloutInvalidState
-	}
-	if !strings.EqualFold(stage.StagePlansDigestSHA256, expectedDigest) {
-		return service.ErrSQLRolloutStageDigestStale
-	}
-	canary := stage.Targets[0]
-	if canary.ExecutionStatus != model.SQLExecStatusSucceeded {
-		return service.ErrSQLRolloutStageGateBlocked
-	}
-	nowStr := formatMySQLUTC(now)
-	if _, err := tx.ExecContext(ctx, `
-		update sql_rollout_run_targets
-		set canary_confirmed_by_user_id = ?, canary_confirmed_at = ?, updated_at = ?
-		where id = ? and canary_confirmed_at is null
-	`, actor.ID, nowStr, nowStr, canary.ID); err != nil {
-		return err
-	}
-	if err := insertOperationalAuditTx(ctx, tx, actor.ID, nil, "sql_rollout.canary.confirmed", []model.AuditChange{
-		{Field: "rollout.runId", Operation: model.AuditChangeUpdate, After: runID},
-		{Field: "rollout.stageOrdinal", Operation: model.AuditChangeAdd, After: stageOrdinal},
-	}); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
 func (r *SQLRolloutRepository) PauseRunTx(ctx context.Context, actor service.AuthenticatedUser, runID uint64, reason string, now time.Time) (model.SQLRolloutRun, error) {
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
@@ -1295,12 +1423,21 @@ func (r *SQLRolloutRepository) ResumeRunTx(ctx context.Context, actor service.Au
 		}
 	}
 	nextStatus := model.SQLRolloutStatusDraft
+	totalTargets := 0
+	allSucceeded := true
 	for _, st := range run.Stages {
 		for _, t := range st.Targets {
+			totalTargets++
 			if t.ExecutionStatus != "" {
 				nextStatus = model.SQLRolloutStatusInProgress
 			}
+			if t.ExecutionStatus != model.SQLExecStatusSucceeded {
+				allSucceeded = false
+			}
 		}
+	}
+	if totalTargets > 0 && allSucceeded {
+		nextStatus = model.SQLRolloutStatusCompleted
 	}
 	if _, err := tx.ExecContext(ctx, `
 		update sql_rollout_runs
@@ -1336,22 +1473,60 @@ func (r *SQLRolloutRepository) CancelRunTx(ctx context.Context, actor service.Au
 	if err != nil {
 		return model.SQLRolloutRun{}, err
 	}
-	if run.Status == model.SQLRolloutStatusCompleted || run.Status == model.SQLRolloutStatusCancelled {
+	if run.Status == model.SQLRolloutStatusCompleted || run.Status == model.SQLRolloutStatusCancelled || run.Status == model.SQLRolloutStatusFailed {
 		return model.SQLRolloutRun{}, service.ErrSQLRolloutInvalidState
 	}
-	// Do not cancel while a child execution is actively running/queued/awaiting_cutover.
+	// Do not cancel while any child execution is active or paused (paused still holds uk_cse_active_target_db).
+	cancelChildIDs := make([]uint64, 0)
 	for _, st := range run.Stages {
 		for _, t := range st.Targets {
-			if t.ExecutionStatus == model.SQLExecStatusQueued || t.ExecutionStatus == model.SQLExecStatusRunning || t.ExecutionStatus == model.SQLExecStatusAwaitingCutover {
+			if t.ExecutionStatus == model.SQLExecStatusQueued || t.ExecutionStatus == model.SQLExecStatusRunning ||
+				t.ExecutionStatus == model.SQLExecStatusPaused || t.ExecutionStatus == model.SQLExecStatusAwaitingCutover {
 				return model.SQLRolloutRun{}, service.ErrSQLRolloutStageGateBlocked
 			}
+			if t.ExecutionStatus == "" && (t.ChangeStatus == model.ChangeStatusDraft || t.ChangeStatus == model.ChangeStatusPendingApproval || t.ChangeStatus == model.ChangeStatusApproved) {
+				cancelChildIDs = append(cancelChildIDs, t.ChangeRequestID)
+			}
+		}
+	}
+	slices.Sort(cancelChildIDs)
+	nowStr := formatMySQLUTC(now)
+	// Canonical lock order: sql_rollout_runs is already locked FOR UPDATE; now lock unstarted child change_requests ASC.
+	for _, cid := range cancelChildIDs {
+		cur, _, lErr := lockScopedChangeRequestTx(ctx, tx, cid)
+		if lErr != nil {
+			return model.SQLRolloutRun{}, lErr
+		}
+		var execCount int
+		if err := tx.QueryRowContext(ctx, `select count(*) from change_sql_executions where change_request_id = ? for share`, cid).Scan(&execCount); err != nil {
+			return model.SQLRolloutRun{}, err
+		}
+		if execCount > 0 {
+			return model.SQLRolloutRun{}, service.ErrSQLRolloutStageGateBlocked
+		}
+		if cur.Status != model.ChangeStatusDraft && cur.Status != model.ChangeStatusPendingApproval && cur.Status != model.ChangeStatusApproved {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `
+			update change_requests
+			set status = 'cancelled', version = version + 1, updated_at = ?
+			where id = ?
+		`, nowStr, cid); err != nil {
+			return model.SQLRolloutRun{}, fmt.Errorf("cancel rollout child change %d: %w", cid, err)
+		}
+		if err := insertOperationalAuditTx(ctx, tx, actor.ID, cur.ResourceID, "change.cancelled", []model.AuditChange{
+			{Field: "change.id", Operation: model.AuditChangeUpdate, After: cur.ID},
+			{Field: "change.status", Operation: model.AuditChangeUpdate, Before: cur.Status, After: model.ChangeStatusCancelled},
+			{Field: "rollout.runId", Operation: model.AuditChangeAdd, After: runID},
+		}); err != nil {
+			return model.SQLRolloutRun{}, err
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `
 		update sql_rollout_runs
 		set status = 'cancelled', version = version + 1, updated_at = ?
 		where id = ?
-	`, formatMySQLUTC(now), runID); err != nil {
+	`, nowStr, runID); err != nil {
 		return model.SQLRolloutRun{}, err
 	}
 	if err := insertOperationalAuditTx(ctx, tx, actor.ID, nil, "sql_rollout.run.cancelled", []model.AuditChange{
@@ -1401,46 +1576,93 @@ func lockParentRolloutForChangeTx(ctx context.Context, tx *sql.Tx, changeID uint
 	return rID, sOd, true, nil
 }
 
-// enforceRolloutAdmissionGateTx enforces stage ordering, fail-stop, paused/cancelled
-// state, sequential single-slot execution, and canary confirmation for ANY rollout-linked
-// child change request (blocking bypass via standalone POST /changes/{id}/execution!).
-func enforceRolloutAdmissionGateTx(ctx context.Context, tx *sql.Tx, runID, changeID uint64) (uint32, error) {
-	var runStatus string
-	if err := tx.QueryRowContext(ctx, `select status from sql_rollout_runs where id = ?`, runID).Scan(&runStatus); err != nil {
-		return 0, err
+type rolloutGateInfo struct {
+	StageOrd         uint32
+	StageTouchesProd bool
+	Binding          rolloutTargetBinding
+}
+
+// enforceRolloutAdmissionGateTx enforces stage ordering, whole-stage approval,
+// fail-stop, paused/cancelled state, sequential single-slot execution, target
+// binding integrity, mixed-tier production MFA parity, and atomic canary
+// confirmation for ANY rollout-linked child change request (blocking bypass
+// via standalone POST /changes/{id}/execution!).
+func enforceRolloutAdmissionGateTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	actor service.AuthenticatedUser,
+	runID, changeID uint64,
+	dbNow time.Time,
+) (rolloutGateInfo, error) {
+	var runStatus, runSQLSHA string
+	if err := tx.QueryRowContext(ctx, `select status, sql_sha256 from sql_rollout_runs where id = ?`, runID).Scan(&runStatus, &runSQLSHA); err != nil {
+		return rolloutGateInfo{}, err
 	}
 	if runStatus == model.SQLRolloutStatusPaused || runStatus == model.SQLRolloutStatusFailed ||
 		runStatus == model.SQLRolloutStatusCancelled || runStatus == model.SQLRolloutStatusCompleted {
-		return 0, service.ErrSQLRolloutStageGateBlocked
+		return rolloutGateInfo{}, service.ErrSQLRolloutStageGateBlocked
 	}
 
 	rows, err := tx.QueryContext(ctx, `
-		select t.stage_ordinal, t.stage_mode, t.target_ordinal, t.change_request_id,
+		select t.id, t.stage_ordinal, t.stage_mode, t.target_ordinal,
+		       t.target_resource_id, t.database_name, t.schema_name, t.canonical_db_key,
+		       t.exec_credential_id, t.execution_mode,
+		       t.change_request_id, c.status,
+		       c.approved_sql_precheck_id, c.approved_sql_execution_plan_id,
+		       coalesce(apl.plan_sha256, ''),
+		       cenv.tier, renv.tier,
 		       t.canary_confirmed_at, coalesce(ex.status, '')
 		from sql_rollout_run_targets t
+		join change_requests c on c.id = t.change_request_id
+		left join environments cenv on cenv.id = c.scope_environment_id
+		left join resources res on res.id = t.target_resource_id
+		left join environments renv on renv.id = res.environment_id
+		left join change_sql_execution_plans apl on apl.id = c.approved_sql_execution_plan_id
 		left join change_sql_executions ex on ex.change_request_id = t.change_request_id
 		where t.rollout_run_id = ?
 		order by t.stage_ordinal asc, t.target_ordinal asc
 	`, runID)
 	if err != nil {
-		return 0, err
+		return rolloutGateInfo{}, err
 	}
 	defer rows.Close()
 
 	type slot struct {
-		stageOrd     uint32
-		stageMode    string
-		targetOrd    uint32
-		changeID     uint64
-		canaryConfAt sql.NullTime
-		execStatus   string
+		targetRowID     uint64
+		stageOrd        uint32
+		stageMode       string
+		targetOrd       uint32
+		targetResID     uint64
+		databaseName    string
+		schemaName      string
+		canonicalDBKey  string
+		execCredID      uint64
+		execMode        string
+		changeID        uint64
+		changeStatus    string
+		appPrecheckID   sql.Null[uint64]
+		appPlanID       sql.Null[uint64]
+		appPlanSHA256   string
+		changeEnvTier   sql.NullString
+		resourceEnvTier sql.NullString
+		canaryConfAt    sql.NullTime
+		execStatus      string
 	}
 	var all []slot
 	var mine *slot
 	for rows.Next() {
 		var s slot
-		if err := rows.Scan(&s.stageOrd, &s.stageMode, &s.targetOrd, &s.changeID, &s.canaryConfAt, &s.execStatus); err != nil {
-			return 0, err
+		if err := rows.Scan(
+			&s.targetRowID, &s.stageOrd, &s.stageMode, &s.targetOrd,
+			&s.targetResID, &s.databaseName, &s.schemaName, &s.canonicalDBKey,
+			&s.execCredID, &s.execMode,
+			&s.changeID, &s.changeStatus,
+			&s.appPrecheckID, &s.appPlanID,
+			&s.appPlanSHA256,
+			&s.changeEnvTier, &s.resourceEnvTier,
+			&s.canaryConfAt, &s.execStatus,
+		); err != nil {
+			return rolloutGateInfo{}, err
 		}
 		all = append(all, s)
 		if s.changeID == changeID {
@@ -1449,38 +1671,107 @@ func enforceRolloutAdmissionGateTx(ctx context.Context, tx *sql.Tx, runID, chang
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return 0, err
+		return rolloutGateInfo{}, err
 	}
 	if mine == nil {
-		return 0, service.ErrSQLRolloutStageGateBlocked
+		return rolloutGateInfo{}, service.ErrSQLRolloutStageGateBlocked
 	}
 
-	for _, s := range all {
+	var (
+		stageTouchesProd bool
+		canarySlot       *slot
+		stageDigestViews []model.SQLRolloutRunTargetView
+	)
+	for i := range all {
+		s := all[i]
 		// Global fail-stop across the entire rollout run.
 		if s.execStatus == model.SQLExecStatusFailed || s.execStatus == model.SQLExecStatusUnknown ||
 			s.execStatus == model.SQLExecStatusCancelled || s.execStatus == model.SQLExecStatusRolledBack {
-			return 0, service.ErrSQLRolloutStageGateBlocked
+			return rolloutGateInfo{}, service.ErrSQLRolloutStageGateBlocked
 		}
 		// Earlier stages must be 100% succeeded.
 		if s.stageOrd < mine.stageOrd && s.execStatus != model.SQLExecStatusSucceeded {
-			return 0, service.ErrSQLRolloutStageGateBlocked
+			return rolloutGateInfo{}, service.ErrSQLRolloutStageGateBlocked
 		}
 		if s.stageOrd == mine.stageOrd {
-			// No other target in the same stage may currently be active.
-			if s.changeID != mine.changeID && (s.execStatus == model.SQLExecStatusQueued || s.execStatus == model.SQLExecStatusRunning || s.execStatus == model.SQLExecStatusAwaitingCutover) {
-				return 0, service.ErrSQLRolloutStageGateBlocked
+			// Whole-stage approval parity: every target in this stage must be approved/executing/completed with pinned plan.
+			if !s.appPlanID.Valid || !s.appPrecheckID.Valid || s.appPlanSHA256 == "" ||
+				(s.changeStatus != model.ChangeStatusApproved && s.changeStatus != model.ChangeStatusExecuting && s.changeStatus != model.ChangeStatusCompleted) {
+				return rolloutGateInfo{}, service.ErrSQLRolloutStageGateBlocked
+			}
+			if isProdOrGlobalTier(nullStringToPtr(s.changeEnvTier)) || isProdOrGlobalTier(nullStringToPtr(s.resourceEnvTier)) {
+				stageTouchesProd = true
+			}
+			// No other target in the same stage may currently be active or paused.
+			if s.changeID != mine.changeID && (s.execStatus == model.SQLExecStatusQueued || s.execStatus == model.SQLExecStatusRunning ||
+				s.execStatus == model.SQLExecStatusPaused || s.execStatus == model.SQLExecStatusAwaitingCutover) {
+				return rolloutGateInfo{}, service.ErrSQLRolloutStageGateBlocked
 			}
 			// Prior targets within the same stage must already be succeeded.
 			if s.targetOrd < mine.targetOrd && s.execStatus != model.SQLExecStatusSucceeded {
-				return 0, service.ErrSQLRolloutStageGateBlocked
+				return rolloutGateInfo{}, service.ErrSQLRolloutStageGateBlocked
 			}
-			// Canary confirmation required before target #2+ in canary_then_rest stages.
-			if mine.stageMode == model.SQLRolloutStageModeCanaryThenRest && mine.targetOrd > 1 && s.targetOrd == 1 && !s.canaryConfAt.Valid {
-				return 0, service.ErrSQLRolloutStageGateBlocked
+			if s.targetOrd == 1 {
+				cp := s
+				canarySlot = &cp
+			}
+			preID := s.appPrecheckID.V
+			plID := s.appPlanID.V
+			stageDigestViews = append(stageDigestViews, model.SQLRolloutRunTargetView{
+				TargetOrdinal:    s.targetOrd,
+				ChangeRequestID:  s.changeID,
+				LatestPrecheckID: &preID,
+				LatestPlanID:     &plID,
+				LatestPlanSHA256: s.appPlanSHA256,
+			})
+		}
+	}
+
+	// Canary confirmation required before target #2+ in canary_then_rest stages;
+	// commit atomically INSIDE this admission tx so rejected admissions leave no orphan confirmation.
+	if mine.stageMode == model.SQLRolloutStageModeCanaryThenRest && mine.targetOrd > 1 {
+		if canarySlot == nil || canarySlot.execStatus != model.SQLExecStatusSucceeded {
+			return rolloutGateInfo{}, service.ErrSQLRolloutStageGateBlocked
+		}
+		if !canarySlot.canaryConfAt.Valid {
+			confirm, ok := service.RolloutCanaryConfirmFromContext(ctx)
+			if !ok || confirm.RunID != runID || confirm.StageOrdinal != mine.stageOrd {
+				return rolloutGateInfo{}, service.ErrSQLRolloutStageGateBlocked
+			}
+			liveDigest := service.ComputeStagePlansDigest(stageDigestViews)
+			if liveDigest == "" || !strings.EqualFold(liveDigest, confirm.ExpectedDigest) {
+				return rolloutGateInfo{}, service.ErrSQLRolloutStageDigestStale
+			}
+			nowStr := formatMySQLUTC(dbNow)
+			if _, err := tx.ExecContext(ctx, `
+				update sql_rollout_run_targets
+				set canary_confirmed_by_user_id = ?, canary_confirmed_at = ?, updated_at = ?
+				where id = ? and canary_confirmed_at is null
+			`, actor.ID, nowStr, nowStr, canarySlot.targetRowID); err != nil {
+				return rolloutGateInfo{}, err
+			}
+			if err := insertOperationalAuditTx(ctx, tx, actor.ID, nil, "sql_rollout.canary.confirmed", []model.AuditChange{
+				{Field: "rollout.runId", Operation: model.AuditChangeUpdate, After: runID},
+				{Field: "rollout.stageOrdinal", Operation: model.AuditChangeAdd, After: mine.stageOrd},
+			}); err != nil {
+				return rolloutGateInfo{}, err
 			}
 		}
 	}
-	return mine.stageOrd, nil
+
+	return rolloutGateInfo{
+		StageOrd:         mine.stageOrd,
+		StageTouchesProd: stageTouchesProd,
+		Binding: rolloutTargetBinding{
+			RunSQLSHA256:     runSQLSHA,
+			TargetResourceID: mine.targetResID,
+			DatabaseName:     mine.databaseName,
+			SchemaName:       mine.schemaName,
+			CanonicalDBKey:   mine.canonicalDBKey,
+			ExecCredentialID: mine.execCredID,
+			ExecutionMode:    mine.execMode,
+		},
+	}, nil
 }
 
 // markRolloutInProgressTx advances parent sql_rollout_runs to in_progress on child admission.

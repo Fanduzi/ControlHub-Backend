@@ -18355,6 +18355,15 @@ paths:
             type: string
             minLength: 1
             maxLength: 64
+        - in: header
+          name: X-GitOps-Delivery
+          required: false
+          description: Required idempotency delivery key (also accepted via X-GitHub-Delivery, X-Gitlab-Event-UUID, or X-ControlHub-Delivery-ID; printable ASCII <= 128 chars)
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+            pattern: "^[!-~]{1,128}$"
       requestBody:
         required: true
         content:

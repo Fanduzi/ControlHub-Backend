@@ -32,6 +32,7 @@ const (
 const (
 	MaxSQLRolloutStagesPerPipeline = 10
 	MaxSQLRolloutTargetsPerStage   = 50
+	MaxSQLRolloutTitleRunes        = 160
 )
 
 // IsValidSQLRolloutStageMode reports whether m is a valid stage progression mode.
@@ -136,6 +137,9 @@ func validateSQLRolloutStages(stages []SQLRolloutPipelineStage) error {
 		return fmt.Errorf("stages must contain between 1 and %d entries", MaxSQLRolloutStagesPerPipeline)
 	}
 	for sIdx, st := range stages {
+		if st.StageOrdinal != 0 && st.StageOrdinal != uint32(sIdx+1) {
+			return fmt.Errorf("stage %d: stageOrdinal must match sequential 1-based position (%d)", sIdx+1, sIdx+1)
+		}
 		if _, err := ValidatePlainTextInput("stage.name", st.Name, 1, 64, false); err != nil {
 			return fmt.Errorf("stage %d: %w", sIdx+1, err)
 		}
@@ -146,6 +150,9 @@ func validateSQLRolloutStages(stages []SQLRolloutPipelineStage) error {
 			return fmt.Errorf("stage %d: targets must contain between 1 and %d entries", sIdx+1, MaxSQLRolloutTargetsPerStage)
 		}
 		for tIdx, tgt := range st.Targets {
+			if tgt.TargetOrdinal != 0 && tgt.TargetOrdinal != uint32(tIdx+1) {
+				return fmt.Errorf("stage %d target %d: targetOrdinal must match sequential 1-based position (%d)", sIdx+1, tIdx+1, tIdx+1)
+			}
 			if tgt.TargetResourceID == 0 {
 				return fmt.Errorf("stage %d target %d: targetResourceId must be positive", sIdx+1, tIdx+1)
 			}
@@ -184,7 +191,7 @@ func (r SQLRolloutCreateRequest) Validate() error {
 	if r.PipelineID == 0 {
 		return fmt.Errorf("pipelineId must be positive")
 	}
-	if _, err := ValidatePlainTextInput("title", r.Title, 1, MaxChangeTitleRunes, false); err != nil {
+	if _, err := ValidatePlainTextInput("title", r.Title, 1, MaxSQLRolloutTitleRunes, false); err != nil {
 		return err
 	}
 	if strings.TrimSpace(r.Description) != "" {

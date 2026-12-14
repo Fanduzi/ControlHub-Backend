@@ -86,6 +86,24 @@ func (r *SQLExecRepository) GetAdmitPreflight(ctx context.Context, changeID uint
 	}
 	out.ParentEnvironmentTier = nullStringToPtr(envTier)
 	out.ApprovedPlanID = nullUint64ToPtr(planID)
+
+	var rolloutProdCount int
+	if err := r.db.QueryRowContext(ctx, `
+		select count(*)
+		from sql_rollout_run_targets mine
+		join sql_rollout_run_targets peer
+		  on peer.rollout_run_id = mine.rollout_run_id
+		 and peer.stage_ordinal = mine.stage_ordinal
+		join change_requests pc on pc.id = peer.change_request_id
+		left join environments penv on penv.id = pc.scope_environment_id
+		left join resources pres on pres.id = peer.target_resource_id
+		left join environments renv on renv.id = pres.environment_id
+		where mine.change_request_id = ?
+		  and (penv.tier is null or penv.tier = 'production' or renv.tier is null or renv.tier = 'production')
+	`, changeID).Scan(&rolloutProdCount); err != nil {
+		return service.SQLExecAdmitPreflight{}, fmt.Errorf("check rollout stage production tier: %w", err)
+	}
+	out.RolloutStageTouchesProduction = rolloutProdCount > 0
 	return out, nil
 }
 
@@ -143,16 +161,19 @@ func (r *SQLExecRepository) AdmitExecutionWithAudit(
 	}
 
 	// Canonical lock order: if this change belongs to a progressive rollout run,
-	// lock sql_rollout_runs FIRST and enforce stage/canary/fail-stop gates before
-	// locking change_requests (prevents standalone POST /changes/{id}/execution bypass).
+	// lock sql_rollout_runs FIRST and enforce stage/canary/fail-stop/whole-stage gates
+	// before locking change_requests (prevents standalone POST /changes/{id}/execution bypass).
 	rolloutRunID, rolloutStageOrd, rolloutLinked, err := lockParentRolloutForChangeTx(ctx, tx, changeID)
 	if err != nil {
 		return model.ChangeSQLExecution{}, err
 	}
+	var rolloutGate rolloutGateInfo
 	if rolloutLinked {
-		if _, err := enforceRolloutAdmissionGateTx(ctx, tx, rolloutRunID, changeID); err != nil {
+		rolloutGate, err = enforceRolloutAdmissionGateTx(ctx, tx, actor, rolloutRunID, changeID, dbNow)
+		if err != nil {
 			return model.ChangeSQLExecution{}, err
 		}
+		rolloutStageOrd = rolloutGate.StageOrd
 	}
 
 	cur, storedHash, err := lockScopedChangeRequestTx(ctx, tx, changeID)
@@ -189,6 +210,18 @@ func (r *SQLExecRepository) AdmitExecutionWithAudit(
 		plan.ChangeSpecSHA256 != cur.SpecSHA256 {
 		return model.ChangeSQLExecution{}, service.ErrSQLExecPlanMismatch
 	}
+	if rolloutLinked && !planMatchesRolloutBinding(
+		rolloutGate.Binding,
+		plan.OriginalSQLSHA256,
+		plan.TargetResourceID,
+		plan.PhysicalEngine,
+		plan.DatabaseName,
+		plan.SchemaName,
+		plan.ExecCredentialID,
+		plan.ExecutionMode,
+	) {
+		return model.ChangeSQLExecution{}, service.ErrSQLExecPlanMismatch
+	}
 	if plan.ExternalAudit != nil && plan.ExternalAudit.Verdict == "reject" {
 		return model.ChangeSQLExecution{}, service.ErrSQLExecPlanRejected
 	}
@@ -215,7 +248,13 @@ func (r *SQLExecRepository) AdmitExecutionWithAudit(
 	if err := service.RequireMFAForProductionTier(ctx, &liveRes.EnvironmentTier); err != nil {
 		return model.ChangeSQLExecution{}, err
 	}
-	touchesProd := isProdOrGlobalTier(cur.EnvironmentTier) || isProdOrGlobalTier(&liveRes.EnvironmentTier)
+	if rolloutLinked && rolloutGate.StageTouchesProd {
+		prodTier := model.EnvironmentTierProduction
+		if err := service.RequireMFAForProductionTier(ctx, &prodTier); err != nil {
+			return model.ChangeSQLExecution{}, err
+		}
+	}
+	touchesProd := isProdOrGlobalTier(cur.EnvironmentTier) || isProdOrGlobalTier(&liveRes.EnvironmentTier) || (rolloutLinked && rolloutGate.StageTouchesProd)
 	if (touchesProd || req.FreezeOverride) && strings.TrimSpace(stepUpProofRef) == "" {
 		return model.ChangeSQLExecution{}, service.ErrSQLExecStepUpRequired
 	}

@@ -512,6 +512,47 @@ func TestV110Wave2_GitOpsWebhookAdoptionAndVault10(t *testing.T) {
 		t.Fatalf("conflicting replay = %d %s, want 409 gitops_webhook_delivery_conflict", confRec.Code, confRec.Body.String())
 	}
 
+	// Concurrent identical deliveries (P1 #6): all must receive 200 with the same winning revisionId
+	// (exactly 1 duplicate=false, rest duplicate=true) and ZERO false 409 conflicts!
+	const concN = 6
+	type concResult struct {
+		code    int
+		receipt model.GitOpsSQLWebhookReceiptResponse
+		body    string
+	}
+	concCh := make(chan concResult, concN)
+	var concWG sync.WaitGroup
+	for range concN {
+		concWG.Add(1)
+		go func() {
+			defer concWG.Done()
+			rec := sendWebhook(issued.WebhookSecret, "del-concurrent-001", payloadBytes, "")
+			var r model.GitOpsSQLWebhookReceiptResponse
+			_ = json.Unmarshal(rec.Body.Bytes(), &r)
+			concCh <- concResult{code: rec.Code, receipt: r, body: rec.Body.String()}
+		}()
+	}
+	concWG.Wait()
+	close(concCh)
+	var winRevID uint64
+	nonDupCount := 0
+	for res := range concCh {
+		if res.code != http.StatusOK {
+			t.Fatalf("concurrent identical webhook returned %d %s, want 200", res.code, res.body)
+		}
+		if winRevID == 0 {
+			winRevID = res.receipt.RevisionID
+		} else if res.receipt.RevisionID != winRevID {
+			t.Fatalf("concurrent identical webhook revision mismatch: got %d want %d", res.receipt.RevisionID, winRevID)
+		}
+		if !res.receipt.Duplicate {
+			nonDupCount++
+		}
+	}
+	if winRevID == 0 || nonDupCount != 1 {
+		t.Fatalf("concurrent identical webhook expected 1 winner (nonDupCount=%d, winRevID=%d)", nonDupCount, winRevID)
+	}
+
 	// Rotate signing secret under version CAS: old secret fails 401, new secret succeeds!
 	rotRec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/admin/gitops-sql-integrations/%d/rotate-secret", issued.Integration.ID), adminToken, map[string]any{
 		"expectedVersion": issued.Integration.Version,
@@ -591,13 +632,15 @@ func TestV110Wave2_ProgressiveRolloutEndToEnd(t *testing.T) {
 
 	const (
 		devSchema        = "ch_v110_rollout_dev"
+		devOtherSchema   = "ch_v110_rollout_dev_other"
 		prodCanarySchema = "ch_v110_rollout_prod_canary"
 		prodMainSchema   = "ch_v110_rollout_prod_main"
 		execUser         = "v110_rollout_rw"
 		execPass         = "v110-rollout-secret-pass"
 	)
 	schemas := []string{devSchema, prodCanarySchema, prodMainSchema}
-	for _, sc := range schemas {
+	allSchemas := []string{devSchema, devOtherSchema, prodCanarySchema, prodMainSchema}
+	for _, sc := range allSchemas {
 		dropDatabase(t, adminDB, sc)
 		createDatabase(t, adminDB, sc)
 		scCopy := sc
@@ -616,7 +659,7 @@ func TestV110Wave2_ProgressiveRolloutEndToEnd(t *testing.T) {
 	mustExec(t, adminDB, fmt.Sprintf(`DROP USER IF EXISTS '%s'@'%%'`, execUser))
 	mustExec(t, adminDB, fmt.Sprintf(`CREATE USER '%s'@'%%' IDENTIFIED BY '%s'`, execUser, execPass))
 	t.Cleanup(func() { _, _ = adminDB.Exec(fmt.Sprintf(`DROP USER IF EXISTS '%s'@'%%'`, execUser)) })
-	for _, sc := range schemas {
+	for _, sc := range allSchemas {
 		mustExec(t, adminDB, fmt.Sprintf(`GRANT SELECT, UPDATE, DELETE, ALTER, TRIGGER ON %s.* TO '%s'@'%%'`, sc, execUser))
 	}
 
@@ -685,7 +728,7 @@ func TestV110Wave2_ProgressiveRolloutEndToEnd(t *testing.T) {
 	var team struct{ ID uint64 }
 	_ = json.Unmarshal(teamRec.Body.Bytes(), &team)
 
-	createDB := func(name string, envID uint64, schema string) (model.Resource, model.DBExecCredential) {
+	createDB := func(name string, envID uint64, schema string, extraAllowed ...string) (model.Resource, model.DBExecCredential) {
 		t.Helper()
 		ciRec := doWave2JSON(t, router, http.MethodPost, "/resources", adminToken, map[string]any{
 			"resourceType": "database_instance", "resourceSubtype": "mysql",
@@ -700,9 +743,10 @@ func TestV110Wave2_ProgressiveRolloutEndToEnd(t *testing.T) {
 		var r model.Resource
 		_ = json.Unmarshal(ciRec.Body.Bytes(), &r)
 
+		allowedDBs := append([]string{schema}, extraAllowed...)
 		credRec := doWave2JSON(t, router, http.MethodPost, "/admin/db-execution-credentials", adminToken, map[string]any{
 			"name": name + "-rw", "resourceId": r.ID, "engine": "mysql",
-			"allowedDatabases":    []string{schema},
+			"allowedDatabases":    allowedDBs,
 			"allowedModes":        []string{"mysql_inplace", "dml_single_tx"},
 			"maxDmlRowsPerChange": 100, "dsn": makeDSN(schema),
 		})
@@ -714,7 +758,7 @@ func TestV110Wave2_ProgressiveRolloutEndToEnd(t *testing.T) {
 		return r, c
 	}
 
-	devCI, devCred := createDB("v110-dev-mysql", devEnvID, devSchema)
+	devCI, devCred := createDB("v110-dev-mysql", devEnvID, devSchema, devOtherSchema)
 	prodCanaryCI, prodCanaryCred := createDB("v110-prod-canary-mysql", prodEnvID, prodCanarySchema)
 	prodMainCI, prodMainCred := createDB("v110-prod-main-mysql", prodEnvID, prodMainSchema)
 
@@ -790,6 +834,30 @@ func TestV110Wave2_ProgressiveRolloutEndToEnd(t *testing.T) {
 		}
 		t.Fatalf("timed out waiting for change %d execution status %v", changeID, wantStatuses)
 		return model.ChangeSQLExecution{}
+	}
+
+	// P0 #1 Two-Database Plan Recompile Regression:
+	// Compile Stage 1 child directly for devOtherSchema (another allowed DB on the SAME instance)
+	// with identical SQL -> rollout detail MUST hide the mismatched plan (AllCompiled=false,
+	// empty StagePlansDigestSHA256) and stage submit MUST reject with 409 sql_exec_plan_mismatch!
+	stage1ChildID := run.Stages[0].Targets[0].ChangeRequestID
+	wrongDBPlanRec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/execution-plans", stage1ChildID), editorToken, map[string]any{
+		"execCredentialId": devCred.ID,
+		"databaseName":     devOtherSchema,
+		"executionMode":    "mysql_inplace",
+		"sql":              "ALTER TABLE orders ADD COLUMN rollout_note VARCHAR(64) NULL, ALGORITHM=INPLACE, LOCK=NONE",
+	})
+	if wrongDBPlanRec.Code != http.StatusCreated {
+		t.Fatalf("direct compile wrong-DB plan = %d %s", wrongDBPlanRec.Code, wrongDBPlanRec.Body.String())
+	}
+	mismatchDetailRec := doBearer(t, router, http.MethodGet, fmt.Sprintf("/sql-rollouts/%d", run.ID), editorToken)
+	var mismatchRun model.SQLRolloutRun
+	_ = json.Unmarshal(mismatchDetailRec.Body.Bytes(), &mismatchRun)
+	if mismatchRun.Stages[0].AllCompiled || mismatchRun.Stages[0].StagePlansDigestSHA256 != "" || mismatchRun.Stages[0].Targets[0].LatestPlanID != nil {
+		t.Fatalf("mismatched wrong-DB plan must NOT appear compiled on rollout: %+v", mismatchRun.Stages[0])
+	}
+	if subBad := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/sql-rollouts/%d/stages/1/submit", run.ID), editorToken, map[string]any{}); subBad.Code != http.StatusConflict || !strings.Contains(subBad.Body.String(), `"sql_exec_plan_mismatch"`) {
+		t.Fatalf("submit stage with wrong-DB plan = %d %s, want 409 sql_exec_plan_mismatch", subBad.Code, subBad.Body.String())
 	}
 
 	// Stage 1: compile -> submit -> self-approval blocked -> stale digest blocked -> reviewer approves -> execute!
@@ -892,6 +960,41 @@ func TestV110Wave2_ProgressiveRolloutEndToEnd(t *testing.T) {
 		t.Fatalf("stage 2 target #2 without confirmCanary = %d %s, want 409 sql_rollout_stage_gate_blocked", rec.Code, rec.Body.String())
 	}
 
+	// P1 #3 Atomic Canary Confirmation Rollback Regression:
+	// Activate a change freeze on prodEnvID, attempt ExecuteStage(confirmCanary:true) ->
+	// MUST return 409 change_freeze_active AND roll back canary_confirmed_at + audit atomically!
+	var adminUserID uint64
+	if err := db.QueryRow(`SELECT id FROM users WHERE email = ?`, adminEmail).Scan(&adminUserID); err != nil {
+		t.Fatalf("lookup admin user id: %v", err)
+	}
+	freezeRes, err := db.Exec(`
+		INSERT INTO governance_windows (
+			window_kind, name, reason, suppress_alerts, block_changes, allow_emergency_override,
+			scope_environment_id, starts_at, ends_at, created_by_user_id, created_at, updated_at
+		) VALUES ('change_freeze', 'Rollout Canary Freeze', 'drill', 0, 1, 0, ?, utc_timestamp(6) - interval 1 minute, utc_timestamp(6) + interval 1 hour, ?, utc_timestamp(6), utc_timestamp(6))
+	`, prodEnvID, adminUserID)
+	if err != nil {
+		t.Fatalf("insert change freeze window: %v", err)
+	}
+	freezeID, _ := freezeRes.LastInsertId()
+	frozenExec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/sql-rollouts/%d/stages/2/execute", run.ID), editorToken, map[string]any{
+		"expectedStagePlansDigestSha256": s2Digest,
+		"totpCode":                       nextStepTOTPCode(t, editorTOTPSecret, clk),
+		"confirmCanary":                  true,
+	})
+	if frozenExec.Code != http.StatusConflict || !strings.Contains(frozenExec.Body.String(), `"change_freeze_active"`) {
+		t.Fatalf("stage 2 rest execute under freeze = %d %s, want 409 change_freeze_active", frozenExec.Code, frozenExec.Body.String())
+	}
+	var canaryConfirmedAt sql.NullTime
+	if err := db.QueryRow(`SELECT canary_confirmed_at FROM sql_rollout_run_targets WHERE id = ?`, run.Stages[1].Targets[0].ID).Scan(&canaryConfirmedAt); err != nil || canaryConfirmedAt.Valid {
+		t.Fatalf("canary_confirmed_at must stay NULL after rejected admission, got valid=%v err=%v", canaryConfirmedAt.Valid, err)
+	}
+	var canaryAuditCnt int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM audit_events WHERE event_type = 'sql_rollout.canary.confirmed'`).Scan(&canaryAuditCnt); err != nil || canaryAuditCnt != 0 {
+		t.Fatalf("expected 0 canary.confirmed audit rows after freeze rollback, got %d err=%v", canaryAuditCnt, err)
+	}
+	mustExec(t, db, fmt.Sprintf(`UPDATE governance_windows SET cancelled_at = utc_timestamp(6) WHERE id = %d`, freezeID))
+
 	// Stage 2 Target #2 with confirmCanary:true + fresh TOTP succeeds and completes entire rollout!
 	s2RestExec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/sql-rollouts/%d/stages/2/execute", run.ID), editorToken, map[string]any{
 		"expectedStagePlansDigestSha256": s2Digest,
@@ -983,5 +1086,48 @@ func TestV110Wave2_ProgressiveRolloutEndToEnd(t *testing.T) {
 	}
 	if rec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/sql-rollouts/%d/resume", failRun.ID), editorToken, map[string]any{}); rec.Code != http.StatusConflict {
 		t.Fatalf("resume failed rollout = %d %s, want 409", rec.Code, rec.Body.String())
+	}
+	// P1 #5: Failed rollout cannot be cancelled (409 sql_rollout_invalid_state).
+	if rec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/sql-rollouts/%d/cancel", failRun.ID), editorToken, map[string]any{}); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"sql_rollout_invalid_state"`) {
+		t.Fatalf("cancel failed rollout = %d %s, want 409 sql_rollout_invalid_state", rec.Code, rec.Body.String())
+	}
+
+	// P1 #5: Cancelling a rollout with unstarted child change_requests atomically cancels those children.
+	cancelRunRec := doWave2JSON(t, router, http.MethodPost, "/sql-rollouts", editorToken, map[string]any{
+		"pipelineId": dmlPipe.ID, "title": "Cancel unstarted children test", "changeType": "database_dml",
+		"riskLevel": "medium", "sql": "UPDATE orders SET status = 'cancelled_test' WHERE id = 1",
+	})
+	if cancelRunRec.Code != http.StatusCreated {
+		t.Fatalf("create cancel-test rollout: %d %s", cancelRunRec.Code, cancelRunRec.Body.String())
+	}
+	var cancelRun model.SQLRolloutRun
+	_ = json.Unmarshal(cancelRunRec.Body.Bytes(), &cancelRun)
+	cancelResp := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/sql-rollouts/%d/cancel", cancelRun.ID), editorToken, map[string]any{})
+	if cancelResp.Code != http.StatusOK {
+		t.Fatalf("cancel rollout = %d %s", cancelResp.Code, cancelResp.Body.String())
+	}
+	var cancelled model.SQLRolloutRun
+	_ = json.Unmarshal(cancelResp.Body.Bytes(), &cancelled)
+	if cancelled.Status != model.SQLRolloutStatusCancelled {
+		t.Fatalf("cancelled run status = %q, want cancelled", cancelled.Status)
+	}
+	for _, st := range cancelled.Stages {
+		for _, tgt := range st.Targets {
+			if tgt.ChangeStatus != model.ChangeStatusCancelled {
+				t.Fatalf("expected unstarted child change %d to be cancelled, got %q", tgt.ChangeRequestID, tgt.ChangeStatus)
+			}
+		}
+	}
+
+	// P1 #5: Resuming a paused rollout whose last child already succeeded transitions directly to completed.
+	mustExec(t, db, fmt.Sprintf(`UPDATE sql_rollout_runs SET status = 'paused', paused_reason = 'paused while final target ran' WHERE id = %d`, run.ID))
+	resumedCompletedRec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/sql-rollouts/%d/resume", run.ID), editorToken, map[string]any{})
+	if resumedCompletedRec.Code != http.StatusOK {
+		t.Fatalf("resume completed-while-paused rollout = %d %s", resumedCompletedRec.Code, resumedCompletedRec.Body.String())
+	}
+	var resumedCompleted model.SQLRolloutRun
+	_ = json.Unmarshal(resumedCompletedRec.Body.Bytes(), &resumedCompleted)
+	if resumedCompleted.Status != model.SQLRolloutStatusCompleted {
+		t.Fatalf("expected resumed all-succeeded rollout status=completed, got %q", resumedCompleted.Status)
 	}
 }

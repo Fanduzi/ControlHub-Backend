@@ -594,6 +594,9 @@ func (s *GitOpsSQLService) ProcessWebhook(
 	} else {
 		summary.StatementCount = lintRes.StatementCount
 		for _, f := range lintRes.Findings {
+			if f.RuleCode == sqllint.RuleSQLParseError {
+				summary.HasErrors = true
+			}
 			switch f.Severity {
 			case sqllint.SeverityCritical:
 				summary.CriticalCount++
@@ -789,8 +792,8 @@ func (s *GitOpsSQLService) AdoptRevision(
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
 		title = fmt.Sprintf("GitOps %s (%s)", rev.GitFilePath, rev.GitCommitSHA[:8])
-		if rs := []rune(title); len(rs) > model.MaxChangeTitleRunes {
-			title = string(rs[:model.MaxChangeTitleRunes])
+		if rs := []rune(title); len(rs) > model.MaxSQLRolloutTitleRunes {
+			title = string(rs[:model.MaxSQLRolloutTitleRunes])
 		}
 	}
 	desc := strings.TrimSpace(req.Description)

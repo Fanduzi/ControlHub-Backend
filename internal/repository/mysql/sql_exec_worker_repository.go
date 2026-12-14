@@ -549,7 +549,7 @@ func (r *SQLExecRepository) SweepExpiredRunningExecutions(ctx context.Context) (
 		if err := tx.Commit(); err != nil {
 			return 0, err
 		}
-		return 0, nil
+		return 0, r.reconcileStaleRolloutFailStops(ctx)
 	}
 
 	const msg = "worker lease expired after dispatch; manual reconciliation required"
@@ -593,31 +593,113 @@ func (r *SQLExecRepository) SweepExpiredRunningExecutions(ctx context.Context) (
 	}
 	for _, er := range expired {
 		r.notifySweptUnknown(er.engine, er.execMode, er.isRollback != 0)
-		// Propagate lease-expired unknown status as fail-stop to any parent rollout run
-		// in a separate short tx so SKIP LOCKED never inverts the rollout->change lock order.
-		r.failStopRolloutForSweptChange(ctx, er.changeID, msg)
 	}
-	return len(expired), nil
+	// Durably propagate any child fail-stop (including lease-expired unknown rows
+	// committed above or left behind by a prior transient error) to open parent
+	// rollout runs in separate short transactions so SKIP LOCKED never inverts
+	// the rollout->change lock order.
+	return len(expired), r.reconcileStaleRolloutFailStops(ctx)
 }
 
-func (r *SQLExecRepository) failStopRolloutForSweptChange(ctx context.Context, changeID uint64, reason string) {
-	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+// reconcileStaleRolloutFailStops durably heals any open rollout run whose child
+// execution already settled into a fail-stop state (failed/unknown/cancelled/rolled_back)
+// in case a prior post-commit sweep notification encountered a transient error.
+func (r *SQLExecRepository) reconcileStaleRolloutFailStops(ctx context.Context) error {
+	rows, err := r.db.QueryContext(ctx, `
+		select distinct r.id, ex.status, coalesce(ex.error_summary, '')
+		from sql_rollout_runs r
+		join sql_rollout_run_targets t on t.rollout_run_id = r.id
+		join change_sql_executions ex on ex.change_request_id = t.change_request_id
+		where r.status in ('draft', 'in_progress', 'paused')
+		  and ex.status in ('failed', 'unknown', 'cancelled', 'rolled_back')
+		order by r.id asc
+		limit 32
+	`)
 	if err != nil {
-		return
+		return err
 	}
-	defer func() { _ = tx.Rollback() }()
-	runID, _, linked, err := lockParentRolloutForChangeTx(ctx, tx, changeID)
-	if err != nil || !linked {
-		return
+	type staleItem struct {
+		runID  uint64
+		status string
+		reason string
 	}
-	dbNow, err := queryDBUTCNowTx(ctx, tx)
-	if err != nil {
-		return
+	var items []staleItem
+	seen := make(map[uint64]struct{})
+	for rows.Next() {
+		var it staleItem
+		if scanErr := rows.Scan(&it.runID, &it.status, &it.reason); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		if _, dup := seen[it.runID]; dup {
+			continue
+		}
+		seen[it.runID] = struct{}{}
+		items = append(items, it)
 	}
-	if err := syncParentRolloutAfterChildOutcomeTx(ctx, tx, runID, model.SQLExecStatusUnknown, reason, dbNow); err != nil {
-		return
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
 	}
-	_ = tx.Commit()
+	_ = rows.Close()
+
+	var firstErr error
+	for _, it := range items {
+		tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		var runStatus string
+		if err := tx.QueryRowContext(ctx, `select status from sql_rollout_runs where id = ? for update`, it.runID).Scan(&runStatus); err != nil {
+			_ = tx.Rollback()
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if runStatus != model.SQLRolloutStatusDraft && runStatus != model.SQLRolloutStatusInProgress && runStatus != model.SQLRolloutStatusPaused {
+			_ = tx.Rollback()
+			continue
+		}
+		var childStatus, childReason string
+		if err := tx.QueryRowContext(ctx, `
+			select ex.status, coalesce(ex.error_summary, '')
+			from sql_rollout_run_targets t
+			join change_sql_executions ex on ex.change_request_id = t.change_request_id
+			where t.rollout_run_id = ?
+			  and ex.status in ('failed', 'unknown', 'cancelled', 'rolled_back')
+			order by t.stage_ordinal asc, t.target_ordinal asc
+			limit 1
+		`, it.runID).Scan(&childStatus, &childReason); err != nil {
+			_ = tx.Rollback()
+			if !errors.Is(err, sql.ErrNoRows) && firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		dbNow, err := queryDBUTCNowTx(ctx, tx)
+		if err != nil {
+			_ = tx.Rollback()
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if err := syncParentRolloutAfterChildOutcomeTx(ctx, tx, it.runID, childStatus, childReason, dbNow); err != nil {
+			_ = tx.Rollback()
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if err := tx.Commit(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 func loadSQLExecSteps(ctx context.Context, q sqlQuerier, execID uint64) ([]model.ChangeSQLExecutionStep, error) {

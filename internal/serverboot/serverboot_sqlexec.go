@@ -65,6 +65,9 @@ func buildSQLExecSubsystems(
 	alertRateLimitRepo := mysql.NewAlertIngestRateLimitRepository(db)
 	gitopsSvc := service.NewGitOpsSQLService(gitopsRepo, alertRateLimitRepo, keyring, dsClient, RealClock{}).
 		WithSSRFPolicy(cfg.SQLExec.SSRFPolicy(), false)
+	if cfg.ConsoleOrigin != "" {
+		gitopsSvc.WithConsoleBaseURL(cfg.ConsoleOrigin)
+	}
 	rolloutRepo := mysql.NewSQLRolloutRepository(db, 0)
 	rolloutSvc := service.NewSQLRolloutService(rolloutRepo, planSvc, execSvc, RealClock{})
 	if metricsRegistry != nil {

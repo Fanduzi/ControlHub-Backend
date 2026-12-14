@@ -154,8 +154,12 @@ func (s *SQLExecService) AdmitExecution(
 	if err := RequireMFAForProductionTier(ctx, preflight.ParentEnvironmentTier); err != nil {
 		return model.ChangeSQLExecution{}, err
 	}
-	if preflight.TargetEnvironmentTier != "" {
-		tTier := preflight.TargetEnvironmentTier
+	effectiveTargetTier := preflight.TargetEnvironmentTier
+	if preflight.RolloutStageTouchesProduction {
+		effectiveTargetTier = model.EnvironmentTierProduction
+	}
+	if effectiveTargetTier != "" {
+		tTier := effectiveTargetTier
 		if err := RequireMFAForProductionTier(ctx, &tTier); err != nil {
 			return model.ChangeSQLExecution{}, err
 		}
@@ -173,7 +177,7 @@ func (s *SQLExecService) AdmitExecution(
 		return model.ChangeSQLExecution{}, ErrSQLExecPlanMismatch
 	}
 
-	stepUpProof, err := s.verifyStepUpIfRequired(ctx, actor.ID, preflight.ParentEnvironmentTier, preflight.TargetEnvironmentTier, req.TOTPCode)
+	stepUpProof, err := s.verifyStepUpIfRequired(ctx, actor.ID, preflight.ParentEnvironmentTier, effectiveTargetTier, req.TOTPCode)
 	if err != nil {
 		return model.ChangeSQLExecution{}, err
 	}

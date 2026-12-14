@@ -35,7 +35,15 @@ func (r *SQLExecRepository) ControlExecutionWithAudit(
 	dbNowStr := formatMySQLUTC(dbNow)
 
 	// Consistent lock order across all SQL execution TXs:
-	// change_requests FIRST, then change_sql_executions SECOND.
+	// sql_rollout_runs FIRST (when cancelling a rollout-linked child),
+	// change_requests SECOND, change_sql_executions THIRD.
+	var rolloutRunID uint64
+	if req.Action == model.SQLExecSignalCancel {
+		rolloutRunID, _, _, err = lockParentRolloutForChangeTx(ctx, tx, changeID)
+		if err != nil {
+			return model.ChangeSQLExecution{}, err
+		}
+	}
 	curChange, storedHash, err := lockScopedChangeRequestTx(ctx, tx, changeID)
 	if err != nil {
 		return model.ChangeSQLExecution{}, err
@@ -287,6 +295,9 @@ func (r *SQLExecRepository) ControlExecutionWithAudit(
 				return model.ChangeSQLExecution{}, pErr
 			}
 			if err := insertOutboxEventWithTypeTx(ctx, tx, "change_request", model.WebhookEventChangeCompleted, curChange.ID, nextChangeVer, fmt.Sprintf("change:%d:completed:v%d", curChange.ID, nextChangeVer), curChange.OwningTeamID, payloadJSON); err != nil {
+				return model.ChangeSQLExecution{}, err
+			}
+			if err := syncParentRolloutAfterChildOutcomeTx(ctx, tx, rolloutRunID, model.SQLExecStatusCancelled, cancelSummary, dbNow); err != nil {
 				return model.ChangeSQLExecution{}, err
 			}
 		default:

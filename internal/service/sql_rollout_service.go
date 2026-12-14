@@ -36,7 +36,6 @@ type SQLRolloutRepository interface {
 	CreateRunWithChildrenTx(ctx context.Context, actor AuthenticatedUser, req model.SQLRolloutCreateRequest, sqlSHA256 string, now time.Time) (model.SQLRolloutRun, error)
 	SubmitStageTx(ctx context.Context, actor AuthenticatedUser, runID uint64, stageOrdinal uint32, now time.Time) (model.SQLRolloutRun, error)
 	ApproveStageTx(ctx context.Context, actor AuthenticatedUser, runID uint64, stageOrdinal uint32, req model.SQLRolloutStageApproveRequest, now time.Time) (model.SQLRolloutRun, error)
-	ConfirmStageCanaryTx(ctx context.Context, actor AuthenticatedUser, runID uint64, stageOrdinal uint32, expectedDigest string, now time.Time) error
 	PauseRunTx(ctx context.Context, actor AuthenticatedUser, runID uint64, reason string, now time.Time) (model.SQLRolloutRun, error)
 	ResumeRunTx(ctx context.Context, actor AuthenticatedUser, runID uint64, now time.Time) (model.SQLRolloutRun, error)
 	CancelRunTx(ctx context.Context, actor AuthenticatedUser, runID uint64, now time.Time) (model.SQLRolloutRun, error)
@@ -50,6 +49,28 @@ type SQLRolloutPlanCompiler interface {
 // SQLRolloutExecAdmitter is the narrow interface satisfied by *SQLExecService.
 type SQLRolloutExecAdmitter interface {
 	AdmitExecution(ctx context.Context, actor AuthenticatedUser, changeID uint64, req model.ChangeSQLExecutionAdmitRequest) (model.ChangeSQLExecution, error)
+}
+
+// RolloutCanaryConfirm carries explicit operator canary confirmation into the
+// shared atomic SQL execution admission transaction so canary confirmation and
+// target admission commit or roll back together (never leaving orphaned confirmation).
+type RolloutCanaryConfirm struct {
+	RunID          uint64
+	StageOrdinal   uint32
+	ExpectedDigest string
+}
+
+type rolloutCanaryConfirmCtxKey struct{}
+
+// WithRolloutCanaryConfirm attaches atomic canary confirmation metadata to ctx.
+func WithRolloutCanaryConfirm(ctx context.Context, confirm RolloutCanaryConfirm) context.Context {
+	return context.WithValue(ctx, rolloutCanaryConfirmCtxKey{}, confirm)
+}
+
+// RolloutCanaryConfirmFromContext returns attached atomic canary confirmation metadata.
+func RolloutCanaryConfirmFromContext(ctx context.Context) (RolloutCanaryConfirm, bool) {
+	v, ok := ctx.Value(rolloutCanaryConfirmCtxKey{}).(RolloutCanaryConfirm)
+	return v, ok
 }
 
 // ComputeStagePlansDigest computes the canonical SHA-256 over all targets of a
@@ -368,20 +389,25 @@ func (s *SQLRolloutService) ExecuteStage(
 	}
 
 	// Enforce explicit human canary confirmation before target #2+ in canary_then_rest stages.
+	// Attach confirmation to the admission context so canary confirmation and child
+	// execution admission commit or roll back atomically inside the same TX.
+	admitCtx := ctx
 	if stage.StageMode == model.SQLRolloutStageModeCanaryThenRest && nextTarget.TargetOrdinal > 1 {
 		canary := stage.Targets[0]
 		if canary.CanaryConfirmedAt == nil {
 			if !req.ConfirmCanary {
 				return model.SQLRolloutStageExecuteResponse{}, ErrSQLRolloutStageGateBlocked
 			}
-			if cErr := s.repo.ConfirmStageCanaryTx(ctx, actor, runID, stageOrdinal, req.ExpectedStagePlansDigestSHA256, s.clock.Now().UTC().Truncate(time.Microsecond)); cErr != nil {
-				return model.SQLRolloutStageExecuteResponse{}, cErr
-			}
+			admitCtx = WithRolloutCanaryConfirm(ctx, RolloutCanaryConfirm{
+				RunID:          runID,
+				StageOrdinal:   stageOrdinal,
+				ExpectedDigest: req.ExpectedStagePlansDigestSHA256,
+			})
 		}
 	}
 
 	// Delegate admission to first-class v1.9.0 SQLExecService.AdmitExecution (fresh prod Step-Up TOTP + freeze + shared rollout gate).
-	exec, err := s.execSvc.AdmitExecution(ctx, actor, nextTarget.ChangeRequestID, model.ChangeSQLExecutionAdmitRequest{
+	exec, err := s.execSvc.AdmitExecution(admitCtx, actor, nextTarget.ChangeRequestID, model.ChangeSQLExecutionAdmitRequest{
 		ExpectedPlanSHA256:   nextTarget.LatestPlanSHA256,
 		TOTPCode:             req.TOTPCode,
 		FreezeOverride:       req.FreezeOverride,

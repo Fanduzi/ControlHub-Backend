@@ -410,6 +410,10 @@ func (r *GitOpsSQLRepository) RewrapGitOpsSQLSecretsWithAudit(
 		}
 		list = append(list, row)
 	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("iterate gitops_sql_integrations for rewrap: %w", err)
+	}
 	_ = rows.Close()
 
 	res := model.QueryCredentialSecretRewrapResult{
@@ -430,15 +434,15 @@ func (r *GitOpsSQLRepository) RewrapGitOpsSQLSecretsWithAudit(
 			newTokCTArg = newTokCT
 			newTokKeyArg = newTokKey
 		}
-		// Lock-free CAS ensuring concurrent updates or rotations are never clobbered.
+		// Lock-free byte-exact CAS ensuring concurrent updates or rotations are never clobbered.
 		upd, uErr := r.db.ExecContext(ctx, `
 			update gitops_sql_integrations
 			set secret_ciphertext = ?, secret_key_id = ?,
 			    status_token_ciphertext = ?, status_token_key_id = ?,
 			    updated_at = utc_timestamp(6)
 			where id = ?
-			  and secret_ciphertext = ?
-			  and coalesce(status_token_ciphertext, '') = ?
+			  and secret_ciphertext collate utf8mb4_0900_bin = ?
+			  and coalesce(status_token_ciphertext, '') collate utf8mb4_0900_bin = ?
 		`, newSecCT, newSecKey, newTokCTArg, newTokKeyArg, row.ID, row.SecretCiphertext, row.StatusTokenCiphertext)
 		if uErr != nil {
 			return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("cas rewrap gitops_sql_integrations %d: %w", row.ID, uErr)
@@ -449,12 +453,15 @@ func (r *GitOpsSQLRepository) RewrapGitOpsSQLSecretsWithAudit(
 			res.SkippedCount++
 		}
 	}
-	if actorUserID > 0 {
-		_ = insertAuditEventWithChanges(ctx, r.db, actorUserID, 0, "gitops.sql_integration.secrets_rewrapped", "success", []model.AuditChange{
+	if actorUserID > 0 || res.RewrappedCount > 0 {
+		if err := insertStandaloneVaultAudit(ctx, r.db, actorUserID, "gitops.sql_integration.secrets_rewrapped", []model.AuditChange{
 			{Field: "vault.primaryKeyId", Operation: model.AuditChangeUpdate, After: primaryKeyID},
+			{Field: "vault.totalCount", Operation: model.AuditChangeUpdate, After: res.TotalCount},
 			{Field: "vault.rewrappedCount", Operation: model.AuditChangeUpdate, After: res.RewrappedCount},
 			{Field: "vault.skippedCount", Operation: model.AuditChangeUpdate, After: res.SkippedCount},
-		})
+		}); err != nil {
+			return model.QueryCredentialSecretRewrapResult{}, err
+		}
 	}
 	return res, nil
 }
@@ -602,7 +609,11 @@ func (r *GitOpsSQLRepository) IngestGitOpsWebhookTx(ctx context.Context, in serv
 		) values (?, ?, ?, ?, 'ingested', ?, ?, ?)
 	`, in.Integration.ID, in.DeliveryID, in.PayloadSHA256, revID, in.Payload.CommitSHA, prNumArg, nowStr); err != nil {
 		if isDuplicateKey(err) {
-			return model.GitOpsSQLRevision{}, false, service.ErrGitOpsWebhookDeliveryConflict
+			// Concurrent delivery won uk_gsd_integration_delivery: roll back our losing
+			// revision insert and inspect the committed winning delivery. Identical payload
+			// bytes return an idempotent duplicate receipt; differing bytes return 409 conflict.
+			_ = tx.Rollback()
+			return r.resolveConcurrentDeliveryWinner(ctx, in.Integration.ID, in.DeliveryID, in.PayloadSHA256)
 		}
 		return model.GitOpsSQLRevision{}, false, fmt.Errorf("insert gitops delivery: %w", err)
 	}
@@ -636,6 +647,33 @@ func (r *GitOpsSQLRepository) IngestGitOpsWebhookTx(ctx context.Context, in serv
 		return model.GitOpsSQLRevision{}, false, err
 	}
 	return rev, false, nil
+}
+
+func (r *GitOpsSQLRepository) resolveConcurrentDeliveryWinner(
+	ctx context.Context,
+	integrationID uint64,
+	deliveryID string,
+	payloadSHA256 string,
+) (model.GitOpsSQLRevision, bool, error) {
+	var (
+		winPayloadSHA string
+		winRevID      sql.Null[uint64]
+	)
+	if err := r.db.QueryRowContext(ctx, `
+		select payload_sha256, revision_id
+		from gitops_sql_deliveries
+		where integration_id = ? and delivery_id = ?
+	`, integrationID, deliveryID).Scan(&winPayloadSHA, &winRevID); err != nil {
+		return model.GitOpsSQLRevision{}, false, service.ErrGitOpsWebhookDeliveryConflict
+	}
+	if !strings.EqualFold(winPayloadSHA, payloadSHA256) || !winRevID.Valid {
+		return model.GitOpsSQLRevision{}, false, service.ErrGitOpsWebhookDeliveryConflict
+	}
+	rev, err := scanGitOpsRevision(r.db.QueryRowContext(ctx, `select `+gitOpsRevisionSelectCols+gitOpsRevisionBaseFrom+` where r.id = ?`, winRevID.V), false)
+	if err != nil {
+		return model.GitOpsSQLRevision{}, false, err
+	}
+	return rev, true, nil
 }
 
 func (r *GitOpsSQLRepository) UpdateGitOpsRevisionWritebackState(ctx context.Context, revisionID uint64, state string) error {

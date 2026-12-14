@@ -64,6 +64,8 @@ type fakeGitOpsRepo struct {
 	rec            *model.GitOpsSQLIntegrationRecord
 	ingested       bool
 	writebackState string
+	rev            *model.GitOpsSQLRevision
+	lastAdopt      *GitOpsSQLAdoptInput
 }
 
 func (f *fakeGitOpsRepo) ListGitOpsSQLIntegrations(context.Context) ([]model.GitOpsSQLIntegration, error) {
@@ -109,13 +111,28 @@ func (f *fakeGitOpsRepo) ListGitOpsSQLRevisions(context.Context, string, uint64,
 	return nil, nil
 }
 func (f *fakeGitOpsRepo) GetGitOpsSQLRevisionByID(context.Context, uint64) (*model.GitOpsSQLRevision, error) {
+	if f.rev != nil {
+		cp := *f.rev
+		return &cp, nil
+	}
 	return nil, ErrGitOpsRevisionNotFound
 }
 func (f *fakeGitOpsRepo) RejectGitOpsSQLRevisionWithAudit(context.Context, uint64, uint64) (model.GitOpsSQLRevision, error) {
 	return model.GitOpsSQLRevision{}, nil
 }
-func (f *fakeGitOpsRepo) AdoptGitOpsSQLRevisionTx(context.Context, GitOpsSQLAdoptInput) (model.SQLRolloutRun, error) {
-	return model.SQLRolloutRun{}, nil
+func (f *fakeGitOpsRepo) AdoptGitOpsSQLRevisionTx(_ context.Context, in GitOpsSQLAdoptInput) (model.SQLRolloutRun, error) {
+	cp := in
+	f.lastAdopt = &cp
+	return model.SQLRolloutRun{ID: 77, RunKey: "ROL-000077", Title: in.Title}, nil
+}
+
+type spyGitOpsStatusClient struct {
+	calls []GitOpsCommitStatusInput
+}
+
+func (s *spyGitOpsStatusClient) PostCommitStatus(_ context.Context, in GitOpsCommitStatusInput) error {
+	s.calls = append(s.calls, in)
+	return nil
 }
 
 func TestGitOpsWebhookAuthAndDigestVerification(t *testing.T) {
@@ -181,11 +198,80 @@ func TestGitOpsWebhookAuthAndDigestVerification(t *testing.T) {
 	}, badDigestBody); !errors.Is(err, ErrValidationFailed) {
 		t.Fatalf("mismatched sqlSha256 err = %v, want ErrValidationFailed", err)
 	}
+
+	// P1 #8: Broken SQL returning SQL_PARSE_ERROR must set HasErrors=true and send "failure" commit status.
+	tokCT, _, err := kr.Encrypt(GitOpsSQLStatusTokenAAD(intKey), "ghp_unit_status_token_0123456789")
+	if err != nil {
+		t.Fatalf("Encrypt status token: %v", err)
+	}
+	repo.rec.HasStatusToken = true
+	repo.rec.StatusTokenCiphertext = &tokCT
+	statusSpy := &spyGitOpsStatusClient{}
+	svc.WithStatusClient(statusSpy)
+	brokenBody := []byte(`{"repoFullName":"acme/orders","branch":"feat/broken","commitSha":"` + strings.Repeat("b", 40) + `","filePath":"migrations/002_broken.sql","sqlDialect":"mysql","sql":"SELECT FROM WHERE )("}`)
+	mac3 := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac3.Write(brokenBody)
+	brokenRes, err := svc.ProcessWebhook(context.Background(), "10.0.0.1", intKey, GitOpsSQLWebhookHeaders{
+		DeliveryID: "del-3", GitHubSignature: "sha256=" + hex.EncodeToString(mac3.Sum(nil)),
+	}, brokenBody)
+	if err != nil {
+		t.Fatalf("broken SQL webhook err = %v", err)
+	}
+	if !brokenRes.LintSummary.HasErrors {
+		t.Fatalf("expected SQL_PARSE_ERROR to set HasErrors=true, got %+v", brokenRes.LintSummary)
+	}
+	if len(statusSpy.calls) != 1 || statusSpy.calls[0].State != "failure" {
+		t.Fatalf("expected commit status state=failure for broken SQL, got %+v", statusSpy.calls)
+	}
+
+	// P1 #9: Valid long Git file path must produce an auto-generated adoption title <= MaxSQLRolloutTitleRunes (160).
+	defPipe := uint64(9)
+	longPath := "migrations/" + strings.Repeat("deep_nested_segment_", 11) + "v1.sql"
+	repo.rev = &model.GitOpsSQLRevision{
+		ID: 42, RevisionKey: "GSR-000042", IntegrationID: 1, OwningTeamID: 1, DefaultPipelineID: &defPipe,
+		Status: model.GitOpsSQLRevisionPendingAdoption, GitRepo: "acme/orders", GitBranch: "main",
+		GitCommitSHA: strings.Repeat("c", 40), GitFilePath: longPath, SQLDialect: "mysql",
+	}
+	adopted, err := svc.AdoptRevision(context.Background(), AuthenticatedUser{ID: 7, Role: "editor"}, 42, model.GitOpsSQLAdoptRequest{
+		ChangeType: model.ChangeTypeDatabaseDDL,
+	})
+	if err != nil {
+		t.Fatalf("AdoptRevision long path err = %v", err)
+	}
+	if len([]rune(adopted.Title)) > model.MaxSQLRolloutTitleRunes || repo.lastAdopt == nil || len([]rune(repo.lastAdopt.Title)) > model.MaxSQLRolloutTitleRunes {
+		t.Fatalf("auto-generated adoption title exceeded %d runes: %d (%q)", model.MaxSQLRolloutTitleRunes, len([]rune(adopted.Title)), adopted.Title)
+	}
+}
+
+func TestSQLRolloutPipelineOrdinalValidation(t *testing.T) {
+	badStage := model.SQLRolloutPipelineCreateRequest{
+		Name: "ord-check", OwningTeamID: 1,
+		Stages: []model.SQLRolloutPipelineStage{{
+			StageOrdinal: 2, Name: "s1", StageMode: model.SQLRolloutStageModeSequential,
+			Targets: []model.SQLRolloutPipelineStageTarget{{
+				TargetResourceID: 1, DatabaseName: "app", ExecCredentialID: 1, ExecutionMode: model.SQLExecModeDMLSingleTX,
+			}},
+		}},
+	}
+	if err := badStage.Validate(); err == nil {
+		t.Fatalf("expected mismatched stageOrdinal=2 at index 0 to fail validation")
+	}
+	badTarget := model.SQLRolloutPipelineCreateRequest{
+		Name: "ord-check", OwningTeamID: 1,
+		Stages: []model.SQLRolloutPipelineStage{{
+			StageOrdinal: 1, Name: "s1", StageMode: model.SQLRolloutStageModeSequential,
+			Targets: []model.SQLRolloutPipelineStageTarget{{
+				TargetOrdinal: 3, TargetResourceID: 1, DatabaseName: "app", ExecCredentialID: 1, ExecutionMode: model.SQLExecModeDMLSingleTX,
+			}},
+		}},
+	}
+	if err := badTarget.Validate(); err == nil {
+		t.Fatalf("expected mismatched targetOrdinal=3 at index 0 to fail validation")
+	}
 }
 
 type fakeRolloutRepo struct {
-	run             model.SQLRolloutRun
-	canaryConfirmed bool
+	run model.SQLRolloutRun
 }
 
 func (f *fakeRolloutRepo) ListPipelines(context.Context, uint64) ([]model.SQLRolloutPipeline, error) {
@@ -219,10 +305,6 @@ func (f *fakeRolloutRepo) SubmitStageTx(context.Context, AuthenticatedUser, uint
 func (f *fakeRolloutRepo) ApproveStageTx(context.Context, AuthenticatedUser, uint64, uint32, model.SQLRolloutStageApproveRequest, time.Time) (model.SQLRolloutRun, error) {
 	return f.run, nil
 }
-func (f *fakeRolloutRepo) ConfirmStageCanaryTx(context.Context, AuthenticatedUser, uint64, uint32, string, time.Time) error {
-	f.canaryConfirmed = true
-	return nil
-}
 func (f *fakeRolloutRepo) PauseRunTx(context.Context, AuthenticatedUser, uint64, string, time.Time) (model.SQLRolloutRun, error) {
 	return f.run, nil
 }
@@ -234,11 +316,15 @@ func (f *fakeRolloutRepo) CancelRunTx(context.Context, AuthenticatedUser, uint64
 }
 
 type spyExecAdmitter struct {
-	admitted []uint64
+	admitted       []uint64
+	canaryConfirms []RolloutCanaryConfirm
 }
 
-func (s *spyExecAdmitter) AdmitExecution(_ context.Context, _ AuthenticatedUser, changeID uint64, _ model.ChangeSQLExecutionAdmitRequest) (model.ChangeSQLExecution, error) {
+func (s *spyExecAdmitter) AdmitExecution(ctx context.Context, _ AuthenticatedUser, changeID uint64, _ model.ChangeSQLExecutionAdmitRequest) (model.ChangeSQLExecution, error) {
 	s.admitted = append(s.admitted, changeID)
+	if c, ok := RolloutCanaryConfirmFromContext(ctx); ok {
+		s.canaryConfirms = append(s.canaryConfirms, c)
+	}
 	return model.ChangeSQLExecution{ID: 99, ChangeRequestID: changeID, Status: model.SQLExecStatusQueued}, nil
 }
 
@@ -301,7 +387,7 @@ func TestSQLRolloutServiceExecuteStageGuards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("valid ExecuteStage err = %v", err)
 	}
-	if !repo.canaryConfirmed || res.ChangeRequestID != 1002 || len(admitter.admitted) != 1 || admitter.admitted[0] != 1002 {
-		t.Fatalf("unexpected execute result: res=%+v admitted=%v canaryConfirmed=%v", res, admitter.admitted, repo.canaryConfirmed)
+	if len(admitter.canaryConfirms) != 1 || admitter.canaryConfirms[0].RunID != 5 || admitter.canaryConfirms[0].StageOrdinal != 1 || admitter.canaryConfirms[0].ExpectedDigest != digest || res.ChangeRequestID != 1002 || len(admitter.admitted) != 1 || admitter.admitted[0] != 1002 {
+		t.Fatalf("unexpected execute result: res=%+v admitted=%v canaryConfirms=%+v", res, admitter.admitted, admitter.canaryConfirms)
 	}
 }
