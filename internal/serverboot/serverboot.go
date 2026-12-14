@@ -444,6 +444,18 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	expectedSchemaVersion, _ := migrations.LatestVersion()
 	readinessChecker := mysql.NewReadinessChecker(db, expectedSchemaVersion)
 
+	schemaDiffSvc := service.NewSchemaDiffService(
+		accessResolver,
+		mysql.NewChangeRequestRepository(db),
+		queryExecutionRepo,
+		RealClock{},
+	).WithTargetPoolCache(targetPools).WithActiveQueryRegistry(queryExecutionSvc.ActiveQueryRegistry())
+	disclosureDiscoverySvc := service.NewDisclosureDiscoveryService(
+		accessResolver,
+		queryDisclosureRepo,
+		RealClock{},
+	).WithTargetPoolCache(targetPools)
+
 	loginRateLimiter := api.NewLoginRateLimiter(time.Now)
 	if db != nil {
 		loginRateLimiter.WithStore(mysql.NewLoginRateLimitRepository(db))
@@ -489,6 +501,8 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			StatusPageService:              ops.statusPageSvc,
 			SQLPrecheckService:             phase3.sqlPrecheckSvc,
 			TeamSQLSnippetService:          phase3.teamSQLSnippetSvc,
+			SchemaDiffService:              schemaDiffSvc,
+			DisclosureDiscoveryService:     disclosureDiscoverySvc,
 			DBDiagnosticsService:           dbDiagnosticsSvc,
 			DBExecCredentialService:        sqlExec.credSvc,
 			DBDDLRunnerService:             sqlExec.runnerSvc,

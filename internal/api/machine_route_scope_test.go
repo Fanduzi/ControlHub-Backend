@@ -323,6 +323,10 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"team sql snippet detail stays operator session only", http.MethodGet, "/query/team-snippets/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"team sql snippet update stays operator session only", http.MethodPatch, "/query/team-snippets/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"team sql snippet delete stays operator session only", http.MethodDelete, "/query/team-snippets/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"schema diff compare stays operator session only", http.MethodPost, "/query/schema-diff", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"schema diff create-change stays operator session only", http.MethodPost, "/query/schema-diff/create-change", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"disclosure discovery scan stays operator session only", http.MethodPost, "/admin/query-disclosure-policies/discover", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"disclosure discovery apply stays operator session only", http.MethodPost, "/admin/query-disclosure-policies/apply-suggestions", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"db diag credentials list stays operator session only", http.MethodGet, "/admin/db-diagnostic-credentials", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"db diag credentials create stays operator session only", http.MethodPost, "/admin/db-diagnostic-credentials", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"db diag credential update stays operator session only", http.MethodPut, "/admin/db-diagnostic-credentials/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
@@ -402,6 +406,8 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.StatusPageService = &stubStatusPageBoundaryAPI{}
 			server.deps.SQLPrecheckService = &stubSQLPrecheckBoundaryAPI{}
 			server.deps.TeamSQLSnippetService = &stubTeamSnippetBoundaryAPI{}
+			server.deps.SchemaDiffService = &stubSchemaDiffBoundaryAPI{}
+			server.deps.DisclosureDiscoveryService = &stubDisclosureDiscoveryBoundaryAPI{}
 			server.deps.DBDiagnosticsService = &stubDBDiagnosticsBoundaryAPI{}
 			server.deps.DBExecCredentialService = &stubDBExecCredentialBoundaryAPI{}
 			server.deps.DBDDLRunnerService = &stubDBDDLRunnerBoundaryAPI{}
@@ -568,6 +574,8 @@ func TestPersonalSRERouteScopeBudgetAndMFAMatrix(t *testing.T) {
 		server.deps.ServiceSLOService = &stubServiceSLOBoundaryAPI{}
 		server.deps.SQLPrecheckService = &stubSQLPrecheckBoundaryAPI{}
 		server.deps.TeamSQLSnippetService = &stubTeamSnippetBoundaryAPI{}
+		server.deps.SchemaDiffService = &stubSchemaDiffBoundaryAPI{}
+		server.deps.DisclosureDiscoveryService = &stubDisclosureDiscoveryBoundaryAPI{}
 		server.deps.DBDiagnosticsService = &stubDBDiagnosticsBoundaryAPI{}
 		return NewRouter(server.deps)
 	}
@@ -671,6 +679,10 @@ func TestPersonalSRERouteScopeBudgetAndMFAMatrix(t *testing.T) {
 		{http.MethodGet, "/query/team-snippets/1", model.MachineScopeOpsRead},
 		{http.MethodPatch, "/query/team-snippets/1", model.MachineScopeOpsRead},
 		{http.MethodDelete, "/query/team-snippets/1", model.MachineScopeOpsRead},
+		{http.MethodPost, "/query/schema-diff", model.MachineScopeOpsRead},
+		{http.MethodPost, "/query/schema-diff/create-change", model.MachineScopeOpsRead},
+		{http.MethodPost, "/admin/query-disclosure-policies/discover", model.MachineScopeOpsRead},
+		{http.MethodPost, "/admin/query-disclosure-policies/apply-suggestions", model.MachineScopeOpsRead},
 		{http.MethodGet, "/admin/db-diagnostic-credentials", model.MachineScopeOpsRead},
 		{http.MethodPost, "/admin/db-diagnostic-credentials", model.MachineScopeOpsRead},
 		{http.MethodPut, "/admin/db-diagnostic-credentials/1", model.MachineScopeOpsRead},

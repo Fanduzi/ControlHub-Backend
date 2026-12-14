@@ -49,9 +49,11 @@ type Dependencies struct {
 	ScheduledJobService     scheduledJobAPI
 	ExpiryRadarService      expiryRadarAPI
 	StatusPageService       statusPageAPI
-	SQLPrecheckService      sqlPrecheckAPI
-	TeamSQLSnippetService   teamSnippetAPI
-	DBDiagnosticsService    dbDiagnosticsAPI
+	SQLPrecheckService         sqlPrecheckAPI
+	TeamSQLSnippetService      teamSnippetAPI
+	SchemaDiffService          schemaDiffAPI
+	DisclosureDiscoveryService disclosureDiscoveryAPI
+	DBDiagnosticsService       dbDiagnosticsAPI
 	DBExecCredentialService dbExecCredentialAPI
 	DBDDLRunnerService      dbDDLRunnerAPI
 	SQLExecPlanService      sqlExecPlanAPI
@@ -414,16 +416,30 @@ func NewRouter(deps Dependencies) *chi.Mux {
 			r.Get("/query-targets/{id}/schema/relationship-map", handleGetRelationshipMap(deps.QuerySchemaService))
 		})
 	}
+	if deps.SchemaDiffService != nil {
+		router.Group(func(r chi.Router) {
+			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
+			r.Use(requireNonViewerActor(emitter))
+			r.Post("/query/schema-diff", handleSchemaDiffCompare(deps.SchemaDiffService))
+			r.Post("/query/schema-diff/create-change", handleSchemaDiffCreateChange(deps.SchemaDiffService))
+		})
+	}
 	// Query disclosure policy routes (Phase 38Q). All four require a fresh
 	// bearer token and the admin role (emitting unified authz.denied audits).
-	if deps.QueryDisclosureService != nil {
+	if deps.QueryDisclosureService != nil || deps.DisclosureDiscoveryService != nil {
 		router.Group(func(r chi.Router) {
 			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
 			r.Use(requireAdminActor(emitter))
-			r.Get("/query-disclosure-policies", handleListPolicies(deps.QueryDisclosureService))
-			r.Post("/query-disclosure-policies", handleCreatePolicy(deps.QueryDisclosureService))
-			r.Put("/query-disclosure-policies", handleUpdatePolicy(deps.QueryDisclosureService))
-			r.Delete("/query-disclosure-policies", handleDeletePolicy(deps.QueryDisclosureService))
+			if deps.QueryDisclosureService != nil {
+				r.Get("/query-disclosure-policies", handleListPolicies(deps.QueryDisclosureService))
+				r.Post("/query-disclosure-policies", handleCreatePolicy(deps.QueryDisclosureService))
+				r.Put("/query-disclosure-policies", handleUpdatePolicy(deps.QueryDisclosureService))
+				r.Delete("/query-disclosure-policies", handleDeletePolicy(deps.QueryDisclosureService))
+			}
+			if deps.DisclosureDiscoveryService != nil {
+				r.Post("/admin/query-disclosure-policies/discover", handleDisclosureDiscover(deps.DisclosureDiscoveryService))
+				r.Post("/admin/query-disclosure-policies/apply-suggestions", handleDisclosureApplySuggestions(deps.DisclosureDiscoveryService))
+			}
 		})
 	}
 	// Query saved statement routes (Phase 38R). All require a fresh

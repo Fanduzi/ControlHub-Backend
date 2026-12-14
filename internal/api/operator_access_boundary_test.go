@@ -79,6 +79,8 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	deps.StatusPageService = &stubStatusPageBoundaryAPI{}
 	deps.SQLPrecheckService = &stubSQLPrecheckBoundaryAPI{}
 	deps.TeamSQLSnippetService = &stubTeamSnippetBoundaryAPI{}
+	deps.SchemaDiffService = &stubSchemaDiffBoundaryAPI{}
+	deps.DisclosureDiscoveryService = &stubDisclosureDiscoveryBoundaryAPI{}
 	deps.DBDiagnosticsService = &stubDBDiagnosticsBoundaryAPI{}
 	deps.DBExecCredentialService = &stubDBExecCredentialBoundaryAPI{}
 	deps.DBDDLRunnerService = &stubDBDDLRunnerBoundaryAPI{}
@@ -336,6 +338,8 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 	deps.StatusPageService = &stubStatusPageBoundaryAPI{}
 	deps.SQLPrecheckService = &stubSQLPrecheckBoundaryAPI{}
 	deps.TeamSQLSnippetService = &stubTeamSnippetBoundaryAPI{}
+	deps.SchemaDiffService = &stubSchemaDiffBoundaryAPI{}
+	deps.DisclosureDiscoveryService = &stubDisclosureDiscoveryBoundaryAPI{}
 	deps.DBDiagnosticsService = &stubDBDiagnosticsBoundaryAPI{}
 	deps.DBExecCredentialService = &stubDBExecCredentialBoundaryAPI{}
 	deps.DBDDLRunnerService = &stubDBDDLRunnerBoundaryAPI{}
@@ -751,6 +755,14 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"name":"Boundary Snippet","engineType":"mysql","statement":"SELECT 1","owningTeamId":1}`
 	case "PATCH /query/team-snippets/{id}":
 		return `{"expectedVersion":1,"name":"Boundary Snippet v2"}`
+	case "POST /query/schema-diff":
+		return `{"sourceTargetId":22,"sourceDatabase":"orders_stg","targetTargetId":23,"targetDatabase":"orders_prod"}`
+	case "POST /query/schema-diff/create-change":
+		return `{"sourceTargetId":22,"sourceDatabase":"orders_stg","targetTargetId":23,"targetDatabase":"orders_prod","expectedDiffSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","selectedStatementOrdinal":1}`
+	case "POST /admin/query-disclosure-policies/discover":
+		return `{"targetResourceId":22,"databaseName":"orders"}`
+	case "POST /admin/query-disclosure-policies/apply-suggestions":
+		return `{"targetResourceId":22,"databaseName":"orders","expectedScanSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","items":[{"policyId":1,"objectName":"users","columnName":"email","action":"tighten_to_masked"}]}`
 	case "POST /admin/db-diagnostic-credentials":
 		return `{"name":"boundary-mysql-ro","engine":"mysql","credentialKind":"diagnostic_ro","dsn":"diag_ro:pw@tcp(10.0.0.10:3306)/?tls=true"}`
 	case "PUT /admin/db-diagnostic-credentials/{id}":
@@ -1952,4 +1964,45 @@ func (*stubDBDDLRunnerBoundaryAPI) RenewLease(context.Context, model.DBDDLRunner
 }
 func (*stubDBDDLRunnerBoundaryAPI) CompleteJob(_ context.Context, _ model.DBDDLRunner, execID uint64, req model.DDLRunnerCompleteRequest) (model.DDLRunnerCompleteResponse, error) {
 	return model.DDLRunnerCompleteResponse{ExecutionID: execID, Status: req.Outcome}, nil
+}
+
+type stubSchemaDiffBoundaryAPI struct{}
+
+func (*stubSchemaDiffBoundaryAPI) Compare(_ context.Context, _ service.AuthenticatedUser, req model.SchemaDiffRequest) (model.SchemaDiffResponse, error) {
+	return model.SchemaDiffResponse{
+		ContractVersion: "v1",
+		EngineFamily:    "mysql",
+		Source:          model.SchemaDiffEndpointSummary{TargetResourceID: req.SourceTargetID, Engine: "mysql", Database: req.SourceDatabase},
+		Target:          model.SchemaDiffEndpointSummary{TargetResourceID: req.TargetTargetID, Engine: "mysql", Database: req.TargetDatabase},
+		DiffSHA256:      strings.Repeat("a", 64),
+	}, nil
+}
+
+func (*stubSchemaDiffBoundaryAPI) CreateManagedChange(_ context.Context, actor service.AuthenticatedUser, req model.SchemaDiffCreateChangeRequest) (model.SchemaDiffCreateChangeResponse, error) {
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	resID := req.TargetTargetID
+	return model.SchemaDiffCreateChangeResponse{
+		Change: model.ChangeRequest{
+			ID: 1, ChangeKey: "CHG-000001", Title: "Schema sync", ChangeType: model.ChangeTypeDatabaseDDL,
+			ExecutionKind: model.ChangeExecutionKindManagedSQL, RiskLevel: model.ChangeRiskLow, Status: model.ChangeStatusDraft,
+			ResourceID: &resID, RequesterUserID: actor.ID, Version: 1, CreatedAt: now, UpdatedAt: now,
+		},
+		Precheck:               model.ChangeSQLPrecheck{ID: 1, ChangeRequestID: 1, Engine: "mysql", SQLText: "ALTER TABLE orders ADD COLUMN note VARCHAR(64) NULL", SQLSHA256: strings.Repeat("b", 64), StatementCount: 1, RiskLevel: "low", LiveCheckStatus: model.LiveCheckStatusNotRequested, CreatedByUserID: actor.ID, CreatedAt: now},
+		SuggestedExecutionMode: model.SQLExecModeMySQLInplace,
+		DiffSHA256:             req.ExpectedDiffSHA256,
+	}, nil
+}
+
+type stubDisclosureDiscoveryBoundaryAPI struct{}
+
+func (*stubDisclosureDiscoveryBoundaryAPI) Discover(_ context.Context, _ service.AuthenticatedUser, req model.DisclosureDiscoveryRequest) (model.DisclosureDiscoveryResponse, error) {
+	return model.DisclosureDiscoveryResponse{
+		RuleVersion: "v1", TargetResourceID: req.TargetResourceID, Engine: "mysql",
+		DatabaseName: req.DatabaseName, SchemaName: req.SchemaName,
+		ScanSHA256: strings.Repeat("a", 64), Items: []model.DisclosureDiscoveryItem{},
+	}, nil
+}
+
+func (*stubDisclosureDiscoveryBoundaryAPI) ApplySuggestions(_ context.Context, _ service.AuthenticatedUser, _ model.DisclosureDiscoveryApplyRequest) (model.DisclosureDiscoveryApplyResponse, error) {
+	return model.DisclosureDiscoveryApplyResponse{UpdatedToMaskedCount: 1, TotalTightenedCount: 1}, nil
 }

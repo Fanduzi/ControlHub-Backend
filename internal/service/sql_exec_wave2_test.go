@@ -304,3 +304,89 @@ func TestSQLExecService_ControlAndRollbackGovernance(t *testing.T) {
 		t.Fatalf("reconcile finalOutcome=rolled_back failed: %v", err)
 	}
 }
+
+func TestSQLExecPlanService_TiDBLintDialectMapping(t *testing.T) {
+	kr := newTestExecKeyring(t)
+	tidbCT, keyID, _ := kr.EncryptContext(context.Background(), DBExecCredentialAAD("11223344556677889900aabbccddeeff"), "exec:pw@tcp(10.0.0.12:4000)/appdb")
+	credRepo := &stubDBExecCredRepo{
+		creds: map[uint64]model.DBExecCredentialRecord{
+			3: {
+				DBExecCredential: model.DBExecCredential{
+					ID: 3, Name: "tidb-rw", ResourceID: 12, Engine: model.DBExecEngineTiDB,
+					BoundHost: "10.0.0.12", BoundPort: 4000, AllowedDatabases: []string{"appdb"},
+					AllowedModes:        []string{model.SQLExecModeTiDBNative, model.SQLExecModeDMLSingleTX},
+					MaxDMLRowsPerChange: 1000, KeyID: keyID, Enabled: true, PolicyVersion: 1,
+				},
+				SecretRef: "11223344556677889900aabbccddeeff", DSNCiphertext: tidbCT,
+			},
+		},
+		liveRes: map[uint64]DBExecLiveResourceInfo{
+			12: {ResourceID: 12, ResourceType: "database_instance", EnvironmentTier: model.EnvironmentTierStaging, ProfileHost: "10.0.0.12", ProfilePort: 4000},
+		},
+	}
+	stgTier := model.EnvironmentTierStaging
+	planRepo := &stubSQLExecPlanRepo{
+		parent: SQLExecPlanCompileParent{
+			ChangeID: 1, ChangeStatus: model.ChangeStatusDraft,
+			ChangeSpecSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			EnvironmentTier:  &stgTier,
+		},
+	}
+
+	svc := NewSQLExecPlanService(planRepo, credRepo, kr, config.SQLExecConfig{AllowPrivate: true}, nil, nil).WithTableInspector(
+		func(_ context.Context, engine, _, dbName, schemaName, tbl string, _ sqlexec.DSNPolicy, _ sqlexec.TargetPin) (sqlexec.TableSafetyMetadata, error) {
+			return sqlexec.TableSafetyMetadata{
+				Engine: engine, ServerFlavor: "tidb", EngineVersion: "7.5.2",
+				DatabaseName: dbName, SchemaName: schemaName, TableName: tbl,
+				Exists: true, IsBaseTable: true, StorageEngine: "InnoDB",
+				PrimaryKeyColumns: []string{"id"}, PrimaryKeyDataType: "int64",
+				Columns: map[string]sqlexec.ColumnMeta{
+					"id":     {Name: "id", DataType: "bigint"},
+					"status": {Name: "status", DataType: "varchar"},
+				},
+			}, nil
+		},
+	)
+
+	editor := AuthenticatedUser{ID: 7, Role: "editor"}
+
+	// 1. Inline SQL on a TiDB credential maps tidb -> mysql for sqllint while preserving PhysicalEngine=tidb.
+	inlinePlan, err := svc.CompileAndAttach(context.Background(), editor, 1, model.ChangeSQLExecutionPlanCreateRequest{
+		SQL:              "ALTER TABLE orders ADD COLUMN note VARCHAR(64) NULL",
+		ExecCredentialID: 3,
+		DatabaseName:     "appdb",
+		ExecutionMode:    model.SQLExecModeTiDBNative,
+	})
+	if err != nil {
+		t.Fatalf("compile inline TiDB DDL failed: %v", err)
+	}
+	if inlinePlan.PhysicalEngine != model.DBExecEngineTiDB || inlinePlan.ExecutionMode != model.SQLExecModeTiDBNative {
+		t.Fatalf("unexpected TiDB inline plan metadata: %+v", inlinePlan)
+	}
+
+	// 2. Pinned precheck (stored with sqllint dialect Engine="mysql") compiles cleanly against a TiDB credential.
+	precheckID := uint64(42)
+	targetID := uint64(12)
+	planRepo.parent.Precheck = &model.ChangeSQLPrecheck{
+		ID:               precheckID,
+		ChangeRequestID:  1,
+		ChangeSpecSHA256: planRepo.parent.ChangeSpecSHA256,
+		Engine:           "mysql",
+		TargetResourceID: &targetID,
+		DatabaseName:     "appdb",
+		SQLText:          "ALTER TABLE orders ADD INDEX idx_status (status)",
+		SQLSHA256:        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+	}
+	precheckPlan, err := svc.CompileAndAttach(context.Background(), editor, 1, model.ChangeSQLExecutionPlanCreateRequest{
+		PrecheckID:       &precheckID,
+		ExecCredentialID: 3,
+		DatabaseName:     "appdb",
+		ExecutionMode:    model.SQLExecModeTiDBNative,
+	})
+	if err != nil {
+		t.Fatalf("compile pinned TiDB precheck failed: %v", err)
+	}
+	if precheckPlan.PhysicalEngine != model.DBExecEngineTiDB || precheckPlan.ExecutionMode != model.SQLExecModeTiDBNative {
+		t.Fatalf("unexpected TiDB precheck plan metadata: %+v", precheckPlan)
+	}
+}

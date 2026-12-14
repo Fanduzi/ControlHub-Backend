@@ -1,0 +1,438 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/fan/controlhub/internal/dataclassification"
+	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/schemadiff"
+)
+
+type stubDiffTargetRepo struct {
+	targets []model.QueryTarget
+}
+
+func (r *stubDiffTargetRepo) ListQueryTargets(_ context.Context, q model.QueryTargetListQuery) ([]model.QueryTarget, int, error) {
+	if q.TargetID != 0 {
+		for _, t := range r.targets {
+			if t.ResourceID == q.TargetID {
+				return []model.QueryTarget{t}, 1, nil
+			}
+		}
+		return nil, 0, nil
+	}
+	return r.targets, len(r.targets), nil
+}
+
+type stubDiffCredStore struct {
+	creds map[uint64]model.QueryCredentialMetadata
+}
+
+func (s *stubDiffCredStore) GetCredential(_ context.Context, targetResourceID uint64, database string) (model.QueryCredentialMetadata, error) {
+	c, ok := s.creds[targetResourceID]
+	if !ok || (c.DatabaseName != "" && c.DatabaseName != database) {
+		return model.QueryCredentialMetadata{}, ErrSchemaConnectionNotFound
+	}
+	return c, nil
+}
+
+type stubDiffSecretResolver struct {
+	secrets map[string]string
+}
+
+func (s *stubDiffSecretResolver) Resolve(_ context.Context, ref string) (string, error) {
+	v, ok := s.secrets[ref]
+	if !ok {
+		return "", errors.New("missing secret")
+	}
+	return v, nil
+}
+
+type stubManagedDraftStore struct {
+	called int
+	last   ManagedSQLDraftCreateInput
+}
+
+func (s *stubManagedDraftStore) CreateManagedSQLDraftWithPrecheck(_ context.Context, in ManagedSQLDraftCreateInput) (model.ChangeRequest, model.ChangeSQLPrecheck, error) {
+	s.called++
+	s.last = in
+	resID := in.TargetResourceID
+	now := in.Now.UTC()
+	chg := model.ChangeRequest{
+		ID:              101,
+		ChangeKey:       "CHG-000101",
+		Title:           in.Title,
+		Description:     in.Description,
+		ChangeType:      in.ChangeType,
+		ExecutionKind:   model.ChangeExecutionKindManagedSQL,
+		RiskLevel:       in.RiskLevel,
+		Status:          model.ChangeStatusDraft,
+		ResourceID:      &resID,
+		RequesterUserID: in.Requester.ID,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	pre := model.ChangeSQLPrecheck{
+		ID:              201,
+		ChangeRequestID: 101,
+		Engine:          in.Precheck.Engine,
+		TargetResourceID: &resID,
+		DatabaseName:    in.Precheck.DatabaseName,
+		SchemaName:      in.Precheck.SchemaName,
+		SQLText:         in.Precheck.SQLText,
+		SQLSHA256:       in.Precheck.SQLSHA256,
+		StatementCount:  in.Precheck.StatementCount,
+		RiskLevel:       in.Precheck.RiskLevel,
+		LiveCheckStatus: in.Precheck.LiveCheckStatus,
+		CreatedByUserID: in.Requester.ID,
+		CreatedAt:       now,
+	}
+	return chg, pre, nil
+}
+
+type stubDiffAuditWriter struct {
+	events []string
+}
+
+func (w *stubDiffAuditWriter) InsertAuditEventWithChanges(_ context.Context, _ uint64, _ uint64, eventType string, _ string, _ []model.AuditChange) error {
+	w.events = append(w.events, eventType)
+	return nil
+}
+
+func TestSchemaDiffService_TwoSidedAuthzMFACrossFamilyAndStaleTOCTOU(t *testing.T) {
+	stgEnv := uint64(1)
+	prodEnv := uint64(2)
+	ownerA := uint64(10)
+	ownerB := uint64(20)
+
+	targets := &stubDiffTargetRepo{
+		targets: []model.QueryTarget{
+			{
+				ResourceID: 10, DisplayName: "tidb-stg", EnvironmentID: stgEnv, EnvironmentTier: model.EnvironmentTierStaging, OwnerID: ownerA,
+				ConnectionContext: model.QueryTargetConnectionContext{Engine: "tidb", Host: "10.0.0.10", Port: 4000, Environment: "staging"},
+			},
+			{
+				ResourceID: 20, DisplayName: "mysql-prod", EnvironmentID: prodEnv, EnvironmentTier: model.EnvironmentTierProduction, OwnerID: ownerA,
+				ConnectionContext: model.QueryTargetConnectionContext{Engine: "mysql", Host: "10.0.0.20", Port: 3306, Environment: "production"},
+			},
+			{
+				ResourceID: 30, DisplayName: "pg-stg", EnvironmentID: stgEnv, EnvironmentTier: model.EnvironmentTierStaging, OwnerID: ownerA,
+				ConnectionContext: model.QueryTargetConnectionContext{Engine: "postgresql", Host: "10.0.0.30", Port: 5432, Environment: "staging"},
+			},
+			{
+				ResourceID: 40, DisplayName: "other-team-mysql", EnvironmentID: stgEnv, EnvironmentTier: model.EnvironmentTierStaging, OwnerID: ownerB,
+				ConnectionContext: model.QueryTargetConnectionContext{Engine: "mysql", Host: "10.0.0.40", Port: 3306, Environment: "staging"},
+			},
+		},
+	}
+	creds := &stubDiffCredStore{
+		creds: map[uint64]model.QueryCredentialMetadata{
+			10: {ResourceID: 10, Engine: "tidb", CredentialRef: "REF_10", Enabled: true, EnvironmentPolicy: model.QueryEnvPolicyAllEnvironments},
+			20: {ResourceID: 20, Engine: "mysql", CredentialRef: "REF_20", Enabled: true, EnvironmentPolicy: model.QueryEnvPolicyAllEnvironments},
+			30: {ResourceID: 30, Engine: "postgresql", DatabaseName: "appdb", DefaultSchema: "public", CredentialRef: "REF_30", Enabled: true, EnvironmentPolicy: model.QueryEnvPolicyAllEnvironments},
+		},
+	}
+	secrets := &stubDiffSecretResolver{
+		secrets: map[string]string{
+			"REF_10": "ro:pw@tcp(10.0.0.10:4000)/appdb",
+			"REF_20": "ro:pw@tcp(10.0.0.20:3306)/appdb",
+			"REF_30": "postgres://ro:pw@10.0.0.30:5432/appdb?sslmode=disable",
+		},
+	}
+	resolver := NewTargetAccessResolver(targets, creds, secrets)
+	drafts := &stubManagedDraftStore{}
+	audits := &stubDiffAuditWriter{}
+	svc := NewSchemaDiffService(resolver, drafts, audits, fixedClock{now: time.Date(2026, 12, 14, 1, 0, 0, 0, time.UTC)})
+
+	targetSnapshots := map[uint64]schemadiff.Snapshot{
+		10: {
+			Endpoint: schemadiff.Endpoint{TargetResourceID: 10, Engine: "tidb", Database: "appdb"},
+			Tables: []schemadiff.TableMeta{
+				{
+					Name: "orders",
+					Columns: []schemadiff.ColumnMeta{
+						{Name: "id", OrdinalPosition: 1, DataType: "bigint", ColumnType: "bigint"},
+						{Name: "region", OrdinalPosition: 2, DataType: "varchar", ColumnType: "varchar(64)", Nullable: true, DefaultKind: schemadiff.DefaultNull},
+					},
+				},
+				{
+					Name:    "extra_src_tbl",
+					Columns: []schemadiff.ColumnMeta{{Name: "id", OrdinalPosition: 1, DataType: "bigint", ColumnType: "bigint"}},
+				},
+			},
+		},
+		20: {
+			Endpoint: schemadiff.Endpoint{TargetResourceID: 20, Engine: "mysql", Database: "appdb"},
+			Tables: []schemadiff.TableMeta{
+				{
+					Name:    "orders",
+					Columns: []schemadiff.ColumnMeta{{Name: "id", OrdinalPosition: 1, DataType: "bigint", ColumnType: "bigint"}},
+				},
+			},
+		},
+	}
+	svc.snapshotFn = func(_ context.Context, bound BoundTargetAccess, _, _ string) (schemadiff.Snapshot, error) {
+		return targetSnapshots[bound.Target.ResourceID], nil
+	}
+
+	editor := AuthenticatedUser{ID: 7, Role: "editor"}
+	scopedCtx := model.WithAccessScope(context.Background(), model.AccessScope{
+		Rules: []model.AccessScopeRule{{OwnerID: &ownerA}},
+	})
+
+	// 1. Two-sided 404 isolation: out-of-scope source OR target must both return ErrSchemaDiffTargetNotFound.
+	if _, err := svc.Compare(scopedCtx, editor, model.SchemaDiffRequest{SourceTargetID: 40, SourceDatabase: "appdb", TargetTargetID: 10, TargetDatabase: "appdb"}); !errors.Is(err, ErrSchemaDiffTargetNotFound) {
+		t.Fatalf("out-of-scope source returned %v, want ErrSchemaDiffTargetNotFound", err)
+	}
+	if _, err := svc.Compare(scopedCtx, editor, model.SchemaDiffRequest{SourceTargetID: 10, SourceDatabase: "appdb", TargetTargetID: 40, TargetDatabase: "appdb"}); !errors.Is(err, ErrSchemaDiffTargetNotFound) {
+		t.Fatalf("out-of-scope target returned %v, want ErrSchemaDiffTargetNotFound", err)
+	}
+
+	// 2. Production MFA policy blocks comparison if EITHER side is production without enrolled MFA.
+	noMFACtx := WithActorMFAState(scopedCtx, false, true)
+	if _, err := svc.Compare(noMFACtx, editor, model.SchemaDiffRequest{SourceTargetID: 20, SourceDatabase: "appdb", TargetTargetID: 10, TargetDatabase: "appdb"}); !errors.Is(err, ErrMFAEnrollmentRequired) {
+		t.Fatalf("prod source without MFA returned %v, want ErrMFAEnrollmentRequired", err)
+	}
+	if _, err := svc.Compare(noMFACtx, editor, model.SchemaDiffRequest{SourceTargetID: 10, SourceDatabase: "appdb", TargetTargetID: 20, TargetDatabase: "appdb"}); !errors.Is(err, ErrMFAEnrollmentRequired) {
+		t.Fatalf("prod target without MFA returned %v, want ErrMFAEnrollmentRequired", err)
+	}
+
+	// 3. Cross-family mismatch rejected cleanly with ErrSchemaDiffEngineMismatch.
+	mfaCtx := WithActorMFAState(scopedCtx, true, true)
+	if _, err := svc.Compare(mfaCtx, editor, model.SchemaDiffRequest{SourceTargetID: 10, SourceDatabase: "appdb", TargetTargetID: 30, TargetDatabase: "appdb"}); !errors.Is(err, ErrSchemaDiffEngineMismatch) {
+		t.Fatalf("cross-family tidb vs pg returned %v, want ErrSchemaDiffEngineMismatch", err)
+	}
+
+	// 4. Successful MySQL -> TiDB compare + preview-only block + stale digest block + valid create-change.
+	diffRes, err := svc.Compare(mfaCtx, editor, model.SchemaDiffRequest{
+		SourceTargetID: 10, SourceDatabase: "appdb", TargetTargetID: 20, TargetDatabase: "appdb",
+	})
+	if err != nil {
+		t.Fatalf("Compare failed: %v", err)
+	}
+	if diffRes.DiffSHA256 == "" || len(diffRes.Statements) < 2 {
+		t.Fatalf("unexpected diff response: %+v", diffRes)
+	}
+	var addColOrd, createTblOrd int
+	for _, st := range diffRes.Statements {
+		if st.OperationKind == "add_column" {
+			addColOrd = st.Ordinal
+		}
+		if st.OperationKind == "create_table" {
+			createTblOrd = st.Ordinal
+		}
+	}
+	if addColOrd == 0 || createTblOrd == 0 {
+		t.Fatalf("expected add_column and create_table statements, got %+v", diffRes.Statements)
+	}
+
+	// Preview-only CREATE TABLE cannot create a managed SQL change.
+	if _, err := svc.CreateManagedChange(mfaCtx, editor, model.SchemaDiffCreateChangeRequest{
+		SourceTargetID: 10, SourceDatabase: "appdb", TargetTargetID: 20, TargetDatabase: "appdb",
+		ExpectedDiffSHA256: diffRes.DiffSHA256, SelectedStatementOrdinal: createTblOrd,
+	}); !errors.Is(err, ErrSchemaDiffStatementNotEligible) {
+		t.Fatalf("create-change on create_table returned %v, want ErrSchemaDiffStatementNotEligible", err)
+	}
+
+	// Stale expectedDiffSha256 is rejected with ErrSchemaDiffStale before creating any draft.
+	if _, err := svc.CreateManagedChange(mfaCtx, editor, model.SchemaDiffCreateChangeRequest{
+		SourceTargetID: 10, SourceDatabase: "appdb", TargetTargetID: 20, TargetDatabase: "appdb",
+		ExpectedDiffSHA256: strings.Repeat("f", 64), SelectedStatementOrdinal: addColOrd,
+	}); !errors.Is(err, ErrSchemaDiffStale) {
+		t.Fatalf("stale diff digest returned %v, want ErrSchemaDiffStale", err)
+	}
+	if drafts.called != 0 {
+		t.Fatalf("draft store called %d times on stale digest, want 0", drafts.called)
+	}
+
+	// Valid create-change succeeds and audits counts-only + precheck SQL.
+	created, err := svc.CreateManagedChange(mfaCtx, editor, model.SchemaDiffCreateChangeRequest{
+		SourceTargetID: 10, SourceDatabase: "appdb", TargetTargetID: 20, TargetDatabase: "appdb",
+		ExpectedDiffSHA256: diffRes.DiffSHA256, SelectedStatementOrdinal: addColOrd,
+	})
+	if err != nil {
+		t.Fatalf("CreateManagedChange failed: %v", err)
+	}
+	if created.Change.ExecutionKind != model.ChangeExecutionKindManagedSQL || created.Precheck.SQLText == "" || created.SuggestedExecutionMode != model.SQLExecModeMySQLInplace {
+		t.Fatalf("unexpected CreateManagedChange result: %+v", created)
+	}
+	if strings.Contains(created.Change.Description, "ALTER TABLE") {
+		t.Fatalf("governance description must not embed raw SQL: %q", created.Change.Description)
+	}
+
+	// Verify reverse direction (target = TiDB #10) creates a draft with tidb -> mysql lint dialect and tidb_native_ddl mode!
+	diffToTiDB, err := svc.Compare(mfaCtx, editor, model.SchemaDiffRequest{
+		SourceTargetID: 20, SourceDatabase: "appdb", TargetTargetID: 10, TargetDatabase: "appdb", IncludeDestructive: true,
+	})
+	if err != nil {
+		t.Fatalf("Compare -> TiDB failed: %v", err)
+	}
+	var dropColTiDB int
+	for _, st := range diffToTiDB.Statements {
+		if st.OperationKind == "drop_column" && st.CompileEligible {
+			dropColTiDB = st.Ordinal
+			if st.SuggestedExecutionMode != model.SQLExecModeTiDBNative {
+				t.Fatalf("TiDB suggested mode = %q, want tidb_native_ddl", st.SuggestedExecutionMode)
+			}
+		}
+	}
+	if dropColTiDB == 0 {
+		t.Fatalf("expected compileEligible TiDB statement, got %+v", diffToTiDB.Statements)
+	}
+	createdTiDB, err := svc.CreateManagedChange(mfaCtx, editor, model.SchemaDiffCreateChangeRequest{
+		SourceTargetID: 20, SourceDatabase: "appdb", TargetTargetID: 10, TargetDatabase: "appdb",
+		IncludeDestructive: true, ExpectedDiffSHA256: diffToTiDB.DiffSHA256, SelectedStatementOrdinal: dropColTiDB,
+	})
+	if err != nil {
+		t.Fatalf("CreateManagedChange -> TiDB failed: %v", err)
+	}
+	if createdTiDB.Precheck.Engine != "mysql" || createdTiDB.SuggestedExecutionMode != model.SQLExecModeTiDBNative {
+		t.Fatalf("unexpected TiDB precheck/mode: %+v", createdTiDB)
+	}
+}
+
+type stubDiscoveryStore struct {
+	policies     []model.ResultDisclosurePolicy
+	scanAudits   int
+	applyCalled  int
+	applyErr     error
+	lastApplyReq []model.DisclosureDiscoveryApplyItem
+}
+
+func (s *stubDiscoveryStore) ListPoliciesByScope(_ context.Context, _ uint64, _, _ string) ([]model.ResultDisclosurePolicy, error) {
+	return s.policies, nil
+}
+func (s *stubDiscoveryStore) RecordDiscoveryScanAudit(_ context.Context, _, _ uint64, _ []model.AuditChange) error {
+	s.scanAudits++
+	return nil
+}
+func (s *stubDiscoveryStore) ApplyTighteningBatchWithAudit(_ context.Context, _, _ uint64, _, _ string, items []model.DisclosureDiscoveryApplyItem, _ []model.AuditChange) (model.DisclosureDiscoveryApplyResponse, error) {
+	s.applyCalled++
+	s.lastApplyReq = items
+	if s.applyErr != nil {
+		return model.DisclosureDiscoveryApplyResponse{}, s.applyErr
+	}
+	var resp model.DisclosureDiscoveryApplyResponse
+	for _, it := range items {
+		if it.Action == model.DisclosureTightenToMasked {
+			resp.UpdatedToMaskedCount++
+		} else {
+			resp.DeletedPolicyCount++
+		}
+	}
+	resp.TotalTightenedCount = len(items)
+	return resp, nil
+}
+
+func TestDisclosureDiscoveryService_TighteningOnlyAndStaleConflict(t *testing.T) {
+	stgEnv := uint64(1)
+	targets := &stubDiffTargetRepo{
+		targets: []model.QueryTarget{{
+			ResourceID: 22, DisplayName: "orders-pg", EnvironmentID: stgEnv, EnvironmentTier: model.EnvironmentTierStaging,
+			ConnectionContext: model.QueryTargetConnectionContext{Engine: "postgresql", Host: "10.0.0.22", Port: 5432, Environment: "staging"},
+		}},
+	}
+	creds := &stubDiffCredStore{
+		creds: map[uint64]model.QueryCredentialMetadata{
+			22: {ResourceID: 22, Engine: "postgresql", DatabaseName: "orders", DefaultSchema: "app", CredentialRef: "REF_22", Enabled: true, EnvironmentPolicy: model.QueryEnvPolicyAllEnvironments},
+		},
+	}
+	secrets := &stubDiffSecretResolver{
+		secrets: map[string]string{"REF_22": "postgres://ro:pw@10.0.0.22:5432/orders?sslmode=disable"},
+	}
+	resolver := NewTargetAccessResolver(targets, creds, secrets)
+	store := &stubDiscoveryStore{
+		policies: []model.ResultDisclosurePolicy{
+			{ID: 11, TargetResourceID: 22, DatabaseName: "orders", SchemaName: "app", ObjectName: "users", ColumnName: "email", Mode: model.ResultDisclosureRawCopyAllowed},
+			{ID: 12, TargetResourceID: 22, DatabaseName: "orders", SchemaName: "app", ObjectName: "users", ColumnName: "api_secret", Mode: model.ResultDisclosureRawCopyAllowed},
+			{ID: 13, TargetResourceID: 22, DatabaseName: "orders", SchemaName: "app", ObjectName: "users", ColumnName: "phone", Mode: model.ResultDisclosureMaskedNoCopy},
+		},
+	}
+
+	svc := NewDisclosureDiscoveryService(resolver, store, nil)
+	svc.catalogFn = func(_ context.Context, _ BoundTargetAccess, _, _ string) ([]dataclassification.ColumnMetadata, bool, int, error) {
+		return []dataclassification.ColumnMetadata{
+			{TableName: "users", ColumnName: "email", DataType: "character varying(255)"},
+			{TableName: "users", ColumnName: "api_secret", DataType: "text"},
+			{TableName: "users", ColumnName: "phone", DataType: "varchar(32)"},
+			{TableName: "users", ColumnName: "national_id", DataType: "varchar(64)"}, // unconfigured -> default blocked
+			{TableName: "users", ColumnName: "status", DataType: "varchar(16)"},
+		}, false, 1, nil
+	}
+
+	admin := AuthenticatedUser{ID: 1, Role: "admin"}
+	editor := AuthenticatedUser{ID: 7, Role: "editor"}
+
+	// Non-admin rejected cleanly.
+	if _, err := svc.Discover(context.Background(), editor, model.DisclosureDiscoveryRequest{
+		TargetResourceID: 22, DatabaseName: "orders", SchemaName: "app",
+	}); !errors.Is(err, ErrQueryCredentialForbidden) {
+		t.Fatalf("editor Discover returned %v, want ErrQueryCredentialForbidden", err)
+	}
+
+	// PG missing schema rejected cleanly (zero silent public fallback).
+	if _, err := svc.Discover(context.Background(), admin, model.DisclosureDiscoveryRequest{
+		TargetResourceID: 22, DatabaseName: "orders",
+	}); !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("PG missing schema returned %v, want ErrValidationFailed", err)
+	}
+
+	disc, err := svc.Discover(context.Background(), admin, model.DisclosureDiscoveryRequest{
+		TargetResourceID: 22, DatabaseName: "orders", SchemaName: "app",
+	})
+	if err != nil {
+		t.Fatalf("Discover failed: %v", err)
+	}
+	if disc.Summary.ExposedRawCount != 2 || disc.Summary.UnconfiguredBlocked != 1 || disc.Summary.AlreadyMaskedCount != 1 {
+		t.Fatalf("unexpected summary: %+v", disc.Summary)
+	}
+	if disc.Items[0].PolicyState != model.DisclosureDiscoveryStateExposedRaw || disc.Items[0].CurrentPolicyID == nil {
+		t.Fatalf("expected exposed_raw first with policyId, got %+v", disc.Items[0])
+	}
+	for _, it := range disc.Items {
+		if it.ColumnName == "api_secret" && it.RecommendedAction != model.DisclosureTightenDeleteRow {
+			t.Fatalf("expected credential_secret recommendedAction=%q, got %+v", model.DisclosureTightenDeleteRow, it)
+		}
+		if it.ColumnName == "national_id" && (it.Actionable || len(it.AllowedActions) != 0) {
+			t.Fatalf("unconfigured_blocked must NEVER be actionable: %+v", it)
+		}
+	}
+
+	// Attempting to apply on an unconfigured_blocked column (non-exposed_raw) is refused!
+	if _, err := svc.ApplySuggestions(context.Background(), admin, model.DisclosureDiscoveryApplyRequest{
+		TargetResourceID: 22, DatabaseName: "orders", SchemaName: "app",
+		ExpectedScanSHA256: disc.ScanSHA256,
+		Items:              []model.DisclosureDiscoveryApplyItem{{PolicyID: 999, ObjectName: "users", ColumnName: "national_id", Action: model.DisclosureTightenToMasked}},
+	}); !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("apply on unconfigured_blocked returned %v, want ErrValidationFailed", err)
+	}
+
+	// Stale expectedScanSha256 is refused with ErrDisclosureDiscoveryStale!
+	if _, err := svc.ApplySuggestions(context.Background(), admin, model.DisclosureDiscoveryApplyRequest{
+		TargetResourceID: 22, DatabaseName: "orders", SchemaName: "app",
+		ExpectedScanSHA256: strings.Repeat("e", 64),
+		Items:              []model.DisclosureDiscoveryApplyItem{{PolicyID: 11, ObjectName: "users", ColumnName: "email", Action: model.DisclosureTightenToMasked}},
+	}); !errors.Is(err, ErrDisclosureDiscoveryStale) {
+		t.Fatalf("stale scan digest returned %v, want ErrDisclosureDiscoveryStale", err)
+	}
+
+	// Valid tightening: mask email (ID 11) + delete api_secret raw policy (ID 12).
+	applied, err := svc.ApplySuggestions(context.Background(), admin, model.DisclosureDiscoveryApplyRequest{
+		TargetResourceID: 22, DatabaseName: "orders", SchemaName: "app",
+		ExpectedScanSHA256: disc.ScanSHA256,
+		Items: []model.DisclosureDiscoveryApplyItem{
+			{PolicyID: 11, ObjectName: "users", ColumnName: "email", Action: model.DisclosureTightenToMasked},
+			{PolicyID: 12, ObjectName: "users", ColumnName: "api_secret", Action: model.DisclosureTightenDeleteRow},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ApplySuggestions failed: %v", err)
+	}
+	if applied.UpdatedToMaskedCount != 1 || applied.DeletedPolicyCount != 1 || applied.TotalTightenedCount != 2 {
+		t.Fatalf("unexpected apply counts: %+v", applied)
+	}
+}
