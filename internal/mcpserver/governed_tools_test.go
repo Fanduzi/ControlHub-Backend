@@ -186,6 +186,40 @@ func TestV110Wave3GovernedMCPToolsRoundTrip(t *testing.T) {
 	}
 }
 
+func TestV110Wave3Regression_Incomplete201DraftReturnsUnconfirmedWithoutRetry(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"change":{"id":501,"status":"draft"}}`))
+	}))
+	defer srv.Close()
+
+	up, err := NewUpstream(srv.URL, "chmp_test.secret", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := connectInMemory(t, NewFullServer(up))
+	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
+		Name: "create_sql_change_draft",
+		Arguments: map[string]any{
+			"targetResourceId": 10, "databaseName": "orders_stg", "engine": "mysql",
+			"title": "Add index", "changeType": "database_ddl",
+			"sql": "ALTER TABLE orders ADD COLUMN note VARCHAR(32) NULL",
+		},
+	})
+	if err != nil {
+		t.Fatalf("CallTool transport err: %v", err)
+	}
+	if !res.IsError || !strings.Contains(toolResultText(t, res), "outcome unconfirmed") {
+		t.Fatalf("expected unconfirmed tool error, got isError=%v text=%s", res.IsError, toolResultText(t, res))
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected strictly 1 POST without retry, got %d", hits.Load())
+	}
+}
+
 func toolResultText(t *testing.T, res *mcp.CallToolResult) string {
 	t.Helper()
 	var parts []string

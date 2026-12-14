@@ -35,15 +35,18 @@ func handleSchemaDiffCompare(svc schemaDiffAPI, budget ...service.PersonalQueryB
 			return
 		}
 		var resp model.SchemaDiffResponse
-		if err := runPersonalSRECall(r.Context(), personalBudget, func(ctx context.Context) error {
+		if budgetErr, fnErr := runPersonalSRECallSplit(r.Context(), personalBudget, func(ctx context.Context) error {
 			var callErr error
 			resp, callErr = svc.Compare(ctx, actor, req)
 			return callErr
-		}); err != nil {
-			if writePersonalSREError(w, err) {
+		}); budgetErr != nil {
+			if writePersonalSREError(w, budgetErr) {
 				return
 			}
-			writeSchemaDiffError(w, err)
+			writeSchemaDiffError(w, budgetErr)
+			return
+		} else if fnErr != nil {
+			writeSchemaDiffError(w, fnErr)
 			return
 		}
 		if resp.TableDiffs == nil {

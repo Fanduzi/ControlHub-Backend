@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/service"
@@ -278,5 +279,43 @@ func TestV110Wave3MachineRouteScopeMatrix(t *testing.T) {
 				t.Fatalf("%s %s exhausted budget = %d retry=%q %s, want 429", tc.method, tc.path, rec.Code, rec.Header().Get("Retry-After"), rec.Body.String())
 			}
 		})
+	}
+}
+
+type rateLimitedSchemaDiffStub struct{ stubSchemaDiffBoundaryAPI }
+
+func (*rateLimitedSchemaDiffStub) Compare(context.Context, service.AuthenticatedUser, model.SchemaDiffRequest) (model.SchemaDiffResponse, error) {
+	return model.SchemaDiffResponse{}, service.ErrQueryRateLimited
+}
+
+type rateLimitedPrecheckStub struct{ stubSQLPrecheckBoundaryAPI }
+
+func (*rateLimitedPrecheckStub) Attach(context.Context, service.AuthenticatedUser, uint64, model.ChangeSQLPrecheckCreateRequest) (model.ChangeSQLPrecheck, error) {
+	return model.ChangeSQLPrecheck{}, service.ErrQueryRateLimited
+}
+
+func TestV110Wave3Regression_HumanConcurrency429PreservesRetryAfter5(t *testing.T) {
+	server := NewTestServer()
+	deps := server.deps
+	deps.AuthService = newMiddlewareAuthService("test-secret")
+	deps.SchemaDiffService = &rateLimitedSchemaDiffStub{}
+	deps.SQLPrecheckService = &rateLimitedPrecheckStub{}
+	router := NewRouter(deps)
+	editorToken := mintToken(t, "test-secret", 7, "editor", time.Now().UTC())
+
+	for _, tc := range []struct {
+		path, body, wantSubstr string
+	}{
+		{"/query/schema-diff", `{"sourceTargetId":10,"sourceDatabase":"a","targetTargetId":20,"targetDatabase":"b"}`, "live schema diff concurrency limit reached"},
+		{"/changes/1/sql-prechecks", `{"engine":"mysql","sql":"ALTER TABLE t ADD COLUMN c INT NULL"}`, "live SQL precheck concurrency limit reached"},
+	} {
+		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer "+editorToken)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") != "5" || !strings.Contains(rec.Body.String(), tc.wantSubstr) {
+			t.Fatalf("human POST %s = %d retry=%q body=%s, want 429 Retry-After=5 %q", tc.path, rec.Code, rec.Header().Get("Retry-After"), rec.Body.String(), tc.wantSubstr)
+		}
 	}
 }

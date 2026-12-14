@@ -87,15 +87,18 @@ func handleCreateChangeSQLDraft(svc mcpGovernanceAPI, budget service.PersonalQue
 			return
 		}
 		var resp model.ChangeSQLDraftCreateResponse
-		if err := runPersonalSRECall(r.Context(), budget, func(ctx context.Context) error {
+		if budgetErr, fnErr := runPersonalSRECallSplit(r.Context(), budget, func(ctx context.Context) error {
 			var callErr error
 			resp, callErr = svc.CreateSQLDraft(ctx, actor, req)
 			return callErr
-		}); err != nil {
-			if writePersonalSREError(w, err) {
+		}); budgetErr != nil {
+			if writePersonalSREError(w, budgetErr) {
 				return
 			}
-			writeSQLPrecheckError(w, err)
+			writeSQLPrecheckError(w, budgetErr)
+			return
+		} else if fnErr != nil {
+			writeSQLPrecheckError(w, fnErr)
 			return
 		}
 		writeJSON(w, http.StatusCreated, resp)
@@ -146,15 +149,18 @@ func handleExplainQueryDisclosure(svc mcpGovernanceAPI, budget service.PersonalQ
 		}
 
 		var resp model.DisclosureExplainResponse
-		if err := runPersonalSRECall(r.Context(), budget, func(ctx context.Context) error {
+		if budgetErr, fnErr := runPersonalSRECallSplit(r.Context(), budget, func(ctx context.Context) error {
 			var callErr error
 			resp, callErr = svc.ExplainDisclosure(ctx, actor, targetID, dbName, schemaName, tableName)
 			return callErr
-		}); err != nil {
-			if writePersonalSREError(w, err) {
+		}); budgetErr != nil {
+			if writePersonalSREError(w, budgetErr) {
 				return
 			}
-			writeSchemaDiffError(w, err)
+			writeSchemaDiffError(w, budgetErr)
+			return
+		} else if fnErr != nil {
+			writeSchemaDiffError(w, fnErr)
 			return
 		}
 		if resp.Columns == nil {

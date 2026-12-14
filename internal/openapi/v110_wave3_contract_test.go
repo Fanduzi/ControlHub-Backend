@@ -88,4 +88,17 @@ func TestOpenAPIContractV110Wave3AgentMCP(t *testing.T) {
 			t.Fatalf("missing component schema %s", name)
 		}
 	}
+
+	// 6. ChangeSQLDraftCreateRequest maxLength aligns with Go model limits (240 / 8000 / 4000) & SchemaDiffRequest exposes tablePrefix.
+	draftReq := doc.Components.Schemas["ChangeSQLDraftCreateRequest"].Value
+	for field, wantMax := range map[string]uint64{"title": 240, "description": 8000, "rollbackPlan": 4000} {
+		prop := draftReq.Properties[field].Value
+		if prop == nil || prop.MaxLength == nil || *prop.MaxLength != wantMax {
+			t.Fatalf("ChangeSQLDraftCreateRequest.%s.maxLength = %v, want %d", field, prop.MaxLength, wantMax)
+		}
+	}
+	diffReq := doc.Components.Schemas["SchemaDiffRequest"].Value
+	if tp := diffReq.Properties["tablePrefix"]; tp == nil || tp.Value == nil || tp.Value.MaxLength == nil || *tp.Value.MaxLength != 128 {
+		t.Fatalf("SchemaDiffRequest.tablePrefix must be documented with maxLength=128")
+	}
 }

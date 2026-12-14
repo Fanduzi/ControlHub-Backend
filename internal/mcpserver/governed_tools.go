@@ -81,7 +81,13 @@ func (c *client) createSQLChangeDraft(ctx context.Context, in model.ChangeSQLDra
 	}); err != nil {
 		return nil, err
 	}
-	if out.Change.ID == 0 || out.Change.Status != model.ChangeStatusDraft {
+	wantReviewPath := fmt.Sprintf("/changes/%d", out.Change.ID)
+	if out.Change.ID == 0 ||
+		out.Change.Status != model.ChangeStatusDraft ||
+		out.Change.ExecutionKind != model.ChangeExecutionKindManagedSQL ||
+		out.Precheck.ID == 0 ||
+		out.Precheck.ChangeRequestID != out.Change.ID ||
+		out.ReviewPath != wantReviewPath {
 		return nil, errSQLDraftUnconfirmed
 	}
 	return out, nil

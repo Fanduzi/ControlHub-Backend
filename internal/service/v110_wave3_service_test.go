@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -413,5 +414,134 @@ func TestV110Wave3QueryAccessRequestPersonalBoundaries(t *testing.T) {
 	}
 	if len(listed) != 1 || listed[0].RequesterUserID != 7 {
 		t.Fatalf("personal List leaked other user rows: %+v", listed)
+	}
+}
+
+func TestV110Wave3Regression_CapabilitiesAllNineScopes(t *testing.T) {
+	allScopes := []model.MachineScope{
+		model.MachineScopeInventoryRead,
+		model.MachineScopeRelationsRead,
+		model.MachineScopeGovernedSelect,
+		model.MachineScopeInvestigationsRead,
+		model.MachineScopeInvestigationsDraft,
+		model.MachineScopeOpsRead,
+		model.MachineScopePostmortemDraft,
+		model.MachineScopeSQLChangeDraft,
+		model.MachineScopeQueryAccessRequest,
+	}
+	for _, sc := range allScopes {
+		resp := model.BuildMCPCapabilities(10, "agent", 7, []model.MachineScope{sc})
+		enabledNonCap := 0
+		for _, item := range resp.AllowedActions {
+			if item.Action != "mcp.capabilities.read" && item.Enabled {
+				enabledNonCap++
+			}
+		}
+		if enabledNonCap == 0 {
+			t.Fatalf("scope %q enabled zero non-capability actions in BuildMCPCapabilities: %+v", sc, resp.AllowedActions)
+		}
+	}
+}
+
+func TestV110Wave3Regression_PersonalSchemaDiffOversizedCappedAndTablePrefix(t *testing.T) {
+	stgTarget := model.QueryTarget{
+		ResourceID: 10, ResourceName: "orders-stg", DisplayName: "Orders Staging", ResourceType: model.ResourceTypeDatabaseInstance,
+		EnvironmentTier:   model.EnvironmentTierStaging,
+		ConnectionContext: model.QueryTargetConnectionContext{Environment: "Staging", Engine: "mysql", Host: "127.0.0.1", Port: 3306},
+	}
+	devTarget := model.QueryTarget{
+		ResourceID: 11, ResourceName: "orders-dev", DisplayName: "Orders Dev", ResourceType: model.ResourceTypeDatabaseInstance,
+		EnvironmentTier:   model.EnvironmentTierDevelopment,
+		ConnectionContext: model.QueryTargetConnectionContext{Environment: "Development", Engine: "mysql", Host: "127.0.0.1", Port: 3306},
+	}
+	creds := map[uint64]model.QueryCredentialMetadata{
+		10: {ResourceID: 10, Engine: "mysql", CredentialRef: "STG_RO", Enabled: true, EnvironmentPolicy: model.QueryEnvPolicyNonProdOnly},
+		11: {ResourceID: 11, Engine: "mysql", CredentialRef: "DEV_RO", Enabled: true, EnvironmentPolicy: model.QueryEnvPolicyNonProdOnly},
+	}
+
+	// Reproduce reviewer's 30 tables x 80 visible int->bigint columns (>1.4 MiB un-capped).
+	var srcTables, dstTables []schemadiff.TableMeta
+	var stgPols, devPols []model.ResultDisclosurePolicy
+	for ti := 0; ti < 30; ti++ {
+		tName := "tbl_" + strings.Repeat("0", 2-len(string(rune('0'+ti/10)))) + string(rune('a'+ti%26)) + "_" + string(rune('0'+ti/10)) + string(rune('0'+ti%10))
+		var sCols, dCols []schemadiff.ColumnMeta
+		for ci := 0; ci < 80; ci++ {
+			cName := "col_" + string(rune('a'+ci/26)) + string(rune('a'+ci%26))
+			sCols = append(sCols, schemadiff.ColumnMeta{Name: cName, OrdinalPosition: ci + 1, DataType: "bigint", ColumnType: "bigint"})
+			dCols = append(dCols, schemadiff.ColumnMeta{Name: cName, OrdinalPosition: ci + 1, DataType: "int", ColumnType: "int"})
+			stgPols = append(stgPols, model.ResultDisclosurePolicy{TargetResourceID: 10, DatabaseName: "orders_stg", ObjectName: tName, ColumnName: cName, Mode: model.ResultDisclosureRawCopyAllowed})
+			devPols = append(devPols, model.ResultDisclosurePolicy{TargetResourceID: 11, DatabaseName: "orders_dev", ObjectName: tName, ColumnName: cName, Mode: model.ResultDisclosureRawCopyAllowed})
+		}
+		srcTables = append(srcTables, schemadiff.TableMeta{Name: tName, Columns: sCols})
+		dstTables = append(dstTables, schemadiff.TableMeta{Name: tName, Columns: dCols})
+	}
+	policies := &stubWave3DisclosurePolicyReader{policies: map[uint64][]model.ResultDisclosurePolicy{10: stgPols, 11: devPols}}
+	svc := NewSchemaDiffService(newWave3TestAccessResolver([]model.QueryTarget{stgTarget, devTarget}, creds), &stubManagedDraftStore{}, &stubDiffAuditWriter{}, nil).
+		WithDisclosurePolicyReader(policies)
+	svc.snapshotFn = func(_ context.Context, bound BoundTargetAccess, database, _ string) (schemadiff.Snapshot, error) {
+		if bound.Target.ResourceID == 10 {
+			return schemadiff.Snapshot{Endpoint: schemadiff.Endpoint{TargetResourceID: 10, Engine: "mysql", Database: database}, Tables: srcTables}, nil
+		}
+		return schemadiff.Snapshot{Endpoint: schemadiff.Endpoint{TargetResourceID: 11, Engine: "mysql", Database: database}, Tables: dstTables}, nil
+	}
+
+	personalCtx := WithActorMFAState(WithPersonalMachineCaller(context.Background(), 7, 77), true, false)
+	resp, err := svc.Compare(personalCtx, AuthenticatedUser{ID: 7, Role: "editor"}, model.SchemaDiffRequest{
+		SourceTargetID: 10, SourceDatabase: "orders_stg",
+		TargetTargetID: 11, TargetDatabase: "orders_dev",
+	})
+	if err != nil {
+		t.Fatalf("large personal Compare failed: %v", err)
+	}
+	if !resp.Truncated || resp.TruncationReason != "response_size_limit_exceeded_use_table_prefix" {
+		t.Fatalf("expected truncated=true with size reason, got truncated=%v reason=%q", resp.Truncated, resp.TruncationReason)
+	}
+	if len(resp.TableDiffs) == 0 || len(resp.Statements) == 0 || len(resp.DiffSHA256) != 64 {
+		t.Fatalf("expected non-empty bounded result and 64-hex digest, got tables=%d stmts=%d sha=%q", len(resp.TableDiffs), len(resp.Statements), resp.DiffSHA256)
+	}
+	if raw, mErr := json.Marshal(resp); mErr != nil || len(raw) > maxPersonalSchemaDiffBytes {
+		t.Fatalf("marshaled size = %d (err=%v), want <= %d", len(raw), mErr, maxPersonalSchemaDiffBytes)
+	}
+
+	// Narrowing via tablePrefix returns exact single table without truncation.
+	narrowResp, err := svc.Compare(personalCtx, AuthenticatedUser{ID: 7, Role: "editor"}, model.SchemaDiffRequest{
+		SourceTargetID: 10, SourceDatabase: "orders_stg",
+		TargetTargetID: 11, TargetDatabase: "orders_dev",
+		TablePrefix: srcTables[0].Name,
+	})
+	if err != nil {
+		t.Fatalf("narrowed Compare failed: %v", err)
+	}
+	if narrowResp.Truncated || len(narrowResp.TableDiffs) != 1 || narrowResp.TableDiffs[0].TableName != srcTables[0].Name {
+		t.Fatalf("narrowed Compare unexpected: truncated=%v tables=%d", narrowResp.Truncated, len(narrowResp.TableDiffs))
+	}
+}
+
+func TestV110Wave3Regression_DraftLengthBoundsMatchOpenAPI(t *testing.T) {
+	base := model.ChangeSQLDraftCreateRequest{
+		TargetResourceID: 10, DatabaseName: "orders_stg", Engine: "mysql",
+		Title: strings.Repeat("a", 240), Description: strings.Repeat("b", 8000),
+		ChangeType: model.ChangeTypeDatabaseDDL, SQL: "ALTER TABLE orders ADD COLUMN x INT NULL",
+	}
+	rb := strings.Repeat("c", 4000)
+	base.RollbackPlan = &rb
+	if err := base.Validate(); err != nil {
+		t.Fatalf("max-length draft should pass: %v", err)
+	}
+	overTitle := base
+	overTitle.Title = strings.Repeat("a", 241)
+	if err := overTitle.Validate(); err == nil {
+		t.Fatal("241-char title should fail")
+	}
+	overDesc := base
+	overDesc.Description = strings.Repeat("b", 8001)
+	if err := overDesc.Validate(); err == nil {
+		t.Fatal("8001-char description should fail")
+	}
+	overRB := strings.Repeat("c", 4001)
+	overRBReq := base
+	overRBReq.RollbackPlan = &overRB
+	if err := overRBReq.Validate(); err == nil {
+		t.Fatal("4001-char rollbackPlan should fail")
 	}
 }

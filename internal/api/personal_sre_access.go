@@ -41,6 +41,25 @@ func runPersonalSRECall(ctx context.Context, budget service.PersonalQueryBudget,
 	return fn(ctx)
 }
 
+// runPersonalSRECallSplit charges PersonalQueryBudget for personal machine
+// callers while keeping budget errors distinct from errors returned by fn so
+// service-level rate limits (e.g. live concurrency Retry-After: 5) are never
+// misreported as personal budget exhaustion (Retry-After: 1).
+func runPersonalSRECallSplit(ctx context.Context, budget service.PersonalQueryBudget, fn func(context.Context) error) (budgetErr error, fnErr error) {
+	if machine, ok := machinePrincipalFromContext(ctx); ok && machine.PersonalOwnerID > 0 {
+		var innerErr error
+		outerErr := service.ChargePersonalCallWithBudget(ctx, budget, machine.PersonalOwnerID, func(runCtx context.Context) error {
+			innerErr = fn(runCtx)
+			return nil
+		})
+		if outerErr != nil {
+			return outerErr, nil
+		}
+		return nil, innerErr
+	}
+	return nil, fn(ctx)
+}
+
 // enforcePersonalListProdMFA enforces ADR-2 / [W1-P0-4] on multi-entity and
 // aggregate SRE reads when invoked by a personal machine token whose owner lacks
 // MFA enrollment while RequireMFAForProductionAccess is active.

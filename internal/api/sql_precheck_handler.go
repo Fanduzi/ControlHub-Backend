@@ -129,15 +129,18 @@ func handleAttachChangeSQLPrecheck(svc sqlPrecheckAPI, budget ...service.Persona
 			return
 		}
 		var created model.ChangeSQLPrecheck
-		if err := runPersonalSRECall(r.Context(), personalBudget, func(ctx context.Context) error {
+		if budgetErr, fnErr := runPersonalSRECallSplit(r.Context(), personalBudget, func(ctx context.Context) error {
 			var callErr error
 			created, callErr = svc.Attach(ctx, actor, changeID, req)
 			return callErr
-		}); err != nil {
-			if writePersonalSREError(w, err) {
+		}); budgetErr != nil {
+			if writePersonalSREError(w, budgetErr) {
 				return
 			}
-			writeSQLPrecheckError(w, err)
+			writeSQLPrecheckError(w, budgetErr)
+			return
+		} else if fnErr != nil {
+			writeSQLPrecheckError(w, fnErr)
 			return
 		}
 		writeJSON(w, http.StatusCreated, created)

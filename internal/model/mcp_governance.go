@@ -132,6 +132,13 @@ func BuildMCPCapabilities(principalID uint64, principalName string, ownerID uint
 			Notes:         "Read-only incidents, changes, runbooks, dry-runs, SLOs, and SRE metrics.",
 		},
 		{
+			Action:        "investigations.read",
+			ToolName:      "list_investigations",
+			RequiredScope: string(MachineScopeInvestigationsRead),
+			Enabled:       has(MachineScopeInvestigationsRead),
+			Notes:         "Read-only deployment/service investigations and saved investigation runs within live AccessScope.",
+		},
+		{
 			Action:        "investigations.draft",
 			ToolName:      "save_investigation_draft",
 			RequiredScope: string(MachineScopeInvestigationsDraft),

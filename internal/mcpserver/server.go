@@ -14,7 +14,7 @@ import (
 // ServerOptions configures optional tool restrictions on NewFullServerWithOptions.
 type ServerOptions struct {
 	// AllowedTools restricts which full-stack MCP tools are registered.
-	// When empty, all 14 tools are registered. Unknown tool names fail closed.
+	// When empty, all 36 tools are registered. Unknown tool names fail closed.
 	AllowedTools []string
 }
 

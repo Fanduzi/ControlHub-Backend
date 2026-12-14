@@ -17,6 +17,7 @@ type SchemaDiffRequest struct {
 	TargetDatabase     string `json:"targetDatabase"`
 	TargetSchema       string `json:"targetSchema,omitempty"`
 	IncludeDestructive bool   `json:"includeDestructive,omitempty"`
+	TablePrefix        string `json:"tablePrefix,omitempty"`
 }
 
 // Validate checks shape bounds for SchemaDiffRequest. Engine-conditional PG
@@ -43,6 +44,11 @@ func (r SchemaDiffRequest) Validate() error {
 	}
 	if strings.TrimSpace(r.TargetSchema) != "" {
 		if _, err := ValidatePlainTextInput("targetSchema", r.TargetSchema, 1, MaxSQLExecDatabaseNameLen, false); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(r.TablePrefix) != "" {
+		if _, err := ValidatePlainTextInput("tablePrefix", r.TablePrefix, 1, MaxSQLExecDatabaseNameLen, false); err != nil {
 			return err
 		}
 	}

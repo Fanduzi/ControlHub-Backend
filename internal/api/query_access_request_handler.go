@@ -85,15 +85,22 @@ func handleCreateQueryAccessRequest(svc queryAccessRequestAPI, budget ...service
 			return
 		}
 		var created model.QueryAccessRequest
-		if err := runPersonalSRECall(r.Context(), personalBudget, func(ctx context.Context) error {
+		if budgetErr, fnErr := runPersonalSRECallSplit(r.Context(), personalBudget, func(ctx context.Context) error {
 			var callErr error
 			created, callErr = svc.Submit(ctx, caller, req)
 			return callErr
-		}); err != nil {
-			if writePersonalSREError(w, err) {
+		}); budgetErr != nil {
+			if writePersonalSREError(w, budgetErr) {
 				return
 			}
-			writeQueryAccessRequestError(w, err)
+			writeQueryAccessRequestError(w, budgetErr)
+			return
+		} else if fnErr != nil {
+			if errors.Is(fnErr, service.ErrMachineScopeDenied) || errors.Is(fnErr, service.ErrMFAEnrollmentRequired) {
+				writePersonalSREError(w, fnErr)
+				return
+			}
+			writeQueryAccessRequestError(w, fnErr)
 			return
 		}
 		writeJSON(w, http.StatusCreated, created)
@@ -129,15 +136,22 @@ func handleListQueryAccessRequests(svc queryAccessRequestAPI, budget ...service.
 			return
 		}
 		var items []model.QueryAccessRequest
-		if err := runPersonalSRECall(r.Context(), personalBudget, func(ctx context.Context) error {
+		if budgetErr, fnErr := runPersonalSRECallSplit(r.Context(), personalBudget, func(ctx context.Context) error {
 			var callErr error
 			items, callErr = svc.List(ctx, caller, filter)
 			return callErr
-		}); err != nil {
-			if writePersonalSREError(w, err) {
+		}); budgetErr != nil {
+			if writePersonalSREError(w, budgetErr) {
 				return
 			}
-			writeQueryAccessRequestError(w, err)
+			writeQueryAccessRequestError(w, budgetErr)
+			return
+		} else if fnErr != nil {
+			if errors.Is(fnErr, service.ErrMachineScopeDenied) || errors.Is(fnErr, service.ErrMFAEnrollmentRequired) {
+				writePersonalSREError(w, fnErr)
+				return
+			}
+			writeQueryAccessRequestError(w, fnErr)
 			return
 		}
 		if items == nil {

@@ -34244,6 +34244,10 @@ components:
           maxLength: 128
         includeDestructive:
           type: boolean
+        tablePrefix:
+          type: string
+          maxLength: 128
+          description: Optional case-insensitive table name prefix filter to narrow large schema comparisons.
     SchemaDiffEndpointSummary:
       type: object
       additionalProperties: false
@@ -35187,10 +35191,10 @@ components:
         title:
           type: string
           minLength: 1
-          maxLength: 160
+          maxLength: 240
         description:
           type: string
-          maxLength: 2000
+          maxLength: 8000
         changeType:
           type: string
           enum: [database_ddl, database_dml]
@@ -35199,7 +35203,7 @@ components:
           enum: [low, medium, high, critical]
         rollbackPlan:
           type: string
-          maxLength: 2000
+          maxLength: 4000
           nullable: true
         owningTeamId:
           type: integer

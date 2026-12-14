@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -425,6 +427,10 @@ func (s *SchemaDiffService) runAuthorizedCompare(
 			return empty, emptyDst, ErrSchemaBackendError
 		}
 	}
+	if prefix := strings.TrimSpace(req.TablePrefix); prefix != "" {
+		srcSnap = filterSnapshotByTablePrefix(srcSnap, prefix)
+		dstSnap = filterSnapshotByTablePrefix(dstSnap, prefix)
+	}
 
 	diffRes, err := schemadiff.ComputeWithValidator(srcSnap, dstSnap, req.IncludeDestructive, func(ep schemadiff.Endpoint, mode, sqlText string) error {
 		_, pErr := sqlexec.ParseDDLTarget(ep.Engine, mode, ep.Database, ep.Schema, sqlText)
@@ -469,6 +475,9 @@ func (s *SchemaDiffService) runAuthorizedCompare(
 		DiffSHA256:          diffRes.DiffSHA256,
 		TableDiffs:          diffRes.TableDiffs,
 		Statements:          diffRes.Statements,
+	}
+	if isPersonal {
+		boundPersonalSchemaDiffResponse(&resp)
 	}
 
 	if writeAudit && s.auditWriter != nil {
@@ -663,4 +672,103 @@ func (s *SchemaDiffService) registerActive(
 func isPGSystemSchema(schema string) bool {
 	lower := strings.ToLower(strings.TrimSpace(schema))
 	return lower == "pg_catalog" || lower == "information_schema" || strings.HasPrefix(lower, "pg_toast") || strings.HasPrefix(lower, "pg_temp")
+}
+
+// maxPersonalSchemaDiffBytes caps personal-token (MCP) Schema Diff JSON payloads
+// safely below mcpserver's 1 MiB transport cap while preserving usable bounded
+// diffs and signaling truncation via truncated=true + truncationReason.
+const maxPersonalSchemaDiffBytes = 768 * 1024
+
+func filterSnapshotByTablePrefix(snap schemadiff.Snapshot, prefix string) schemadiff.Snapshot {
+	needle := strings.ToLower(strings.TrimSpace(prefix))
+	if needle == "" {
+		return snap
+	}
+	out := snap
+	filtered := make([]schemadiff.TableMeta, 0, len(snap.Tables))
+	for _, tbl := range snap.Tables {
+		if strings.HasPrefix(strings.ToLower(tbl.Name), needle) {
+			filtered = append(filtered, tbl)
+		}
+	}
+	out.Tables = filtered
+	return out
+}
+
+func boundPersonalSchemaDiffResponse(resp *model.SchemaDiffResponse) {
+	if resp == nil {
+		return
+	}
+	raw, err := json.Marshal(resp)
+	if err != nil || len(raw) <= maxPersonalSchemaDiffBytes {
+		return
+	}
+
+	origDiffs := resp.TableDiffs
+	origStmts := resp.Statements
+
+	// Binary search the maximum prefix of tableDiffs (and their matching
+	// statements) whose marshaled response fits within maxPersonalSchemaDiffBytes.
+	buildForCount := func(n int) ([]schemadiff.TableDiff, []schemadiff.SynthesizedStatement) {
+		keptDiffs := make([]schemadiff.TableDiff, n)
+		copy(keptDiffs, origDiffs[:n])
+		allowed := make(map[string]struct{}, n)
+		for _, td := range keptDiffs {
+			allowed[td.TableName] = struct{}{}
+		}
+		keptStmts := make([]schemadiff.SynthesizedStatement, 0, len(origStmts))
+		for _, st := range origStmts {
+			if _, ok := allowed[st.TableName]; ok {
+				keptStmts = append(keptStmts, st)
+			}
+		}
+		return keptDiffs, keptStmts
+	}
+
+	resp.Truncated = true
+	resp.TruncationReason = "response_size_limit_exceeded_use_table_prefix"
+
+	lo, hi, best := 0, len(origDiffs), 0
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		resp.TableDiffs, resp.Statements = buildForCount(mid)
+		if b, mErr := json.Marshal(resp); mErr == nil && len(b) <= maxPersonalSchemaDiffBytes {
+			best = mid
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+
+	if best > 0 {
+		resp.TableDiffs, resp.Statements = buildForCount(best)
+	} else if len(origDiffs) > 0 {
+		// Even a single table's full column/statement list exceeded the budget;
+		// return a compact table-level summary without per-column/statement bloat.
+		summary := make([]schemadiff.TableDiff, 0, len(origDiffs))
+		for _, td := range origDiffs {
+			summary = append(summary, schemadiff.TableDiff{
+				TableName: td.TableName,
+				Status:    td.Status,
+			})
+		}
+		resp.TableDiffs = summary
+		resp.Statements = []schemadiff.SynthesizedStatement{}
+		for len(resp.TableDiffs) > 0 {
+			if b, mErr := json.Marshal(resp); mErr == nil && len(b) <= maxPersonalSchemaDiffBytes {
+				break
+			}
+			resp.TableDiffs = resp.TableDiffs[:len(resp.TableDiffs)/2]
+		}
+	} else {
+		resp.TableDiffs = []schemadiff.TableDiff{}
+		resp.Statements = []schemadiff.SynthesizedStatement{}
+	}
+
+	// Recompute deterministic digest over the bounded response payload.
+	resp.DiffSHA256 = ""
+	if canonical, mErr := json.Marshal(resp); mErr == nil {
+		sum := sha256.Sum256(canonical)
+		resp.DiffSHA256 = hex.EncodeToString(sum[:])
+	}
 }
