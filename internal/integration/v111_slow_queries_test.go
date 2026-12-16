@@ -262,6 +262,13 @@ func TestV111SlowQueries_LiveMySQLTopTrendsAndIndexDraftE2E(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = workloadDB.Close() })
 
+	// Reset MySQL's fixed-size performance_schema digest table (default 10,000
+	// slots) before running the workload: in a full integration suite running
+	// dozens of unique per-test schemas against one shared MySQL container,
+	// earlier tests exhaust performance_schema_digests_size and MySQL folds all
+	// subsequent digests into the NULL overflow bucket.
+	mustExec(t, adminDB, `TRUNCATE TABLE performance_schema.events_statements_summary_by_digest`)
+
 	var cnt int
 	if err := workloadDB.QueryRow(fmt.Sprintf(`SELECT COUNT(*) FROM orders_slow_demo WHERE customer_ref = '%s'`, sentinelLiteral)).Scan(&cnt); err != nil {
 		t.Fatalf("run workload query: %v", err)
