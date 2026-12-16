@@ -82,7 +82,7 @@ func mysqlSlowDigestNoiseFilterSQL() string {
 				AND LOWER(DIGEST_TEXT) NOT REGEXP '^[[:space:]]*(begin|commit|rollback)([[:space:]]|;|$)'
 				AND LOWER(DIGEST_TEXT) NOT REGEXP '^[[:space:]]*start[[:space:]]+transaction([[:space:]]|;|$)'
 				AND LOWER(DIGEST_TEXT) NOT REGEXP '^[[:space:]]*select[[:space:]]+@@'
-				AND LOWER(DIGEST_TEXT) NOT REGEXP '(^|[^a-z0-9_$])["` + "`" + `]?(performance_schema|information_schema|mysql|sys)["` + "`" + `]?[[:space:]]*[.]'
+				AND LOWER(DIGEST_TEXT) NOT REGEXP '(^|[^a-z0-9_$])(from|join|into|update|table)[[:space:]]+["` + "`" + `]?(performance_schema|information_schema|mysql|sys)["` + "`" + `]?[[:space:]]*[.]'
 			)
 		)`
 }

@@ -66,6 +66,9 @@ func TestIsSystemOrNoiseSlowDigest(t *testing.T) {
 		{"business DELETE from performance_schema_history table", "appdb", strPtr("DELETE FROM performance_schema_history WHERE id = ?")},
 		{"business SELECT from my_mysql schema", "appdb", strPtr("SELECT * FROM my_mysql.orders WHERE id = ?")},
 		{"business SELECT from app_sys schema", "appdb", strPtr("SELECT * FROM app_sys.events WHERE id = ?")},
+		{"business SELECT using sys table alias", "appdb", strPtr("SELECT sys.id FROM systems AS sys")},
+		{"business SELECT using backtick sys table alias", "appdb", strPtr("SELECT `sys` . `id` FROM `systems` AS `sys`")},
+		{"business UPDATE using sys table alias", "appdb", strPtr("UPDATE systems AS sys SET enabled = ? WHERE sys.id = ?")},
 		{"nil digest text in business schema", "appdb", nil},
 	}
 	for _, tc := range businessCases {

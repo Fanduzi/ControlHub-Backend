@@ -53,7 +53,7 @@ var (
 	reSlowDigestTxCmd      = regexp.MustCompile(`(?i)^\s*(?:begin|commit|rollback)(?:\s|;|$)`)
 	reSlowDigestStartTxCmd = regexp.MustCompile(`(?i)^\s*start\s+transaction(?:\s|;|$)`)
 	reSlowDigestSelectSys  = regexp.MustCompile(`(?i)^\s*select\s+@@`)
-	reSlowDigestSystemQual = regexp.MustCompile("(?i)(?:^|[^a-z0-9_$])[\"`]?(?:performance_schema|information_schema|mysql|sys)[\"`]?\\s*[.]")
+	reSlowDigestSystemQual = regexp.MustCompile("(?i)(?:^|[^a-z0-9_$])(?:from|join|into|update|table)\\s+[\"`]?(?:performance_schema|information_schema|mysql|sys)[\"`]?\\s*[.]")
 )
 
 // IsSystemSlowQuerySchema reports whether schemaName is a MySQL/TiDB internal
