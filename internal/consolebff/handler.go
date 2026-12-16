@@ -307,7 +307,9 @@ func (h *handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var backendResp map[string]any
-	if err := json.Unmarshal(rec.body.Bytes(), &backendResp); err != nil || backendResp == nil {
+	dec := json.NewDecoder(bytes.NewReader(rec.body.Bytes()))
+	dec.UseNumber()
+	if err := dec.Decode(&backendResp); err != nil || backendResp == nil {
 		writeBFFJSON(w, http.StatusServiceUnavailable, "service-unavailable")
 		return
 	}
@@ -316,6 +318,12 @@ func (h *handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if !tokenOK || token == "" || !roleOK {
 		writeBFFJSON(w, http.StatusServiceUnavailable, "service-unavailable")
 		return
+	}
+	var userID uint64
+	if rawUID, exists := backendResp["userId"]; exists && rawUID != nil {
+		if uid, ok := exactJSONUint64(rawUID); ok {
+			userID = uid
+		}
 	}
 	respEmail := email
 	if beEmail, ok := backendResp["email"].(string); ok && beEmail != "" {
@@ -329,6 +337,7 @@ func (h *handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 	sealed, err := Seal(SessionPayload{
 		Token:       token,
 		Role:        role,
+		UserID:      userID,
 		Email:       respEmail,
 		DisplayName: displayName,
 	}, cfg, h.now())
@@ -339,6 +348,7 @@ func (h *handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	setSessionCookie(w, sealed, cfg.SecureCookies, SessionMaxAgeSeconds)
 	writeJSONNoStore(w, http.StatusOK, identityResponse{
+		UserID:      userID,
 		Email:       respEmail,
 		DisplayName: displayName,
 		Role:        role,
@@ -354,6 +364,7 @@ func (h *handler) handleReadIdentity(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSONNoStore(w, http.StatusOK, identityResponse{
+		UserID:      payload.UserID,
 		Email:       payload.Email,
 		DisplayName: payload.DisplayName,
 		Role:        payload.Role,

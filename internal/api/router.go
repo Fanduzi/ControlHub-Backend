@@ -462,6 +462,7 @@ func NewRouter(deps Dependencies) *chi.Mux {
 				r.Get("/query-disclosure-policies", handleListPolicies(deps.QueryDisclosureService))
 				r.Post("/query-disclosure-policies", handleCreatePolicy(deps.QueryDisclosureService))
 				r.Put("/query-disclosure-policies", handleUpdatePolicy(deps.QueryDisclosureService))
+				r.Put("/query-disclosure-policies/bulk", handleBulkUpsertPolicies(deps.QueryDisclosureService))
 				r.Delete("/query-disclosure-policies", handleDeletePolicy(deps.QueryDisclosureService))
 			}
 			if deps.DisclosureDiscoveryService != nil {

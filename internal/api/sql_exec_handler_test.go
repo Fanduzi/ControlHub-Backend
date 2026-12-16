@@ -17,6 +17,9 @@ type errSQLExecCredAPI struct{ err error }
 func (e *errSQLExecCredAPI) ListCredentials(context.Context, service.AuthenticatedUser) (model.DBExecCredentialListResponse, error) {
 	return model.DBExecCredentialListResponse{}, e.err
 }
+func (e *errSQLExecCredAPI) ListScopedCredentials(context.Context, service.AuthenticatedUser, *uint64) (model.DBExecCredentialSummaryListResponse, error) {
+	return model.DBExecCredentialSummaryListResponse{}, e.err
+}
 func (e *errSQLExecCredAPI) CreateCredential(context.Context, service.AuthenticatedUser, model.DBExecCredentialCreateRequest) (model.DBExecCredential, error) {
 	return model.DBExecCredential{}, e.err
 }

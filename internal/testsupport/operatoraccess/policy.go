@@ -294,6 +294,7 @@ func All() []Operation {
 		{FreshAnyRole, "GET", "/databases/{id}/remediations", "/databases/22/remediations"},
 		{FreshAnyRole, "POST", "/databases/{id}/remediations", "/databases/22/remediations"},
 		// Phase 5 (v1.9.0 Wave 1): Controlled SQL Change Execution Engine Foundation (operator session only).
+		{FreshAnyRole, "GET", "/db-execution-credentials", "/db-execution-credentials"},
 		{RouterAdmin, "GET", "/admin/db-execution-credentials", "/admin/db-execution-credentials"},
 		{RouterAdmin, "POST", "/admin/db-execution-credentials", "/admin/db-execution-credentials"},
 		{RouterAdmin, "PUT", "/admin/db-execution-credentials/{id}", "/admin/db-execution-credentials/1"},
@@ -366,6 +367,7 @@ func All() []Operation {
 		{HandlerAdmin, "GET", "/query-disclosure-policies", "/query-disclosure-policies?targetResourceId=22"},
 		{HandlerAdmin, "POST", "/query-disclosure-policies", "/query-disclosure-policies"},
 		{HandlerAdmin, "PUT", "/query-disclosure-policies", "/query-disclosure-policies"},
+		{RouterAdmin, "PUT", "/query-disclosure-policies/bulk", "/query-disclosure-policies/bulk"},
 		{HandlerAdmin, "DELETE", "/query-disclosure-policies", "/query-disclosure-policies?targetResourceId=22&databaseName=orders&objectName=users&columnName=email"},
 		// Phase 6 (v1.10.0 Wave 1): Cross-Target Schema Diff & Tightening-Only Disclosure Auto-Discovery (operator session only).
 		{FreshAnyRole, "POST", "/query/schema-diff", "/query/schema-diff"},

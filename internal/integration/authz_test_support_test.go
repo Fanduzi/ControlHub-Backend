@@ -240,6 +240,16 @@ func (boundaryDisclosureStub) DeletePolicy(_ context.Context, _ uint64, _, _, _,
 	return nil
 }
 
+func (boundaryDisclosureStub) BulkUpsertPoliciesWithAudit(_ context.Context, _ uint64, req model.ResultDisclosurePolicyBulkRequest) (model.ResultDisclosurePolicyBulkResponse, error) {
+	return model.ResultDisclosurePolicyBulkResponse{
+		TargetResourceID: req.TargetResourceID,
+		DatabaseName:     req.DatabaseName,
+		SchemaName:       req.SchemaName,
+		Upserted:         len(req.Items),
+		Total:            len(req.Items),
+	}, nil
+}
+
 func (boundaryExecStub) DescribePersonalTable(context.Context, model.QueryExecutionIdentity, uint64, model.PersonalTableSchemaQuery) (model.PersonalTableSchemaResponse, error) {
 	return model.PersonalTableSchemaResponse{Tables: []model.PersonalSchemaTable{}}, nil
 }

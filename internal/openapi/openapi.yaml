@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ControlHub API
-  version: 1.12.0
+  version: 1.12.1
   description: >
     The Operator Access Boundary requires a Backend Bearer Credential for all
     operational APIs. Authenticated editors can read Inventory and use governed
@@ -4143,6 +4143,63 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
           description: Authenticated actor is not an admin
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Query target not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Unexpected server failure
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /query-disclosure-policies/bulk:
+    put:
+      summary: Bulk upsert or delete disclosure policies for one database/schema scope
+      operationId: bulkUpsertDisclosurePolicies
+      description: >
+        v1.12.1. Fresh global-admin operator-session-only endpoint (Cache-Control: no-store)
+        that atomically upserts raw_copy_allowed / masked_no_copy disclosure policies
+        and deletes any existing rows for mode="blocked" (never persisting a "blocked"
+        row, preserving the fail-closed absent=blocked invariant) in ONE database
+        transaction with ONE atomic query.disclosure_policy.bulk_updated audit event.
+        Accepts 1..200 unique (objectName, columnName) items. Machine credentials
+        are rejected with 403 machine_scope_denied.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DisclosurePolicyBulkRequest"
+      responses:
+        "200":
+          description: Bulk disclosure policy update summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DisclosurePolicyBulkResponse"
+        "400":
+          description: Invalid payload, empty/oversized items, duplicate scope, or engine scope mismatch
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global admin operator session required (machine credentials rejected)
           content:
             application/json:
               schema:
@@ -16906,6 +16963,17 @@ paths:
             minimum: 1
             maximum: 50
             default: 20
+        - name: includeSystem
+          in: query
+          required: false
+          description: >
+            When false (default), excludes system schemas (performance_schema,
+            information_schema, mysql, sys) and non-business administrative, DDL,
+            transaction-control, and system-probe digests. Set true to include
+            all digests.
+          schema:
+            type: boolean
+            default: false
       responses:
         "200":
           description: Live Top SQL slow query digests with risk tags and optional deltas
@@ -17246,6 +17314,59 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "502":
           description: Target database unreachable before remediation dispatch (db_diag_unreachable, including idempotent replays of an unreachable outcome)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /db-execution-credentials:
+    get:
+      summary: List scoped enabled SQL execution credentials (non-secret summary)
+      description: >
+        v1.12.1. Fresh operator-session-only endpoint (Cache-Control: no-store)
+        admitting only active editor and admin operators (rejects viewers and
+        machine credentials). Returns strictly non-secret summaries of enabled
+        execution credentials whose target resources are active (not archived)
+        and visible under the caller's live AccessScope. Never exposes host,
+        port, DSN, ciphertext, secretRef, or keyId.
+      operationId: listScopedDBExecutionCredentials
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: resourceId
+          in: query
+          required: false
+          description: Optional target database resource ID filter.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Scoped enabled execution credential summaries
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBExecCredentialSummaryListResponse"
+        "400":
+          description: Invalid resourceId query parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Non-viewer operator session required (viewers and machine credentials rejected)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Unexpected server failure
           content:
             application/json:
               schema:
@@ -21714,6 +21835,69 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/DisclosurePolicy"
+    DisclosurePolicyBulkItem:
+      type: object
+      required: [objectName, columnName, mode]
+      additionalProperties: false
+      properties:
+        objectName:
+          type: string
+          minLength: 1
+          maxLength: 128
+        columnName:
+          type: string
+          minLength: 1
+          maxLength: 128
+        mode:
+          type: string
+          enum: [raw_copy_allowed, masked_no_copy, blocked]
+          description: >
+            raw_copy_allowed or masked_no_copy upserts a policy row; blocked
+            deletes any existing row so absent=blocked stays fail-closed.
+    DisclosurePolicyBulkRequest:
+      type: object
+      required: [targetResourceId, databaseName, items]
+      additionalProperties: false
+      properties:
+        targetResourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        databaseName:
+          type: string
+          minLength: 1
+          maxLength: 128
+        schemaName:
+          type: string
+          maxLength: 128
+        items:
+          type: array
+          minItems: 1
+          maxItems: 200
+          items:
+            $ref: "#/components/schemas/DisclosurePolicyBulkItem"
+    DisclosurePolicyBulkResponse:
+      type: object
+      required: [targetResourceId, databaseName, upserted, deleted, total]
+      additionalProperties: false
+      properties:
+        targetResourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        databaseName:
+          type: string
+        schemaName:
+          type: string
+        upserted:
+          type: integer
+          minimum: 0
+        deleted:
+          type: integer
+          minimum: 0
+        total:
+          type: integer
+          minimum: 1
     ResultDisclosureMode:
       type: string
       description: >
@@ -22708,6 +22892,10 @@ components:
           type: integer
           format: int64
           nullable: true
+        actorEmail:
+          type: string
+          nullable: true
+          description: Verified human actor email when actorUserId is present; omitted or null for machine/system events.
         actorMachinePrincipalId:
           type: integer
           format: int64
@@ -23617,7 +23805,7 @@ components:
           type: object
           additionalProperties:
             type: string
-          description: Optional field-level validation details
+          description: Optional field-level validation details or server-resolved disclosure-blocked column reasons (missing_policy, clause_requires_raw, invalid_policy)
     QueryExecuteRequest:
       type: object
       required: [statement]
@@ -27872,6 +28060,24 @@ components:
         owningTeamName:
           type: string
           nullable: true
+        requesterEmail:
+          type: string
+          nullable: true
+        requesterDisplayName:
+          type: string
+          nullable: true
+        approverEmail:
+          type: string
+          nullable: true
+        approverDisplayName:
+          type: string
+          nullable: true
+        resourceName:
+          type: string
+          nullable: true
+        resourceDisplayName:
+          type: string
+          nullable: true
     ChangeRequestListResponse:
       type: object
       required: [items, pageInfo]
@@ -27899,6 +28105,11 @@ components:
         changeType:
           type: string
           enum: [deployment, config, database_ddl, database_dml, infrastructure, runbook, other]
+        executionKind:
+          type: string
+          enum: [manual, managed_sql]
+          default: manual
+          description: Optional execution kind; managed_sql is allowed only when changeType is database_dml or database_ddl.
         riskLevel:
           type: string
           enum: [low, medium, high, critical]
@@ -33894,6 +34105,48 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/DBExecCredential"
+    DBExecCredentialSummary:
+      type: object
+      additionalProperties: false
+      required: [id, name, resourceId, engine, allowedDatabases, allowedModes, maxDmlRowsPerChange, enabled]
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        name:
+          type: string
+        resourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        resourceName:
+          type: string
+        engine:
+          $ref: "#/components/schemas/DBExecEngine"
+        allowedDatabases:
+          type: array
+          items:
+            type: string
+        allowedModes:
+          type: array
+          items:
+            $ref: "#/components/schemas/SQLExecMode"
+        maxDmlRowsPerChange:
+          type: integer
+          minimum: 1
+          maximum: 500000
+        enabled:
+          type: boolean
+    DBExecCredentialSummaryListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBExecCredentialSummary"
     DBExecCredentialCreateRequest:
       type: object
       additionalProperties: false

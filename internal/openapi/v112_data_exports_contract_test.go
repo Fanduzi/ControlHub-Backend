@@ -13,8 +13,8 @@ func TestV112DataExportsOpenAPIContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse openapi.yaml: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.12.0" {
-		t.Fatalf("info.version = %v, want 1.12.0", doc.Info)
+	if doc.Info == nil || doc.Info.Version != "1.12.1" {
+		t.Fatalf("info.version = %v, want 1.12.1", doc.Info)
 	}
 
 	requiredPaths := map[string][]string{
@@ -52,7 +52,7 @@ func TestV112DataExportsOpenAPIContract(t *testing.T) {
 		t.Fatalf("GET /data-exports/{id}/download must declare application/zip 200 response")
 	}
 
-	// Verify all 5 new v1.12.0 controlled error codes exist and total count is 211.
+	// Verify all 5 new v1.12.1 controlled error codes exist and total count is 211.
 	errSchema := doc.Components.Schemas["ErrorResponse"]
 	if errSchema == nil || errSchema.Value == nil {
 		t.Fatalf("missing ErrorResponse schema")

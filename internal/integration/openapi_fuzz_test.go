@@ -511,6 +511,8 @@ func TestOpenAPIFuzz(t *testing.T) {
 		{http.MethodGet, "/databases/1/diagnostics/history"},
 		{http.MethodGet, "/databases/1/remediations"},
 		{http.MethodPost, "/databases/1/remediations"},
+		{http.MethodGet, "/db-execution-credentials"},
+		{http.MethodPut, "/query-disclosure-policies/bulk"},
 		{http.MethodGet, "/admin/db-execution-credentials"},
 		{http.MethodPost, "/admin/db-execution-credentials"},
 		{http.MethodPut, "/admin/db-execution-credentials/1"},

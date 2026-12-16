@@ -474,10 +474,10 @@ func (r *DBDiagnosticsRepository) RecordOverviewSnapshot(
 			summary_json, error_code
 		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, snap.ResourceID, lockedGen, snap.Engine, snap.ServerFlavor, capturedAt, finalStatus,
-		nullableUint64Ptr(snap.ActiveSessions), nullableUint64Ptr(snap.BlockedSessions),
-		nullableUint64Ptr(snap.MaxLockWaitMs), nullableUint64Ptr(snap.MaxTrxAgeSec),
-		nullableInt64Ptr(snap.ReplicationLagMs), nullableUint64Ptr(delta),
-		nullableFloat64Ptr(snap.PGXIDFreezeRatioPct), nullableUint64Ptr(snap.PGInactiveSlotCount),
+		nullableUint64MetricPtr(snap.ActiveSessions), nullableUint64MetricPtr(snap.BlockedSessions),
+		nullableUint64MetricPtr(snap.MaxLockWaitMs), nullableUint64MetricPtr(snap.MaxTrxAgeSec),
+		nullableInt64Ptr(snap.ReplicationLagMs), nullableUint64MetricPtr(delta),
+		nullableFloat64Ptr(snap.PGXIDFreezeRatioPct), nullableUint64MetricPtr(snap.PGInactiveSlotCount),
 		finalSummary, nullableStringPtr(snap.ErrorCode))
 	if err != nil {
 		return service.DBDiagOverviewSnapshotWriteResult{}, fmt.Errorf("insert db diagnostic snapshot: %w", err)

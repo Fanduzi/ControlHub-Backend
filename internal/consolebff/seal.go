@@ -1,6 +1,7 @@
 package consolebff
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -12,6 +13,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -35,6 +37,7 @@ const (
 type SessionPayload struct {
 	Token       string `json:"token"`
 	Role        string `json:"role"`
+	UserID      uint64 `json:"userId,omitempty"`
 	Email       string `json:"email,omitempty"`
 	DisplayName string `json:"displayName,omitempty"`
 	IAT         int64  `json:"iat"`
@@ -71,6 +74,7 @@ func Seal(session SessionPayload, cfg Config, now time.Time) (string, error) {
 	payload := SessionPayload{
 		Token:       session.Token,
 		Role:        session.Role,
+		UserID:      session.UserID,
 		Email:       session.Email,
 		DisplayName: session.DisplayName,
 		IAT:         iat,
@@ -162,7 +166,9 @@ func Unseal(value string, cfg Config, now time.Time) (SessionPayload, UnsealReas
 	}
 
 	var raw map[string]any
-	if err := json.Unmarshal(plaintext, &raw); err != nil || raw == nil {
+	dec := json.NewDecoder(bytes.NewReader(plaintext))
+	dec.UseNumber()
+	if err := dec.Decode(&raw); err != nil || raw == nil {
 		return SessionPayload{}, UnsealMalformed
 	}
 
@@ -173,6 +179,14 @@ func Unseal(value string, cfg Config, now time.Time) (SessionPayload, UnsealReas
 	role, ok := raw["role"].(string)
 	if !ok {
 		return SessionPayload{}, UnsealMalformed
+	}
+	var userID uint64
+	if v, exists := raw["userId"]; exists {
+		uid, ok := exactJSONUint64(v)
+		if !ok {
+			return SessionPayload{}, UnsealMalformed
+		}
+		userID = uid
 	}
 	var email string
 	if v, exists := raw["email"]; exists {
@@ -219,6 +233,7 @@ func Unseal(value string, cfg Config, now time.Time) (SessionPayload, UnsealReas
 	return SessionPayload{
 		Token:       token,
 		Role:        role,
+		UserID:      userID,
 		Email:       email,
 		DisplayName: displayName,
 		IAT:         iat,
@@ -227,9 +242,31 @@ func Unseal(value string, cfg Config, now time.Time) (SessionPayload, UnsealReas
 }
 
 func exactJSONInt64(v any) (int64, bool) {
-	f, ok := v.(float64)
-	if !ok || math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f {
+	switch n := v.(type) {
+	case json.Number:
+		i, err := strconv.ParseInt(n.String(), 10, 64)
+		return i, err == nil
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n {
+			return 0, false
+		}
+		return int64(n), true
+	default:
 		return 0, false
 	}
-	return int64(f), true
+}
+
+func exactJSONUint64(v any) (uint64, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		u, err := strconv.ParseUint(n.String(), 10, 64)
+		return u, err == nil
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n || n < 0 {
+			return 0, false
+		}
+		return uint64(n), true
+	default:
+		return 0, false
+	}
 }

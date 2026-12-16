@@ -229,9 +229,13 @@ func scanAuditEventsRows(rows *sql.Rows, total int) ([]model.AuditEvent, int, er
 			return nil, 0, fmt.Errorf("scan audit event: multiple actor identities")
 		}
 		if item.ActorUserID != nil {
+			email := strings.TrimSpace(userEmail.String)
+			if email != "" {
+				item.ActorEmail = &email
+			}
 			displayName := strings.TrimSpace(userDisplayName.String)
 			if displayName == "" {
-				displayName = strings.TrimSpace(userEmail.String)
+				displayName = email
 			}
 			if displayName == "" {
 				displayName = model.UnknownHistoryActorDisplayName

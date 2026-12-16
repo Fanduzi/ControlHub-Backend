@@ -43,6 +43,33 @@ func (r *stubDBExecCredRepo) ListCredentials(context.Context) ([]model.DBExecCre
 	return out, nil
 }
 
+func (r *stubDBExecCredRepo) ListScopedEnabledCredentials(_ context.Context, resourceID *uint64) ([]model.DBExecCredentialSummary, error) {
+	out := make([]model.DBExecCredentialSummary, 0, len(r.creds))
+	for _, c := range r.creds {
+		if !c.Enabled {
+			continue
+		}
+		if resourceID != nil && c.ResourceID != *resourceID {
+			continue
+		}
+		if info, ok := r.liveRes[c.ResourceID]; ok && info.Archived {
+			continue
+		}
+		out = append(out, model.DBExecCredentialSummary{
+			ID:                  c.ID,
+			Name:                c.Name,
+			ResourceID:          c.ResourceID,
+			ResourceName:        c.ResourceName,
+			Engine:              c.Engine,
+			AllowedDatabases:    c.AllowedDatabases,
+			AllowedModes:        c.AllowedModes,
+			MaxDMLRowsPerChange: c.MaxDMLRowsPerChange,
+			Enabled:             c.Enabled,
+		})
+	}
+	return out, nil
+}
+
 func (r *stubDBExecCredRepo) GetCredentialByID(_ context.Context, id uint64) (*model.DBExecCredentialRecord, error) {
 	c, ok := r.creds[id]
 	if !ok {
@@ -495,6 +522,7 @@ func TestSQLExecPlanServiceCompileAndDeltaScopeGate(t *testing.T) {
 	planRepo := &stubSQLExecPlanRepo{
 		parent: SQLExecPlanCompileParent{
 			ChangeID:         42,
+			ChangeType:       model.ChangeTypeDatabaseDML,
 			ChangeStatus:     model.ChangeStatusDraft,
 			ChangeSpecSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 			EnvironmentTier:  &tier,
@@ -896,5 +924,36 @@ func TestSQLPrecheckServiceRejectsNonDraftManagedSQL(t *testing.T) {
 	})
 	if !errors.Is(err, ErrChangeInvalidTransition) {
 		t.Fatalf("expected ErrChangeInvalidTransition when rechecking pending_approval managed_sql, got %v", err)
+	}
+}
+
+func TestSQLExecPlanService_RejectsNonSQLChangeTypeBeforePersistence(t *testing.T) {
+	kr := newTestExecKeyring(t)
+	tier := model.EnvironmentTierStaging
+	planRepo := &stubSQLExecPlanRepo{
+		parent: SQLExecPlanCompileParent{
+			ChangeID:         77,
+			ChangeType:       model.ChangeTypeConfig,
+			ChangeStatus:     model.ChangeStatusDraft,
+			ChangeSpecSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			EnvironmentTier:  &tier,
+		},
+	}
+	credRepo := &stubDBExecCredRepo{}
+	svc := NewSQLExecPlanService(planRepo, credRepo, kr, config.SQLExecConfig{AllowPrivate: true}, nil, nil)
+
+	maxRows := uint32(10)
+	_, err := svc.CompileAndAttach(context.Background(), AuthenticatedUser{ID: 5, Role: "editor"}, 77, model.ChangeSQLExecutionPlanCreateRequest{
+		ExecCredentialID: 1,
+		DatabaseName:     "appdb",
+		ExecutionMode:    model.SQLExecModeDMLSingleTX,
+		SQL:              "UPDATE orders SET status = 'archived' WHERE id = 1",
+		MaxAffectedRows:  &maxRows,
+	})
+	if !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("expected ErrValidationFailed for non-SQL changeType, got %v", err)
+	}
+	if planRepo.savedIn != nil {
+		t.Fatalf("expected SaveExecutionPlanWithAudit not to be called for non-SQL changeType, got %+v", planRepo.savedIn)
 	}
 }

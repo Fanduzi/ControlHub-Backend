@@ -72,6 +72,19 @@ func (s *stubQueryDisclosure) DeletePolicy(_ context.Context, targetResourceID u
 	return s.deleteErr
 }
 
+func (s *stubQueryDisclosure) BulkUpsertPoliciesWithAudit(_ context.Context, _ uint64, req model.ResultDisclosurePolicyBulkRequest) (model.ResultDisclosurePolicyBulkResponse, error) {
+	if s.updateErr != nil {
+		return model.ResultDisclosurePolicyBulkResponse{}, s.updateErr
+	}
+	return model.ResultDisclosurePolicyBulkResponse{
+		TargetResourceID: req.TargetResourceID,
+		DatabaseName:     req.DatabaseName,
+		SchemaName:       req.SchemaName,
+		Upserted:         len(req.Items),
+		Total:            len(req.Items),
+	}, nil
+}
+
 func newDisclosureRouter(stub queryDisclosureAPI) *chi.Mux {
 	deps := Dependencies{
 		AuthService:            service.NewAuthService(testAuthUsers, "qd-test-secret"),

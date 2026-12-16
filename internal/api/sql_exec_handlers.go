@@ -15,6 +15,7 @@ const sqlExecMaxBodyBytes = 128 * 1024
 
 type dbExecCredentialAPI interface {
 	ListCredentials(ctx context.Context, actor service.AuthenticatedUser) (model.DBExecCredentialListResponse, error)
+	ListScopedCredentials(ctx context.Context, actor service.AuthenticatedUser, resourceID *uint64) (model.DBExecCredentialSummaryListResponse, error)
 	CreateCredential(ctx context.Context, actor service.AuthenticatedUser, req model.DBExecCredentialCreateRequest) (model.DBExecCredential, error)
 	UpdateCredential(ctx context.Context, actor service.AuthenticatedUser, id uint64, req model.DBExecCredentialUpdateRequest) (model.DBExecCredential, error)
 	DeleteCredential(ctx context.Context, actor service.AuthenticatedUser, id uint64) error
@@ -50,6 +51,39 @@ func handleListDBExecCredentials(svc dbExecCredentialAPI) http.HandlerFunc {
 		}
 		if resp.Items == nil {
 			resp.Items = []model.DBExecCredential{}
+		}
+		writeJSON(w, http.StatusOK, resp)
+	}
+}
+
+func handleListScopedDBExecCredentials(svc dbExecCredentialAPI) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		actor, ok := actorFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+			return
+		}
+		var resourceID *uint64
+		if vals, exists := r.URL.Query()["resourceId"]; exists {
+			if len(vals) != 1 {
+				writeJSONError(w, http.StatusBadRequest, "validation_failed", "resourceId must be specified at most once")
+				return
+			}
+			parsed, err := parseUint64IDParam(vals[0], "resourceId")
+			if err != nil {
+				writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+				return
+			}
+			resourceID = &parsed
+		}
+		resp, err := svc.ListScopedCredentials(r.Context(), actor, resourceID)
+		if err != nil {
+			writeSQLExecError(w, err)
+			return
+		}
+		if resp.Items == nil {
+			resp.Items = []model.DBExecCredentialSummary{}
 		}
 		writeJSON(w, http.StatusOK, resp)
 	}

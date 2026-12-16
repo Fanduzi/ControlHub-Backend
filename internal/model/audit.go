@@ -55,6 +55,7 @@ type AuditExportResult struct {
 type AuditEvent struct {
 	ID                      uint64               `json:"id"`
 	ActorUserID             *uint64              `json:"actorUserId"`
+	ActorEmail              *string              `json:"actorEmail,omitempty"`
 	ActorMachinePrincipalID *uint64              `json:"actorMachinePrincipalId"`
 	Actor                   *QueryExecutionActor `json:"actor"`
 	TargetResourceID        *uint64              `json:"targetResourceId"`

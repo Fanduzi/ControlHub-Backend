@@ -85,101 +85,17 @@ func isInnoDBMetricEnabled(flavor string, stateCol sql.NullString) bool {
 	return strings.EqualFold(v, "enabled")
 }
 
-// CollectMySQLSlowDigests queries the top 20 normalized statement digests from
-// performance_schema.events_statements_summary_by_digest ordered by total
-// latency, strictly omitting QUERY_SAMPLE_TEXT and withholding DIGEST_TEXT if
-// any comment or literal token appears.
+// CollectMySQLSlowDigests queries the top 20 normalized business statement
+// digests from performance_schema.events_statements_summary_by_digest ordered
+// by total latency, filtering system schemas and non-business admin/DDL/probe
+// statements, strictly omitting QUERY_SAMPLE_TEXT, and withholding DIGEST_TEXT
+// if any comment or literal token appears.
 func CollectMySQLSlowDigests(ctx context.Context, db *sql.DB) (model.DBDiagSlowDigestsSummary, error) {
-	out := model.DBDiagSlowDigestsSummary{
-		Status: model.DBDiagCapUnknown,
-		Items:  []model.DBDiagSlowDigestItem{},
-	}
-
-	psEnabled, psErr := isPerformanceSchemaEnabled(ctx, db)
-	if psErr != nil {
-		return out, psErr
-	}
-	if !psEnabled {
-		out.Status = model.DBDiagCapDisabled
-		return out, nil
-	}
-
-	rows, err := db.QueryContext(ctx, `
-		SELECT COALESCE(SCHEMA_NAME, ''),
-		       COALESCE(DIGEST, ''),
-		       DIGEST_TEXT,
-		       COALESCE(COUNT_STAR, 0),
-		       COALESCE(SUM_TIMER_WAIT, 0),
-		       COALESCE(AVG_TIMER_WAIT, 0),
-		       COALESCE(MAX_TIMER_WAIT, 0),
-		       COALESCE(SUM_ROWS_EXAMINED, 0),
-		       COALESCE(SUM_ROWS_SENT, 0),
-		       COALESCE(SUM_CREATED_TMP_DISK_TABLES, 0),
-		       COALESCE(SUM_NO_INDEX_USED, 0) + COALESCE(SUM_NO_GOOD_INDEX_USED, 0)
-		FROM performance_schema.events_statements_summary_by_digest
-		WHERE DIGEST IS NOT NULL AND DIGEST <> ''
-		ORDER BY SUM_TIMER_WAIT DESC
-		LIMIT ?
-	`, maxSlowDigestRows)
-	if err != nil {
-		if ctx.Err() != nil || isMySQLTransportOrTimeoutError(err) {
-			return out, err
-		}
-		if isMySQLAccessDenied(err) {
-			out.Status = model.DBDiagCapDenied
-			return out, nil
-		}
-		if isMySQLTableOrSyntaxUnsupported(err) {
-			out.Status = model.DBDiagCapUnsupported
-			return out, nil
-		}
-		return out, nil
-	}
-	defer rows.Close()
-
-	items := make([]model.DBDiagSlowDigestItem, 0, maxSlowDigestRows)
-	for rows.Next() {
-		var (
-			schemaName, digest                                    string
-			digestText                                            sql.NullString
-			countStar, sumPico, avgPico, maxPico                  uint64
-			rowsExamined, rowsSent, createdTmpDisk, fullScanCount uint64
-		)
-		if scanErr := rows.Scan(
-			&schemaName, &digest, &digestText,
-			&countStar, &sumPico, &avgPico, &maxPico,
-			&rowsExamined, &rowsSent, &createdTmpDisk, &fullScanCount,
-		); scanErr != nil {
-			if ctx.Err() != nil || isMySQLTransportOrTimeoutError(scanErr) {
-				return out, scanErr
-			}
-			return out, nil
-		}
-		safeText, unavailable := SanitizeNativeDigestText(digestText.String, digestText.Valid)
-		items = append(items, model.DBDiagSlowDigestItem{
-			SchemaName:           sanitizeBoundedText(schemaName, maxSanitizedFieldLength),
-			Digest:               sanitizeBoundedText(digest, 64),
-			DigestText:           safeText,
-			TextUnavailable:      unavailable,
-			CountStar:            countStar,
-			TotalLatencyMs:       picoToMs(sumPico),
-			AvgLatencyMs:         picoToMs(avgPico),
-			MaxLatencyMs:         picoToMs(maxPico),
-			RowsExamined:         rowsExamined,
-			RowsSent:             rowsSent,
-			CreatedTmpDiskTables: createdTmpDisk,
-			FullScanCount:        fullScanCount,
-		})
-	}
-	if err := rows.Err(); err != nil {
-		if ctx.Err() != nil || isMySQLTransportOrTimeoutError(err) {
-			return out, err
-		}
-		return out, nil
-	}
-	out.Status = model.DBDiagCapAvailable
-	out.Items = items
-	return out, nil
+	return CollectMySQLSlowDigestsWithOptions(ctx, db, SlowQueryCollectOptions{
+		SortBy:        model.DBSlowQuerySortTotalLatency,
+		Limit:         maxSlowDigestRows,
+		IncludeSystem: false,
+	})
 }
 
 // SanitizeNativeDigestText validates engine-native DIGEST_TEXT from

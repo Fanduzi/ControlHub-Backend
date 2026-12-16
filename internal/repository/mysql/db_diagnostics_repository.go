@@ -457,6 +457,13 @@ func classifyDBDiagError(err error) error {
 	}
 }
 
+func nullableUint64MetricPtr(v *uint64) any {
+	if v == nil {
+		return nil
+	}
+	return *v
+}
+
 func nullableInt64Ptr(v *int64) any {
 	if v == nil {
 		return nil

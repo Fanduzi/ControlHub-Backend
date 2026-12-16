@@ -429,7 +429,7 @@ func writeDataExportError(w http.ResponseWriter, err error) {
 	case errors.Is(err, service.ErrDataExportSelfApprovalForbidden):
 		writeJSONError(w, http.StatusForbidden, "data_export_self_approval_forbidden", err.Error())
 	case errors.Is(err, service.ErrQueryDisclosureBlocked):
-		writeJSONError(w, http.StatusForbidden, "query_result_disclosure_blocked", err.Error())
+		writeDisclosureBlockedError(w, err)
 	case errors.Is(err, service.ErrQueryNotAllowed):
 		writeJSONError(w, http.StatusForbidden, "query_not_allowed", err.Error())
 	case errors.Is(err, service.ErrQueryCredentialForbidden):

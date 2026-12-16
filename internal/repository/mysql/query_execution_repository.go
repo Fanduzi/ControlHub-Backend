@@ -586,7 +586,7 @@ func insertAuditEventWithChanges(ctx context.Context, db sqlExecer, actorUserID 
 	if targetResourceID != 0 {
 		targetArg = targetResourceID
 	}
-	_, err := db.ExecContext(ctx, insertAuditEventWithChangesSQL, actorUserID, targetArg, eventType, result, rawChanges)
+	_, err := db.ExecContext(ctx, insertAuditEventWithChangesSQL, nullableActorID(actorUserID), targetArg, eventType, result, rawChanges)
 	if err != nil {
 		return fmt.Errorf("insert audit event: %w", err)
 	}

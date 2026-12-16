@@ -38,13 +38,19 @@ const changeRequestSelectCols = `
 	c.freeze_override_reason, c.freeze_override_at,
 	c.linked_incident_id, c.started_at, c.completed_at, c.outcome_summary,
 	c.version, c.created_at, c.updated_at,
-	e.name, e.tier, t.slug, t.name
+	e.name, e.tier, t.slug, t.name,
+	u_req.email, u_req.display_name,
+	u_app.email, u_app.display_name,
+	r.name, r.display_name
 `
 
 const changeRequestBaseFrom = `
 	from change_requests c
 	left join environments e on e.id = c.scope_environment_id
 	left join teams t on t.id = c.owning_team_id
+	left join users u_req on u_req.id = c.requester_user_id
+	left join users u_app on u_app.id = c.approved_by_user_id
+	left join resources r on r.id = c.resource_id
 `
 
 func (r *ChangeRequestRepository) ListChangeRequests(ctx context.Context, q model.ChangeRequestListQuery) ([]model.ChangeRequest, int, error) {
@@ -182,6 +188,7 @@ func (r *ChangeRequestRepository) CreateChangeRequestWithAudit(
 		}
 	}
 
+	rollbackPlan := canonicalOptionalStringPtr(req.RollbackPlan)
 	specHash := model.ComputeChangeSpecSHA256(model.ChangeSpecHashInput{
 		Title:              req.Title,
 		Description:        req.Description,
@@ -193,24 +200,28 @@ func (r *ChangeRequestRepository) CreateChangeRequestWithAudit(
 		OwningTeamID:       resolved.TeamID,
 		PlannedStartAt:     req.PlannedStartAt,
 		PlannedEndAt:       req.PlannedEndAt,
-		RollbackPlan:       req.RollbackPlan,
+		RollbackPlan:       rollbackPlan,
 		LinkedIncidentID:   req.LinkedIncidentID,
 	})
 
+	execKind := req.ExecutionKind
+	if execKind == "" {
+		execKind = model.ChangeExecutionKindManual
+	}
 	nowUTC := now.UTC().Truncate(time.Microsecond)
 	tmpKey := newTempEntityKey("TMPCHG")
 	res, err := tx.ExecContext(ctx, `
 		insert into change_requests (
-			change_key, title, description, change_type, risk_level, status,
+			change_key, title, description, change_type, execution_kind, risk_level, status,
 			resource_id, scope_environment_id, scope_owner_id, owning_team_id,
 			planned_start_at, planned_end_at, rollback_plan, spec_sha256,
 			requester_user_id, linked_incident_id, version, created_at, updated_at
-		) values (?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-	`, tmpKey, req.Title, req.Description, req.ChangeType, req.RiskLevel,
+		) values (?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+	`, tmpKey, req.Title, req.Description, req.ChangeType, execKind, req.RiskLevel,
 		nullableUint64Ptr(resolved.ResourceID), nullableUint64Ptr(resolved.EnvironmentID),
 		nullableUint64Ptr(resolved.OwnerID), nullableUint64Ptr(resolved.TeamID),
 		nullableTimePtr(req.PlannedStartAt), nullableTimePtr(req.PlannedEndAt),
-		nullableStringPtr(req.RollbackPlan), specHash[:],
+		nullableStringPtr(rollbackPlan), specHash[:],
 		actor.ID, nullableUint64Ptr(req.LinkedIncidentID), nowUTC, nowUTC)
 	if err != nil {
 		return model.ChangeRequest{}, fmt.Errorf("insert change request: %w", err)
@@ -290,6 +301,10 @@ func (r *ChangeRequestRepository) PatchChangeRequestWithAudit(
 	if req.ChangeType != nil {
 		nextType = *req.ChangeType
 	}
+	if cur.ExecutionKind == model.ChangeExecutionKindManagedSQL &&
+		nextType != model.ChangeTypeDatabaseDML && nextType != model.ChangeTypeDatabaseDDL {
+		return model.ChangeRequest{}, fmt.Errorf("%w: managed_sql changes require changeType database_dml or database_ddl", service.ErrValidationFailed)
+	}
 	nextRisk := cur.RiskLevel
 	if req.RiskLevel != nil {
 		nextRisk = *req.RiskLevel
@@ -311,6 +326,7 @@ func (r *ChangeRequestRepository) PatchChangeRequestWithAudit(
 	if req.RollbackPlan != nil {
 		nextRollback = req.RollbackPlan
 	}
+	nextRollback = canonicalOptionalStringPtr(nextRollback)
 
 	specHash := model.ComputeChangeSpecSHA256(model.ChangeSpecHashInput{
 		Title:              nextTitle,
@@ -494,6 +510,9 @@ func scanChangeRequest(s alertRowScanner) (model.ChangeRequest, []byte, error) {
 		approvalExp, freezeAt, startedAt, completedAt  sql.NullTime
 		rollbackPlan, rejReason, freezeReason, outcome sql.NullString
 		envName, envTier, teamSlug, teamName           sql.NullString
+		reqEmail, reqDisplayName                       sql.NullString
+		appEmail, appDisplayName                       sql.NullString
+		resName, resDisplayName                        sql.NullString
 		specHash                                       []byte
 		freezeOverrideInt                              int
 	)
@@ -509,6 +528,9 @@ func scanChangeRequest(s alertRowScanner) (model.ChangeRequest, []byte, error) {
 		&linkedIncID, &startedAt, &completedAt, &outcome,
 		&c.Version, &c.CreatedAt, &c.UpdatedAt,
 		&envName, &envTier, &teamSlug, &teamName,
+		&reqEmail, &reqDisplayName,
+		&appEmail, &appDisplayName,
+		&resName, &resDisplayName,
 	); err != nil {
 		return model.ChangeRequest{}, nil, err
 	}
@@ -541,9 +563,26 @@ func scanChangeRequest(s alertRowScanner) (model.ChangeRequest, []byte, error) {
 	c.EnvironmentTier = nullStringToPtr(envTier)
 	c.OwningTeamSlug = nullStringToPtr(teamSlug)
 	c.OwningTeamName = nullStringToPtr(teamName)
+	c.RequesterEmail = nullStringToPtr(reqEmail)
+	c.RequesterDisplayName = nullStringToPtr(reqDisplayName)
+	c.ApproverEmail = nullStringToPtr(appEmail)
+	c.ApproverDisplayName = nullStringToPtr(appDisplayName)
+	c.ResourceName = nullStringToPtr(resName)
+	c.ResourceDisplayName = nullStringToPtr(resDisplayName)
 	c.CreatedAt = c.CreatedAt.UTC()
 	c.UpdatedAt = c.UpdatedAt.UTC()
 	return c, specHash, nil
+}
+
+func canonicalOptionalStringPtr(v *string) *string {
+	if v == nil {
+		return nil
+	}
+	trimmed := strings.TrimSpace(*v)
+	if trimmed == "" {
+		return nil
+	}
+	return &trimmed
 }
 
 func nullableTimePtr(v *time.Time) any {

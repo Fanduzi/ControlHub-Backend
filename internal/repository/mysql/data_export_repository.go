@@ -736,11 +736,13 @@ func (r *DataExportRepository) CompleteWithArtifact(
 	changes := []model.AuditChange{
 		{Field: "exportId", Operation: model.AuditChangeUpdate, After: id},
 		{Field: "status", Operation: model.AuditChangeUpdate, Before: model.DataExportStatusRunning, After: model.DataExportStatusReady},
+		{Field: "requesterUserId", Operation: model.AuditChangeUpdate, After: requesterUserID},
+		{Field: "workerId", Operation: model.AuditChangeUpdate, After: workerID},
 		{Field: "rowCount", Operation: model.AuditChangeUpdate, After: rowCount},
 		{Field: "artifactBytes", Operation: model.AuditChangeUpdate, After: plaintextBytes},
 		{Field: "artifactSha256", Operation: model.AuditChangeUpdate, After: artifactSHA256},
 	}
-	if err := insertAuditEventWithChanges(ctx, tx, requesterUserID, targetResourceID, "data_export.ready", "succeeded", changes); err != nil {
+	if err := insertAuditEventWithChanges(ctx, tx, 0, targetResourceID, "data_export.ready", "succeeded", changes); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -810,9 +812,11 @@ func (r *DataExportRepository) FailRunning(ctx context.Context, id uint64, worke
 	changes := []model.AuditChange{
 		{Field: "exportId", Operation: model.AuditChangeUpdate, After: id},
 		{Field: "status", Operation: model.AuditChangeUpdate, Before: model.DataExportStatusRunning, After: model.DataExportStatusFailed},
+		{Field: "requesterUserId", Operation: model.AuditChangeUpdate, After: requesterUserID},
+		{Field: "workerId", Operation: model.AuditChangeUpdate, After: workerID},
 		{Field: "errorCode", Operation: model.AuditChangeUpdate, After: errorCode},
 	}
-	if err := insertAuditEventWithChanges(ctx, tx, requesterUserID, targetResourceID, "data_export.failed", "failed", changes); err != nil {
+	if err := insertAuditEventWithChanges(ctx, tx, 0, targetResourceID, "data_export.failed", "failed", changes); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -892,7 +896,7 @@ func (r *DataExportRepository) SweepExpiredRunningLeases(ctx context.Context, no
 	defer func() { _ = tx.Rollback() }()
 
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, engine, target_resource_id, requester_user_id
+		SELECT id, engine, target_resource_id, requester_user_id, COALESCE(lease_owner, '')
 		  FROM data_export_requests
 		 WHERE status = 'running'
 		   AND lease_expires_at IS NOT NULL
@@ -909,11 +913,12 @@ func (r *DataExportRepository) SweepExpiredRunningLeases(ctx context.Context, no
 		engine           string
 		targetResourceID uint64
 		requesterUserID  uint64
+		leaseOwner       string
 	}
 	var batch []staleRow
 	for rows.Next() {
 		var sr staleRow
-		if err := rows.Scan(&sr.id, &sr.engine, &sr.targetResourceID, &sr.requesterUserID); err != nil {
+		if err := rows.Scan(&sr.id, &sr.engine, &sr.targetResourceID, &sr.requesterUserID, &sr.leaseOwner); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
@@ -949,9 +954,11 @@ func (r *DataExportRepository) SweepExpiredRunningLeases(ctx context.Context, no
 		changes := []model.AuditChange{
 			{Field: "exportId", Operation: model.AuditChangeUpdate, After: sr.id},
 			{Field: "status", Operation: model.AuditChangeUpdate, Before: model.DataExportStatusRunning, After: model.DataExportStatusFailed},
+			{Field: "requesterUserId", Operation: model.AuditChangeUpdate, After: sr.requesterUserID},
+			{Field: "workerId", Operation: model.AuditChangeUpdate, After: sr.leaseOwner},
 			{Field: "errorCode", Operation: model.AuditChangeUpdate, After: "query_timeout"},
 		}
-		if err := insertAuditEventWithChanges(ctx, tx, sr.requesterUserID, sr.targetResourceID, "data_export.failed", "failed", changes); err != nil {
+		if err := insertAuditEventWithChanges(ctx, tx, 0, sr.targetResourceID, "data_export.failed", "failed", changes); err != nil {
 			return nil, err
 		}
 		engines = append(engines, sr.engine)

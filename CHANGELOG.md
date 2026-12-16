@@ -4,6 +4,26 @@ All notable changes to ControlHub Backend are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.12.1] - 2026-12-16
+
+### Added
+- **Scoped Non-Secret Execution Credentials Read (`GET /db-execution-credentials`)**: Fresh operator-session-only endpoint admitting active `editor` and `admin` users (rejecting viewers and machine credentials), returning `AccessScope`-filtered, enabled, non-archived `DBExecCredentialSummary` items (strictly omitting `boundHost`, `boundPort`, `dsn`, `secretRef`, and `keyId`) with optional `?resourceId` filtering.
+- **Atomic Bulk Disclosure Policy Upsert/Delete (`PUT /query-disclosure-policies/bulk`)**: Fresh global-admin operator-session-only endpoint accepting 1..200 unique `(objectName, columnName)` entries in a single transaction, upserting `raw_copy_allowed` / `masked_no_copy` rows, deleting rows for `mode: "blocked"` (preserving fail-closed absent=blocked), and emitting one atomic `query.disclosure_policy.bulk_updated` audit event.
+- **Managed SQL Change Creation & Enrichment**: `POST /changes` accepts optional `executionKind` (`"manual"` | `"managed_sql"`, restricting `"managed_sql"` to `database_dml` / `database_ddl`), and `ChangeRequest` responses now include optional nullable `requesterEmail`, `requesterDisplayName`, `approverEmail`, `approverDisplayName`, `resourceName`, and `resourceDisplayName`.
+- **Audit & Operator Session Enrichment**: Added optional nullable `actorEmail` on `AuditEvent` and `userId` on Console BFF `/api/operator-session` login and identity responses so frontend Separation-of-Duties controls accurately identify the signed-in operator.
+- **Slow Queries Noise Filter Toggle (`?includeSystem`)**: Added optional boolean `includeSystem` query parameter (default `false`) to `GET /databases/{id}/slow-queries/top`, filtering system schemas (`performance_schema`, `information_schema`, `mysql`, `sys`) and administrative/DDL/transaction/probe digests by default across MySQL and TiDB.
+
+### Fixed
+- **Workbench SQL Error Surfacing & Blocked Column Details**:
+  - PostgreSQL unknown column references on materialized scopes and SQLSTATE `42703` / `42601` transport errors now return controlled `400 validation_failed` instead of `500 internal_error`, and `pgsql.ErrEvidenceUnavailable` maps to controlled `502 query_backend_error`.
+  - MySQL unknown columns during disclosure preflight now return controlled `400 validation_failed` instead of collapsing into `403 query_result_disclosure_blocked`.
+  - Disclosure policy refusals on both MySQL and PostgreSQL now collect all blocked columns (deduplicated, capped at 20, strictly server-resolved catalog identifiers) and return `403 query_result_disclosure_blocked` with `details["<table>.<column>"] = reason` (or `"<schema>.<table>.<column>"` for PG) without leaking raw SQL or cell data.
+- **PII Auto-Discovery Coverage**: Updated `dataclassification` rules so `id_card_no`, `id_card_number`, `identity_card_no`, `identity_card_number`, `id_no`, `driver_license_no`, `driver_license_number`, `*id_card*`, and `_num` PII columns (`id_card_num`, `phone_num`, `mobile_num`, `bank_card_num`) are accurately detected without false-positiving on `card_id`, `credit_card_id`, or `order_id`.
+- **Diagnostic History Zero-Value Preservation & Slow Digest Risk Tagging**: Fixed `RecordOverviewSnapshot` to preserve measured `0` uint64 metrics instead of storing `NULL`, and suppressed false `full_table_scan` risk tags on zero-row-examined or admin/DDL/system-schema digests.
+- **Data Export System Worker Audit Attribution**: Background export worker terminal audits (`data_export.ready` / `data_export.failed` / stale lease reap) now truthfully record `actor_user_id = NULL` with `requesterUserId` and `workerId` in `changes`.
+- **Single-TX Managed DML Guidance**: Clarified single-tx primary-key predicate 422 rejections in both MySQL and PostgreSQL compilers to suggest `executionMode: "dml_batched"` for non-primary-key predicates.
+- **Zero-Migration Patch Packaging**: Bumped OpenAPI (`1.12.1`), Helm chart, Compose, systemd, `opscli`, `agentbridge`, `ddl-runner`, and `webhook`/`scheduler` release pins to `1.12.1` (schema stays at 66; zero new `go.mod` dependencies).
+
 ## [1.12.0] - 2026-12-16
 
 ### Added

@@ -40,7 +40,7 @@ func (r *SQLExecPlanRepository) GetPlanCompileParent(
 	explicitPrecheckID *uint64,
 ) (service.SQLExecPlanCompileParent, error) {
 	query := `
-		select c.id, c.status, lower(hex(c.spec_sha256)), c.resource_id,
+		select c.id, c.change_type, c.status, lower(hex(c.spec_sha256)), c.resource_id,
 		       c.scope_environment_id, c.scope_owner_id, e.tier
 		from change_requests c
 		left join environments e on e.id = c.scope_environment_id
@@ -59,7 +59,7 @@ func (r *SQLExecPlanRepository) GetPlanCompileParent(
 		envTier sql.NullString
 	)
 	if err := r.db.QueryRowContext(ctx, query, args...).Scan(
-		&out.ChangeID, &out.ChangeStatus, &out.ChangeSpecSHA256, &resID, &envID, &ownerID, &envTier,
+		&out.ChangeID, &out.ChangeType, &out.ChangeStatus, &out.ChangeSpecSHA256, &resID, &envID, &ownerID, &envTier,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return service.SQLExecPlanCompileParent{}, service.ErrChangeRequestNotFound
@@ -187,6 +187,9 @@ func (r *SQLExecPlanRepository) SaveExecutionPlanWithAudit(
 	}
 	if cur.Status != model.ChangeStatusDraft {
 		return model.ChangeSQLExecutionPlan{}, service.ErrChangeInvalidTransition
+	}
+	if cur.ChangeType != model.ChangeTypeDatabaseDML && cur.ChangeType != model.ChangeTypeDatabaseDDL {
+		return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: execution plans require changeType database_dml or database_ddl", service.ErrValidationFailed)
 	}
 	if cur.SpecSHA256 != in.ExpectedChangeSpecSHA256 {
 		return model.ChangeSQLExecutionPlan{}, service.ErrChangeSpecChanged

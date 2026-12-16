@@ -330,6 +330,7 @@ func (h *handler) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	sealed, err := Seal(SessionPayload{
 		Token:       loginResp.Token,
 		Role:        loginResp.Role,
+		UserID:      loginResp.UserID,
 		Email:       canonicalEmail,
 		DisplayName: verified.DisplayName,
 	}, cfg, h.now())

@@ -82,6 +82,9 @@ func Classify(col ColumnMetadata) (Match, bool) {
 	}
 	for _, s := range nonSensitiveSuffixes {
 		if strings.HasSuffix(colLower, s) && !strings.Contains(colLower, "secret") && !strings.Contains(colLower, "password") {
+			if s == "_num" && hasSensitiveNumStem(colLower) {
+				continue
+			}
 			return Match{}, false
 		}
 	}
@@ -195,9 +198,38 @@ func matchCredentialSecret(joined string, tokens []string, comment string) bool 
 	return containsAnyPhrase(comment, "密码", "密钥", "私钥", "access_token", "refresh_token", "api secret")
 }
 
+func hasSensitiveNumStem(colLower string) bool {
+	for _, kw := range []string{
+		"id_card", "idcard", "identity", "passport", "ssn", "national",
+		"citizen", "resident", "driver_license", "license", "tax",
+		"phone", "mobile", "cellphone", "cell_phone", "tel", "telephone",
+		"bank", "card", "credit", "debit", "account", "acct", "routing",
+		"iban", "alipay", "wechat",
+	} {
+		if strings.Contains(colLower, kw) {
+			return true
+		}
+	}
+	return colLower == "id_num"
+}
+
 func matchNationalID(joined string, tokens []string, comment string) bool {
-	if hasAnyExact(joined, "ssn", "social_security_number", "national_id", "id_card", "idcard", "id_number", "identity_card", "identity_no", "passport", "passport_no", "passport_number", "driver_license", "tax_id", "tin", "ein", "resident_id", "citizen_id") {
+	if hasAnyExact(joined,
+		"ssn", "social_security_number", "national_id",
+		"id_card", "id_card_no", "id_card_num", "id_card_number",
+		"idcard", "idcard_no", "idcard_num", "idcard_number",
+		"id_no", "id_num", "id_number",
+		"identity_card", "identity_card_no", "identity_card_num", "identity_card_number", "identity_no",
+		"passport", "passport_no", "passport_num", "passport_number",
+		"driver_license", "driver_license_no", "driver_license_num", "driver_license_number",
+		"tax_id", "tin", "ein", "resident_id", "citizen_id",
+	) {
 		return true
+	}
+	for i := 0; i+1 < len(tokens); i++ {
+		if tokens[i] == "id" && tokens[i+1] == "card" {
+			return true
+		}
 	}
 	if hasAnyToken(tokens, "passport", "ssn", "idcard") {
 		return true

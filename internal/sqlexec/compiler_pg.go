@@ -182,7 +182,7 @@ func compilePGSingleTX(in CompileInput, cleanSQL, pkCol, pkType string) (model.S
 		return model.SQLExecPlanStep{}, err
 	}
 	if !hasBoundedPK {
-		return model.SQLExecPlanStep{}, fmt.Errorf("%w: WHERE clause must include a top-level conjunctive bounded integer primary-key predicate on %q (=, IN, or BETWEEN)", ErrPlanRejected, pkCol)
+		return model.SQLExecPlanStep{}, fmt.Errorf("%w: WHERE clause must include a top-level conjunctive bounded integer primary-key predicate on %q (=, IN, or BETWEEN); or switch executionMode to dml_batched for non-primary-key predicates", ErrPlanRejected, pkCol)
 	}
 	if err := validateTargetColumns(in.TableMeta, parsed.modifiedCols, refCols, pkCol, false); err != nil {
 		return model.SQLExecPlanStep{}, err

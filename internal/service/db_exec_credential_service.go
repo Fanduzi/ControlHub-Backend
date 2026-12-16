@@ -78,6 +78,30 @@ func (s *DBExecCredentialService) ListCredentials(ctx context.Context, actor Aut
 	return model.DBExecCredentialListResponse{Items: items}, nil
 }
 
+// ListScopedCredentials returns non-secret enabled execution credential
+// summaries visible within the caller's live AccessScope. Only active editor
+// and admin operators are admitted; viewers receive ErrQueryCredentialForbidden.
+func (s *DBExecCredentialService) ListScopedCredentials(
+	ctx context.Context,
+	actor AuthenticatedUser,
+	resourceID *uint64,
+) (model.DBExecCredentialSummaryListResponse, error) {
+	if actor.ID == 0 || (actor.Role != "admin" && actor.Role != "editor") {
+		return model.DBExecCredentialSummaryListResponse{}, ErrQueryCredentialForbidden
+	}
+	if resourceID != nil && *resourceID == 0 {
+		return model.DBExecCredentialSummaryListResponse{}, fmt.Errorf("%w: resourceId must be positive", ErrValidationFailed)
+	}
+	items, err := s.repo.ListScopedEnabledCredentials(ctx, resourceID)
+	if err != nil {
+		return model.DBExecCredentialSummaryListResponse{}, err
+	}
+	if items == nil {
+		items = []model.DBExecCredentialSummary{}
+	}
+	return model.DBExecCredentialSummaryListResponse{Items: items}, nil
+}
+
 // CreateCredential validates a write-capable credential against live CMDB
 // database_instance metadata, SSRF/TLS/driver rules, seals the DSN with AAD
 // db-exec-cred:<secret_ref>, and persists with atomic audit evidence.

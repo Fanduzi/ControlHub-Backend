@@ -21,9 +21,10 @@ const (
 
 // SlowQueryCollectOptions controls bounded Top SQL collection.
 type SlowQueryCollectOptions struct {
-	SortBy       string
-	SchemaFilter string
-	Limit        int
+	SortBy        string
+	SchemaFilter  string
+	Limit         int
+	IncludeSystem bool
 }
 
 // SlowQueryCollectResult captures live Top SQL digests from one read-only probe.
@@ -46,10 +47,44 @@ func normalizeSlowQueryCollectOpts(opts SlowQueryCollectOptions) SlowQueryCollec
 		limit = maxSlowQueryLimit
 	}
 	return SlowQueryCollectOptions{
-		SortBy:       sortBy,
-		SchemaFilter: strings.TrimSpace(opts.SchemaFilter),
-		Limit:        limit,
+		SortBy:        sortBy,
+		SchemaFilter:  strings.TrimSpace(opts.SchemaFilter),
+		Limit:         limit,
+		IncludeSystem: opts.IncludeSystem,
 	}
+}
+
+// IsSystemOrNoiseSlowDigest reports whether a slow-query digest belongs to a
+// MySQL/TiDB internal system schema or is a non-business admin/DDL/transaction/
+// system-probe statement that should be filtered out when includeSystem=false.
+func IsSystemOrNoiseSlowDigest(schemaName string, digestText *string) bool {
+	if model.IsSystemSlowQuerySchema(schemaName) {
+		return true
+	}
+	if digestText == nil {
+		return false
+	}
+	return model.IsSystemOrNoiseSlowDigestText(*digestText)
+}
+
+// mysqlSlowDigestNoiseFilterSQL returns the SQL WHERE clause fragment excluding
+// system schemas and non-business admin/DDL/probe digests on MySQL and TiDB.
+// Uses backslash-free POSIX ERE/ICU/PCRE/RE2-compatible REGEXP patterns so
+// NO_BACKSLASH_ESCAPES and ANSI_QUOTES cannot alter matching semantics and
+// similarly named business identifiers (e.g. performance_schema_history or
+// information_schema_version) are preserved.
+func mysqlSlowDigestNoiseFilterSQL() string {
+	return `
+		AND COALESCE(LOWER(SCHEMA_NAME), '') NOT IN ('performance_schema', 'information_schema', 'mysql', 'sys')
+		AND (
+			DIGEST_TEXT IS NULL OR (
+				LOWER(DIGEST_TEXT) NOT REGEXP '^[[:space:]]*(show|set|use|create|drop|alter|truncate|grant|revoke|flush)[[:space:]]'
+				AND LOWER(DIGEST_TEXT) NOT REGEXP '^[[:space:]]*(begin|commit|rollback)([[:space:]]|;|$)'
+				AND LOWER(DIGEST_TEXT) NOT REGEXP '^[[:space:]]*start[[:space:]]+transaction([[:space:]]|;|$)'
+				AND LOWER(DIGEST_TEXT) NOT REGEXP '^[[:space:]]*select[[:space:]]+@@'
+				AND LOWER(DIGEST_TEXT) NOT REGEXP '(^|[^a-z0-9_$])(from|join|into|update|table)[[:space:]]+["` + "`" + `]?(performance_schema|information_schema|mysql|sys)["` + "`" + `]?[[:space:]]*[.]'
+			)
+		)`
 }
 
 // AggregateSlowDigestItems merges duplicate (schema_name, digest) rows (such as
@@ -290,6 +325,9 @@ func CollectMySQLSlowDigestsWithOptions(
 
 	whereClause := "WHERE DIGEST IS NOT NULL AND DIGEST <> ''"
 	args := make([]any, 0, 2)
+	if !norm.IncludeSystem {
+		whereClause += mysqlSlowDigestNoiseFilterSQL()
+	}
 	if norm.SchemaFilter != "" {
 		whereClause += " AND SCHEMA_NAME = ?"
 		args = append(args, norm.SchemaFilter)
@@ -350,8 +388,12 @@ func CollectMySQLSlowDigestsWithOptions(
 			return out, nil
 		}
 		safeText, unavailable := SanitizeNativeDigestText(digestText.String, digestText.Valid)
+		cleanSchema := sanitizeBoundedText(schemaName, maxSanitizedFieldLength)
+		if !norm.IncludeSystem && IsSystemOrNoiseSlowDigest(cleanSchema, safeText) {
+			continue
+		}
 		items = append(items, model.DBDiagSlowDigestItem{
-			SchemaName:           sanitizeBoundedText(schemaName, maxSanitizedFieldLength),
+			SchemaName:           cleanSchema,
 			Digest:               sanitizeBoundedText(digest, 64),
 			DigestText:           safeText,
 			TextUnavailable:      unavailable,
@@ -646,6 +688,9 @@ func queryTiDBStatementsSummaryWithOptions(
 	}
 	whereClause := "WHERE DIGEST IS NOT NULL AND DIGEST <> ''"
 	args := make([]any, 0, 2)
+	if !norm.IncludeSystem {
+		whereClause += mysqlSlowDigestNoiseFilterSQL()
+	}
 	if norm.SchemaFilter != "" {
 		whereClause += " AND SCHEMA_NAME = ?"
 		args = append(args, norm.SchemaFilter)
@@ -686,6 +731,10 @@ func queryTiDBStatementsSummaryWithOptions(
 			return nil, scanErr
 		}
 		safeText, unavailable := SanitizeNativeDigestText(digestText.String, digestText.Valid)
+		cleanSchema := sanitizeBoundedText(schemaName, maxSanitizedFieldLength)
+		if !norm.IncludeSystem && IsSystemOrNoiseSlowDigest(cleanSchema, safeText) {
+			continue
+		}
 		copCopy := cop
 		totalMs := nanoToMs(sumNs)
 		avgMs := 0.0
@@ -699,7 +748,7 @@ func queryTiDBStatementsSummaryWithOptions(
 			rowsExamined = uint64(math.Round(sumProcKeys))
 		}
 		items = append(items, model.DBDiagSlowDigestItem{
-			SchemaName:       sanitizeBoundedText(schemaName, maxSanitizedFieldLength),
+			SchemaName:       cleanSchema,
 			Digest:           sanitizeBoundedText(digest, 64),
 			DigestText:       safeText,
 			TextUnavailable:  unavailable,

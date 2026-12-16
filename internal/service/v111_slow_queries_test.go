@@ -338,7 +338,7 @@ func TestV111GetSlowQueriesTop_SnapshotPersistenceDeltasAndReset(t *testing.T) {
 		SlowDigests: model.DBDiagSlowDigestsSummary{Status: model.DBDiagCapAvailable, Items: items},
 	}
 
-	resp1, err := svc.GetSlowQueriesTop(context.Background(), admin, 101, "", "", 5)
+	resp1, err := svc.GetSlowQueriesTop(context.Background(), admin, 101, "", "", 5, false)
 	if err != nil {
 		t.Fatalf("GetSlowQueriesTop #1: %v", err)
 	}
@@ -367,7 +367,7 @@ func TestV111GetSlowQueriesTop_SnapshotPersistenceDeltasAndReset(t *testing.T) {
 	col.slowRes.SlowDigests.Items = items2
 	col.slowRes.CapturedAt = time.Date(2026, 12, 16, 8, 10, 0, 0, time.UTC)
 
-	resp2, err := svc.GetSlowQueriesTop(context.Background(), admin, 101, "total_latency", "", 10)
+	resp2, err := svc.GetSlowQueriesTop(context.Background(), admin, 101, "total_latency", "", 10, false)
 	if err != nil {
 		t.Fatalf("GetSlowQueriesTop #2: %v", err)
 	}
@@ -384,7 +384,7 @@ func TestV111GetSlowQueriesTop_SnapshotPersistenceDeltasAndReset(t *testing.T) {
 	}
 	if !foundReset {
 		// dig-02 dropped in rank after reset, check directly via filtered query
-		respReset, rErr := svc.GetSlowQueriesTop(context.Background(), admin, 101, "avg_latency", "orders", 25)
+		respReset, rErr := svc.GetSlowQueriesTop(context.Background(), admin, 101, "avg_latency", "orders", 25, false)
 		if rErr != nil {
 			t.Fatalf("filtered query: %v", rErr)
 		}
@@ -407,7 +407,7 @@ func TestV111GetSlowQueriesTop_SnapshotPersistenceDeltasAndReset(t *testing.T) {
 	// Scoped non-admin caller probing filtered/custom sort returns redacted zeroed response without leaking scalar totals.
 	scopedViewer := AuthenticatedUser{ID: 7, Role: "viewer", AccessMode: model.AccessModeScoped, AccessScope: model.AccessScope{Unrestricted: false}}
 	callsBefore := col.slowCalls
-	respScopedFiltered, err := svc.GetSlowQueriesTop(context.Background(), scopedViewer, 101, "avg_latency", "orders", 1)
+	respScopedFiltered, err := svc.GetSlowQueriesTop(context.Background(), scopedViewer, 101, "avg_latency", "orders", 1, false)
 	if err != nil {
 		t.Fatalf("scoped filtered GetSlowQueriesTop: %v", err)
 	}
@@ -418,11 +418,11 @@ func TestV111GetSlowQueriesTop_SnapshotPersistenceDeltasAndReset(t *testing.T) {
 	}
 
 	// Default unfiltered scoped read computes fixed whole-instance top-20 totals independent of caller limit=1.
-	respScopedDefault1, err := svc.GetSlowQueriesTop(context.Background(), scopedViewer, 101, "", "", 1)
+	respScopedDefault1, err := svc.GetSlowQueriesTop(context.Background(), scopedViewer, 101, "", "", 1, false)
 	if err != nil {
 		t.Fatalf("scoped default limit=1 GetSlowQueriesTop: %v", err)
 	}
-	respScopedDefault20, err := svc.GetSlowQueriesTop(context.Background(), scopedViewer, 101, "", "", 20)
+	respScopedDefault20, err := svc.GetSlowQueriesTop(context.Background(), scopedViewer, 101, "", "", 20, false)
 	if err != nil {
 		t.Fatalf("scoped default limit=20 GetSlowQueriesTop: %v", err)
 	}
@@ -557,7 +557,7 @@ func TestV111CreateSlowQueryIndexDraft_ValidationAndGovernance(t *testing.T) {
 	// 4. Production MFA gate enforced when RequireMFAForProductionTier policy is active.
 	svcProd, _, _, _, _ := newTestSlowQueryService(t, model.DBDiagEngineMySQL, "production")
 	prodCtx := WithActorMFAState(context.Background(), false, true)
-	_, topMFAErr := svcProd.GetSlowQueriesTop(prodCtx, editor, 101, "", "", 10)
+	_, topMFAErr := svcProd.GetSlowQueriesTop(prodCtx, editor, 101, "", "", 10, false)
 	if !errors.Is(topMFAErr, ErrMFAEnrollmentRequired) {
 		t.Fatalf("prod Top SQL without MFA err = %v, want ErrMFAEnrollmentRequired", topMFAErr)
 	}
@@ -571,5 +571,73 @@ func TestV111CreateSlowQueryIndexDraft_ValidationAndGovernance(t *testing.T) {
 	// Verify error messages do not leak DSN password.
 	if strings.Contains(topMFAErr.Error(), "pass") || strings.Contains(draftMFAErr.Error(), "pass") {
 		t.Fatal("error leaked credential secret")
+	}
+}
+
+func TestGetSlowQueriesTop_IncludeSystemSuppressesSystemSchemaFullScanTagAndAggregate(t *testing.T) {
+	svc, _, _, col, _ := newTestSlowQueryService(t, model.DBDiagEngineMySQL, "staging")
+	sysText := "SELECT * FROM user"
+	appText := "UPDATE orders SET information_schema_version = ? WHERE id = ?"
+	col.slowRes = dbdiag.SlowQueryCollectResult{
+		Server:     dbdiag.ServerInfo{Flavor: "mysql_80", Version: "8.0.40"},
+		CapturedAt: time.Date(2026, 12, 16, 8, 5, 0, 0, time.UTC),
+		SlowDigests: model.DBDiagSlowDigestsSummary{
+			Status: model.DBDiagCapAvailable,
+			Items: []model.DBDiagSlowDigestItem{
+				{
+					SchemaName:     "mysql",
+					Digest:         "sys_with_text",
+					DigestText:     &sysText,
+					CountStar:      10,
+					TotalLatencyMs: 50,
+					AvgLatencyMs:   5,
+					RowsExamined:   100,
+					FullScanCount:  1,
+				},
+				{
+					SchemaName:     "mysql",
+					Digest:         "sys_nil_text",
+					DigestText:     nil,
+					CountStar:      5,
+					TotalLatencyMs: 25,
+					AvgLatencyMs:   5,
+					RowsExamined:   200,
+					FullScanCount:  2,
+				},
+				{
+					SchemaName:     "appdb",
+					Digest:         "biz_update",
+					DigestText:     &appText,
+					CountStar:      8,
+					TotalLatencyMs: 120,
+					AvgLatencyMs:   15,
+					RowsExamined:   600,
+					FullScanCount:  1,
+				},
+			},
+		},
+	}
+
+	admin := AuthenticatedUser{ID: 1, Role: "admin", AccessMode: model.AccessModeGlobal, AccessScope: model.AccessScope{Unrestricted: true}}
+	resp, err := svc.GetSlowQueriesTop(context.Background(), admin, 101, "", "", 10, true)
+	if err != nil {
+		t.Fatalf("GetSlowQueriesTop includeSystem=true: %v", err)
+	}
+	if resp.FullScanDigests != 1 {
+		t.Fatalf("FullScanDigests = %d, want 1 (only appdb business scan)", resp.FullScanDigests)
+	}
+	for _, it := range resp.Items {
+		hasFullScan := false
+		for _, tag := range it.RiskTags {
+			if tag == model.DBSlowQueryRiskFullTableScan {
+				hasFullScan = true
+			}
+		}
+		if it.SchemaName == "mysql" && hasFullScan {
+			t.Fatalf("system schema item %s unexpectedly received full_table_scan tag: %+v", it.Digest, it.RiskTags)
+		}
+		if it.Digest == "biz_update" && !hasFullScan {
+			t.Fatalf("business item %s missing full_table_scan tag: %+v", it.Digest, it.RiskTags)
+		}
 	}
 }

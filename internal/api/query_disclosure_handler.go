@@ -19,6 +19,7 @@ type queryDisclosureAPI interface {
 	CreatePolicy(ctx context.Context, req model.ResultDisclosurePolicyUpsertRequest) (uint64, error)
 	UpdatePolicy(ctx context.Context, req model.ResultDisclosurePolicyUpsertRequest) error
 	DeletePolicy(ctx context.Context, targetResourceID uint64, database, schema, object, column string) error
+	BulkUpsertPoliciesWithAudit(ctx context.Context, actorUserID uint64, req model.ResultDisclosurePolicyBulkRequest) (model.ResultDisclosurePolicyBulkResponse, error)
 }
 
 type queryDisclosureAuditedAPI interface {
@@ -183,6 +184,34 @@ func handleDeletePolicy(svc queryDisclosureAPI) http.HandlerFunc {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+// handleBulkUpsertPolicies handles PUT /query-disclosure-policies/bulk.
+// Fresh global-admin-only endpoint applying up to 200 policy upserts/deletes
+// ("blocked" deletes any existing row) atomically with one audit event.
+func handleBulkUpsertPolicies(svc queryDisclosureAPI) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		actor, ok := requireGlobalAdminContext(w, r)
+		if !ok {
+			return
+		}
+		var req model.ResultDisclosurePolicyBulkRequest
+		if err := decodeJSONBody(r, &req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", "invalid request payload")
+			return
+		}
+		if err := req.Validate(); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+			return
+		}
+		resp, err := svc.BulkUpsertPoliciesWithAudit(r.Context(), actor.ID, req)
+		if err != nil {
+			writeDisclosureError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
 	}
 }
 

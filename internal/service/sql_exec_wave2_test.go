@@ -45,7 +45,7 @@ func TestSQLExecPlanService_Wave2ModesAndBounds(t *testing.T) {
 	stgTier := model.EnvironmentTierStaging
 	planRepo := &stubSQLExecPlanRepo{
 		parent: SQLExecPlanCompileParent{
-			ChangeID: 1, ChangeStatus: model.ChangeStatusDraft,
+			ChangeID: 1, ChangeType: model.ChangeTypeDatabaseDML, ChangeStatus: model.ChangeStatusDraft,
 			ChangeSpecSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 			EnvironmentTier:  &stgTier,
 		},
@@ -327,7 +327,7 @@ func TestSQLExecPlanService_TiDBLintDialectMapping(t *testing.T) {
 	stgTier := model.EnvironmentTierStaging
 	planRepo := &stubSQLExecPlanRepo{
 		parent: SQLExecPlanCompileParent{
-			ChangeID: 1, ChangeStatus: model.ChangeStatusDraft,
+			ChangeID: 1, ChangeType: model.ChangeTypeDatabaseDML, ChangeStatus: model.ChangeStatusDraft,
 			ChangeSpecSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 			EnvironmentTier:  &stgTier,
 		},

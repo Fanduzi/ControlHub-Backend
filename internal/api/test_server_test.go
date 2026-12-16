@@ -1318,6 +1318,16 @@ func (f *fakeQueryDisclosure) DeletePolicy(_ context.Context, _ uint64, _, _, _,
 	return nil
 }
 
+func (f *fakeQueryDisclosure) BulkUpsertPoliciesWithAudit(_ context.Context, _ uint64, req model.ResultDisclosurePolicyBulkRequest) (model.ResultDisclosurePolicyBulkResponse, error) {
+	return model.ResultDisclosurePolicyBulkResponse{
+		TargetResourceID: req.TargetResourceID,
+		DatabaseName:     req.DatabaseName,
+		SchemaName:       req.SchemaName,
+		Upserted:         len(req.Items),
+		Total:            len(req.Items),
+	}, nil
+}
+
 type fakeSavedStatementService struct {
 	listResp   model.QuerySavedStatementListResponse
 	createResp model.QuerySavedStatement

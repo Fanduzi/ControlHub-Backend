@@ -25,7 +25,7 @@ func writeQueryExecutionError(w http.ResponseWriter, err error) {
 	case errors.Is(err, service.ErrQueryValidationFailed):
 		writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 	case errors.Is(err, service.ErrQueryDisclosureBlocked):
-		writeJSONError(w, http.StatusForbidden, "query_result_disclosure_blocked", err.Error())
+		writeDisclosureBlockedError(w, err)
 	case errors.Is(err, service.ErrQueryNotAllowed):
 		writeJSONError(w, http.StatusForbidden, "query_not_allowed", err.Error())
 	case errors.Is(err, service.ErrQueryRateLimited):
@@ -105,6 +105,8 @@ func writePGGovernedError(w http.ResponseWriter, err error) bool {
 		writeJSONError(w, http.StatusBadRequest, service.PGVersionUnsupportedCode, err.Error())
 	case errors.Is(err, service.ErrPGConnectFailed), errors.Is(err, service.ErrPGVersionReadFailed):
 		writeJSONError(w, http.StatusBadGateway, "query_backend_error", err.Error())
+	case errors.Is(err, pgsql.ErrEvidenceUnavailable):
+		writeJSONError(w, http.StatusBadGateway, "query_backend_error", "query verification evidence unavailable")
 	default:
 		return false
 	}
@@ -124,7 +126,7 @@ func writeNavigationError(w http.ResponseWriter, err error) {
 		errors.Is(err, service.ErrNavigationValueMismatch):
 		writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 	case errors.Is(err, service.ErrQueryDisclosureBlocked):
-		writeJSONError(w, http.StatusForbidden, "query_result_disclosure_blocked", err.Error())
+		writeDisclosureBlockedError(w, err)
 	case errors.Is(err, service.ErrQueryNotAllowed):
 		writeJSONError(w, http.StatusForbidden, "query_not_allowed", err.Error())
 	case errors.Is(err, service.ErrQueryTargetNotFound):
@@ -147,4 +149,17 @@ func writeNavigationError(w http.ResponseWriter, err error) {
 		}
 		writeJSONError(w, http.StatusInternalServerError, "internal_error", "unexpected server failure")
 	}
+}
+
+func writeDisclosureBlockedError(w http.ResponseWriter, err error) {
+	var blocked *service.DisclosureBlockedError
+	if errors.As(err, &blocked) {
+		if safe := blocked.Sanitized(); safe != nil {
+			if details := safe.Details(); len(details) > 0 {
+				writeJSONFieldError(w, http.StatusForbidden, "query_result_disclosure_blocked", safe.SafeMessage(), details)
+				return
+			}
+		}
+	}
+	writeJSONError(w, http.StatusForbidden, "query_result_disclosure_blocked", service.ErrQueryDisclosureBlocked.Error())
 }

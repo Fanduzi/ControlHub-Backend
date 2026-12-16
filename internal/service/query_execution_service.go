@@ -477,12 +477,25 @@ func (s *QueryExecutionService) executeGuardedChain(
 	// Blocks if any projected column lacks an exact disclosure policy.
 	plan, err := s.disclosure.Preflight(ctx, dsn, target.ResourceID, *guarded)
 	if err != nil {
+		// Unknown columns discovered during schema-backed projection
+		// resolution are client SQL validation errors (400), not disclosure
+		// refusals (403).
+		if errors.Is(err, ErrQueryValidationFailed) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			return attempt.reject(ctx, guarded, "validation_failed", err.Error(), err)
+		}
 		// A genuine public disclosure-policy rejection stays rejected. A
 		// canceled or deadline-expired disclosure read (blended into the same
 		// blocked wrap by the disclosure service) is NOT a policy rejection —
 		// it is a terminal failed/timeout client-cancellation or deadline
 		// outcome and must reach the shared atomic evidence path (Issue #35).
 		if errors.Is(err, ErrQueryDisclosureBlocked) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			var blocked *DisclosureBlockedError
+			if errors.As(err, &blocked) {
+				if safe := blocked.Sanitized(); safe != nil && len(safe.Columns) > 0 {
+					return attempt.reject(ctx, guarded, "query_result_disclosure_blocked", safe.SafeMessage(),
+						fmt.Errorf("%w: %w", ErrQueryNotAllowed, safe))
+				}
+			}
 			return attempt.reject(ctx, guarded, "query_result_disclosure_blocked", "query blocked by result disclosure policy",
 				fmt.Errorf("%w: %w", ErrQueryNotAllowed, ErrQueryDisclosureBlocked))
 		}
