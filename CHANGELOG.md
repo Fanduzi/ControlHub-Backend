@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [1.10.2] - 2026-12-16
 
 ### Changed
-- **Single-Binary Container Image Diet (`< 16 MiB` across `linux/arm64` and `linux/amd64`)**:
+- **Single-Binary Container Image Diet (`< 16 MiB` compressed registry download size across `linux/arm64` and `linux/amd64`)**:
   - Removed the duplicate `COPY --from=builder /usr/share/zoneinfo /usr/share/zoneinfo` layer (~4 MB uncompressed) from `Dockerfile` because `cmd/server/main.go` already embeds Go's `time/tzdata` database directly into the static binary.
   - Added regression coverage (`TestSingleBinaryDockerfileAvoidsDuplicateZoneinfo`) guarding both `Dockerfile` and `cmd/server/main.go`'s embedded `time/tzdata` import.
   - Zero new database migrations (remains schema `64`), zero new `go.mod` dependencies; updated OpenAPI, Helm chart, Compose, systemd, `opscli`, `agentbridge`, and `ddl-runner` release pins to `1.10.2`.

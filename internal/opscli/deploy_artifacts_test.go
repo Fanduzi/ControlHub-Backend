@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -849,12 +852,24 @@ func TestSingleBinaryDockerfileAvoidsDuplicateZoneinfo(t *testing.T) {
 		}
 	}
 
-	serverMainRaw, err := os.ReadFile(filepath.Join(root, "cmd", "server", "main.go"))
+	fset := token.NewFileSet()
+	mainFile, err := parser.ParseFile(fset, filepath.Join(root, "cmd", "server", "main.go"), nil, parser.ImportsOnly)
 	if err != nil {
-		t.Fatalf("read cmd/server/main.go: %v", err)
+		t.Fatalf("parse cmd/server/main.go imports: %v", err)
 	}
-	if !strings.Contains(string(serverMainRaw), `_ "time/tzdata"`) {
-		t.Fatalf("cmd/server/main.go must embed time/tzdata so scratch runtime needs no /usr/share/zoneinfo")
+	foundTzdataImport := false
+	for _, imp := range mainFile.Imports {
+		importPath, unquoteErr := strconv.Unquote(imp.Path.Value)
+		if unquoteErr != nil {
+			continue
+		}
+		if importPath == "time/tzdata" && imp.Name != nil && imp.Name.Name == "_" {
+			foundTzdataImport = true
+			break
+		}
+	}
+	if !foundTzdataImport {
+		t.Fatalf("cmd/server/main.go must contain an active blank import _ \"time/tzdata\" so scratch runtime needs no /usr/share/zoneinfo")
 	}
 
 	for _, tz := range []string{"Asia/Shanghai", "America/New_York", "Europe/Berlin"} {
