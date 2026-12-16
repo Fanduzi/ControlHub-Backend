@@ -25,7 +25,7 @@ const (
 	InitEnvNonProduction = "nonproduction"
 
 	DefaultInitConsoleOrigin = "https://controlhub.example.com"
-	DefaultInitImage         = "ghcr.io/fanduzi/controlhub:v1.10.1"
+	DefaultInitImage         = "ghcr.io/fanduzi/controlhub:v1.10.2"
 )
 
 // InitUsageError marks invalid CLI flags or argument usage for `controlhub init`

@@ -15,8 +15,8 @@ func TestOpenAPIV140Wave1SREMCPAndServiceSLOContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load openapi.yaml: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.10.1" {
-		t.Fatalf("info.version = %q, want 1.10.1", doc.Info.Version)
+	if doc.Info == nil || doc.Info.Version != "1.10.2" {
+		t.Fatalf("info.version = %q, want 1.10.2", doc.Info.Version)
 	}
 
 	// Verify strictly human-only operations never declare machineCredential or x-machine-scope.
