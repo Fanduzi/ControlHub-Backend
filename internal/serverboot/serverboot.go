@@ -408,7 +408,9 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			cfg.DBDiagnostics,
 			RealClock{},
 		).WithRemediationRepo(dbDiagRepo).
-			WithSweepRepo(dbDiagRepo)
+			WithSweepRepo(dbDiagRepo).
+			WithSlowQueryRepo(dbDiagRepo).
+			WithDraftStore(mysql.NewChangeRequestRepository(db))
 		if userMFASvc != nil {
 			dbDiagnosticsSvc.WithStepUpVerifier(userMFASvc)
 		}

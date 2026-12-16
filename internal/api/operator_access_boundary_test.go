@@ -800,6 +800,8 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"enabled":true}`
 	case "POST /databases/{id}/remediations":
 		return `{"actionKind":"mysql_kill_query","observationHandle":"opaque-handle","reason":"clear runaway reporting lock","idempotencyKey":"idem-boundary-1"}`
+	case "POST /databases/{id}/slow-queries/draft-index-change":
+		return `{"databaseName":"appdb","sql":"ALTER TABLE orders ADD INDEX idx_orders_status (status)"}`
 	case "POST /admin/db-execution-credentials":
 		return `{"name":"boundary-orders-rw","resourceId":22,"engine":"mysql","allowedDatabases":["appdb"],"allowedModes":["dml_single_tx"],"dsn":"exec_rw:pw@tcp(10.0.0.10:3306)/appdb?tls=true"}`
 	case "PUT /admin/db-execution-credentials/{id}":
@@ -1854,6 +1856,43 @@ func (*stubDBDiagnosticsBoundaryAPI) GetOverview(_ context.Context, _ service.Au
 func (*stubDBDiagnosticsBoundaryAPI) GetHistory(_ context.Context, _ service.AuthenticatedUser, resourceID uint64, page, pageSize int) (model.DBDiagHistoryResponse, error) {
 	p, ps := model.NormalizePagination(page, pageSize)
 	return model.DBDiagHistoryResponse{ResourceID: resourceID, TargetGeneration: 1, Items: []model.DBDiagSnapshotRecord{}, PageInfo: model.NewPageInfo(p, ps, 0)}, nil
+}
+func (*stubDBDiagnosticsBoundaryAPI) GetSlowQueriesTop(_ context.Context, _ service.AuthenticatedUser, resourceID uint64, sortBy, schemaFilter string, limit int) (model.DBSlowQueryTopResponse, error) {
+	if sortBy == "" {
+		sortBy = model.DBSlowQuerySortTotalLatency
+	}
+	return model.DBSlowQueryTopResponse{
+		ResourceID: resourceID, ResourceName: "orders-mysql", TargetGeneration: 1,
+		Engine: model.DBDiagEngineMySQL, ServerFlavor: model.DBDiagFlavorMySQL80, ServerVersion: "8.0.40",
+		CapturedAt: time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC), CapabilityStatus: model.DBDiagCapAvailable,
+		SortBy: sortBy, SchemaFilter: schemaFilter, Limit: limit, Items: []model.DBSlowQueryTopItem{},
+	}, nil
+}
+func (*stubDBDiagnosticsBoundaryAPI) GetSlowQueriesTrends(_ context.Context, _ service.AuthenticatedUser, resourceID uint64, hours int, digestFilter, schemaFilter string) (model.DBSlowQueryTrendsResponse, error) {
+	return model.DBSlowQueryTrendsResponse{
+		ResourceID: resourceID, TargetGeneration: 1, Engine: model.DBDiagEngineMySQL,
+		Hours: hours, DigestFilter: digestFilter, SchemaFilter: schemaFilter, Points: []model.DBSlowQueryTrendPoint{},
+	}, nil
+}
+func (*stubDBDiagnosticsBoundaryAPI) CreateSlowQueryIndexDraft(_ context.Context, actor service.AuthenticatedUser, resourceID uint64, req model.DBSlowQueryDraftIndexRequest) (model.DBSlowQueryDraftIndexResponse, error) {
+	now := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+	resID := resourceID
+	return model.DBSlowQueryDraftIndexResponse{
+		Change: model.ChangeRequest{
+			ID: 501, ChangeKey: "CHG-000501", Title: "Slow query index optimization", Description: "draft",
+			ChangeType: model.ChangeTypeDatabaseDDL, ExecutionKind: model.ChangeExecutionKindManagedSQL,
+			RiskLevel: model.ChangeRiskMedium, Status: model.ChangeStatusDraft, ResourceID: &resID,
+			RequesterUserID: actor.ID, SpecSHA256: strings.Repeat("a", 64), Version: 1, CreatedAt: now, UpdatedAt: now,
+		},
+		Precheck: model.ChangeSQLPrecheck{
+			ID: 701, ChangeRequestID: 501, ChangeSpecSHA256: strings.Repeat("a", 64),
+			Engine: model.DBDiagEngineMySQL, TargetResourceID: &resID, DatabaseName: req.DatabaseName,
+			SQLText: req.SQL, SQLSHA256: strings.Repeat("b", 64), StatementCount: 1,
+			RiskLevel: model.ChangeRiskLow, Findings: []model.SQLPrecheckFinding{},
+			LiveCheckStatus: model.LiveCheckStatusNotRequested, CreatedByUserID: actor.ID, CreatedAt: now,
+		},
+		ReviewPath: "/changes/501", SuggestedExecutionMode: model.SQLExecModeMySQLInplace,
+	}, nil
 }
 func (*stubDBDiagnosticsBoundaryAPI) ExecuteRemediation(_ context.Context, actor service.AuthenticatedUser, resourceID uint64, req model.DBRemediationCreateRequest) (model.DBRemediationAction, error) {
 	now := time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)

@@ -186,3 +186,6 @@ If routes, handlers, or Dependencies struct change, update this file and root RE
 ## v1.10.0 Wave 3 Governed MCP Surfaces
 - `mcp_governance_handler.go` serves `GET /mcp/capabilities`, `POST /changes/sql-draft`, and `GET /query/disclosure-explain`, mounted alongside personal-token scope sets (`requireUserOrPersonalScopeSets`) on `POST /changes/sql-lint`, `POST /changes/{id}/sql-prechecks`, `POST /query/schema-diff`, and `GET`/`POST /query-access-requests` via `Dependencies.MCPGovernanceService`.
 - `personal_sre_access.go` provides `runPersonalSRECallSplit` so personal budget errors (`Retry-After: 1`) remain cleanly isolated from service concurrency limits (`Retry-After: 5`).
+
+## v1.11.0 Wave 2 Top SQL Slow Query Loop
+- `db_slow_queries_handlers.go` serves fresh operator-session-only `GET /databases/{id}/slow-queries/top`, `GET /databases/{id}/slow-queries/trends`, and `POST /databases/{id}/slow-queries/draft-index-change` (registered in `router_db_diagnostics.go`), enforcing strict JSON decoding, `Cache-Control: no-store`, bounded `limit`/`hours`, closed `sortBy` validation, and zero raw SQL literal exposure.
