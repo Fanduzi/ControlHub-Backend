@@ -188,6 +188,7 @@ func (r *ChangeRequestRepository) CreateChangeRequestWithAudit(
 		}
 	}
 
+	rollbackPlan := canonicalOptionalStringPtr(req.RollbackPlan)
 	specHash := model.ComputeChangeSpecSHA256(model.ChangeSpecHashInput{
 		Title:              req.Title,
 		Description:        req.Description,
@@ -199,7 +200,7 @@ func (r *ChangeRequestRepository) CreateChangeRequestWithAudit(
 		OwningTeamID:       resolved.TeamID,
 		PlannedStartAt:     req.PlannedStartAt,
 		PlannedEndAt:       req.PlannedEndAt,
-		RollbackPlan:       req.RollbackPlan,
+		RollbackPlan:       rollbackPlan,
 		LinkedIncidentID:   req.LinkedIncidentID,
 	})
 
@@ -220,7 +221,7 @@ func (r *ChangeRequestRepository) CreateChangeRequestWithAudit(
 		nullableUint64Ptr(resolved.ResourceID), nullableUint64Ptr(resolved.EnvironmentID),
 		nullableUint64Ptr(resolved.OwnerID), nullableUint64Ptr(resolved.TeamID),
 		nullableTimePtr(req.PlannedStartAt), nullableTimePtr(req.PlannedEndAt),
-		nullableStringPtr(req.RollbackPlan), specHash[:],
+		nullableStringPtr(rollbackPlan), specHash[:],
 		actor.ID, nullableUint64Ptr(req.LinkedIncidentID), nowUTC, nowUTC)
 	if err != nil {
 		return model.ChangeRequest{}, fmt.Errorf("insert change request: %w", err)
@@ -325,6 +326,7 @@ func (r *ChangeRequestRepository) PatchChangeRequestWithAudit(
 	if req.RollbackPlan != nil {
 		nextRollback = req.RollbackPlan
 	}
+	nextRollback = canonicalOptionalStringPtr(nextRollback)
 
 	specHash := model.ComputeChangeSpecSHA256(model.ChangeSpecHashInput{
 		Title:              nextTitle,
@@ -570,6 +572,17 @@ func scanChangeRequest(s alertRowScanner) (model.ChangeRequest, []byte, error) {
 	c.CreatedAt = c.CreatedAt.UTC()
 	c.UpdatedAt = c.UpdatedAt.UTC()
 	return c, specHash, nil
+}
+
+func canonicalOptionalStringPtr(v *string) *string {
+	if v == nil {
+		return nil
+	}
+	trimmed := strings.TrimSpace(*v)
+	if trimmed == "" {
+		return nil
+	}
+	return &trimmed
 }
 
 func nullableTimePtr(v *time.Time) any {

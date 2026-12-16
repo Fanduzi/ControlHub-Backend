@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -47,26 +48,56 @@ func NormalizeDBSlowQuerySortBy(raw string) (string, error) {
 	}
 }
 
+var (
+	reSlowDigestAdminCmd   = regexp.MustCompile(`(?i)^\s*(?:show|set|use|create|drop|alter|truncate|grant|revoke|flush)\s`)
+	reSlowDigestTxCmd      = regexp.MustCompile(`(?i)^\s*(?:begin|commit|rollback)(?:\s|;|$)`)
+	reSlowDigestStartTxCmd = regexp.MustCompile(`(?i)^\s*start\s+transaction(?:\s|;|$)`)
+	reSlowDigestSelectSys  = regexp.MustCompile(`(?i)^\s*select\s+@@`)
+	reSlowDigestSystemQual = regexp.MustCompile("(?i)(?:^|[^a-z0-9_$])[\"`]?(?:performance_schema|information_schema|mysql|sys)[\"`]?\\s*[.]")
+)
+
+// IsSystemSlowQuerySchema reports whether schemaName is a MySQL/TiDB internal
+// system schema whose digests are excluded by default and never flagged as
+// application full-table-scan risks.
+func IsSystemSlowQuerySchema(schemaName string) bool {
+	switch strings.ToLower(strings.TrimSpace(schemaName)) {
+	case "performance_schema", "information_schema", "mysql", "sys":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsSystemOrNoiseSlowDigestText reports whether a slow-query digest statement
+// is an administrative/DDL/transaction/system-variable command or references a
+// qualified internal system schema (performance_schema, information_schema,
+// mysql, sys) via exact schema-qualifier matching.
+func IsSystemOrNoiseSlowDigestText(digestText string) bool {
+	trimmed := strings.TrimSpace(digestText)
+	if trimmed == "" {
+		return false
+	}
+	return reSlowDigestAdminCmd.MatchString(trimmed) ||
+		reSlowDigestTxCmd.MatchString(trimmed) ||
+		reSlowDigestStartTxCmd.MatchString(trimmed) ||
+		reSlowDigestSelectSys.MatchString(trimmed) ||
+		reSlowDigestSystemQual.MatchString(trimmed)
+}
+
 // IsEligibleFullTableScanDigest reports whether a slow digest item should be
 // flagged as a genuine full_table_scan risk. Zero-row-examined statements,
-// administrative/DDL/session commands, and system-schema probes are never
-// flagged as full table scans.
+// system schemas (even when digest text is omitted or includeSystem=true),
+// administrative/DDL/session commands, and qualified system-schema probes are
+// never flagged as full table scans.
 func IsEligibleFullTableScanDigest(item DBDiagSlowDigestItem) bool {
 	if item.FullScanCount == 0 || item.RowsExamined == 0 {
 		return false
 	}
-	if item.DigestText != nil {
-		trimmed := strings.TrimSpace(*item.DigestText)
-		upper := strings.ToUpper(trimmed)
-		for _, prefix := range []string{"SHOW ", "SET ", "CREATE ", "ALTER ", "DROP ", "USE "} {
-			if strings.HasPrefix(upper, prefix) {
-				return false
-			}
-		}
-		lower := strings.ToLower(trimmed)
-		if strings.Contains(lower, "performance_schema") || strings.Contains(lower, "information_schema") {
-			return false
-		}
+	if IsSystemSlowQuerySchema(item.SchemaName) {
+		return false
+	}
+	if item.DigestText != nil && IsSystemOrNoiseSlowDigestText(*item.DigestText) {
+		return false
 	}
 	return true
 }

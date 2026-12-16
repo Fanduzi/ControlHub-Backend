@@ -226,8 +226,10 @@ func matchNationalID(joined string, tokens []string, comment string) bool {
 	) {
 		return true
 	}
-	if strings.Contains(joined, "id_card") {
-		return true
+	for i := 0; i+1 < len(tokens); i++ {
+		if tokens[i] == "id" && tokens[i+1] == "card" {
+			return true
+		}
 	}
 	if hasAnyToken(tokens, "passport", "ssn", "idcard") {
 		return true

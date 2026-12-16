@@ -522,6 +522,7 @@ func TestSQLExecPlanServiceCompileAndDeltaScopeGate(t *testing.T) {
 	planRepo := &stubSQLExecPlanRepo{
 		parent: SQLExecPlanCompileParent{
 			ChangeID:         42,
+			ChangeType:       model.ChangeTypeDatabaseDML,
 			ChangeStatus:     model.ChangeStatusDraft,
 			ChangeSpecSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 			EnvironmentTier:  &tier,
@@ -923,5 +924,36 @@ func TestSQLPrecheckServiceRejectsNonDraftManagedSQL(t *testing.T) {
 	})
 	if !errors.Is(err, ErrChangeInvalidTransition) {
 		t.Fatalf("expected ErrChangeInvalidTransition when rechecking pending_approval managed_sql, got %v", err)
+	}
+}
+
+func TestSQLExecPlanService_RejectsNonSQLChangeTypeBeforePersistence(t *testing.T) {
+	kr := newTestExecKeyring(t)
+	tier := model.EnvironmentTierStaging
+	planRepo := &stubSQLExecPlanRepo{
+		parent: SQLExecPlanCompileParent{
+			ChangeID:         77,
+			ChangeType:       model.ChangeTypeConfig,
+			ChangeStatus:     model.ChangeStatusDraft,
+			ChangeSpecSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			EnvironmentTier:  &tier,
+		},
+	}
+	credRepo := &stubDBExecCredRepo{}
+	svc := NewSQLExecPlanService(planRepo, credRepo, kr, config.SQLExecConfig{AllowPrivate: true}, nil, nil)
+
+	maxRows := uint32(10)
+	_, err := svc.CompileAndAttach(context.Background(), AuthenticatedUser{ID: 5, Role: "editor"}, 77, model.ChangeSQLExecutionPlanCreateRequest{
+		ExecCredentialID: 1,
+		DatabaseName:     "appdb",
+		ExecutionMode:    model.SQLExecModeDMLSingleTX,
+		SQL:              "UPDATE orders SET status = 'archived' WHERE id = 1",
+		MaxAffectedRows:  &maxRows,
+	})
+	if !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("expected ErrValidationFailed for non-SQL changeType, got %v", err)
+	}
+	if planRepo.savedIn != nil {
+		t.Fatalf("expected SaveExecutionPlanWithAudit not to be called for non-SQL changeType, got %+v", planRepo.savedIn)
 	}
 }

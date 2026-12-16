@@ -21,9 +21,9 @@ var ErrQueryDisclosureBlocked = errors.New("query blocked by result disclosure p
 
 // Closed disclosure-block reasons surfaced to operators in details maps.
 const (
-	DisclosureBlockedReasonMissingPolicy   = "missing_policy"
+	DisclosureBlockedReasonMissingPolicy     = "missing_policy"
 	DisclosureBlockedReasonClauseRequiresRaw = "clause_requires_raw"
-	DisclosureBlockedReasonInvalidPolicy   = "invalid_policy"
+	DisclosureBlockedReasonInvalidPolicy     = "invalid_policy"
 
 	maxDisclosureBlockedColumns = 20
 )
@@ -59,6 +59,8 @@ func isAllowedDisclosureBlockedReason(reason string) bool {
 
 // NewDisclosureBlockedError builds a sanitized, deduplicated, bounded
 // DisclosureBlockedError from server-resolved blocked column entries.
+// Canonical identifier bytes (including exact case and significant trailing
+// spaces preserved by PostgreSQL nopad policy storage) are kept intact.
 func NewDisclosureBlockedError(cols []DisclosureBlockedColumn) *DisclosureBlockedError {
 	type dedupKey struct {
 		database string
@@ -70,16 +72,14 @@ func NewDisclosureBlockedError(cols []DisclosureBlockedColumn) *DisclosureBlocke
 	out := make([]DisclosureBlockedColumn, 0, min(len(cols), maxDisclosureBlockedColumns))
 	total := 0
 	for _, c := range cols {
-		obj := strings.TrimSpace(c.Object)
-		col := strings.TrimSpace(c.Column)
-		if obj == "" || col == "" || !isAllowedDisclosureBlockedReason(c.Reason) {
+		if strings.TrimSpace(c.Object) == "" || strings.TrimSpace(c.Column) == "" || !isAllowedDisclosureBlockedReason(c.Reason) {
 			continue
 		}
 		clean := DisclosureBlockedColumn{
-			Database: strings.TrimSpace(c.Database),
-			Schema:   strings.TrimSpace(c.Schema),
-			Object:   obj,
-			Column:   col,
+			Database: c.Database,
+			Schema:   c.Schema,
+			Object:   c.Object,
+			Column:   c.Column,
 			Reason:   c.Reason,
 		}
 		k := dedupKey{
@@ -124,19 +124,35 @@ func (e *DisclosureBlockedError) Unwrap() error {
 	return ErrQueryDisclosureBlocked
 }
 
-func (c DisclosureBlockedColumn) detailKey() string {
-	if c.Schema != "" {
-		return c.Schema + "." + c.Object + "." + c.Column
+func formatDisclosureIdent(ident string) string {
+	needsQuote := strings.TrimSpace(ident) != ident
+	if !needsQuote {
+		for i := 0; i < len(ident); i++ {
+			b := ident[i]
+			if b == '.' || b == '"' || b < 0x20 || b == 0x7f {
+				needsQuote = true
+				break
+			}
+		}
 	}
-	return c.Object + "." + c.Column
+	if !needsQuote {
+		return ident
+	}
+	return `"` + strings.ReplaceAll(ident, `"`, `""`) + `"`
+}
+
+func (c DisclosureBlockedColumn) detailKey() string {
+	obj := formatDisclosureIdent(c.Object)
+	col := formatDisclosureIdent(c.Column)
+	if c.Schema != "" {
+		return formatDisclosureIdent(c.Schema) + "." + obj + "." + col
+	}
+	return obj + "." + col
 }
 
 func (c DisclosureBlockedColumn) canonicalScope() string {
 	if c.Database != "" {
-		if c.Schema != "" {
-			return c.Database + "." + c.Schema + "." + c.Object + "." + c.Column
-		}
-		return c.Database + "." + c.Object + "." + c.Column
+		return formatDisclosureIdent(c.Database) + "." + c.detailKey()
 	}
 	return c.detailKey()
 }

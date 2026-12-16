@@ -110,6 +110,7 @@ type DBExecCredentialUpdateInput struct {
 // loaded read-only prior to live target table inspection and DeltaScope HTTP audit.
 type SQLExecPlanCompileParent struct {
 	ChangeID           uint64
+	ChangeType         string
 	ChangeStatus       string
 	ChangeSpecSHA256   string
 	ChangeResourceID   *uint64

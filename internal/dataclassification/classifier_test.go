@@ -169,6 +169,11 @@ func TestClassifySensitiveColumnsAndNoiseSuppression(t *testing.T) {
 			wantHit: false,
 		},
 		{
+			name:    "prepaid_card_id does not false positive",
+			col:     ColumnMetadata{TableName: "payments", ColumnName: "prepaid_card_id", DataType: "bigint"},
+			wantHit: false,
+		},
+		{
 			name:    "order_id does not false positive",
 			col:     ColumnMetadata{TableName: "orders", ColumnName: "order_id", DataType: "bigint"},
 			wantHit: false,

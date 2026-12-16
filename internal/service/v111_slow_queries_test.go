@@ -573,3 +573,71 @@ func TestV111CreateSlowQueryIndexDraft_ValidationAndGovernance(t *testing.T) {
 		t.Fatal("error leaked credential secret")
 	}
 }
+
+func TestGetSlowQueriesTop_IncludeSystemSuppressesSystemSchemaFullScanTagAndAggregate(t *testing.T) {
+	svc, _, _, col, _ := newTestSlowQueryService(t, model.DBDiagEngineMySQL, "staging")
+	sysText := "SELECT * FROM user"
+	appText := "UPDATE orders SET information_schema_version = ? WHERE id = ?"
+	col.slowRes = dbdiag.SlowQueryCollectResult{
+		Server:     dbdiag.ServerInfo{Flavor: "mysql_80", Version: "8.0.40"},
+		CapturedAt: time.Date(2026, 12, 16, 8, 5, 0, 0, time.UTC),
+		SlowDigests: model.DBDiagSlowDigestsSummary{
+			Status: model.DBDiagCapAvailable,
+			Items: []model.DBDiagSlowDigestItem{
+				{
+					SchemaName:     "mysql",
+					Digest:         "sys_with_text",
+					DigestText:     &sysText,
+					CountStar:      10,
+					TotalLatencyMs: 50,
+					AvgLatencyMs:   5,
+					RowsExamined:   100,
+					FullScanCount:  1,
+				},
+				{
+					SchemaName:     "mysql",
+					Digest:         "sys_nil_text",
+					DigestText:     nil,
+					CountStar:      5,
+					TotalLatencyMs: 25,
+					AvgLatencyMs:   5,
+					RowsExamined:   200,
+					FullScanCount:  2,
+				},
+				{
+					SchemaName:     "appdb",
+					Digest:         "biz_update",
+					DigestText:     &appText,
+					CountStar:      8,
+					TotalLatencyMs: 120,
+					AvgLatencyMs:   15,
+					RowsExamined:   600,
+					FullScanCount:  1,
+				},
+			},
+		},
+	}
+
+	admin := AuthenticatedUser{ID: 1, Role: "admin", AccessMode: model.AccessModeGlobal, AccessScope: model.AccessScope{Unrestricted: true}}
+	resp, err := svc.GetSlowQueriesTop(context.Background(), admin, 101, "", "", 10, true)
+	if err != nil {
+		t.Fatalf("GetSlowQueriesTop includeSystem=true: %v", err)
+	}
+	if resp.FullScanDigests != 1 {
+		t.Fatalf("FullScanDigests = %d, want 1 (only appdb business scan)", resp.FullScanDigests)
+	}
+	for _, it := range resp.Items {
+		hasFullScan := false
+		for _, tag := range it.RiskTags {
+			if tag == model.DBSlowQueryRiskFullTableScan {
+				hasFullScan = true
+			}
+		}
+		if it.SchemaName == "mysql" && hasFullScan {
+			t.Fatalf("system schema item %s unexpectedly received full_table_scan tag: %+v", it.Digest, it.RiskTags)
+		}
+		if it.Digest == "biz_update" && !hasFullScan {
+			t.Fatalf("business item %s missing full_table_scan tag: %+v", it.Digest, it.RiskTags)
+		}
+	}
+}

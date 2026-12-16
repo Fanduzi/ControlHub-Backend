@@ -683,7 +683,7 @@ func (in *injector) fillLayerDeps(sel *pg.SelectStmt, dr *depResolver, layout *i
 		}
 	}
 	for _, n := range sel.GetDistinctClause() {
-		merge(dr.exprDeps(n))
+		merge(dr.sortKeyDeps(n))
 	}
 	for _, n := range sel.GetGroupClause() {
 		merge(dr.groupKeyDeps(n))

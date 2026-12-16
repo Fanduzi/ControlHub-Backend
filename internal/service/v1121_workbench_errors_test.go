@@ -209,3 +209,93 @@ func TestMySQLAttempt_PreservesTypedDisclosureBlockedAndMapsUnknownColumnToValid
 		}
 	})
 }
+
+func TestDisclosureBlockedError_PreservesExactPGIdentifiersAndQuotesAmbiguousKeys(t *testing.T) {
+	t.Parallel()
+
+	t.Run("trailing whitespace columns remain distinct", func(t *testing.T) {
+		blocked := NewDisclosureBlockedError([]DisclosureBlockedColumn{
+			{Database: "db_a", Schema: "app", Object: "orders", Column: "note", Reason: DisclosureBlockedReasonMissingPolicy},
+			{Database: "db_a", Schema: "app", Object: "orders", Column: "note ", Reason: DisclosureBlockedReasonMissingPolicy},
+		})
+		if blocked.Total != 2 || len(blocked.Columns) != 2 {
+			t.Fatalf("expected 2 distinct columns, got total=%d cols=%+v", blocked.Total, blocked.Columns)
+		}
+		details := blocked.Details()
+		if len(details) != 2 {
+			t.Fatalf("expected 2 distinct detail keys, got %v", details)
+		}
+		if details["app.orders.note"] != DisclosureBlockedReasonMissingPolicy {
+			t.Fatalf("missing simple key app.orders.note in %v", details)
+		}
+		if details[`app.orders."note "`] != DisclosureBlockedReasonMissingPolicy {
+			t.Fatalf("missing quoted whitespace key app.orders.\"note \" in %v", details)
+		}
+		sanitized := blocked.Sanitized()
+		if sanitized == nil || sanitized.Total != 2 || len(sanitized.Details()) != 2 {
+			t.Fatalf("Sanitized() collapsed whitespace keys: %+v", sanitized)
+		}
+	})
+
+	t.Run("dotted table and column names do not collide", func(t *testing.T) {
+		blocked := NewDisclosureBlockedError([]DisclosureBlockedColumn{
+			{Database: "db_a", Schema: "app", Object: "a.b", Column: "c", Reason: DisclosureBlockedReasonMissingPolicy},
+			{Database: "db_a", Schema: "app", Object: "a", Column: "b.c", Reason: DisclosureBlockedReasonInvalidPolicy},
+		})
+		if blocked.Total != 2 || len(blocked.Columns) != 2 {
+			t.Fatalf("expected 2 distinct columns, got total=%d cols=%+v", blocked.Total, blocked.Columns)
+		}
+		details := blocked.Details()
+		if len(details) != 2 {
+			t.Fatalf("expected 2 non-colliding keys, got %v", details)
+		}
+		if details[`app."a.b".c`] != DisclosureBlockedReasonMissingPolicy {
+			t.Fatalf("missing app.\"a.b\".c in %v", details)
+		}
+		if details[`app.a."b.c"`] != DisclosureBlockedReasonInvalidPolicy {
+			t.Fatalf("missing app.a.\"b.c\" in %v", details)
+		}
+	})
+}
+
+func TestMySQLDisclosurePreflight_TruncatedMetadataDoesNotClaimUnknownColumn(t *testing.T) {
+	t.Parallel()
+
+	inspector := &fakeSchemaInspector{
+		detail: &ObjectDetail{
+			Name:      "orders",
+			Truncated: true,
+			Columns:   []ColumnSummary{{Name: "id", Type: "bigint"}},
+		},
+	}
+	reader := &fakeDisclosureReader{
+		policies: map[disclosureScopeKeyT]model.ResultDisclosurePolicy{
+			disclosureScopeKey("testdb", "", "orders", "id"): {
+				Mode: model.ResultDisclosureRawCopyAllowed,
+			},
+		},
+	}
+	svc := newTestDisclosureService(reader, inspector, &fakeTargetRepo{targets: []model.QueryTarget{{ResourceID: 1}}})
+
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"projected column past cap", "SELECT col_513 FROM orders"},
+		{"predicate column past cap", "SELECT id FROM orders WHERE col_513 = 1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := svc.Preflight(context.Background(), testDSN, 1, GuardedQuery{OriginalStatement: tc.sql})
+			if !errors.Is(err, ErrQueryDisclosureBlocked) {
+				t.Fatalf("Preflight(%q) err = %v, want ErrQueryDisclosureBlocked", tc.sql, err)
+			}
+			if errors.Is(err, ErrQueryValidationFailed) {
+				t.Fatalf("Preflight(%q) must not claim ErrQueryValidationFailed when metadata is truncated: %v", tc.sql, err)
+			}
+			var uerr *UnknownColumnError
+			if errors.As(err, &uerr) {
+				t.Fatalf("Preflight(%q) must not wrap UnknownColumnError when metadata is truncated: %v", tc.sql, err)
+			}
+		})
+	}
+}

@@ -128,6 +128,9 @@ func resolveExecuteProjection(ctx context.Context, inspector QuerySchemaInspecto
 			}
 			sourceColumn, exists := columns[strings.ToLower(column.Name.String())]
 			if !exists {
+				if detail.Truncated {
+					return ProjectionPlan{}, fmt.Errorf("%w: column unresolved on truncated metadata", errProjectionUnsupported)
+				}
 				return ProjectionPlan{}, &UnknownColumnError{Table: source.object, Column: column.Name.String()}
 			}
 			outputName := column.Name.String()
@@ -141,7 +144,7 @@ func resolveExecuteProjection(ctx context.Context, inspector QuerySchemaInspecto
 			return ProjectionPlan{}, fmt.Errorf("%w: %s", errProjectionUnsupported, sqlparser.String(expression))
 		}
 	}
-	clauseCols, err := collectClauseColumns(selectStatement, source, columns, aliasToColumns, plan.Columns)
+	clauseCols, err := collectClauseColumns(selectStatement, source, columns, aliasToColumns, plan.Columns, detail.Truncated)
 	if err != nil {
 		return ProjectionPlan{}, err
 	}
@@ -155,6 +158,7 @@ func collectClauseColumns(
 	columns map[string]string,
 	aliasToColumns map[string][]string,
 	projected []ColumnProvenance,
+	truncated bool,
 ) ([]ColumnProvenance, error) {
 	seen := make(map[string]struct{})
 	var refs []ColumnProvenance
@@ -195,6 +199,9 @@ func collectClauseColumns(
 				}
 				if matched {
 					return true, nil
+				}
+				if truncated {
+					return false, fmt.Errorf("%w: clause column unresolved on truncated metadata", errProjectionUnsupported)
 				}
 				return false, &UnknownColumnError{Table: source.object, Column: v.Name.String()}
 			}
@@ -271,6 +278,9 @@ func resolveRelatedRecordProjection(ctx context.Context, inspector QuerySchemaIn
 	for _, requestedColumn := range input.referencedColumns {
 		column, exists := columns[strings.ToLower(requestedColumn)]
 		if !exists {
+			if detail.Truncated {
+				return ProjectionPlan{}, fmt.Errorf("%w: related-record column unresolved on truncated metadata", errProjectionUnsupported)
+			}
 			return ProjectionPlan{}, &UnknownColumnError{Table: input.object, Column: requestedColumn}
 		}
 		plan.Columns = append(plan.Columns, ColumnProvenance{

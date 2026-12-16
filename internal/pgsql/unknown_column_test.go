@@ -79,3 +79,35 @@ func TestUnknownColumnPreservesPGSystemColumnsAndOpaqueScopes(t *testing.T) {
 		}
 	})
 }
+
+func TestDistinctOnResolvesOutputAliasOrdinalAndRejectsMissingKey(t *testing.T) {
+	res := proofFixtures()
+
+	t.Run("valid output alias in DISTINCT ON", func(t *testing.T) {
+		r, err := Rewrite(`SELECT DISTINCT ON (k) id AS k FROM orders ORDER BY k`, "app", res)
+		if err != nil {
+			t.Fatalf("DISTINCT ON output alias unexpectedly rejected: %v", err)
+		}
+		if len(r.PublicProofs) != 1 || r.PublicProofs[0].Resolution != ProofComplete {
+			t.Fatalf("unexpected proofs: %+v", r.PublicProofs)
+		}
+	})
+
+	t.Run("valid ordinal in DISTINCT ON", func(t *testing.T) {
+		r, err := Rewrite(`SELECT DISTINCT ON (1) id FROM orders ORDER BY 1`, "app", res)
+		if err != nil {
+			t.Fatalf("DISTINCT ON ordinal unexpectedly rejected: %v", err)
+		}
+		if len(r.PublicProofs) != 1 || r.PublicProofs[0].Resolution != ProofComplete {
+			t.Fatalf("unexpected proofs: %+v", r.PublicProofs)
+		}
+	})
+
+	t.Run("genuinely missing key in DISTINCT ON rejects with validation_failed", func(t *testing.T) {
+		_, err := Rewrite(`SELECT DISTINCT ON (no_such_key) id FROM orders ORDER BY no_such_key`, "app", res)
+		var rej *RejectError
+		if !errors.As(err, &rej) || rej.Code != "validation_failed" || !strings.Contains(rej.Message, "no_such_key") {
+			t.Fatalf("missing DISTINCT ON key err = %v, want validation_failed mentioning no_such_key", err)
+		}
+	})
+}

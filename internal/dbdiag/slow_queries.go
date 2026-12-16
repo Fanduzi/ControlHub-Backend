@@ -58,74 +58,31 @@ func normalizeSlowQueryCollectOpts(opts SlowQueryCollectOptions) SlowQueryCollec
 // MySQL/TiDB internal system schema or is a non-business admin/DDL/transaction/
 // system-probe statement that should be filtered out when includeSystem=false.
 func IsSystemOrNoiseSlowDigest(schemaName string, digestText *string) bool {
-	switch strings.ToLower(strings.TrimSpace(schemaName)) {
-	case "performance_schema", "information_schema", "mysql", "sys":
+	if model.IsSystemSlowQuerySchema(schemaName) {
 		return true
 	}
 	if digestText == nil {
 		return false
 	}
-	trimmed := strings.TrimSpace(*digestText)
-	if trimmed == "" {
-		return false
-	}
-	upper := strings.ToUpper(trimmed)
-	switch upper {
-	case "BEGIN", "COMMIT", "ROLLBACK", "START TRANSACTION":
-		return true
-	}
-	for _, prefix := range []string{
-		"SHOW ",
-		"SET ",
-		"USE ",
-		"BEGIN ",
-		"COMMIT ",
-		"ROLLBACK ",
-		"START TRANSACTION ",
-		"CREATE ",
-		"DROP ",
-		"ALTER ",
-		"TRUNCATE ",
-		"GRANT ",
-		"REVOKE ",
-		"FLUSH ",
-		"SELECT @@",
-	} {
-		if strings.HasPrefix(upper, prefix) {
-			return true
-		}
-	}
-	lower := strings.ToLower(trimmed)
-	return strings.Contains(lower, "performance_schema") || strings.Contains(lower, "information_schema")
+	return model.IsSystemOrNoiseSlowDigestText(*digestText)
 }
 
 // mysqlSlowDigestNoiseFilterSQL returns the SQL WHERE clause fragment excluding
 // system schemas and non-business admin/DDL/probe digests on MySQL and TiDB.
+// Uses backslash-free POSIX ERE/ICU/PCRE/RE2-compatible REGEXP patterns so
+// NO_BACKSLASH_ESCAPES and ANSI_QUOTES cannot alter matching semantics and
+// similarly named business identifiers (e.g. performance_schema_history or
+// information_schema_version) are preserved.
 func mysqlSlowDigestNoiseFilterSQL() string {
 	return `
 		AND COALESCE(LOWER(SCHEMA_NAME), '') NOT IN ('performance_schema', 'information_schema', 'mysql', 'sys')
 		AND (
 			DIGEST_TEXT IS NULL OR (
-				UPPER(LTRIM(DIGEST_TEXT)) NOT LIKE 'SHOW %'
-				AND UPPER(LTRIM(DIGEST_TEXT)) NOT LIKE 'SET %'
-				AND UPPER(LTRIM(DIGEST_TEXT)) NOT LIKE 'USE %'
-				AND UPPER(LTRIM(DIGEST_TEXT)) <> 'BEGIN'
-				AND UPPER(LTRIM(DIGEST_TEXT)) NOT LIKE 'BEGIN %'
-				AND UPPER(LTRIM(DIGEST_TEXT)) <> 'COMMIT'
-				AND UPPER(LTRIM(DIGEST_TEXT)) NOT LIKE 'COMMIT %'
-				AND UPPER(LTRIM(DIGEST_TEXT)) <> 'ROLLBACK'
-				AND UPPER(LTRIM(DIGEST_TEXT)) NOT LIKE 'ROLLBACK %'
-				AND UPPER(LTRIM(DIGEST_TEXT)) NOT LIKE 'START TRANSACTION%'
-				AND UPPER(LTRIM(DIGEST_TEXT)) NOT LIKE 'CREATE %'
-				AND UPPER(LTRIM(DIGEST_TEXT)) NOT LIKE 'DROP %'
-				AND UPPER(LTRIM(DIGEST_TEXT)) NOT LIKE 'ALTER %'
-				AND UPPER(LTRIM(DIGEST_TEXT)) NOT LIKE 'TRUNCATE %'
-				AND UPPER(LTRIM(DIGEST_TEXT)) NOT LIKE 'GRANT %'
-				AND UPPER(LTRIM(DIGEST_TEXT)) NOT LIKE 'REVOKE %'
-				AND UPPER(LTRIM(DIGEST_TEXT)) NOT LIKE 'FLUSH %'
-				AND UPPER(LTRIM(DIGEST_TEXT)) NOT LIKE 'SELECT @@%'
-				AND LOWER(DIGEST_TEXT) NOT LIKE '%performance_schema%'
-				AND LOWER(DIGEST_TEXT) NOT LIKE '%information_schema%'
+				LOWER(DIGEST_TEXT) NOT REGEXP '^[[:space:]]*(show|set|use|create|drop|alter|truncate|grant|revoke|flush)[[:space:]]'
+				AND LOWER(DIGEST_TEXT) NOT REGEXP '^[[:space:]]*(begin|commit|rollback)([[:space:]]|;|$)'
+				AND LOWER(DIGEST_TEXT) NOT REGEXP '^[[:space:]]*start[[:space:]]+transaction([[:space:]]|;|$)'
+				AND LOWER(DIGEST_TEXT) NOT REGEXP '^[[:space:]]*select[[:space:]]+@@'
+				AND LOWER(DIGEST_TEXT) NOT REGEXP '(^|[^a-z0-9_$])["` + "`" + `]?(performance_schema|information_schema|mysql|sys)["` + "`" + `]?[[:space:]]*[.]'
 			)
 		)`
 }

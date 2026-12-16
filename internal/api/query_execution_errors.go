@@ -161,5 +161,5 @@ func writeDisclosureBlockedError(w http.ResponseWriter, err error) {
 			}
 		}
 	}
-	writeJSONError(w, http.StatusForbidden, "query_result_disclosure_blocked", err.Error())
+	writeJSONError(w, http.StatusForbidden, "query_result_disclosure_blocked", service.ErrQueryDisclosureBlocked.Error())
 }

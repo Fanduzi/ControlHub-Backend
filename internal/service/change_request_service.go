@@ -195,7 +195,11 @@ func (s *ChangeRequestService) Create(ctx context.Context, actor AuthenticatedUs
 		if vErr != nil {
 			return model.ChangeRequest{}, fmt.Errorf("%w: %v", ErrValidationFailed, vErr)
 		}
-		req.RollbackPlan = &rp
+		if rp == "" {
+			req.RollbackPlan = nil
+		} else {
+			req.RollbackPlan = &rp
+		}
 	}
 
 	req.Title = title

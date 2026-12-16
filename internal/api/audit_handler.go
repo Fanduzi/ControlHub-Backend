@@ -2,6 +2,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,26 @@ import (
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/service"
 )
+
+func isAdminHumanAuditReader(ctx context.Context) bool {
+	if _, isMachine := machinePrincipalFromContext(ctx); isMachine {
+		return false
+	}
+	actor, ok := actorUserFromContext(ctx)
+	return ok && actor.ID > 0 && actor.Role == "admin"
+}
+
+func projectAuditEventsForCaller(ctx context.Context, items []model.AuditEvent) []model.AuditEvent {
+	if len(items) == 0 || isAdminHumanAuditReader(ctx) {
+		return items
+	}
+	out := make([]model.AuditEvent, len(items))
+	for i := range items {
+		out[i] = items[i]
+		out[i].ActorEmail = nil
+	}
+	return out
+}
 
 func handleListAuditEvents(auditService *service.AuditService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -31,7 +52,7 @@ func handleListAuditEvents(auditService *service.AuditService) http.HandlerFunc 
 		writeJSON(w, http.StatusOK, struct {
 			Items    []model.AuditEvent `json:"items"`
 			PageInfo *model.PageInfo    `json:"pageInfo"`
-		}{Items: items, PageInfo: pageInfo})
+		}{Items: projectAuditEventsForCaller(r.Context(), items), PageInfo: pageInfo})
 	}
 }
 
@@ -54,7 +75,7 @@ func handleListResourceAuditEvents(auditService *service.AuditService) http.Hand
 
 		writeJSON(w, http.StatusOK, struct {
 			Items []model.AuditEvent `json:"items"`
-		}{Items: items})
+		}{Items: projectAuditEventsForCaller(r.Context(), items)})
 	}
 }
 

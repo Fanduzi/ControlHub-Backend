@@ -18,6 +18,7 @@ import (
 
 	"github.com/fan/controlhub/internal/api"
 	"github.com/fan/controlhub/internal/config"
+	"github.com/fan/controlhub/internal/dbdiag"
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/repository/mysql"
 	"github.com/fan/controlhub/internal/serverboot"
@@ -380,8 +381,12 @@ func TestV1121UXPolish_ChangesScopedExecCredsBulkDisclosureAndWorkbenchErrors(t 
 
 		// Verify absent=blocked invariant in MySQL.
 		var blockedRows, secretNoteRows int
-		_ = db.QueryRow(`SELECT COUNT(*) FROM query_result_disclosure_policies WHERE mode = 'blocked'`).Scan(&blockedRows)
-		_ = db.QueryRow(`SELECT COUNT(*) FROM query_result_disclosure_policies WHERE target_resource_id = ? AND column_name = 'secret_note'`, stagingRes.ID).Scan(&secretNoteRows)
+		if err := db.QueryRow(`SELECT COUNT(*) FROM query_result_disclosure_policies WHERE mode = 'blocked'`).Scan(&blockedRows); err != nil {
+			t.Fatalf("count blocked disclosure policies: %v", err)
+		}
+		if err := db.QueryRow(`SELECT COUNT(*) FROM query_result_disclosure_policies WHERE target_resource_id = ? AND column_name = 'secret_note'`, stagingRes.ID).Scan(&secretNoteRows); err != nil {
+			t.Fatalf("count secret_note disclosure policies: %v", err)
+		}
 		if blockedRows != 0 || secretNoteRows != 0 {
 			t.Fatalf("expected 0 blocked rows and 0 secret_note rows, got blocked=%d secret_note=%d", blockedRows, secretNoteRows)
 		}
@@ -430,6 +435,25 @@ func TestV1121UXPolish_ChangesScopedExecCredsBulkDisclosureAndWorkbenchErrors(t 
 		}
 		if errBody.Details["orders.secret_note"] != "missing_policy" {
 			t.Fatalf("details = %+v, want orders.secret_note=missing_policy", errBody.Details)
+		}
+
+		// Untyped data export disclosure refusal (multi-table projection with marker literal) must NOT echo raw SQL or marker.
+		rec = doWave2JSON(t, router, http.MethodPost, "/data-exports", adminToken, map[string]any{
+			"targetResourceId": stagingRes.ID,
+			"databaseName":     targetSchema,
+			"statement":        "SELECT a.id FROM orders a, orders b WHERE a.email = 'MARKER_LEAK_EXPORT_999'",
+			"format":           "csv",
+			"reason":           "untyped disclosure refusal check",
+		})
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("untyped export refusal = %d body=%s, want 403", rec.Code, rec.Body.String())
+		}
+		exportRefusalRaw := rec.Body.String()
+		if !strings.Contains(exportRefusalRaw, `"query_result_disclosure_blocked"`) {
+			t.Fatalf("untyped export refusal missing error code: %s", exportRefusalRaw)
+		}
+		if strings.Contains(exportRefusalRaw, "SELECT a.id") || strings.Contains(exportRefusalRaw, "MARKER_LEAK_EXPORT_999") {
+			t.Fatalf("untyped export refusal echoed raw SQL or marker literal: %s", exportRefusalRaw)
 		}
 	})
 }
@@ -758,3 +782,342 @@ func TestV1121UXPolish_PGUnknownColumnBlockedDetailsAndBulkPolicy(t *testing.T) 
 		t.Fatalf("PG execute after bulk disclosure = %d body=%s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestV1121UXPolish_PlanChangeTypeGuardRollbackPlanHashAndSlowQueryRegexSQL(t *testing.T) {
+	ctx := context.Background()
+	db := setupIsolatedV160DB(t, "ch_v1121_plan_rb_sq_it")
+	adminDB := setupTestDB(t)
+
+	const (
+		targetSchema = "ch_v1121_exec_target"
+		execUser     = "ch_v1121_exec_rw"
+		execPass     = "exec-rw-secret-v1121"
+	)
+	dropDatabase(t, adminDB, targetSchema)
+	createDatabase(t, adminDB, targetSchema)
+	t.Cleanup(func() { dropDatabase(t, adminDB, targetSchema) })
+
+	mustExec(t, adminDB, fmt.Sprintf(`
+		CREATE TABLE %s.orders (
+			id BIGINT NOT NULL PRIMARY KEY,
+			status VARCHAR(32) NOT NULL,
+			information_schema_version INT NOT NULL DEFAULT 1
+		) ENGINE=InnoDB
+	`, targetSchema))
+	mustExec(t, adminDB, fmt.Sprintf(`
+		INSERT INTO %s.orders (id, status, information_schema_version) VALUES (1, 'pending', 1)
+	`, targetSchema))
+	mustExec(t, adminDB, fmt.Sprintf(`
+		CREATE TABLE %s.performance_schema_history (
+			id BIGINT NOT NULL PRIMARY KEY,
+			note VARCHAR(64) NOT NULL
+		) ENGINE=InnoDB
+	`, targetSchema))
+
+	mustExec(t, adminDB, fmt.Sprintf(`DROP USER IF EXISTS '%s'@'%%'`, execUser))
+	mustExec(t, adminDB, fmt.Sprintf(`CREATE USER '%s'@'%%' IDENTIFIED BY '%s'`, execUser, execPass))
+	t.Cleanup(func() { _, _ = adminDB.Exec(fmt.Sprintf(`DROP USER IF EXISTS '%s'@'%%'`, execUser)) })
+	mustExec(t, adminDB, fmt.Sprintf(`GRANT SELECT, UPDATE, DELETE ON %s.* TO '%s'@'%%'`, targetSchema, execUser))
+
+	dsnCfg, err := mysqldriver.ParseDSN(globalEnv.dsn)
+	if err != nil {
+		t.Fatalf("parse test dsn: %v", err)
+	}
+	dsnHost, dsnPortStr, err := net.SplitHostPort(dsnCfg.Addr)
+	if err != nil {
+		t.Fatalf("split dsn addr: %v", err)
+	}
+	dsnPort, _ := strconv.Atoi(dsnPortStr)
+
+	rwCfg := *dsnCfg
+	rwCfg.User = execUser
+	rwCfg.Passwd = execPass
+	rwCfg.DBName = targetSchema
+	rwCfg.MultiStatements = false
+	rwDSN := rwCfg.FormatDSN()
+
+	adminEmail := "v1121-plan-admin@example.com"
+	editorEmail := "v1121-plan-editor@example.com"
+	_ = insertAuthzTestUser(t, db, adminEmail, "admin")
+	_ = insertAuthzTestUser(t, db, editorEmail, "editor")
+
+	var stagingEnvID, ownerID uint64
+	if err := db.QueryRow(`SELECT id FROM environments WHERE tier <> 'production' ORDER BY id ASC LIMIT 1`).Scan(&stagingEnvID); err != nil {
+		t.Fatalf("find staging env: %v", err)
+	}
+	if err := db.QueryRow(`SELECT id FROM owners ORDER BY id ASC LIMIT 1`).Scan(&ownerID); err != nil {
+		t.Fatalf("find owner: %v", err)
+	}
+
+	keyBytes := []byte("0123456789abcdef0123456789abcdef")
+	deps, parts := serverboot.Build(db, config.Config{
+		JWTSecret:                 authzIntegrationSecret,
+		CredentialEncryptionKeyID: "k1",
+		CredentialEncryptionKey:   keyBytes,
+		SQLExec: config.SQLExecConfig{
+			IsProduction:  false,
+			AllowPrivate:  true,
+			AllowLoopback: true,
+		},
+	})
+	defer parts.Close()
+	router := api.NewRouter(deps)
+	adminToken := mustLogin(t, router, adminEmail, "secret123")
+	editorToken := mustLogin(t, router, editorEmail, "secret123")
+
+	resRepo := mysql.NewResourceRepository(db)
+	stagingRes, err := resRepo.CreateResource(ctx, model.ResourceCreateInput{
+		Name: "v1121-plan-staging-mysql", DisplayName: "Plan Staging MySQL", ResourceType: "database_instance",
+		EnvironmentID: stagingEnvID, OwnerID: ownerID, LifecycleStatus: "active",
+	})
+	if err != nil {
+		t.Fatalf("create staging resource: %v", err)
+	}
+	if err := resRepo.UpsertDatabaseInstanceProfile(ctx, stagingRes.ID, "mysql", "8.0.40", dsnHost, dsnPort, "primary"); err != nil {
+		t.Fatalf("upsert staging profile: %v", err)
+	}
+
+	credRec := doWave2JSON(t, router, http.MethodPost, "/admin/db-execution-credentials", adminToken, map[string]any{
+		"name": "v1121-staging-exec-rw", "resourceId": stagingRes.ID, "engine": "mysql",
+		"allowedDatabases": []string{targetSchema}, "allowedModes": []string{"dml_single_tx"},
+		"maxDmlRowsPerChange": 100, "dsn": rwDSN,
+	})
+	if credRec.Code != http.StatusCreated {
+		t.Fatalf("create exec cred = %d body=%s", credRec.Code, credRec.Body.String())
+	}
+	var cred model.DBExecCredential
+	if err := json.Unmarshal(credRec.Body.Bytes(), &cred); err != nil {
+		t.Fatalf("decode exec cred: %v", err)
+	}
+
+	// 1. P1 #2: Manual non-SQL (config) draft MUST refuse POST /changes/{id}/execution-plans without mutating DB state.
+	t.Run("non-SQL change refuses execution plan compilation without side effects", func(t *testing.T) {
+		rec := doWave2JSON(t, router, http.MethodPost, "/changes", editorToken, map[string]any{
+			"title":              "Non-SQL config tweak",
+			"description":        "Must refuse SQL plan compilation",
+			"changeType":         "config",
+			"riskLevel":          "low",
+			"resourceId":         stagingRes.ID,
+			"scopeEnvironmentId": stagingEnvID,
+		})
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create config change = %d body=%s", rec.Code, rec.Body.String())
+		}
+		var cfgChg model.ChangeRequest
+		if err := json.Unmarshal(rec.Body.Bytes(), &cfgChg); err != nil {
+			t.Fatalf("decode config change: %v", err)
+		}
+
+		planRec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/execution-plans", cfgChg.ID), editorToken, map[string]any{
+			"execCredentialId": cred.ID,
+			"databaseName":     targetSchema,
+			"executionMode":    "dml_single_tx",
+			"sql":              "UPDATE orders SET status = 'archived' WHERE id = 1",
+			"maxAffectedRows":  10,
+		})
+		if planRec.Code != http.StatusBadRequest || !strings.Contains(planRec.Body.String(), `"validation_failed"`) {
+			t.Fatalf("compile plan on config change = %d body=%s, want 400 validation_failed", planRec.Code, planRec.Body.String())
+		}
+
+		var kind string
+		var ver uint64
+		var planCount, precheckCount int
+		if err := db.QueryRow(`SELECT execution_kind, version FROM change_requests WHERE id = ?`, cfgChg.ID).Scan(&kind, &ver); err != nil {
+			t.Fatalf("read change_requests: %v", err)
+		}
+		if err := db.QueryRow(`SELECT COUNT(*) FROM change_sql_execution_plans WHERE change_request_id = ?`, cfgChg.ID).Scan(&planCount); err != nil {
+			t.Fatalf("count plans: %v", err)
+		}
+		if err := db.QueryRow(`SELECT COUNT(*) FROM change_sql_prechecks WHERE change_request_id = ?`, cfgChg.ID).Scan(&precheckCount); err != nil {
+			t.Fatalf("count prechecks: %v", err)
+		}
+		if kind != model.ChangeExecutionKindManual || ver != cfgChg.Version || planCount != 0 || precheckCount != 0 {
+			t.Fatalf("refused compile mutated state: kind=%q ver=%d (want %d) plans=%d prechecks=%d", kind, ver, cfgChg.Version, planCount, precheckCount)
+		}
+	})
+
+	// 2. P2 #10: Canonical rollbackPlan hashing across omitted, whitespace, cleared, and non-empty values through compile -> submit -> approve.
+	t.Run("rollbackPlan canonicalization across create patch compile submit approve", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			createRB     *string
+			patchRB      *string
+			wantFinalNil bool
+			wantFinalVal string
+		}{
+			{
+				name:         "whitespace rollbackPlan on create",
+				createRB:     strPtr("   \t\n  "),
+				wantFinalNil: true,
+			},
+			{
+				name:         "non-empty create cleared to empty on patch",
+				createRB:     strPtr("restore from snapshot"),
+				patchRB:      strPtr(""),
+				wantFinalNil: true,
+			},
+			{
+				name:         "omitted create set to non-empty on patch",
+				createRB:     nil,
+				patchRB:      strPtr("run inverse update"),
+				wantFinalNil: false,
+				wantFinalVal: "run inverse update",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				payload := map[string]any{
+					"title":              "Rollback hash test: " + tc.name,
+					"description":        "Verify spec_sha256 stability through approval",
+					"changeType":         "database_dml",
+					"executionKind":      "managed_sql",
+					"riskLevel":          "low",
+					"resourceId":         stagingRes.ID,
+					"scopeEnvironmentId": stagingEnvID,
+				}
+				if tc.createRB != nil {
+					payload["rollbackPlan"] = *tc.createRB
+				}
+				rec := doWave2JSON(t, router, http.MethodPost, "/changes", editorToken, payload)
+				if rec.Code != http.StatusCreated {
+					t.Fatalf("create change = %d body=%s", rec.Code, rec.Body.String())
+				}
+				var chg model.ChangeRequest
+				if err := json.Unmarshal(rec.Body.Bytes(), &chg); err != nil {
+					t.Fatalf("decode change: %v", err)
+				}
+
+				if tc.patchRB != nil {
+					pRec := doWave2JSON(t, router, http.MethodPatch, fmt.Sprintf("/changes/%d", chg.ID), editorToken, map[string]any{
+						"rollbackPlan": *tc.patchRB,
+					})
+					if pRec.Code != http.StatusOK {
+						t.Fatalf("patch rollbackPlan = %d body=%s", pRec.Code, pRec.Body.String())
+					}
+				}
+
+				planRec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/execution-plans", chg.ID), editorToken, map[string]any{
+					"execCredentialId": cred.ID,
+					"databaseName":     targetSchema,
+					"executionMode":    "dml_single_tx",
+					"sql":              "UPDATE orders SET status = 'archived' WHERE id = 1",
+					"maxAffectedRows":  10,
+				})
+				if planRec.Code != http.StatusCreated {
+					t.Fatalf("compile plan = %d body=%s", planRec.Code, planRec.Body.String())
+				}
+				var plan model.ChangeSQLExecutionPlan
+				if err := json.Unmarshal(planRec.Body.Bytes(), &plan); err != nil {
+					t.Fatalf("decode plan: %v", err)
+				}
+
+				subRec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/submit", chg.ID), editorToken, nil)
+				if subRec.Code != http.StatusOK {
+					t.Fatalf("submit change = %d body=%s", subRec.Code, subRec.Body.String())
+				}
+
+				appRec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/approve", chg.ID), adminToken, map[string]any{
+					"expectedPrecheckId": plan.PrecheckID,
+					"expectedPlanSha256": plan.PlanSHA256,
+				})
+				if appRec.Code != http.StatusOK {
+					t.Fatalf("approve change = %d body=%s (must not return 409 change_spec_changed)", appRec.Code, appRec.Body.String())
+				}
+				var approved model.ChangeRequest
+				if err := json.Unmarshal(appRec.Body.Bytes(), &approved); err != nil {
+					t.Fatalf("decode approved change: %v", err)
+				}
+				if tc.wantFinalNil {
+					if approved.RollbackPlan != nil {
+						t.Fatalf("approved.RollbackPlan = %q, want nil", *approved.RollbackPlan)
+					}
+				} else if approved.RollbackPlan == nil || *approved.RollbackPlan != tc.wantFinalVal {
+					t.Fatalf("approved.RollbackPlan = %v, want %q", approved.RollbackPlan, tc.wantFinalVal)
+				}
+			})
+		}
+	})
+
+	// 3. P2 #7: Live MySQL 8.0 SQL slow-query filter keeps similarly named business identifiers and excludes qualified system probes.
+	t.Run("live MySQL slow-query REGEXP filter alignment", func(t *testing.T) {
+		targetConnCfg := *dsnCfg
+		targetConnCfg.DBName = targetSchema
+		targetDB, err := sql.Open("mysql", targetConnCfg.FormatDSN())
+		if err != nil {
+			t.Fatalf("open target db: %v", err)
+		}
+		defer targetDB.Close()
+
+		// Execute real business statements with system-like identifier names AND a qualified mysql.user probe in targetSchema.
+		if _, err := targetDB.ExecContext(ctx, `UPDATE orders SET information_schema_version = 2 WHERE id = 1`); err != nil {
+			t.Fatalf("exec business update: %v", err)
+		}
+		if _, err := targetDB.ExecContext(ctx, `DELETE FROM performance_schema_history WHERE id = 999`); err != nil {
+			t.Fatalf("exec business delete: %v", err)
+		}
+		var u string
+		if err := targetDB.QueryRowContext(ctx, `SELECT user FROM mysql.user LIMIT 1`).Scan(&u); err != nil {
+			t.Fatalf("exec qualified mysql.user probe: %v", err)
+		}
+
+		filtered, err := dbdiag.CollectMySQLSlowDigestsWithOptions(ctx, adminDB, dbdiag.SlowQueryCollectOptions{
+			SortBy:        model.DBSlowQuerySortTotalLatency,
+			SchemaFilter:  targetSchema,
+			Limit:         50,
+			IncludeSystem: false,
+		})
+		if err != nil {
+			t.Fatalf("CollectMySQLSlowDigestsWithOptions(includeSystem=false): %v", err)
+		}
+		var sawBizUpdate, sawBizDelete, sawMysqlUser bool
+		for _, it := range filtered.Items {
+			if it.DigestText == nil {
+				continue
+			}
+			low := strings.ToLower(*it.DigestText)
+			if strings.Contains(low, "information_schema_version") {
+				sawBizUpdate = true
+			}
+			if strings.Contains(low, "performance_schema_history") {
+				sawBizDelete = true
+			}
+			if strings.Contains(low, "mysql") && strings.Contains(low, "user") {
+				sawMysqlUser = true
+			}
+		}
+		if !sawBizUpdate || !sawBizDelete {
+			t.Fatalf("includeSystem=false dropped real business statements (sawBizUpdate=%v sawBizDelete=%v items=%+v)", sawBizUpdate, sawBizDelete, filtered.Items)
+		}
+		if sawMysqlUser {
+			t.Fatalf("includeSystem=false failed to exclude qualified mysql.user probe: %+v", filtered.Items)
+		}
+
+		withSys, err := dbdiag.CollectMySQLSlowDigestsWithOptions(ctx, adminDB, dbdiag.SlowQueryCollectOptions{
+			SortBy:        model.DBSlowQuerySortTotalLatency,
+			SchemaFilter:  targetSchema,
+			Limit:         50,
+			IncludeSystem: true,
+		})
+		if err != nil {
+			t.Fatalf("CollectMySQLSlowDigestsWithOptions(includeSystem=true): %v", err)
+		}
+		sawMysqlUserWithSys := false
+		for _, it := range withSys.Items {
+			if it.DigestText != nil {
+				low := strings.ToLower(*it.DigestText)
+				if strings.Contains(low, "mysql") && strings.Contains(low, "user") {
+					sawMysqlUserWithSys = true
+					if model.IsEligibleFullTableScanDigest(it) {
+						t.Fatalf("qualified mysql.user digest must never be eligible for full_table_scan: %+v", it)
+					}
+				}
+			}
+		}
+		if !sawMysqlUserWithSys {
+			t.Fatalf("includeSystem=true should surface qualified mysql.user probe in %s", targetSchema)
+		}
+	})
+}
+
+func strPtr(s string) *string { return &s }

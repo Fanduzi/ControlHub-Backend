@@ -175,6 +175,9 @@ func (s *SQLExecPlanService) CompileAndAttach(
 	if parent.ChangeStatus != model.ChangeStatusDraft {
 		return model.ChangeSQLExecutionPlan{}, ErrChangeInvalidTransition
 	}
+	if parent.ChangeType != model.ChangeTypeDatabaseDML && parent.ChangeType != model.ChangeTypeDatabaseDDL {
+		return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: execution plans require changeType database_dml or database_ddl", ErrValidationFailed)
+	}
 	if err := RequireMFAForProductionTier(ctx, parent.EnvironmentTier); err != nil {
 		return model.ChangeSQLExecutionPlan{}, err
 	}
