@@ -4,6 +4,7 @@ package integration
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -245,9 +246,24 @@ func TestV111SlowQueries_LiveMySQLTopTrendsAndIndexDraftE2E(t *testing.T) {
 		INSERT INTO %s.orders_slow_demo (customer_ref, amount_cents) VALUES ('%s', 4200), ('cust-2', 1500)
 	`, targetSchema, sentinelLiteral))
 
-	// Execute a full-table-scan query carrying sentinelLiteral to populate performance_schema digest summary.
+	dsnCfg, err := mysqldriver.ParseDSN(globalEnv.dsn)
+	if err != nil {
+		t.Fatalf("parse test dsn: %v", err)
+	}
+	// Run workload queries on a connection pinned to targetSchema so MySQL
+	// performance_schema.events_statements_summary_by_digest records SCHEMA_NAME=targetSchema,
+	// keeping schema-filtered Top SQL deterministic even when a shared MySQL container has
+	// hundreds of digests from earlier tests in the full integration suite.
+	workloadCfg := *dsnCfg
+	workloadCfg.DBName = targetSchema
+	workloadDB, err := sql.Open("mysql", workloadCfg.FormatDSN())
+	if err != nil {
+		t.Fatalf("open workload db: %v", err)
+	}
+	t.Cleanup(func() { _ = workloadDB.Close() })
+
 	var cnt int
-	if err := adminDB.QueryRow(fmt.Sprintf(`SELECT COUNT(*) FROM %s.orders_slow_demo WHERE customer_ref = '%s'`, targetSchema, sentinelLiteral)).Scan(&cnt); err != nil {
+	if err := workloadDB.QueryRow(fmt.Sprintf(`SELECT COUNT(*) FROM orders_slow_demo WHERE customer_ref = '%s'`, sentinelLiteral)).Scan(&cnt); err != nil {
 		t.Fatalf("run workload query: %v", err)
 	}
 
@@ -256,11 +272,6 @@ func TestV111SlowQueries_LiveMySQLTopTrendsAndIndexDraftE2E(t *testing.T) {
 	t.Cleanup(func() { _, _ = adminDB.Exec(fmt.Sprintf(`DROP USER IF EXISTS '%s'@'%%'`, roUser)) })
 	mustExec(t, adminDB, fmt.Sprintf(`GRANT PROCESS, REPLICATION CLIENT ON *.* TO '%s'@'%%'`, roUser))
 	mustExec(t, adminDB, fmt.Sprintf(`GRANT SELECT ON performance_schema.* TO '%s'@'%%'`, roUser))
-
-	dsnCfg, err := mysqldriver.ParseDSN(globalEnv.dsn)
-	if err != nil {
-		t.Fatalf("parse test dsn: %v", err)
-	}
 	dsnHost, dsnPortStr, err := net.SplitHostPort(dsnCfg.Addr)
 	if err != nil {
 		t.Fatalf("split dsn addr: %v", err)
@@ -336,9 +347,8 @@ func TestV111SlowQueries_LiveMySQLTopTrendsAndIndexDraftE2E(t *testing.T) {
 	}
 
 	// 1. Live GET /databases/{id}/slow-queries/top -> persists baseline snapshot & never leaks raw literal.
-	// Run workload multiple times so performance_schema ranks orders_slow_demo clearly inside top-20.
 	for range 5 {
-		if err := adminDB.QueryRow(fmt.Sprintf(`SELECT COUNT(*) FROM %s.orders_slow_demo WHERE customer_ref = '%s'`, targetSchema, sentinelLiteral)).Scan(&cnt); err != nil {
+		if err := workloadDB.QueryRow(fmt.Sprintf(`SELECT COUNT(*) FROM orders_slow_demo WHERE customer_ref = '%s'`, sentinelLiteral)).Scan(&cnt); err != nil {
 			t.Fatalf("warm workload query: %v", err)
 		}
 	}
@@ -356,7 +366,6 @@ func TestV111SlowQueries_LiveMySQLTopTrendsAndIndexDraftE2E(t *testing.T) {
 	if top1.CapabilityStatus != model.DBDiagCapAvailable || len(top1.Items) == 0 || !top1.SnapshotPersisted {
 		t.Fatalf("unexpected top1 response: status=%q items=%d persisted=%v", top1.CapabilityStatus, len(top1.Items), top1.SnapshotPersisted)
 	}
-	// Also query filtered by targetSchema to positively locate orders_slow_demo digest.
 	findWorkloadItem := func(items []model.DBSlowQueryTopItem) *model.DBSlowQueryTopItem {
 		for i := range items {
 			if items[i].DigestText != nil && strings.Contains(strings.ToLower(*items[i].DigestText), "orders_slow_demo") {
@@ -367,7 +376,7 @@ func TestV111SlowQueries_LiveMySQLTopTrendsAndIndexDraftE2E(t *testing.T) {
 	}
 	// Re-run workload query then poll again to verify non-negative deltas & trend series.
 	for range 3 {
-		if err := adminDB.QueryRow(fmt.Sprintf(`SELECT COUNT(*) FROM %s.orders_slow_demo WHERE customer_ref = '%s'`, targetSchema, sentinelLiteral)).Scan(&cnt); err != nil {
+		if err := workloadDB.QueryRow(fmt.Sprintf(`SELECT COUNT(*) FROM orders_slow_demo WHERE customer_ref = '%s'`, sentinelLiteral)).Scan(&cnt); err != nil {
 			t.Fatalf("rerun workload query: %v", err)
 		}
 	}
@@ -382,23 +391,25 @@ func TestV111SlowQueries_LiveMySQLTopTrendsAndIndexDraftE2E(t *testing.T) {
 	if !top2.SnapshotPersisted {
 		t.Fatalf("expected second default poll to persist snapshot")
 	}
-	workloadDigest := top2.Items[0].Digest
-	if wl := findWorkloadItem(top2.Items); wl != nil {
-		workloadDigest = wl.Digest
-		if wl.DeltaCountStar != nil && *wl.DeltaCountStar < 3 {
-			t.Fatalf("expected workload digest delta >= 3, got %d", *wl.DeltaCountStar)
-		}
-	} else {
-		// Check directly with limit=50 sorted by count to assert positive workload visibility.
-		cntRec := doWave2JSON(t, router, http.MethodGet, fmt.Sprintf("/databases/%d/slow-queries/top?sortBy=count&limit=50", createdRes.ID), adminToken, nil)
-		var cntResp model.DBSlowQueryTopResponse
-		_ = json.Unmarshal(cntRec.Body.Bytes(), &cntResp)
-		wl := findWorkloadItem(cntResp.Items)
-		if wl == nil {
-			t.Fatalf("expected orders_slow_demo normalized digest to appear in Top SQL results")
-		}
-		workloadDigest = wl.Digest
+	// Query filtered by targetSchema so orders_slow_demo is positively verified even when
+	// earlier tests in the shared MySQL container accumulated >50 global digests.
+	schemaRec := doWave2JSON(t, router, http.MethodGet, fmt.Sprintf("/databases/%d/slow-queries/top?sortBy=total_latency&limit=20&schema=%s", createdRes.ID, targetSchema), adminToken, nil)
+	if schemaRec.Code != http.StatusOK {
+		t.Fatalf("GET slow-queries/top schema-filtered = %d %s", schemaRec.Code, schemaRec.Body.String())
 	}
+	if strings.Contains(schemaRec.Body.String(), sentinelLiteral) {
+		t.Fatal("schema-filtered Top SQL response leaked raw SQL literal!")
+	}
+	var schemaResp model.DBSlowQueryTopResponse
+	_ = json.Unmarshal(schemaRec.Body.Bytes(), &schemaResp)
+	wl := findWorkloadItem(schemaResp.Items)
+	if wl == nil {
+		t.Fatalf("expected orders_slow_demo normalized digest to appear in schema=%s Top SQL results (got %d items)", targetSchema, len(schemaResp.Items))
+	}
+	if wl.CountStar < 9 {
+		t.Fatalf("expected orders_slow_demo count_star >= 9, got %d", wl.CountStar)
+	}
+	workloadDigest := wl.Digest
 
 	// Confirm zero literal leakage in persisted db_slow_query_snapshots rows.
 	var leakCount int
