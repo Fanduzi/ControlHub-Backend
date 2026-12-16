@@ -15,8 +15,8 @@ func TestOpenAPIV140Wave2IMCallbacksCIWebhooksAndCloudDiscoveryContract(t *testi
 	if err != nil {
 		t.Fatalf("parse openapi.yaml: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.10.1" {
-		t.Fatalf("info.version = %v, want 1.10.1", doc.Info)
+	if doc.Info == nil || doc.Info.Version != "1.10.2" {
+		t.Fatalf("info.version = %v, want 1.10.2", doc.Info)
 	}
 
 	// 1. Public intake endpoints must explicitly declare security: [].

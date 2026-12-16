@@ -39,7 +39,8 @@ RUN CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
 FROM scratch
 
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --from=builder /usr/share/zoneinfo /usr/share/zoneinfo
+# Timezone data is embedded into /controlhub via `_ "time/tzdata"` in cmd/server/main.go;
+# do not copy /usr/share/zoneinfo (~4 MB uncompressed) into the scratch image.
 COPY --from=builder /out/etc/passwd /etc/passwd
 COPY --from=builder /out/etc/group /etc/group
 COPY --from=builder /out/controlhub /controlhub

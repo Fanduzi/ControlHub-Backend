@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/oasdiff/yaml"
 
@@ -68,7 +69,7 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 	root := repoRootDir(t)
 	chartDir := filepath.Join(root, "charts", "controlhub")
 
-	// 1. Chart.yaml must be valid YAML v2 matching version 1.10.1.
+	// 1. Chart.yaml must be valid YAML v2 matching version 1.10.2.
 	chartBytes, err := os.ReadFile(filepath.Join(chartDir, "Chart.yaml"))
 	if err != nil {
 		t.Fatalf("read Chart.yaml: %v", err)
@@ -84,7 +85,7 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 		t.Fatalf("parse Chart.yaml: %v", err)
 	}
 	if chartMeta.APIVersion != "v2" || chartMeta.Name != "controlhub" || chartMeta.Type != "application" ||
-		chartMeta.Version != "1.10.1" || chartMeta.AppVersion != "1.10.1" {
+		chartMeta.Version != "1.10.2" || chartMeta.AppVersion != "1.10.2" {
 		t.Fatalf("unexpected Chart.yaml metadata: %+v", chartMeta)
 	}
 
@@ -827,6 +828,38 @@ func TestBackendWorkflowsUseNode24NativeActions(t *testing.T) {
 	for action := range requiredMajor {
 		if seenActions[action] == 0 {
 			t.Fatalf("expected at least one usage of %s across backend workflows", action)
+		}
+	}
+}
+
+func TestSingleBinaryDockerfileAvoidsDuplicateZoneinfo(t *testing.T) {
+	root := repoRootDir(t)
+
+	dockerfileRaw, err := os.ReadFile(filepath.Join(root, "Dockerfile"))
+	if err != nil {
+		t.Fatalf("read Dockerfile: %v", err)
+	}
+	for _, line := range strings.Split(string(dockerfileRaw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.Contains(trimmed, "/usr/share/zoneinfo") {
+			t.Fatalf("Dockerfile must not copy /usr/share/zoneinfo (duplicates embedded time/tzdata): %s", trimmed)
+		}
+	}
+
+	serverMainRaw, err := os.ReadFile(filepath.Join(root, "cmd", "server", "main.go"))
+	if err != nil {
+		t.Fatalf("read cmd/server/main.go: %v", err)
+	}
+	if !strings.Contains(string(serverMainRaw), `_ "time/tzdata"`) {
+		t.Fatalf("cmd/server/main.go must embed time/tzdata so scratch runtime needs no /usr/share/zoneinfo")
+	}
+
+	for _, tz := range []string{"Asia/Shanghai", "America/New_York", "Europe/Berlin"} {
+		if _, err := time.LoadLocation(tz); err != nil {
+			t.Fatalf("time.LoadLocation(%q) failed: %v", tz, err)
 		}
 	}
 }
