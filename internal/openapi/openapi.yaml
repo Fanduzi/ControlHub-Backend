@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ControlHub API
-  version: 1.10.2
+  version: 1.11.0
   description: >
     The Operator Access Boundary requires a Backend Bearer Credential for all
     operational APIs. Authenticated editors can read Inventory and use governed
@@ -16860,6 +16860,243 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /databases/{id}/slow-queries/top:
+    get:
+      operationId: getDatabaseSlowQueriesTop
+      summary: Inspect live Top SQL slow query digests with heuristic risk tags and incremental deltas
+      description: >
+        Fresh operator-session-only live read-only Top SQL digest probe across
+        MySQL/Percona/MariaDB (performance_schema.events_statements_summary_by_digest),
+        PostgreSQL 14-17 (queryid-only pg_stat_statements), and TiDB v7.5+/v8.5+
+        (CLUSTER_STATEMENTS_SUMMARY). Strictly omits raw SQL literals and
+        QUERY_SAMPLE_TEXT, enforces live AccessScope (404 out-of-scope), endpoint
+        drift refusal (409 db_diag_target_drift), fail-closed production MFA
+        (403 mfa_enrollment_required), and whole-instance detail redaction for
+        scoped non-admin operators. Persists an unbiased snapshot batch into
+        db_slow_query_snapshots on default unfiltered total_latency probes.
+      tags: [Database Diagnostics]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - name: sortBy
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [total_latency, avg_latency, count, rows_examined, full_scan]
+            default: total_latency
+        - name: schema
+          in: query
+          required: false
+          schema:
+            type: string
+            maxLength: 128
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 20
+      responses:
+        "200":
+          description: Live Top SQL slow query digests with risk tags and optional deltas
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBSlowQueryTopResponse"
+        "400":
+          description: Invalid database id, sortBy, schema, or limit parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Production MFA enrollment required (mfa_enrollment_required) or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Target unbound or outside caller live AccessScope (db_diag_target_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Target endpoint drifted from live CMDB profile (db_diag_target_drift)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          description: Production diagnostic credential exceeds least-privilege policy (db_diag_credential_overprivileged)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Concurrent diagnostics limit reached (query_rate_limited)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Target database is unreachable (db_diag_unreachable)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /databases/{id}/slow-queries/trends:
+    get:
+      operationId: getDatabaseSlowQueriesTrends
+      summary: List generation-isolated slow query delta trend buckets
+      description: >
+        Fresh operator-session-only chronological slow query trend buckets
+        strictly filtered by (resource_id, current targetGeneration) over the
+        requested lookback window (1..168 hours). Enforces live AccessScope
+        (404 out-of-scope), fail-closed production MFA (403 mfa_enrollment_required),
+        and refuses per-digest/schema filtering for scoped non-admin operators.
+      tags: [Database Diagnostics]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - name: hours
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 168
+            default: 24
+        - name: digest
+          in: query
+          required: false
+          schema:
+            type: string
+            maxLength: 64
+        - name: schema
+          in: query
+          required: false
+          schema:
+            type: string
+            maxLength: 128
+      responses:
+        "200":
+          description: Chronological slow query delta trend buckets
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBSlowQueryTrendsResponse"
+        "400":
+          description: Invalid database id, hours, digest, or schema parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Production MFA enrollment required (mfa_enrollment_required) or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Target unbound or outside caller live AccessScope (db_diag_target_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /databases/{id}/slow-queries/draft-index-change:
+    post:
+      operationId: createDatabaseSlowQueryIndexDraft
+      summary: Create a governed managed_sql database_ddl draft for slow query index optimization
+      description: >
+        Fresh non-viewer operator-session-only action validating a single
+        index-addition DDL statement (ALTER TABLE ... ADD INDEX on MySQL/Percona/MariaDB/TiDB
+        or CREATE [UNIQUE] INDEX CONCURRENTLY on PostgreSQL) and atomically creating
+        one draft managed_sql ChangeRequest alongside its pinned immutable SQL
+        precheck. Never auto-approves or auto-executes SQL.
+      tags: [Database Diagnostics]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DBSlowQueryDraftIndexRequest"
+      responses:
+        "201":
+          description: Governed managed_sql index optimization draft created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBSlowQueryDraftIndexResponse"
+        "400":
+          description: Invalid request body, non-index DDL, multi-statement SQL, or system database/schema
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Viewer role forbidden, production MFA required, change scope mismatch, or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Target unbound/out-of-scope (db_diag_target_not_found) or team not found (team_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload exceeds the 64 KiB body cap (payload_too_large)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /databases/{id}/remediations:
     get:
       operationId: listDatabaseRemediations
@@ -32030,6 +32267,319 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/DBDiagSlowDigestItem"
+    DBSlowQueryTopItem:
+      type: object
+      additionalProperties: false
+      required:
+        - schemaName
+        - digest
+        - digestText
+        - textUnavailable
+        - countStar
+        - totalLatencyMs
+        - avgLatencyMs
+        - maxLatencyMs
+        - rowsExamined
+        - rowsSent
+        - createdTmpDiskTables
+        - fullScanCount
+        - latencySharePct
+        - riskTags
+        - counterResetDetected
+      properties:
+        schemaName:
+          type: string
+        digest:
+          type: string
+        digestText:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        textUnavailable:
+          type: boolean
+        countStar:
+          type: integer
+          format: int64
+          minimum: 0
+        totalLatencyMs:
+          type: number
+        avgLatencyMs:
+          type: number
+        maxLatencyMs:
+          type: number
+        rowsExamined:
+          type: integer
+          format: int64
+          minimum: 0
+        rowsSent:
+          type: integer
+          format: int64
+          minimum: 0
+        createdTmpDiskTables:
+          type: integer
+          format: int64
+          minimum: 0
+        fullScanCount:
+          type: integer
+          format: int64
+          minimum: 0
+        sharedBlksRead:
+          type: integer
+          format: int64
+          minimum: 0
+        sharedBlksHit:
+          type: integer
+          format: int64
+          minimum: 0
+        copTaskCount:
+          type: integer
+          format: int64
+          minimum: 0
+        avgProcessedKeys:
+          type: number
+        scope:
+          type: string
+        latencySharePct:
+          type: number
+          minimum: 0
+          maximum: 100
+        riskTags:
+          type: array
+          items:
+            type: string
+            enum:
+              - full_table_scan
+              - temp_disk_table
+              - high_rows_examined
+              - high_avg_latency
+              - high_call_volume
+              - low_cache_hit_ratio
+              - high_cop_tasks
+        deltaCountStar:
+          type: integer
+          format: int64
+          minimum: 0
+        deltaTotalLatencyMs:
+          type: number
+          minimum: 0
+        deltaRowsExamined:
+          type: integer
+          format: int64
+          minimum: 0
+        deltaFullScanCount:
+          type: integer
+          format: int64
+          minimum: 0
+        counterResetDetected:
+          type: boolean
+    DBSlowQueryTopResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - resourceId
+        - resourceName
+        - targetGeneration
+        - engine
+        - serverFlavor
+        - serverVersion
+        - capturedAt
+        - detailRedactedByScope
+        - capabilityStatus
+        - sortBy
+        - schemaFilter
+        - limit
+        - totalLatencyMs
+        - totalExecutions
+        - fullScanDigests
+        - items
+        - snapshotPersisted
+      properties:
+        resourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        resourceName:
+          type: string
+        targetGeneration:
+          type: integer
+          format: int64
+          minimum: 1
+        engine:
+          $ref: "#/components/schemas/DBDiagEngine"
+        serverFlavor:
+          type: string
+        serverVersion:
+          type: string
+        capturedAt:
+          type: string
+          format: date-time
+        detailRedactedByScope:
+          type: boolean
+        capabilityStatus:
+          $ref: "#/components/schemas/DBDiagCapabilityStatus"
+        sortBy:
+          type: string
+          enum: [total_latency, avg_latency, count, rows_examined, full_scan]
+        schemaFilter:
+          type: string
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 50
+        totalLatencyMs:
+          type: number
+          minimum: 0
+        totalExecutions:
+          type: integer
+          format: int64
+          minimum: 0
+        fullScanDigests:
+          type: integer
+          minimum: 0
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBSlowQueryTopItem"
+        snapshotPersisted:
+          type: boolean
+    DBSlowQueryTrendPoint:
+      type: object
+      additionalProperties: false
+      required:
+        - capturedAt
+        - digestCount
+        - deltaCountStar
+        - deltaTotalLatencyMs
+        - deltaRowsExamined
+        - deltaFullScanCount
+        - cumulativeTotalLatencyMs
+        - cumulativeCountStar
+        - counterResetDetected
+      properties:
+        capturedAt:
+          type: string
+          format: date-time
+        digestCount:
+          type: integer
+          minimum: 0
+        deltaCountStar:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        deltaTotalLatencyMs:
+          oneOf:
+            - type: number
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        deltaRowsExamined:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        deltaFullScanCount:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        cumulativeTotalLatencyMs:
+          type: number
+          minimum: 0
+        cumulativeCountStar:
+          type: integer
+          format: int64
+          minimum: 0
+        counterResetDetected:
+          type: boolean
+    DBSlowQueryTrendsResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - resourceId
+        - targetGeneration
+        - engine
+        - hours
+        - digestFilter
+        - schemaFilter
+        - detailRedactedByScope
+        - points
+      properties:
+        resourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        targetGeneration:
+          type: integer
+          format: int64
+          minimum: 1
+        engine:
+          $ref: "#/components/schemas/DBDiagEngine"
+        hours:
+          type: integer
+          minimum: 1
+          maximum: 168
+        digestFilter:
+          type: string
+        schemaFilter:
+          type: string
+        detailRedactedByScope:
+          type: boolean
+        points:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBSlowQueryTrendPoint"
+    DBSlowQueryDraftIndexRequest:
+      type: object
+      additionalProperties: false
+      required: [databaseName, sql]
+      properties:
+        digest:
+          type: string
+          maxLength: 64
+        databaseName:
+          type: string
+          minLength: 1
+          maxLength: 128
+        schemaName:
+          type: string
+          maxLength: 128
+        sql:
+          type: string
+          minLength: 1
+          maxLength: 16384
+        title:
+          type: string
+          maxLength: 240
+        description:
+          type: string
+          maxLength: 4000
+        rollbackPlan:
+          type: string
+          maxLength: 4000
+        riskLevel:
+          type: string
+          enum: [low, medium, high, critical]
+        owningTeamId:
+          type: integer
+          format: int64
+          minimum: 1
+    DBSlowQueryDraftIndexResponse:
+      type: object
+      additionalProperties: false
+      required: [change, precheck, reviewPath, suggestedExecutionMode]
+      properties:
+        change:
+          $ref: "#/components/schemas/ChangeRequest"
+        precheck:
+          $ref: "#/components/schemas/ChangeSQLPrecheck"
+        reviewPath:
+          type: string
+        suggestedExecutionMode:
+          type: string
+          enum: [mysql_inplace, pg_safe_ddl, tidb_native_ddl]
     DBDiagOverviewResponse:
       type: object
       additionalProperties: false

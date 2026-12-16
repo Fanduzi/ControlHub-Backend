@@ -4,6 +4,15 @@ All notable changes to ControlHub Backend are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.11.0] - 2026-12-16
+
+### Added
+- **Top SQL Slow Query Digest, Δ Trends & Governed Index Optimization Loop**:
+  - Added migration `00065_db_slow_query_snapshots.sql` creating generation-isolated `db_slow_query_snapshots` (primary key `id`, `utf8mb4_0900_bin` `schema_name`, `(resource_id, target_generation, captured_at)` and `(resource_id, target_generation, digest, schema_name, captured_at)` indexes, zero seed rows, guarded downgrade `guard_v111_down()`, DeltaScope Up-only audit: 0 blockers / 0 warnings / 0 notices).
+  - Implemented multi-engine zero-PII slow query digest collectors (`internal/dbdiag/slow_queries.go`): sortable MySQL 5.7/8.0/8.4, Percona Server, and MariaDB `performance_schema.events_statements_summary_by_digest` queries, plus shared PostgreSQL 14–17 (`pg_stat_statements` queryid-only with `RowsSent` only) and TiDB v7.5+/v8.5+ (`CLUSTER_STATEMENTS_SUMMARY` with `STATEMENTS_SUMMARY` fallback, aggregated via `GROUP BY (SCHEMA_NAME, DIGEST)` before `LIMIT` with `RowsExamined = SUM(AVG_PROCESSED_KEYS * EXEC_COUNT)`).
+  - Added fresh operator-session-only `GET /databases/{id}/slow-queries/top` (with live endpoint drift `409 db_diag_target_drift` check and `FOR UPDATE` snapshot capture that skips equal or older timestamps), `GET /databases/{id}/slow-queries/trends` (reading the current target generation, reset-safe non-negative nullable Δ series with `counterResetDetected`, `(schema, digest)` drill-down, and whole-instance scope redaction for scoped non-admins), and `POST /databases/{id}/slow-queries/draft-index-change` (binding to the current diagnostic target, strict single-statement index-creation DDL via `ParseStrictDDL` rejecting `ADD PRIMARY KEY`, partition clauses, incomplete indexes, and non-concurrent PostgreSQL `CREATE INDEX`; viewer `403`; fail-closed production MFA; attached SQL precheck and `/changes/{id}` approval handoff).
+  - Updated `internal/openapi/openapi.yaml` (`info.version: 1.11.0`, zero new error codes — `206` total), Helm chart (`1.11.0`), Compose, systemd, `opscli`, `agentbridge`, `ddl-runner` pins, and ADR `docs/decisions/2026-12-16-v111-slow-query-loop-and-workbench-upgrades.md` with zero new `go.mod` dependencies.
+
 ## [1.10.2] - 2026-12-16
 
 ### Changed

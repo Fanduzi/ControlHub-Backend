@@ -58,6 +58,7 @@ Data access layer implementing service-layer repository interfaces with raw SQL 
 | webhook_rewrap_repository.go | Transactional `FOR UPDATE` governance webhook vault rotation and legacy pre-`00052` plaintext URL backfill (`RewrapWebhooksWithAudit`), emitting counts-only `governance_webhook.vault_rewrapped` audit events without ever logging URLs or secrets |
 | db_diagnostics_repository.go | Raw `database/sql` persistence for Vault-sealed `db_diagnostic_credentials` (secret table #8) and audit helper writes |
 | db_diagnostics_targets_repository.go | Raw `database/sql` persistence for CMDB host/port-pinned `db_diagnostic_targets`, durable monotonic `db_diagnostic_target_generations`, live `database_instance` binding/tier lookups, and serialized generation-guarded `db_diagnostic_snapshots` |
+| db_slow_queries_repository.go | Raw `database/sql` generation-isolated persistence for `db_slow_query_snapshots` (`RecordSlowQuerySnapshotBatch` with `FOR UPDATE` target generation verification and reset-safe non-negative deltas, read-only `GetLatestSlowQueryCounters`, bounded chronological `ListSlowQueryTrends`, and scope-reverified `PruneOldSlowQuerySnapshots`) |
 | vault_inventory_repository.go | Server-side prefix inventory across all 8 Vault-sealed secret tables (with `ignoreMissingTables` for pre-`00062` `doctor` checks) |
 | vault_security_repository.go | Unified 8-table lock-free CAS Vault rewrap and KMS self-test audit coordination |
 

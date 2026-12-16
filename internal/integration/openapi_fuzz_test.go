@@ -202,7 +202,9 @@ func TestOpenAPIFuzz(t *testing.T) {
 		wallClock{},
 	).WithStepUpVerifier(userMFAService).
 		WithRemediationRepo(dbDiagRepo).
-		WithSweepRepo(dbDiagRepo)
+		WithSweepRepo(dbDiagRepo).
+		WithSlowQueryRepo(dbDiagRepo).
+		WithDraftStore(mysql.NewChangeRequestRepository(db))
 	sqlExecCredRepo := mysql.NewDBExecCredentialRepository(db)
 	sqlExecRunnerRepo := mysql.NewDBDDLRunnerRepository(db)
 	sqlExecPlanRepo := mysql.NewSQLExecPlanRepository(db)

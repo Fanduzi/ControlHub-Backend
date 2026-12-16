@@ -32,15 +32,17 @@ const (
 // By construction, it NEVER depends on QueryCredentialSecretRepository or
 // CompositeCredentialResolver.
 type DBDiagnosticsService struct {
-	repo      DBDiagnosticsRepository
-	remRepo   DBRemediationRepository
-	sweepRepo DBDiagSweepRepository
-	stepUp    DBDiagStepUpVerifier
-	metrics   DBDiagMetricsObserver
-	keyring   *credvault.Keyring
-	collector DBDiagCollector
-	cfg       config.DBDiagnosticsConfig
-	clock     Clock
+	repo          DBDiagnosticsRepository
+	remRepo       DBRemediationRepository
+	sweepRepo     DBDiagSweepRepository
+	slowQueryRepo DBSlowQueryRepository
+	draftStore    ManagedSQLDraftStore
+	stepUp        DBDiagStepUpVerifier
+	metrics       DBDiagMetricsObserver
+	keyring       *credvault.Keyring
+	collector     DBDiagCollector
+	cfg           config.DBDiagnosticsConfig
+	clock         Clock
 
 	mu             sync.Mutex
 	targetInFlight map[uint64]int
@@ -74,6 +76,9 @@ func NewDBDiagnosticsService(
 	}
 	if sr, ok := repo.(DBDiagSweepRepository); ok {
 		svc.sweepRepo = sr
+	}
+	if sqr, ok := repo.(DBSlowQueryRepository); ok {
+		svc.slowQueryRepo = sqr
 	}
 	return svc
 }
@@ -521,6 +526,16 @@ func (s *DBDiagnosticsService) GetOverview(ctx context.Context, actor Authentica
 	if snapRes.Persisted {
 		ov.Deadlocks.Delta = snapRes.DeadlockDelta
 		ov.Status = snapRes.Status
+		if s.slowQueryRepo != nil && ov.SlowDigests.Status == model.DBDiagCapAvailable && len(ov.SlowDigests.Items) > 0 {
+			_, _ = s.slowQueryRepo.RecordSlowQuerySnapshotBatch(
+				ctx,
+				state.Target.ResourceID,
+				state.Target.TargetGeneration,
+				state.Target.Engine,
+				ov.CapturedAt,
+				ov.SlowDigests.Items,
+			)
+		}
 	}
 	s.recordPollMetric(state.Target.Engine, ov.Status, elapsed)
 

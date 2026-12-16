@@ -30,6 +30,9 @@ type dbDiagnosticsAPI interface {
 
 	GetOverview(ctx context.Context, actor service.AuthenticatedUser, resourceID uint64) (model.DBDiagOverviewResponse, error)
 	GetHistory(ctx context.Context, actor service.AuthenticatedUser, resourceID uint64, page, pageSize int) (model.DBDiagHistoryResponse, error)
+	GetSlowQueriesTop(ctx context.Context, actor service.AuthenticatedUser, resourceID uint64, sortBy, schemaFilter string, limit int) (model.DBSlowQueryTopResponse, error)
+	GetSlowQueriesTrends(ctx context.Context, actor service.AuthenticatedUser, resourceID uint64, hours int, digestFilter, schemaFilter string) (model.DBSlowQueryTrendsResponse, error)
+	CreateSlowQueryIndexDraft(ctx context.Context, actor service.AuthenticatedUser, resourceID uint64, req model.DBSlowQueryDraftIndexRequest) (model.DBSlowQueryDraftIndexResponse, error)
 	ExecuteRemediation(ctx context.Context, actor service.AuthenticatedUser, resourceID uint64, req model.DBRemediationCreateRequest) (model.DBRemediationAction, error)
 	ListRemediations(ctx context.Context, actor service.AuthenticatedUser, resourceID uint64, page, pageSize int) (model.DBRemediationListResponse, error)
 }
@@ -502,6 +505,10 @@ func writeDBDiagnosticsError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusBadGateway, "db_diag_unreachable", "database diagnostic target is unreachable")
 	case errors.Is(err, service.ErrResourceNotFound):
 		writeJSONError(w, http.StatusNotFound, "resource_not_found", "resource not found")
+	case errors.Is(err, service.ErrTeamNotFound):
+		writeJSONError(w, http.StatusNotFound, "team_not_found", "team not found")
+	case errors.Is(err, service.ErrQueryNotAllowed):
+		writeJSONError(w, http.StatusForbidden, "query_not_allowed", "target or team is not permitted for managed SQL draft creation")
 	case errors.Is(err, service.ErrResourceArchived):
 		writeJSONError(w, http.StatusConflict, "resource_archived", "resource is archived")
 	case errors.Is(err, service.ErrQueryRateLimited):

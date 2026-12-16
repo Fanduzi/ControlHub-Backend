@@ -242,3 +242,61 @@ type DBDiagnosticsRepository interface {
 	RecordOverviewSnapshot(ctx context.Context, snap DBDiagOverviewSnapshotWrite) (DBDiagOverviewSnapshotWriteResult, error)
 	ListSnapshots(ctx context.Context, resourceID, targetGeneration uint64, page, pageSize int) ([]model.DBDiagSnapshotRecord, int, error)
 }
+
+// DBSlowQueryCollector is optionally implemented by DBDiagCollector (and always
+// by dbdiag.MultiEngineCollector) to run focused Top SQL digest probes.
+type DBSlowQueryCollector interface {
+	CollectSlowQueries(
+		ctx context.Context,
+		engine, rawDSN string,
+		policy dbdiag.DSNPolicy,
+		pin dbdiag.TargetPin,
+		opts dbdiag.SlowQueryCollectOptions,
+	) (dbdiag.SlowQueryCollectResult, error)
+}
+
+// DBSlowQueryDigestKey uniquely identifies one digest within a target generation.
+type DBSlowQueryDigestKey struct {
+	SchemaName string
+	Digest     string
+}
+
+// DBSlowQueryDelta carries reset-safe non-negative deltas for one digest entry.
+type DBSlowQueryDelta struct {
+	DeltaCountStar       *uint64
+	DeltaTotalLatencyMs  *float64
+	DeltaRowsExamined    *uint64
+	DeltaFullScanCount   *uint64
+	CounterResetDetected bool
+}
+
+// DBSlowQuerySnapshotBatchResult returns persisted state and per-digest deltas.
+type DBSlowQuerySnapshotBatchResult struct {
+	Persisted bool
+	Deltas    map[DBSlowQueryDigestKey]DBSlowQueryDelta
+}
+
+// DBSlowQueryRepository defines generation-isolated persistence and trend reads
+// for db_slow_query_snapshots.
+type DBSlowQueryRepository interface {
+	RecordSlowQuerySnapshotBatch(
+		ctx context.Context,
+		resourceID, expectedGeneration uint64,
+		engine string,
+		capturedAt time.Time,
+		items []model.DBDiagSlowDigestItem,
+	) (DBSlowQuerySnapshotBatchResult, error)
+	GetLatestSlowQueryCounters(
+		ctx context.Context,
+		resourceID, targetGeneration uint64,
+		atOrBefore time.Time,
+		keys []DBSlowQueryDigestKey,
+	) (map[DBSlowQueryDigestKey]model.DBDiagSlowDigestItem, error)
+	ListSlowQueryTrends(
+		ctx context.Context,
+		resourceID, targetGeneration uint64,
+		since time.Time,
+		digestFilter, schemaFilter string,
+	) ([]model.DBSlowQueryTrendPoint, error)
+	PruneOldSlowQuerySnapshots(ctx context.Context, cutoff time.Time, batchLimit int) (int64, error)
+}

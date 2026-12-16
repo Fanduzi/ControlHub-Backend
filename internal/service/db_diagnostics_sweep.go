@@ -349,6 +349,18 @@ func (s *DBDiagnosticsService) sweepOneTarget(
 	if snapRes.Persisted {
 		ov.Deadlocks.Delta = snapRes.DeadlockDelta
 		ov.Status = snapRes.Status
+		if s.slowQueryRepo != nil && ov.SlowDigests.Status == model.DBDiagCapAvailable && len(ov.SlowDigests.Items) > 0 {
+			if _, sqErr := s.slowQueryRepo.RecordSlowQuerySnapshotBatch(
+				ctx,
+				state.Target.ResourceID,
+				state.Target.TargetGeneration,
+				state.Target.Engine,
+				ov.CapturedAt,
+				ov.SlowDigests.Items,
+			); sqErr != nil {
+				summary.PersistErrors++
+			}
+		}
 	}
 	s.recordPollMetric(state.Target.Engine, ov.Status, elapsed)
 	summary.Probed++

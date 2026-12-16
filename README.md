@@ -508,6 +508,9 @@ Dependency flow (strict, one-directional): `cmd/server` → `api` → `service` 
 | GET | /query-targets/{id}/executions/{executionId}/statement | Read a successful execution's full statement as its owning fresh authenticated User |
 | POST | /query-targets/{id}/saved-statements/{statementId}/execute | Execute a saved statement (governed template execution) through the existing governed chain |
 | GET | /ops/query-evidence-metrics | Admin-only query-evidence persistence-failure counter for atomic Execution Evidence Pair writes (Issue #34) |
+| GET | /databases/{id}/slow-queries/top | Fresh operator-session-only live zero-PII Top SQL digest ranking with heuristic risk tags and reset-safe deltas |
+| GET | /databases/{id}/slow-queries/trends | Fresh operator-session-only generation-isolated slow query delta trend buckets (1..168h) |
+| POST | /databases/{id}/slow-queries/draft-index-change | Fresh non-viewer operator-session-only single-statement index DDL draft + pinned lint precheck creation (never auto-executes) |
 | GET | /openapi.yaml | Raw OpenAPI 3.1.0 spec |
 | GET | /docs | Scalar API Reference docs UI |
 

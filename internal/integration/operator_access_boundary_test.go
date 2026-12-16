@@ -644,6 +644,8 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"enabled":true}`
 	case "POST /databases/{id}/remediations":
 		return `{"actionKind":"mysql_kill_query","observationHandle":"opaque-handle","reason":"clear runaway reporting lock","idempotencyKey":"idem-boundary-1"}`
+	case "POST /databases/{id}/slow-queries/draft-index-change":
+		return `{"databaseName":"orders","sql":"ALTER TABLE orders ADD INDEX idx_boundary (customer_id)"}`
 	case "POST /admin/db-execution-credentials":
 		return `{"name":"boundary-orders-rw","resourceId":22,"engine":"mysql","allowedDatabases":["appdb"],"allowedModes":["dml_single_tx"],"dsn":"exec_rw:pw@tcp(10.0.0.10:3306)/appdb?tls=true"}`
 	case "PUT /admin/db-execution-credentials/{id}":
@@ -1686,6 +1688,40 @@ func (*boundaryDBDiagnosticsStub) ExecuteRemediation(_ context.Context, actor se
 func (*boundaryDBDiagnosticsStub) ListRemediations(_ context.Context, _ service.AuthenticatedUser, resourceID uint64, page, pageSize int) (model.DBRemediationListResponse, error) {
 	p, ps := model.NormalizePagination(page, pageSize)
 	return model.DBRemediationListResponse{ResourceID: resourceID, TargetGeneration: 1, Items: []model.DBRemediationAction{}, PageInfo: model.NewPageInfo(p, ps, 0)}, nil
+}
+func (*boundaryDBDiagnosticsStub) GetSlowQueriesTop(_ context.Context, _ service.AuthenticatedUser, resourceID uint64, sortBy, schemaFilter string, limit int) (model.DBSlowQueryTopResponse, error) {
+	return model.DBSlowQueryTopResponse{
+		ResourceID: resourceID, ResourceName: "orders-mysql", TargetGeneration: 1, Engine: model.DBDiagEngineMySQL,
+		ServerFlavor: model.DBDiagFlavorMySQL80, ServerVersion: "8.0.40", CapturedAt: time.Now().UTC(),
+		CapabilityStatus: model.DBDiagCapAvailable, SortBy: sortBy, SchemaFilter: schemaFilter, Limit: limit,
+		Items: []model.DBSlowQueryTopItem{},
+	}, nil
+}
+func (*boundaryDBDiagnosticsStub) GetSlowQueriesTrends(_ context.Context, _ service.AuthenticatedUser, resourceID uint64, hours int, digestFilter, schemaFilter string) (model.DBSlowQueryTrendsResponse, error) {
+	return model.DBSlowQueryTrendsResponse{
+		ResourceID: resourceID, TargetGeneration: 1, Engine: model.DBDiagEngineMySQL,
+		Hours: hours, DigestFilter: digestFilter, SchemaFilter: schemaFilter,
+		Points: []model.DBSlowQueryTrendPoint{},
+	}, nil
+}
+func (*boundaryDBDiagnosticsStub) CreateSlowQueryIndexDraft(_ context.Context, actor service.AuthenticatedUser, resourceID uint64, req model.DBSlowQueryDraftIndexRequest) (model.DBSlowQueryDraftIndexResponse, error) {
+	now := time.Now().UTC()
+	resID := resourceID
+	return model.DBSlowQueryDraftIndexResponse{
+		Change: model.ChangeRequest{
+			ID: 1, Title: "Slow query index draft", ChangeType: model.ChangeTypeDatabaseDDL,
+			ExecutionKind: model.ChangeExecutionKindManagedSQL, RiskLevel: model.ChangeRiskMedium,
+			Status: model.ChangeStatusDraft, ResourceID: &resID, RequesterUserID: actor.ID,
+			CreatedAt: now, UpdatedAt: now,
+		},
+		Precheck: model.ChangeSQLPrecheck{
+			ID: 1, ChangeRequestID: 1, Engine: model.DBDiagEngineMySQL, DatabaseName: req.DatabaseName,
+			SQLText: req.SQL, SQLSHA256: strings.Repeat("a", 64), StatementCount: 1,
+			RiskLevel: "medium", LiveCheckStatus: model.LiveCheckStatusNotRequested, CreatedAt: now,
+		},
+		ReviewPath:             "/changes/1",
+		SuggestedExecutionMode: model.SQLExecModeMySQLInplace,
+	}, nil
 }
 
 type boundaryDBExecCredentialStub struct{}

@@ -549,97 +549,14 @@ func CollectPGBloatAndXID(ctx context.Context, conn *pgx.Conn) (*model.DBDiagPGB
 
 // CollectPGSlowDigests queries ONLY non-SQL numeric/ID columns from
 // pg_stat_statements (strictly NEVER selecting the query column!).
+// CollectPGSlowDigests delegates to the shared grouped pg_stat_statements
+// queryid-only collector so overview, scheduled sweeps, and /slow-queries/top
+// emit identical monotonic counters without false resets.
 func CollectPGSlowDigests(ctx context.Context, conn *pgx.Conn) (model.DBDiagSlowDigestsSummary, error) {
-	out := model.DBDiagSlowDigestsSummary{
-		Status: model.DBDiagCapUnknown,
-		Items:  []model.DBDiagSlowDigestItem{},
-	}
-	capStatus, _, err := probePGStatStatementsCapability(ctx, conn)
-	if err != nil {
-		return out, err
-	}
-	if capStatus != model.DBDiagCapAvailable {
-		out.Status = capStatus
-		return out, nil
-	}
-	extSchema, found, err := lookupPGStatStatementsSchema(ctx, conn)
-	if err != nil || !found {
-		out.Status = model.DBDiagCapUnsupported
-		return out, err
-	}
-	ident := pgx.Identifier{extSchema, "pg_stat_statements"}.Sanitize()
-	rows, qErr := conn.Query(ctx, `
-		SELECT COALESCE(d.datname, s.dbid::text),
-		       COALESCE(s.queryid::text, ''),
-		       COALESCE(s.calls, 0)::bigint,
-		       COALESCE(s.total_exec_time, 0),
-		       COALESCE(s.mean_exec_time, 0),
-		       COALESCE(s.max_exec_time, 0),
-		       COALESCE(s.rows, 0)::bigint,
-		       COALESCE(s.shared_blks_read, 0)::bigint,
-		       COALESCE(s.shared_blks_hit, 0)::bigint
-		FROM `+ident+` s
-		LEFT JOIN pg_catalog.pg_database d ON d.oid = s.dbid
-		WHERE s.queryid IS NOT NULL
-		ORDER BY s.total_exec_time DESC
-		LIMIT $1
-	`, maxSlowDigestRows)
-	if qErr != nil {
-		if ctx.Err() != nil || isPGTransportOrTimeoutError(qErr) {
-			return out, qErr
-		}
-		if isPGPermissionDenied(qErr) {
-			out.Status = model.DBDiagCapDenied
-		} else if isPGPrerequisiteState(qErr) {
-			out.Status = model.DBDiagCapDisabled
-		} else if isPGUndefinedObject(qErr) {
-			out.Status = model.DBDiagCapUnsupported
-		}
-		return out, nil
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var (
-			datname, queryID                 string
-			calls, rowCnt, blksRead, blksHit int64
-			totalMs, meanMs, maxMs           float64
-		)
-		if scanErr := rows.Scan(&datname, &queryID, &calls, &totalMs, &meanMs, &maxMs, &rowCnt, &blksRead, &blksHit); scanErr != nil {
-			return out, scanErr
-		}
-		var callsU, rowsU, readU, hitU uint64
-		if calls > 0 {
-			callsU = uint64(calls)
-		}
-		if rowCnt > 0 {
-			rowsU = uint64(rowCnt)
-		}
-		if blksRead > 0 {
-			readU = uint64(blksRead)
-		}
-		if blksHit > 0 {
-			hitU = uint64(blksHit)
-		}
-		out.Items = append(out.Items, model.DBDiagSlowDigestItem{
-			SchemaName:      sanitizeBoundedText(datname, maxSanitizedFieldLength),
-			Digest:          sanitizeBoundedText(queryID, 64),
-			DigestText:      nil,
-			TextUnavailable: true,
-			CountStar:       callsU,
-			TotalLatencyMs:  roundPct(totalMs),
-			AvgLatencyMs:    roundPct(meanMs),
-			MaxLatencyMs:    roundPct(maxMs),
-			RowsSent:        rowsU,
-			SharedBlksRead:  &readU,
-			SharedBlksHit:   &hitU,
-		})
-	}
-	if err := rows.Err(); err != nil {
-		return out, err
-	}
-	out.Status = model.DBDiagCapAvailable
-	return out, nil
+	return CollectPGSlowDigestsWithOptions(ctx, conn, SlowQueryCollectOptions{
+		SortBy: model.DBSlowQuerySortTotalLatency,
+		Limit:  maxSlowDigestRows,
+	})
 }
 
 func roundPct(v float64) float64 {

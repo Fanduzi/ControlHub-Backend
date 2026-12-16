@@ -52,6 +52,15 @@ func (f *fakeDBDiagErrorAPI) UpdateTarget(_ context.Context, _ service.Authentic
 func (f *fakeDBDiagErrorAPI) GetOverview(context.Context, service.AuthenticatedUser, uint64) (model.DBDiagOverviewResponse, error) {
 	return model.DBDiagOverviewResponse{}, f.err
 }
+func (f *fakeDBDiagErrorAPI) GetSlowQueriesTop(context.Context, service.AuthenticatedUser, uint64, string, string, int) (model.DBSlowQueryTopResponse, error) {
+	return model.DBSlowQueryTopResponse{}, f.err
+}
+func (f *fakeDBDiagErrorAPI) GetSlowQueriesTrends(context.Context, service.AuthenticatedUser, uint64, int, string, string) (model.DBSlowQueryTrendsResponse, error) {
+	return model.DBSlowQueryTrendsResponse{}, f.err
+}
+func (f *fakeDBDiagErrorAPI) CreateSlowQueryIndexDraft(context.Context, service.AuthenticatedUser, uint64, model.DBSlowQueryDraftIndexRequest) (model.DBSlowQueryDraftIndexResponse, error) {
+	return model.DBSlowQueryDraftIndexResponse{}, f.err
+}
 func (f *fakeDBDiagErrorAPI) ExecuteRemediation(context.Context, service.AuthenticatedUser, uint64, model.DBRemediationCreateRequest) (model.DBRemediationAction, error) {
 	return model.DBRemediationAction{}, f.err
 }
@@ -107,6 +116,10 @@ func TestDBDiagnosticsHandlers_ErrorMappingAndStrictDecoding(t *testing.T) {
 		{"rem session changed", http.MethodPost, "/databases/22/remediations", `{"actionKind":"pg_cancel_backend","observationHandle":"h","reason":"cancel stuck reporting query","idempotencyKey":"k1"}`, service.ErrDBSessionChanged, http.StatusConflict, "db_session_changed"},
 		{"rem forbidden", http.MethodPost, "/databases/22/remediations", `{"actionKind":"pg_cancel_backend","observationHandle":"h","reason":"cancel stuck reporting query","idempotencyKey":"k1"}`, service.ErrDBRemediationForbidden, http.StatusForbidden, "forbidden"},
 		{"rem list not found", http.MethodGet, "/databases/22/remediations", "", service.ErrDBDiagTargetNotFound, http.StatusNotFound, "db_diag_target_not_found"},
+		{"slow top target drift", http.MethodGet, "/databases/22/slow-queries/top", "", service.ErrDBDiagTargetDrift, http.StatusConflict, "db_diag_target_drift"},
+		{"slow trends target not found", http.MethodGet, "/databases/22/slow-queries/trends", "", service.ErrDBDiagTargetNotFound, http.StatusNotFound, "db_diag_target_not_found"},
+		{"slow draft forbidden viewer", http.MethodPost, "/databases/22/slow-queries/draft-index-change", `{"databaseName":"appdb","sql":"ALTER TABLE orders ADD INDEX idx_s (status)"}`, service.ErrDBRemediationForbidden, http.StatusForbidden, "forbidden"},
+		{"slow draft validation failed", http.MethodPost, "/databases/22/slow-queries/draft-index-change", `{"databaseName":"appdb","sql":"DROP TABLE orders"}`, service.ErrValidationFailed, http.StatusBadRequest, "validation_failed"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
