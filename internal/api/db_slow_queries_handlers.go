@@ -37,7 +37,17 @@ func handleGetDatabaseSlowQueriesTop(svc dbDiagnosticsAPI) http.HandlerFunc {
 			limit = parsed
 		}
 
-		resp, err := svc.GetSlowQueriesTop(r.Context(), actor, resourceID, sortBy, schemaFilter, limit)
+		includeSystem := false
+		if raw := strings.TrimSpace(q.Get("includeSystem")); raw != "" {
+			parsed, pErr := strconv.ParseBool(raw)
+			if pErr != nil {
+				writeJSONError(w, http.StatusBadRequest, "validation_failed", "includeSystem must be a boolean")
+				return
+			}
+			includeSystem = parsed
+		}
+
+		resp, err := svc.GetSlowQueriesTop(r.Context(), actor, resourceID, sortBy, schemaFilter, limit, includeSystem)
 		if err != nil {
 			writeDBDiagnosticsError(w, err)
 			return

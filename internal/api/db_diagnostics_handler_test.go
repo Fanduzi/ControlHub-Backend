@@ -52,7 +52,7 @@ func (f *fakeDBDiagErrorAPI) UpdateTarget(_ context.Context, _ service.Authentic
 func (f *fakeDBDiagErrorAPI) GetOverview(context.Context, service.AuthenticatedUser, uint64) (model.DBDiagOverviewResponse, error) {
 	return model.DBDiagOverviewResponse{}, f.err
 }
-func (f *fakeDBDiagErrorAPI) GetSlowQueriesTop(context.Context, service.AuthenticatedUser, uint64, string, string, int) (model.DBSlowQueryTopResponse, error) {
+func (f *fakeDBDiagErrorAPI) GetSlowQueriesTop(context.Context, service.AuthenticatedUser, uint64, string, string, int, bool) (model.DBSlowQueryTopResponse, error) {
 	return model.DBSlowQueryTopResponse{}, f.err
 }
 func (f *fakeDBDiagErrorAPI) GetSlowQueriesTrends(context.Context, service.AuthenticatedUser, uint64, int, string, string) (model.DBSlowQueryTrendsResponse, error) {

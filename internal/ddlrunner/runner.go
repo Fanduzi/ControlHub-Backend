@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	defaultRunnerVersion      = "v1.12.0"
+	defaultRunnerVersion      = "v1.12.1"
 	defaultPollInterval       = 3 * time.Second
 	defaultHeartbeatInterval  = 25 * time.Second
 	defaultLeaseRenewInterval = 20 * time.Second

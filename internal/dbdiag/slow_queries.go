@@ -21,9 +21,10 @@ const (
 
 // SlowQueryCollectOptions controls bounded Top SQL collection.
 type SlowQueryCollectOptions struct {
-	SortBy       string
-	SchemaFilter string
-	Limit        int
+	SortBy        string
+	SchemaFilter  string
+	Limit         int
+	IncludeSystem bool
 }
 
 // SlowQueryCollectResult captures live Top SQL digests from one read-only probe.
@@ -46,10 +47,87 @@ func normalizeSlowQueryCollectOpts(opts SlowQueryCollectOptions) SlowQueryCollec
 		limit = maxSlowQueryLimit
 	}
 	return SlowQueryCollectOptions{
-		SortBy:       sortBy,
-		SchemaFilter: strings.TrimSpace(opts.SchemaFilter),
-		Limit:        limit,
+		SortBy:        sortBy,
+		SchemaFilter:  strings.TrimSpace(opts.SchemaFilter),
+		Limit:         limit,
+		IncludeSystem: opts.IncludeSystem,
 	}
+}
+
+// IsSystemOrNoiseSlowDigest reports whether a slow-query digest belongs to a
+// MySQL/TiDB internal system schema or is a non-business admin/DDL/transaction/
+// system-probe statement that should be filtered out when includeSystem=false.
+func IsSystemOrNoiseSlowDigest(schemaName string, digestText *string) bool {
+	switch strings.ToLower(strings.TrimSpace(schemaName)) {
+	case "performance_schema", "information_schema", "mysql", "sys":
+		return true
+	}
+	if digestText == nil {
+		return false
+	}
+	trimmed := strings.TrimSpace(*digestText)
+	if trimmed == "" {
+		return false
+	}
+	upper := strings.ToUpper(trimmed)
+	switch upper {
+	case "BEGIN", "COMMIT", "ROLLBACK", "START TRANSACTION":
+		return true
+	}
+	for _, prefix := range []string{
+		"SHOW ",
+		"SET ",
+		"USE ",
+		"BEGIN ",
+		"COMMIT ",
+		"ROLLBACK ",
+		"START TRANSACTION ",
+		"CREATE ",
+		"DROP ",
+		"ALTER ",
+		"TRUNCATE ",
+		"GRANT ",
+		"REVOKE ",
+		"FLUSH ",
+		"SELECT @@",
+	} {
+		if strings.HasPrefix(upper, prefix) {
+			return true
+		}
+	}
+	lower := strings.ToLower(trimmed)
+	return strings.Contains(lower, "performance_schema") || strings.Contains(lower, "information_schema")
+}
+
+// mysqlSlowDigestNoiseFilterSQL returns the SQL WHERE clause fragment excluding
+// system schemas and non-business admin/DDL/probe digests on MySQL and TiDB.
+func mysqlSlowDigestNoiseFilterSQL() string {
+	return `
+		AND COALESCE(LOWER(SCHEMA_NAME), '') NOT IN ('performance_schema', 'information_schema', 'mysql', 'sys')
+		AND (
+			DIGEST_TEXT IS NULL OR (
+				UPPER(LTRIM(DIGEST_TEXT)) NOT LIKE 'SHOW %'
+				AND UPPER(LTRIM(DIGEST_TEXT)) NOT LIKE 'SET %'
+				AND UPPER(LTRIM(DIGEST_TEXT)) NOT LIKE 'USE %'
+				AND UPPER(LTRIM(DIGEST_TEXT)) <> 'BEGIN'
+				AND UPPER(LTRIM(DIGEST_TEXT)) NOT LIKE 'BEGIN %'
+				AND UPPER(LTRIM(DIGEST_TEXT)) <> 'COMMIT'
+				AND UPPER(LTRIM(DIGEST_TEXT)) NOT LIKE 'COMMIT %'
+				AND UPPER(LTRIM(DIGEST_TEXT)) <> 'ROLLBACK'
+				AND UPPER(LTRIM(DIGEST_TEXT)) NOT LIKE 'ROLLBACK %'
+				AND UPPER(LTRIM(DIGEST_TEXT)) NOT LIKE 'START TRANSACTION%'
+				AND UPPER(LTRIM(DIGEST_TEXT)) NOT LIKE 'CREATE %'
+				AND UPPER(LTRIM(DIGEST_TEXT)) NOT LIKE 'DROP %'
+				AND UPPER(LTRIM(DIGEST_TEXT)) NOT LIKE 'ALTER %'
+				AND UPPER(LTRIM(DIGEST_TEXT)) NOT LIKE 'TRUNCATE %'
+				AND UPPER(LTRIM(DIGEST_TEXT)) NOT LIKE 'GRANT %'
+				AND UPPER(LTRIM(DIGEST_TEXT)) NOT LIKE 'REVOKE %'
+				AND UPPER(LTRIM(DIGEST_TEXT)) NOT LIKE 'FLUSH %'
+				AND UPPER(LTRIM(DIGEST_TEXT)) NOT LIKE 'SELECT @@%'
+				AND LOWER(DIGEST_TEXT) NOT LIKE '%performance_schema%'
+				AND LOWER(DIGEST_TEXT) NOT LIKE '%information_schema%'
+			)
+		)`
 }
 
 // AggregateSlowDigestItems merges duplicate (schema_name, digest) rows (such as
@@ -290,6 +368,9 @@ func CollectMySQLSlowDigestsWithOptions(
 
 	whereClause := "WHERE DIGEST IS NOT NULL AND DIGEST <> ''"
 	args := make([]any, 0, 2)
+	if !norm.IncludeSystem {
+		whereClause += mysqlSlowDigestNoiseFilterSQL()
+	}
 	if norm.SchemaFilter != "" {
 		whereClause += " AND SCHEMA_NAME = ?"
 		args = append(args, norm.SchemaFilter)
@@ -350,8 +431,12 @@ func CollectMySQLSlowDigestsWithOptions(
 			return out, nil
 		}
 		safeText, unavailable := SanitizeNativeDigestText(digestText.String, digestText.Valid)
+		cleanSchema := sanitizeBoundedText(schemaName, maxSanitizedFieldLength)
+		if !norm.IncludeSystem && IsSystemOrNoiseSlowDigest(cleanSchema, safeText) {
+			continue
+		}
 		items = append(items, model.DBDiagSlowDigestItem{
-			SchemaName:           sanitizeBoundedText(schemaName, maxSanitizedFieldLength),
+			SchemaName:           cleanSchema,
 			Digest:               sanitizeBoundedText(digest, 64),
 			DigestText:           safeText,
 			TextUnavailable:      unavailable,
@@ -646,6 +731,9 @@ func queryTiDBStatementsSummaryWithOptions(
 	}
 	whereClause := "WHERE DIGEST IS NOT NULL AND DIGEST <> ''"
 	args := make([]any, 0, 2)
+	if !norm.IncludeSystem {
+		whereClause += mysqlSlowDigestNoiseFilterSQL()
+	}
 	if norm.SchemaFilter != "" {
 		whereClause += " AND SCHEMA_NAME = ?"
 		args = append(args, norm.SchemaFilter)
@@ -686,6 +774,10 @@ func queryTiDBStatementsSummaryWithOptions(
 			return nil, scanErr
 		}
 		safeText, unavailable := SanitizeNativeDigestText(digestText.String, digestText.Valid)
+		cleanSchema := sanitizeBoundedText(schemaName, maxSanitizedFieldLength)
+		if !norm.IncludeSystem && IsSystemOrNoiseSlowDigest(cleanSchema, safeText) {
+			continue
+		}
 		copCopy := cop
 		totalMs := nanoToMs(sumNs)
 		avgMs := 0.0
@@ -699,7 +791,7 @@ func queryTiDBStatementsSummaryWithOptions(
 			rowsExamined = uint64(math.Round(sumProcKeys))
 		}
 		items = append(items, model.DBDiagSlowDigestItem{
-			SchemaName:       sanitizeBoundedText(schemaName, maxSanitizedFieldLength),
+			SchemaName:       cleanSchema,
 			Digest:           sanitizeBoundedText(digest, 64),
 			DigestText:       safeText,
 			TextUnavailable:  unavailable,

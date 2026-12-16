@@ -164,6 +164,13 @@ func (s *QueryExecutionService) NavigateRelatedRecords(ctx context.Context, acto
 		// deadline outcome and must reach the shared atomic evidence path
 		// (Issue #35), exactly as core query execution does.
 		if errors.Is(err, ErrQueryDisclosureBlocked) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			var blocked *DisclosureBlockedError
+			if errors.As(err, &blocked) {
+				if safe := blocked.Sanitized(); safe != nil && len(safe.Columns) > 0 {
+					return attempt.navReject(ctx, "query_result_disclosure_blocked", safe.SafeMessage(),
+						fmt.Errorf("%w: %w", ErrQueryNotAllowed, safe))
+				}
+			}
 			return attempt.navReject(ctx, "query_result_disclosure_blocked", "query blocked by result disclosure policy",
 				fmt.Errorf("%w: %w", ErrQueryNotAllowed, ErrQueryDisclosureBlocked))
 		}

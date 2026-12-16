@@ -86,6 +86,103 @@ func TestClassifySensitiveColumnsAndNoiseSuppression(t *testing.T) {
 			col:     ColumnMetadata{TableName: "orders", ColumnName: "created_by", DataType: "bigint"},
 			wantHit: false,
 		},
+		{
+			name:     "id_card_no detected as national ID",
+			col:      ColumnMetadata{TableName: "customers", ColumnName: "id_card_no", DataType: "varchar(32)"},
+			wantHit:  true,
+			wantRule: RulePIINationalID,
+		},
+		{
+			name:     "id_card_number detected as national ID",
+			col:      ColumnMetadata{TableName: "customers", ColumnName: "id_card_number", DataType: "varchar(32)"},
+			wantHit:  true,
+			wantRule: RulePIINationalID,
+		},
+		{
+			name:     "id_card_num not suppressed by _num suffix",
+			col:      ColumnMetadata{TableName: "customers", ColumnName: "id_card_num", DataType: "varchar(32)"},
+			wantHit:  true,
+			wantRule: RulePIINationalID,
+		},
+		{
+			name:     "identity_card_no detected as national ID",
+			col:      ColumnMetadata{TableName: "customers", ColumnName: "identity_card_no", DataType: "varchar(32)"},
+			wantHit:  true,
+			wantRule: RulePIINationalID,
+		},
+		{
+			name:     "identity_card_number detected as national ID",
+			col:      ColumnMetadata{TableName: "customers", ColumnName: "identity_card_number", DataType: "varchar(32)"},
+			wantHit:  true,
+			wantRule: RulePIINationalID,
+		},
+		{
+			name:     "id_no detected as national ID",
+			col:      ColumnMetadata{TableName: "customers", ColumnName: "id_no", DataType: "varchar(32)"},
+			wantHit:  true,
+			wantRule: RulePIINationalID,
+		},
+		{
+			name:     "driver_license_no detected as national ID",
+			col:      ColumnMetadata{TableName: "drivers", ColumnName: "driver_license_no", DataType: "varchar(32)"},
+			wantHit:  true,
+			wantRule: RulePIINationalID,
+		},
+		{
+			name:     "driver_license_number detected as national ID",
+			col:      ColumnMetadata{TableName: "drivers", ColumnName: "driver_license_number", DataType: "varchar(32)"},
+			wantHit:  true,
+			wantRule: RulePIINationalID,
+		},
+		{
+			name:     "prefixed user_id_card_front detected via id_card substring",
+			col:      ColumnMetadata{TableName: "kyc_docs", ColumnName: "user_id_card_front", DataType: "varchar(64)"},
+			wantHit:  true,
+			wantRule: RulePIINationalID,
+		},
+		{
+			name:     "phone_num not suppressed by _num suffix",
+			col:      ColumnMetadata{TableName: "users", ColumnName: "phone_num", DataType: "varchar(32)"},
+			wantHit:  true,
+			wantRule: RulePIIPhone,
+		},
+		{
+			name:     "mobile_num not suppressed by _num suffix",
+			col:      ColumnMetadata{TableName: "users", ColumnName: "mobile_num", DataType: "varchar(32)"},
+			wantHit:  true,
+			wantRule: RulePIIPhone,
+		},
+		{
+			name:     "bank_card_num not suppressed by _num suffix",
+			col:      ColumnMetadata{TableName: "payouts", ColumnName: "bank_card_num", DataType: "varchar(32)"},
+			wantHit:  true,
+			wantRule: RuleFinancial,
+		},
+		{
+			name:    "card_id does not false positive",
+			col:     ColumnMetadata{TableName: "payments", ColumnName: "card_id", DataType: "bigint"},
+			wantHit: false,
+		},
+		{
+			name:    "credit_card_id does not false positive",
+			col:     ColumnMetadata{TableName: "payments", ColumnName: "credit_card_id", DataType: "bigint"},
+			wantHit: false,
+		},
+		{
+			name:    "order_id does not false positive",
+			col:     ColumnMetadata{TableName: "orders", ColumnName: "order_id", DataType: "bigint"},
+			wantHit: false,
+		},
+		{
+			name:    "retry_num still suppressed by _num suffix",
+			col:     ColumnMetadata{TableName: "jobs", ColumnName: "retry_num", DataType: "int"},
+			wantHit: false,
+		},
+		{
+			name:    "email_num still suppressed by _num suffix",
+			col:     ColumnMetadata{TableName: "stats", ColumnName: "email_num", DataType: "int"},
+			wantHit: false,
+		},
 	}
 
 	for _, tc := range tests {

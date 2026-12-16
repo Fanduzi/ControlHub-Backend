@@ -47,11 +47,35 @@ func NormalizeDBSlowQuerySortBy(raw string) (string, error) {
 	}
 }
 
+// IsEligibleFullTableScanDigest reports whether a slow digest item should be
+// flagged as a genuine full_table_scan risk. Zero-row-examined statements,
+// administrative/DDL/session commands, and system-schema probes are never
+// flagged as full table scans.
+func IsEligibleFullTableScanDigest(item DBDiagSlowDigestItem) bool {
+	if item.FullScanCount == 0 || item.RowsExamined == 0 {
+		return false
+	}
+	if item.DigestText != nil {
+		trimmed := strings.TrimSpace(*item.DigestText)
+		upper := strings.ToUpper(trimmed)
+		for _, prefix := range []string{"SHOW ", "SET ", "CREATE ", "ALTER ", "DROP ", "USE "} {
+			if strings.HasPrefix(upper, prefix) {
+				return false
+			}
+		}
+		lower := strings.ToLower(trimmed)
+		if strings.Contains(lower, "performance_schema") || strings.Contains(lower, "information_schema") {
+			return false
+		}
+	}
+	return true
+}
+
 // EvaluateSlowDigestRiskTags deterministically derives closed heuristic risk
 // tags from numeric digest counters (strictly zero SQL parsing of literals).
 func EvaluateSlowDigestRiskTags(item DBDiagSlowDigestItem) []string {
 	tags := make([]string, 0, 4)
-	if item.FullScanCount > 0 {
+	if IsEligibleFullTableScanDigest(item) {
 		tags = append(tags, DBSlowQueryRiskFullTableScan)
 	}
 	if item.CreatedTmpDiskTables > 0 {

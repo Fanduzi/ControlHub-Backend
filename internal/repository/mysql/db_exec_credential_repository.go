@@ -56,6 +56,66 @@ func (r *DBExecCredentialRepository) ListCredentials(ctx context.Context) ([]mod
 	return items, rows.Err()
 }
 
+// ListScopedEnabledCredentials returns strictly non-secret enabled execution
+// credential summaries whose target resources are active (not archived) and
+// visible under the caller's live AccessScope.
+func (r *DBExecCredentialRepository) ListScopedEnabledCredentials(
+	ctx context.Context,
+	resourceID *uint64,
+) ([]model.DBExecCredentialSummary, error) {
+	query := `
+		select c.id, c.name, c.resource_id, r.name, c.engine,
+		       c.allowed_databases_json, c.allowed_modes_json,
+		       c.max_dml_rows_per_change, c.enabled
+		from db_execution_credentials c
+		join resources r on r.id = c.resource_id
+		where c.enabled = 1 and r.archived_at is null
+	`
+	args := make([]any, 0, 4)
+	if resourceID != nil {
+		query += " and c.resource_id = ?"
+		args = append(args, *resourceID)
+	}
+	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
+		query += " and (" + pred + ")"
+		args = append(args, predArgs...)
+	}
+	query += " order by c.name asc, c.id asc"
+
+	rows, err := r.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list scoped db execution credentials: %w", err)
+	}
+	defer rows.Close()
+
+	items := make([]model.DBExecCredentialSummary, 0)
+	for rows.Next() {
+		var (
+			item     model.DBExecCredentialSummary
+			dbsRaw   []byte
+			modesRaw []byte
+			enabled  int
+		)
+		if scanErr := rows.Scan(
+			&item.ID, &item.Name, &item.ResourceID, &item.ResourceName, &item.Engine,
+			&dbsRaw, &modesRaw, &item.MaxDMLRowsPerChange, &enabled,
+		); scanErr != nil {
+			return nil, scanErr
+		}
+		item.Enabled = enabled != 0
+		item.AllowedDatabases = []string{}
+		if len(dbsRaw) > 0 {
+			_ = json.Unmarshal(dbsRaw, &item.AllowedDatabases)
+		}
+		item.AllowedModes = []string{}
+		if len(modesRaw) > 0 {
+			_ = json.Unmarshal(modesRaw, &item.AllowedModes)
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
 func (r *DBExecCredentialRepository) GetCredentialByID(ctx context.Context, id uint64) (*model.DBExecCredentialRecord, error) {
 	rec, err := scanDBExecCredRecord(r.db.QueryRowContext(ctx, `select `+dbExecCredSelectCols+dbExecCredFrom+` where c.id = ?`, id))
 	if err != nil {

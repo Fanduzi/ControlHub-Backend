@@ -160,6 +160,14 @@ func (s *ChangeRequestService) Create(ctx context.Context, actor AuthenticatedUs
 	if err != nil {
 		return model.ChangeRequest{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
 	}
+	execKind, err := model.ValidateChangeExecutionKind(req.ExecutionKind)
+	if err != nil {
+		return model.ChangeRequest{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
+	}
+	if execKind == model.ChangeExecutionKindManagedSQL &&
+		ct != model.ChangeTypeDatabaseDML && ct != model.ChangeTypeDatabaseDDL {
+		return model.ChangeRequest{}, fmt.Errorf("%w: executionKind managed_sql is only allowed for database_dml or database_ddl changes", ErrValidationFailed)
+	}
 	rl, err := model.ValidateChangeRiskLevel(req.RiskLevel)
 	if err != nil {
 		return model.ChangeRequest{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
@@ -193,6 +201,7 @@ func (s *ChangeRequestService) Create(ctx context.Context, actor AuthenticatedUs
 	req.Title = title
 	req.Description = desc
 	req.ChangeType = ct
+	req.ExecutionKind = execKind
 	req.RiskLevel = rl
 
 	now := s.clock.Now().UTC().Truncate(time.Microsecond)

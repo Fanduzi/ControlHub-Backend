@@ -338,7 +338,7 @@ func TestV111GetSlowQueriesTop_SnapshotPersistenceDeltasAndReset(t *testing.T) {
 		SlowDigests: model.DBDiagSlowDigestsSummary{Status: model.DBDiagCapAvailable, Items: items},
 	}
 
-	resp1, err := svc.GetSlowQueriesTop(context.Background(), admin, 101, "", "", 5)
+	resp1, err := svc.GetSlowQueriesTop(context.Background(), admin, 101, "", "", 5, false)
 	if err != nil {
 		t.Fatalf("GetSlowQueriesTop #1: %v", err)
 	}
@@ -367,7 +367,7 @@ func TestV111GetSlowQueriesTop_SnapshotPersistenceDeltasAndReset(t *testing.T) {
 	col.slowRes.SlowDigests.Items = items2
 	col.slowRes.CapturedAt = time.Date(2026, 12, 16, 8, 10, 0, 0, time.UTC)
 
-	resp2, err := svc.GetSlowQueriesTop(context.Background(), admin, 101, "total_latency", "", 10)
+	resp2, err := svc.GetSlowQueriesTop(context.Background(), admin, 101, "total_latency", "", 10, false)
 	if err != nil {
 		t.Fatalf("GetSlowQueriesTop #2: %v", err)
 	}
@@ -384,7 +384,7 @@ func TestV111GetSlowQueriesTop_SnapshotPersistenceDeltasAndReset(t *testing.T) {
 	}
 	if !foundReset {
 		// dig-02 dropped in rank after reset, check directly via filtered query
-		respReset, rErr := svc.GetSlowQueriesTop(context.Background(), admin, 101, "avg_latency", "orders", 25)
+		respReset, rErr := svc.GetSlowQueriesTop(context.Background(), admin, 101, "avg_latency", "orders", 25, false)
 		if rErr != nil {
 			t.Fatalf("filtered query: %v", rErr)
 		}
@@ -407,7 +407,7 @@ func TestV111GetSlowQueriesTop_SnapshotPersistenceDeltasAndReset(t *testing.T) {
 	// Scoped non-admin caller probing filtered/custom sort returns redacted zeroed response without leaking scalar totals.
 	scopedViewer := AuthenticatedUser{ID: 7, Role: "viewer", AccessMode: model.AccessModeScoped, AccessScope: model.AccessScope{Unrestricted: false}}
 	callsBefore := col.slowCalls
-	respScopedFiltered, err := svc.GetSlowQueriesTop(context.Background(), scopedViewer, 101, "avg_latency", "orders", 1)
+	respScopedFiltered, err := svc.GetSlowQueriesTop(context.Background(), scopedViewer, 101, "avg_latency", "orders", 1, false)
 	if err != nil {
 		t.Fatalf("scoped filtered GetSlowQueriesTop: %v", err)
 	}
@@ -418,11 +418,11 @@ func TestV111GetSlowQueriesTop_SnapshotPersistenceDeltasAndReset(t *testing.T) {
 	}
 
 	// Default unfiltered scoped read computes fixed whole-instance top-20 totals independent of caller limit=1.
-	respScopedDefault1, err := svc.GetSlowQueriesTop(context.Background(), scopedViewer, 101, "", "", 1)
+	respScopedDefault1, err := svc.GetSlowQueriesTop(context.Background(), scopedViewer, 101, "", "", 1, false)
 	if err != nil {
 		t.Fatalf("scoped default limit=1 GetSlowQueriesTop: %v", err)
 	}
-	respScopedDefault20, err := svc.GetSlowQueriesTop(context.Background(), scopedViewer, 101, "", "", 20)
+	respScopedDefault20, err := svc.GetSlowQueriesTop(context.Background(), scopedViewer, 101, "", "", 20, false)
 	if err != nil {
 		t.Fatalf("scoped default limit=20 GetSlowQueriesTop: %v", err)
 	}
@@ -557,7 +557,7 @@ func TestV111CreateSlowQueryIndexDraft_ValidationAndGovernance(t *testing.T) {
 	// 4. Production MFA gate enforced when RequireMFAForProductionTier policy is active.
 	svcProd, _, _, _, _ := newTestSlowQueryService(t, model.DBDiagEngineMySQL, "production")
 	prodCtx := WithActorMFAState(context.Background(), false, true)
-	_, topMFAErr := svcProd.GetSlowQueriesTop(prodCtx, editor, 101, "", "", 10)
+	_, topMFAErr := svcProd.GetSlowQueriesTop(prodCtx, editor, 101, "", "", 10, false)
 	if !errors.Is(topMFAErr, ErrMFAEnrollmentRequired) {
 		t.Fatalf("prod Top SQL without MFA err = %v, want ErrMFAEnrollmentRequired", topMFAErr)
 	}

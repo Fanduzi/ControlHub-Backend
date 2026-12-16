@@ -80,6 +80,19 @@ func ValidateChangeType(raw string) (string, error) {
 	}
 }
 
+// ValidateChangeExecutionKind validates the closed execution_kind enum,
+// defaulting an omitted/empty value to "manual".
+func ValidateChangeExecutionKind(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", ChangeExecutionKindManual:
+		return ChangeExecutionKindManual, nil
+	case ChangeExecutionKindManagedSQL:
+		return ChangeExecutionKindManagedSQL, nil
+	default:
+		return "", fmt.Errorf("executionKind must be one of manual, managed_sql")
+	}
+}
+
 // ValidateChangeRiskLevel validates the closed risk_level enum.
 func ValidateChangeRiskLevel(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
@@ -213,6 +226,12 @@ type ChangeRequest struct {
 	EnvironmentTier            *string                   `json:"environmentTier,omitempty"`
 	OwningTeamSlug             *string                   `json:"owningTeamSlug,omitempty"`
 	OwningTeamName             *string                   `json:"owningTeamName,omitempty"`
+	RequesterEmail             *string                   `json:"requesterEmail,omitempty"`
+	RequesterDisplayName       *string                   `json:"requesterDisplayName,omitempty"`
+	ApproverEmail              *string                   `json:"approverEmail,omitempty"`
+	ApproverDisplayName        *string                   `json:"approverDisplayName,omitempty"`
+	ResourceName               *string                   `json:"resourceName,omitempty"`
+	ResourceDisplayName        *string                   `json:"resourceDisplayName,omitempty"`
 }
 
 // Scope returns the change request's ScopeTuple for freeze matching.
@@ -250,6 +269,7 @@ type ChangeRequestCreateRequest struct {
 	Title              string     `json:"title"`
 	Description        string     `json:"description"`
 	ChangeType         string     `json:"changeType"`
+	ExecutionKind      string     `json:"executionKind,omitempty"`
 	RiskLevel          string     `json:"riskLevel"`
 	ResourceID         *uint64    `json:"resourceId,omitempty"`
 	ScopeEnvironmentID *uint64    `json:"scopeEnvironmentId,omitempty"`

@@ -272,6 +272,27 @@ type DBExecCredentialListResponse struct {
 	Items []DBExecCredential `json:"items"`
 }
 
+// DBExecCredentialSummary is the strictly non-secret, scope-filtered execution
+// credential projection returned by GET /db-execution-credentials for
+// non-viewer operators (editors and admins). It omits boundHost, boundPort,
+// keyId, secretRef, and dsn.
+type DBExecCredentialSummary struct {
+	ID                  uint64   `json:"id"`
+	Name                string   `json:"name"`
+	ResourceID          uint64   `json:"resourceId"`
+	ResourceName        string   `json:"resourceName,omitempty"`
+	Engine              string   `json:"engine"`
+	AllowedDatabases    []string `json:"allowedDatabases"`
+	AllowedModes        []string `json:"allowedModes"`
+	MaxDMLRowsPerChange uint32   `json:"maxDmlRowsPerChange"`
+	Enabled             bool     `json:"enabled"`
+}
+
+// DBExecCredentialSummaryListResponse wraps GET /db-execution-credentials.
+type DBExecCredentialSummaryListResponse struct {
+	Items []DBExecCredentialSummary `json:"items"`
+}
+
 // DBExecCredentialCreateRequest creates one Vault-sealed execution credential.
 type DBExecCredentialCreateRequest struct {
 	Name                string   `json:"name"`

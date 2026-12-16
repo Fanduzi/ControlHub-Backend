@@ -11,7 +11,28 @@ import (
 	"vitess.io/vitess/go/vt/sqlparser"
 )
 
-var errProjectionUnsupported = errors.New("query projection cannot be resolved")
+var (
+	errProjectionUnsupported   = errors.New("query projection cannot be resolved")
+	errProjectionUnknownColumn = errors.New("unknown column")
+)
+
+// UnknownColumnError reports a query column reference that does not exist on
+// the inspected target table schema.
+type UnknownColumnError struct {
+	Table  string
+	Column string
+}
+
+func (e *UnknownColumnError) Error() string {
+	if e == nil {
+		return errProjectionUnknownColumn.Error()
+	}
+	return fmt.Sprintf("unknown column %q on table %q", e.Column, e.Table)
+}
+
+func (e *UnknownColumnError) Unwrap() error {
+	return errProjectionUnknownColumn
+}
 
 // ColumnProvenance identifies the source table column for a projected column.
 type ColumnProvenance struct {
@@ -107,7 +128,7 @@ func resolveExecuteProjection(ctx context.Context, inspector QuerySchemaInspecto
 			}
 			sourceColumn, exists := columns[strings.ToLower(column.Name.String())]
 			if !exists {
-				return ProjectionPlan{}, fmt.Errorf("%w: unknown column %s", errProjectionUnsupported, sqlparser.String(column))
+				return ProjectionPlan{}, &UnknownColumnError{Table: source.object, Column: column.Name.String()}
 			}
 			outputName := column.Name.String()
 			if !expr.As.IsEmpty() {
@@ -175,7 +196,7 @@ func collectClauseColumns(
 				if matched {
 					return true, nil
 				}
-				return false, fmt.Errorf("%w: unknown clause column %s", errProjectionUnsupported, sqlparser.String(v))
+				return false, &UnknownColumnError{Table: source.object, Column: v.Name.String()}
 			}
 			return true, nil
 		}, node)
@@ -250,7 +271,7 @@ func resolveRelatedRecordProjection(ctx context.Context, inspector QuerySchemaIn
 	for _, requestedColumn := range input.referencedColumns {
 		column, exists := columns[strings.ToLower(requestedColumn)]
 		if !exists {
-			return ProjectionPlan{}, fmt.Errorf("%w: unknown related-record column %s", errProjectionUnsupported, requestedColumn)
+			return ProjectionPlan{}, &UnknownColumnError{Table: input.object, Column: requestedColumn}
 		}
 		plan.Columns = append(plan.Columns, ColumnProvenance{
 			OutputName:     column,

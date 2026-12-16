@@ -80,6 +80,7 @@ type DBExecLiveResourceInfo struct {
 // DBExecCredentialRepository persists Vault-sealed db_execution_credentials.
 type DBExecCredentialRepository interface {
 	ListCredentials(ctx context.Context) ([]model.DBExecCredential, error)
+	ListScopedEnabledCredentials(ctx context.Context, resourceID *uint64) ([]model.DBExecCredentialSummary, error)
 	GetCredentialByID(ctx context.Context, id uint64) (*model.DBExecCredentialRecord, error)
 	GetLiveResourceInfo(ctx context.Context, resourceID uint64) (*DBExecLiveResourceInfo, error)
 	CreateCredentialWithAudit(ctx context.Context, actorUserID uint64, rec model.DBExecCredentialRecord, now time.Time) (model.DBExecCredential, error)

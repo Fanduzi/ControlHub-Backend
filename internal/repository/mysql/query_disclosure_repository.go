@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/fan/controlhub/internal/model"
@@ -416,4 +417,75 @@ func (r *MySQLQueryDisclosureRepository) DeleteWithAudit(ctx context.Context, ac
 		return fmt.Errorf("commit delete disclosure policy tx: %w", err)
 	}
 	return nil
+}
+
+// BulkUpsertWithAudit applies up to 200 disclosure policy mutations for one
+// (target, database, schema) scope in ONE transaction: upserting
+// raw_copy_allowed/masked_no_copy via INSERT ... ON DUPLICATE KEY UPDATE and
+// deleting any existing row for "blocked" (preserving the fail-closed
+// absent=blocked invariant), plus ONE atomic audit event.
+func (r *MySQLQueryDisclosureRepository) BulkUpsertWithAudit(
+	ctx context.Context,
+	actorUserID uint64,
+	req model.ResultDisclosurePolicyBulkRequest,
+) (int, int, error) {
+	items := append([]model.ResultDisclosurePolicyBulkItem(nil), req.Items...)
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].ObjectName != items[j].ObjectName {
+			return items[i].ObjectName < items[j].ObjectName
+		}
+		return items[i].ColumnName < items[j].ColumnName
+	})
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, fmt.Errorf("begin bulk disclosure policy tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	const upsertQ = `insert into query_result_disclosure_policies
+		(target_resource_id, database_name, schema_name, object_name, column_name, mode)
+		values (?, ?, ?, ?, ?, ?)
+		on duplicate key update mode = values(mode)`
+	const deleteQ = `delete from query_result_disclosure_policies
+		where target_resource_id = ? and database_name = ? and schema_name = ? and object_name = ? and column_name = ?`
+
+	upserted := 0
+	deleted := 0
+	for _, item := range items {
+		if item.Mode == model.ResultDisclosureBlocked {
+			res, dErr := tx.ExecContext(ctx, deleteQ,
+				req.TargetResourceID, req.DatabaseName, req.SchemaName, item.ObjectName, item.ColumnName,
+			)
+			if dErr != nil {
+				return 0, 0, fmt.Errorf("bulk delete disclosure policy %s.%s: %w", item.ObjectName, item.ColumnName, dErr)
+			}
+			n, _ := res.RowsAffected()
+			deleted += int(n)
+			continue
+		}
+		if _, uErr := tx.ExecContext(ctx, upsertQ,
+			req.TargetResourceID, req.DatabaseName, req.SchemaName, item.ObjectName, item.ColumnName, string(item.Mode),
+		); uErr != nil {
+			return 0, 0, fmt.Errorf("bulk upsert disclosure policy %s.%s: %w", item.ObjectName, item.ColumnName, uErr)
+		}
+		upserted++
+	}
+
+	changes := []model.AuditChange{
+		{Field: "databaseName", Operation: model.AuditChangeUpdate, After: req.DatabaseName},
+		{Field: "upsertedCount", Operation: model.AuditChangeUpdate, After: upserted},
+		{Field: "deletedCount", Operation: model.AuditChangeUpdate, After: deleted},
+		{Field: "totalCount", Operation: model.AuditChangeUpdate, After: len(items)},
+	}
+	if req.SchemaName != "" {
+		changes = append(changes, model.AuditChange{Field: "schemaName", Operation: model.AuditChangeUpdate, After: req.SchemaName})
+	}
+	if err := insertAuditEventWithChanges(ctx, tx, actorUserID, req.TargetResourceID, "query.disclosure_policy.bulk_updated", "success", changes); err != nil {
+		return 0, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, fmt.Errorf("commit bulk disclosure policy tx: %w", err)
+	}
+	return upserted, deleted, nil
 }

@@ -236,7 +236,12 @@ func resolvePGDisclosurePlan(ctx context.Context, reader QueryDisclosureReader, 
 		}
 	}
 
-	cache := map[pgPolicyKey]model.ResultDisclosureMode{}
+	type pgPolicyOutcome struct {
+		mode          model.ResultDisclosureMode
+		blockedReason string
+	}
+	cache := map[pgPolicyKey]pgPolicyOutcome{}
+	var blockedCols []DisclosureBlockedColumn
 	for _, keys := range columnKeys {
 		if len(keys) == 0 {
 			plan.columns = append(plan.columns, pgColumnDecision{
@@ -248,7 +253,7 @@ func resolvePGDisclosurePlan(ctx context.Context, reader QueryDisclosureReader, 
 		dec := pgColumnDecision{mode: model.ResultDisclosureRawCopyAllowed, copyAllowed: true}
 		seen := map[pgPolicyKey]bool{}
 		for _, key := range keys {
-			mode, ok := cache[key]
+			outcome, ok := cache[key]
 			if !ok {
 				var (
 					policy model.ResultDisclosurePolicy
@@ -266,30 +271,41 @@ func resolvePGDisclosurePlan(ctx context.Context, reader QueryDisclosureReader, 
 				}
 				if err != nil {
 					if errors.Is(err, sql.ErrNoRows) {
-						return nil, fmt.Errorf("%w: no policy for %s.%s.%s.%s",
-							ErrQueryDisclosureBlocked, key.database, key.schema, key.object, key.column)
+						outcome = pgPolicyOutcome{blockedReason: DisclosureBlockedReasonMissingPolicy}
+						cache[key] = outcome
+					} else {
+						// Store failures surface only the fixed sentinel — the
+						// driver/store error text and object never leave the
+						// disclosure boundary. Context identity is preserved as
+						// the bare standard sentinel so cancellation/deadline
+						// still classify without re-wrapping sensitive text.
+						if errors.Is(err, context.Canceled) {
+							return nil, context.Canceled
+						}
+						if errors.Is(err, context.DeadlineExceeded) {
+							return nil, context.DeadlineExceeded
+						}
+						return nil, ErrQueryDisclosureBackendFailure
 					}
-					// Store failures surface only the fixed sentinel — the
-					// driver/store error text and object never leave the
-					// disclosure boundary. Context identity is preserved as
-					// the bare standard sentinel so cancellation/deadline
-					// still classify without re-wrapping sensitive text.
-					if errors.Is(err, context.Canceled) {
-						return nil, context.Canceled
-					}
-					if errors.Is(err, context.DeadlineExceeded) {
-						return nil, context.DeadlineExceeded
-					}
-					return nil, ErrQueryDisclosureBackendFailure
-				}
-				if err := policy.Mode.Validate(); err != nil {
+				} else if err := policy.Mode.Validate(); err != nil {
 					// Fail closed without echoing the stored mode or its
 					// validation error — only the scope is named.
-					return nil, fmt.Errorf("%w: invalid stored mode for %s.%s.%s.%s",
-						ErrQueryDisclosureBlocked, key.database, key.schema, key.object, key.column)
+					outcome = pgPolicyOutcome{blockedReason: DisclosureBlockedReasonInvalidPolicy}
+					cache[key] = outcome
+				} else {
+					outcome = pgPolicyOutcome{mode: policy.Mode}
+					cache[key] = outcome
 				}
-				mode = policy.Mode
-				cache[key] = mode
+			}
+			if outcome.blockedReason != "" {
+				blockedCols = append(blockedCols, DisclosureBlockedColumn{
+					Database: key.database,
+					Schema:   key.schema,
+					Object:   key.object,
+					Column:   key.column,
+					Reason:   outcome.blockedReason,
+				})
+				continue
 			}
 			if !seen[key] {
 				seen[key] = true
@@ -297,12 +313,15 @@ func resolvePGDisclosurePlan(ctx context.Context, reader QueryDisclosureReader, 
 			}
 			// Any masked source wins the column — no source is picked to
 			// cover the others.
-			if mode == model.ResultDisclosureMaskedNoCopy {
+			if outcome.mode == model.ResultDisclosureMaskedNoCopy {
 				dec.mode = model.ResultDisclosureMaskedNoCopy
 				dec.copyAllowed = false
 			}
 		}
 		plan.columns = append(plan.columns, dec)
+	}
+	if len(blockedCols) > 0 {
+		return nil, NewDisclosureBlockedError(blockedCols)
 	}
 	return plan, nil
 }

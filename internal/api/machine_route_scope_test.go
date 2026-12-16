@@ -343,6 +343,8 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"db slow queries draft index stays operator session only", http.MethodPost, "/databases/22/slow-queries/draft-index-change", model.MachineScopeSQLChangeDraft, http.StatusForbidden, "machine_scope_denied", false},
 		{"db remediations list stays operator session only", http.MethodGet, "/databases/22/remediations", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"db remediations execute stays operator session only", http.MethodPost, "/databases/22/remediations", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"db exec credentials scoped list stays operator session only", http.MethodGet, "/db-execution-credentials", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"query disclosure policies bulk stays operator session only", http.MethodPut, "/query-disclosure-policies/bulk", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"db exec credentials list stays operator session only", http.MethodGet, "/admin/db-execution-credentials", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"db exec credentials create stays operator session only", http.MethodPost, "/admin/db-execution-credentials", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"db exec credential update stays operator session only", http.MethodPut, "/admin/db-execution-credentials/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
@@ -607,6 +609,7 @@ func TestPersonalSRERouteScopeBudgetAndMFAMatrix(t *testing.T) {
 		server.deps.SchemaDiffService = &stubSchemaDiffBoundaryAPI{}
 		server.deps.DisclosureDiscoveryService = &stubDisclosureDiscoveryBoundaryAPI{}
 		server.deps.DBDiagnosticsService = &stubDBDiagnosticsBoundaryAPI{}
+		server.deps.DBExecCredentialService = &stubDBExecCredentialBoundaryAPI{}
 		return NewRouter(server.deps)
 	}
 
@@ -729,6 +732,8 @@ func TestPersonalSRERouteScopeBudgetAndMFAMatrix(t *testing.T) {
 		{http.MethodPost, "/databases/22/slow-queries/draft-index-change", model.MachineScopeSQLChangeDraft},
 		{http.MethodGet, "/databases/22/remediations", model.MachineScopeOpsRead},
 		{http.MethodPost, "/databases/22/remediations", model.MachineScopeOpsRead},
+		{http.MethodGet, "/db-execution-credentials", model.MachineScopeOpsRead},
+		{http.MethodPut, "/query-disclosure-policies/bulk", model.MachineScopeOpsRead},
 	}
 	for _, tc := range forbiddenCases {
 		t.Run("forbidden/"+tc.method+"_"+tc.path+"_"+string(tc.scope), func(t *testing.T) {

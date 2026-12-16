@@ -507,6 +507,8 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"credentialRef":"ORDER_MYSQL_RO","enabled":true,"environmentPolicy":"non_prod_only"}`
 	case "POST /query-disclosure-policies", "PUT /query-disclosure-policies":
 		return `{"targetResourceId":22,"databaseName":"orders","objectName":"users","columnName":"email","mode":"raw_copy_allowed"}`
+	case "PUT /query-disclosure-policies/bulk":
+		return `{"targetResourceId":22,"databaseName":"orders","items":[{"objectName":"users","columnName":"email","mode":"masked_no_copy"}]}`
 	case "POST /query/schema-diff":
 		return `{"sourceTargetId":10,"sourceDatabase":"orders_stg","targetTargetId":20,"targetDatabase":"orders_prod"}`
 	case "POST /query/schema-diff/create-change":
@@ -1696,7 +1698,7 @@ func (*boundaryDBDiagnosticsStub) ListRemediations(_ context.Context, _ service.
 	p, ps := model.NormalizePagination(page, pageSize)
 	return model.DBRemediationListResponse{ResourceID: resourceID, TargetGeneration: 1, Items: []model.DBRemediationAction{}, PageInfo: model.NewPageInfo(p, ps, 0)}, nil
 }
-func (*boundaryDBDiagnosticsStub) GetSlowQueriesTop(_ context.Context, _ service.AuthenticatedUser, resourceID uint64, sortBy, schemaFilter string, limit int) (model.DBSlowQueryTopResponse, error) {
+func (*boundaryDBDiagnosticsStub) GetSlowQueriesTop(_ context.Context, _ service.AuthenticatedUser, resourceID uint64, sortBy, schemaFilter string, limit int, _ bool) (model.DBSlowQueryTopResponse, error) {
 	return model.DBSlowQueryTopResponse{
 		ResourceID: resourceID, ResourceName: "orders-mysql", TargetGeneration: 1, Engine: model.DBDiagEngineMySQL,
 		ServerFlavor: model.DBDiagFlavorMySQL80, ServerVersion: "8.0.40", CapturedAt: time.Now().UTC(),
@@ -1735,6 +1737,9 @@ type boundaryDBExecCredentialStub struct{}
 
 func (*boundaryDBExecCredentialStub) ListCredentials(context.Context, service.AuthenticatedUser) (model.DBExecCredentialListResponse, error) {
 	return model.DBExecCredentialListResponse{Items: []model.DBExecCredential{}}, nil
+}
+func (*boundaryDBExecCredentialStub) ListScopedCredentials(context.Context, service.AuthenticatedUser, *uint64) (model.DBExecCredentialSummaryListResponse, error) {
+	return model.DBExecCredentialSummaryListResponse{Items: []model.DBExecCredentialSummary{}}, nil
 }
 func (*boundaryDBExecCredentialStub) CreateCredential(_ context.Context, actor service.AuthenticatedUser, req model.DBExecCredentialCreateRequest) (model.DBExecCredential, error) {
 	now := time.Now().UTC()

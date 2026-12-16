@@ -43,6 +43,33 @@ func (r *stubDBExecCredRepo) ListCredentials(context.Context) ([]model.DBExecCre
 	return out, nil
 }
 
+func (r *stubDBExecCredRepo) ListScopedEnabledCredentials(_ context.Context, resourceID *uint64) ([]model.DBExecCredentialSummary, error) {
+	out := make([]model.DBExecCredentialSummary, 0, len(r.creds))
+	for _, c := range r.creds {
+		if !c.Enabled {
+			continue
+		}
+		if resourceID != nil && c.ResourceID != *resourceID {
+			continue
+		}
+		if info, ok := r.liveRes[c.ResourceID]; ok && info.Archived {
+			continue
+		}
+		out = append(out, model.DBExecCredentialSummary{
+			ID:                  c.ID,
+			Name:                c.Name,
+			ResourceID:          c.ResourceID,
+			ResourceName:        c.ResourceName,
+			Engine:              c.Engine,
+			AllowedDatabases:    c.AllowedDatabases,
+			AllowedModes:        c.AllowedModes,
+			MaxDMLRowsPerChange: c.MaxDMLRowsPerChange,
+			Enabled:             c.Enabled,
+		})
+	}
+	return out, nil
+}
+
 func (r *stubDBExecCredRepo) GetCredentialByID(_ context.Context, id uint64) (*model.DBExecCredentialRecord, error) {
 	c, ok := r.creds[id]
 	if !ok {

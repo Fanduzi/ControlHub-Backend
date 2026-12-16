@@ -232,13 +232,22 @@ func (a *pgExecAttempt) executeAndMaterialize(sql string, win pgsql.PageWindow) 
 }
 
 // classifyPGExecTransportError narrows user-transport-stage failures onto
-// the frozen relation-access verdict (a bound object that vanished or lost
-// privilege between binding and parse). Only the user's own statement goes
-// through here — observer probes and internal catalog reads never turn a
-// 42501 into a user rejection.
+// controlled rejections: missing relation/privilege (frozen not-found verdict)
+// and SQLSTATE 42703 (undefined_column) / 42601 (syntax_error) user validation
+// errors. Only the user's own statement goes through here — observer probes
+// and internal catalog reads never turn a 42501 into a user rejection.
 func classifyPGExecTransportError(err error) error {
 	if c := classifyPGRelationAccess(err); c != nil {
 		return c
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "42703":
+			return &pgsql.RejectError{Code: "validation_failed", Message: "unknown column referenced in query"}
+		case "42601":
+			return &pgsql.RejectError{Code: "validation_failed", Message: "SQL syntax error"}
+		}
 	}
 	return err
 }

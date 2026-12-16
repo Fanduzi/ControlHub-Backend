@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/go-sql-driver/mysql"
 
@@ -17,6 +18,192 @@ import (
 // ErrQueryDisclosureBlocked is returned when any column in a query's
 // projection lacks an exact disclosure policy. It is the fail-closed default.
 var ErrQueryDisclosureBlocked = errors.New("query blocked by result disclosure policy")
+
+// Closed disclosure-block reasons surfaced to operators in details maps.
+const (
+	DisclosureBlockedReasonMissingPolicy   = "missing_policy"
+	DisclosureBlockedReasonClauseRequiresRaw = "clause_requires_raw"
+	DisclosureBlockedReasonInvalidPolicy   = "invalid_policy"
+
+	maxDisclosureBlockedColumns = 20
+)
+
+// DisclosureBlockedColumn carries strictly server-resolved catalog identifiers
+// and a closed reason code explaining why a column was refused by disclosure
+// governance. It never carries raw SQL text, literals, or driver errors.
+type DisclosureBlockedColumn struct {
+	Database string
+	Schema   string
+	Object   string
+	Column   string
+	Reason   string
+}
+
+// DisclosureBlockedError wraps ErrQueryDisclosureBlocked with deduplicated,
+// bounded server-resolved blocked column metadata.
+type DisclosureBlockedError struct {
+	Columns []DisclosureBlockedColumn
+	Total   int
+}
+
+func isAllowedDisclosureBlockedReason(reason string) bool {
+	switch reason {
+	case DisclosureBlockedReasonMissingPolicy,
+		DisclosureBlockedReasonClauseRequiresRaw,
+		DisclosureBlockedReasonInvalidPolicy:
+		return true
+	default:
+		return false
+	}
+}
+
+// NewDisclosureBlockedError builds a sanitized, deduplicated, bounded
+// DisclosureBlockedError from server-resolved blocked column entries.
+func NewDisclosureBlockedError(cols []DisclosureBlockedColumn) *DisclosureBlockedError {
+	type dedupKey struct {
+		database string
+		schema   string
+		object   string
+		column   string
+	}
+	seen := make(map[dedupKey]struct{}, len(cols))
+	out := make([]DisclosureBlockedColumn, 0, min(len(cols), maxDisclosureBlockedColumns))
+	total := 0
+	for _, c := range cols {
+		obj := strings.TrimSpace(c.Object)
+		col := strings.TrimSpace(c.Column)
+		if obj == "" || col == "" || !isAllowedDisclosureBlockedReason(c.Reason) {
+			continue
+		}
+		clean := DisclosureBlockedColumn{
+			Database: strings.TrimSpace(c.Database),
+			Schema:   strings.TrimSpace(c.Schema),
+			Object:   obj,
+			Column:   col,
+			Reason:   c.Reason,
+		}
+		k := dedupKey{
+			database: clean.Database,
+			schema:   clean.Schema,
+			object:   clean.Object,
+			column:   clean.Column,
+		}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		total++
+		if len(out) < maxDisclosureBlockedColumns {
+			out = append(out, clean)
+		}
+	}
+	return &DisclosureBlockedError{
+		Columns: out,
+		Total:   total,
+	}
+}
+
+// Sanitized returns a defensive sanitized copy containing only valid catalog
+// identifiers and closed reason codes.
+func (e *DisclosureBlockedError) Sanitized() *DisclosureBlockedError {
+	if e == nil || len(e.Columns) == 0 {
+		return nil
+	}
+	clean := NewDisclosureBlockedError(e.Columns)
+	if len(clean.Columns) == 0 {
+		return nil
+	}
+	if e.Total > clean.Total {
+		clean.Total = e.Total
+	}
+	return clean
+}
+
+// Unwrap preserves ErrQueryDisclosureBlocked sentinel matching via errors.Is.
+func (e *DisclosureBlockedError) Unwrap() error {
+	return ErrQueryDisclosureBlocked
+}
+
+func (c DisclosureBlockedColumn) detailKey() string {
+	if c.Schema != "" {
+		return c.Schema + "." + c.Object + "." + c.Column
+	}
+	return c.Object + "." + c.Column
+}
+
+func (c DisclosureBlockedColumn) canonicalScope() string {
+	if c.Database != "" {
+		if c.Schema != "" {
+			return c.Database + "." + c.Schema + "." + c.Object + "." + c.Column
+		}
+		return c.Database + "." + c.Object + "." + c.Column
+	}
+	return c.detailKey()
+}
+
+// Error formats the canonical blocked column scopes for internal diagnostics.
+func (e *DisclosureBlockedError) Error() string {
+	if e == nil || len(e.Columns) == 0 {
+		return ErrQueryDisclosureBlocked.Error()
+	}
+	const maxListed = 5
+	shown := min(len(e.Columns), maxListed)
+	names := make([]string, 0, shown)
+	for i := 0; i < shown; i++ {
+		names = append(names, e.Columns[i].canonicalScope())
+	}
+	total := e.Total
+	if total < len(e.Columns) {
+		total = len(e.Columns)
+	}
+	if total > shown {
+		return fmt.Sprintf("%s: %s (+%d more)", ErrQueryDisclosureBlocked.Error(), strings.Join(names, ", "), total-shown)
+	}
+	return fmt.Sprintf("%s: %s", ErrQueryDisclosureBlocked.Error(), strings.Join(names, ", "))
+}
+
+// SafeMessage returns a concise, zero-data-leak client-facing message naming
+// the blocked columns.
+func (e *DisclosureBlockedError) SafeMessage() string {
+	if e == nil || len(e.Columns) == 0 {
+		return ErrQueryDisclosureBlocked.Error()
+	}
+	const maxListed = 5
+	shown := min(len(e.Columns), maxListed)
+	names := make([]string, 0, shown)
+	for i := 0; i < shown; i++ {
+		names = append(names, e.Columns[i].detailKey())
+	}
+	total := e.Total
+	if total < len(e.Columns) {
+		total = len(e.Columns)
+	}
+	if total > shown {
+		return fmt.Sprintf("query blocked by result disclosure policy for columns: %s (+%d more)", strings.Join(names, ", "), total-shown)
+	}
+	if len(names) == 1 {
+		return fmt.Sprintf("query blocked by result disclosure policy for column: %s", names[0])
+	}
+	return fmt.Sprintf("query blocked by result disclosure policy for columns: %s", strings.Join(names, ", "))
+}
+
+// Details returns the safe map[columnKey]reason payload for JSON error envelopes.
+func (e *DisclosureBlockedError) Details() map[string]string {
+	if e == nil || len(e.Columns) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(e.Columns))
+	for _, c := range e.Columns {
+		if !isAllowedDisclosureBlockedReason(c.Reason) || c.Object == "" || c.Column == "" {
+			continue
+		}
+		out[c.detailKey()] = c.Reason
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
 
 // ErrQueryDisclosureBackendFailure is returned when disclosure governance
 // machinery itself fails (inspector/read/parse infrastructure), as opposed to a
@@ -75,6 +262,12 @@ type QueryDisclosureAuditWriter interface {
 	InsertWithAudit(ctx context.Context, actorUserID uint64, req model.ResultDisclosurePolicyUpsertRequest) (uint64, error)
 	UpdateWithAudit(ctx context.Context, actorUserID uint64, req model.ResultDisclosurePolicyUpsertRequest) error
 	DeleteWithAudit(ctx context.Context, actorUserID, targetResourceID uint64, database, schema, object, column string) error
+}
+
+// QueryDisclosureBulkWriter optionally executes bulk disclosure policy upserts
+// and deletes (for "blocked") in a single transaction with one atomic audit event.
+type QueryDisclosureBulkWriter interface {
+	BulkUpsertWithAudit(ctx context.Context, actorUserID uint64, req model.ResultDisclosurePolicyBulkRequest) (upserted int, deleted int, err error)
 }
 
 // DisclosurePlan is the resolved disclosure decision for a query's columns.
@@ -241,6 +434,59 @@ func (s *QueryDisclosureService) deletePolicy(ctx context.Context, actorUserID, 
 	return s.writer.Delete(ctx, targetResourceID, database, schema, object, column)
 }
 
+// BulkUpsertPoliciesWithAudit validates and applies a bounded batch of
+// disclosure policy upserts and deletes ("blocked") in a single transaction
+// with one atomic query.disclosure_policy.bulk_updated audit event.
+func (s *QueryDisclosureService) BulkUpsertPoliciesWithAudit(
+	ctx context.Context,
+	actorUserID uint64,
+	req model.ResultDisclosurePolicyBulkRequest,
+) (model.ResultDisclosurePolicyBulkResponse, error) {
+	if err := req.Validate(); err != nil {
+		return model.ResultDisclosurePolicyBulkResponse{}, fmt.Errorf("%w: %v", ErrQueryValidationFailed, err)
+	}
+	target, err := s.lookupTarget(ctx, req.TargetResourceID)
+	if err != nil {
+		return model.ResultDisclosurePolicyBulkResponse{}, err
+	}
+	type normPair struct {
+		object string
+		column string
+	}
+	isPG := target.ConnectionContext.Engine == "postgresql"
+	seen := make(map[normPair]struct{}, len(req.Items))
+	for i, item := range req.Items {
+		if err := validatePolicyScope(target, req.SchemaName, req.DatabaseName, item.ObjectName, item.ColumnName); err != nil {
+			return model.ResultDisclosurePolicyBulkResponse{}, fmt.Errorf("%w: items[%d]: %v", ErrQueryValidationFailed, i, err)
+		}
+		p := normPair{object: item.ObjectName, column: item.ColumnName}
+		if !isPG {
+			p.object = strings.ToLower(p.object)
+			p.column = strings.ToLower(p.column)
+		}
+		if _, dup := seen[p]; dup {
+			return model.ResultDisclosurePolicyBulkResponse{}, fmt.Errorf("%w: items[%d]: duplicate policy scope %s.%s", ErrQueryValidationFailed, i, item.ObjectName, item.ColumnName)
+		}
+		seen[p] = struct{}{}
+	}
+	bulkWriter, ok := s.writer.(QueryDisclosureBulkWriter)
+	if !ok {
+		return model.ResultDisclosurePolicyBulkResponse{}, fmt.Errorf("bulk disclosure policy writer unavailable")
+	}
+	upserted, deleted, err := bulkWriter.BulkUpsertWithAudit(ctx, actorUserID, req)
+	if err != nil {
+		return model.ResultDisclosurePolicyBulkResponse{}, err
+	}
+	return model.ResultDisclosurePolicyBulkResponse{
+		TargetResourceID: req.TargetResourceID,
+		DatabaseName:     req.DatabaseName,
+		SchemaName:       req.SchemaName,
+		Upserted:         upserted,
+		Deleted:          deleted,
+		Total:            len(req.Items),
+	}, nil
+}
+
 // Preflight resolves column provenance from a guarded SQL statement and checks
 // disclosure policies. Returns a DisclosurePlan with per-column modes, or
 // ErrQueryDisclosureBlocked if any column lacks an exact policy. Called after
@@ -263,6 +509,12 @@ func (s *QueryDisclosureService) Preflight(
 		guarded:  guarded,
 	})
 	if err != nil {
+		// Unknown columns are client SQL validation errors (400), not
+		// disclosure policy denials (403).
+		var uerr *UnknownColumnError
+		if errors.As(err, &uerr) {
+			return DisclosurePlan{}, fmt.Errorf("%w: unknown column %q on table %q", ErrQueryValidationFailed, uerr.Column, uerr.Table)
+		}
 		// Unsupported/unresolvable projection shape is a governance refusal
 		// (blocked). Anything else in the projection read is disclosure
 		// machinery failure (infra/read), not a policy rejection: the cause is
@@ -386,7 +638,6 @@ func (s *QueryDisclosureService) Apply(
 // marked raw_copy_allowed without a policy lookup.
 func (s *QueryDisclosureService) buildDisclosurePlan(ctx context.Context, targetResourceID uint64, projection ProjectionPlan) (DisclosurePlan, error) {
 	plan := DisclosurePlan{Columns: make([]ColumnDisclosure, 0, len(projection.Columns))}
-	resolvedModes := make(map[DisclosurePolicyScope]model.ResultDisclosureMode, len(projection.Columns)+len(projection.ClauseColumns))
 
 	var batchPolicies map[DisclosurePolicyScope]model.ResultDisclosurePolicy
 	haveBatch := false
@@ -424,15 +675,21 @@ func (s *QueryDisclosureService) buildDisclosurePlan(ctx context.Context, target
 		}
 	}
 
-	lookupMode := func(col ColumnProvenance) (model.ResultDisclosureMode, error) {
+	type policyLookupOutcome struct {
+		mode          model.ResultDisclosureMode
+		blockedReason string
+	}
+	resolved := make(map[DisclosurePolicyScope]policyLookupOutcome, len(projection.Columns)+len(projection.ClauseColumns))
+
+	lookupOutcome := func(col ColumnProvenance) (policyLookupOutcome, error) {
 		key := DisclosurePolicyScope{
 			Database: col.SourceDatabase,
 			Schema:   col.SourceSchema,
 			Object:   col.SourceObject,
 			Column:   col.SourceColumn,
 		}
-		if mode, ok := resolvedModes[key]; ok {
-			return mode, nil
+		if out, ok := resolved[key]; ok {
+			return out, nil
 		}
 		var (
 			policy model.ResultDisclosurePolicy
@@ -449,18 +706,34 @@ func (s *QueryDisclosureService) buildDisclosurePlan(ctx context.Context, target
 		}
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
-				return "", fmt.Errorf("%w: no policy for %s.%s.%s", ErrQueryDisclosureBlocked, col.SourceDatabase, col.SourceObject, col.SourceColumn)
+				out := policyLookupOutcome{blockedReason: DisclosureBlockedReasonMissingPolicy}
+				resolved[key] = out
+				return out, nil
 			}
 			// Policy-read infrastructure failure: not a policy refusal, so the
 			// execution service records it as a terminal failed attempt instead of
 			// a rejected one (Issue #35 AC 4).
-			return "", fmt.Errorf("%w: %w", ErrQueryDisclosureBackendFailure, err)
+			return policyLookupOutcome{}, fmt.Errorf("%w: %w", ErrQueryDisclosureBackendFailure, err)
 		}
 		if err := policy.Mode.Validate(); err != nil {
-			return "", fmt.Errorf("%w: invalid stored mode for %s.%s.%s: %v", ErrQueryDisclosureBlocked, col.SourceDatabase, col.SourceObject, col.SourceColumn, err)
+			out := policyLookupOutcome{blockedReason: DisclosureBlockedReasonInvalidPolicy}
+			resolved[key] = out
+			return out, nil
 		}
-		resolvedModes[key] = policy.Mode
-		return policy.Mode, nil
+		out := policyLookupOutcome{mode: policy.Mode}
+		resolved[key] = out
+		return out, nil
+	}
+
+	var blockedCols []DisclosureBlockedColumn
+	recordBlocked := func(col ColumnProvenance, reason string) {
+		blockedCols = append(blockedCols, DisclosureBlockedColumn{
+			Database: col.SourceDatabase,
+			Schema:   col.SourceSchema,
+			Object:   col.SourceObject,
+			Column:   col.SourceColumn,
+			Reason:   reason,
+		})
 	}
 
 	for _, col := range projection.Columns {
@@ -473,24 +746,35 @@ func (s *QueryDisclosureService) buildDisclosurePlan(ctx context.Context, target
 			})
 			continue
 		}
-		mode, err := lookupMode(col)
+		out, err := lookupOutcome(col)
 		if err != nil {
 			return DisclosurePlan{}, err
+		}
+		if out.blockedReason != "" {
+			recordBlocked(col, out.blockedReason)
+			continue
 		}
 		plan.Columns = append(plan.Columns, ColumnDisclosure{
 			Provenance:  col,
-			Mode:        mode,
-			CopyAllowed: mode == model.ResultDisclosureRawCopyAllowed,
+			Mode:        out.mode,
+			CopyAllowed: out.mode == model.ResultDisclosureRawCopyAllowed,
 		})
 	}
 	for _, col := range projection.ClauseColumns {
-		mode, err := lookupMode(col)
+		out, err := lookupOutcome(col)
 		if err != nil {
 			return DisclosurePlan{}, err
 		}
-		if mode != model.ResultDisclosureRawCopyAllowed {
-			return DisclosurePlan{}, fmt.Errorf("%w: clause column %s.%s.%s is not raw_copy_allowed", ErrQueryDisclosureBlocked, col.SourceDatabase, col.SourceObject, col.SourceColumn)
+		if out.blockedReason != "" {
+			recordBlocked(col, out.blockedReason)
+			continue
 		}
+		if out.mode != model.ResultDisclosureRawCopyAllowed {
+			recordBlocked(col, DisclosureBlockedReasonClauseRequiresRaw)
+		}
+	}
+	if len(blockedCols) > 0 {
+		return DisclosurePlan{}, NewDisclosureBlockedError(blockedCols)
 	}
 	return plan, nil
 }

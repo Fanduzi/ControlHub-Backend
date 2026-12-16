@@ -22,6 +22,11 @@ func registerSQLExecRoutes(
 	if deps.DBExecCredentialService != nil {
 		router.Group(func(r chi.Router) {
 			r.Use(fresh)
+			r.Use(requireNonViewerActor(emitter))
+			r.Get("/db-execution-credentials", handleListScopedDBExecCredentials(deps.DBExecCredentialService))
+		})
+		router.Group(func(r chi.Router) {
+			r.Use(fresh)
 			r.Use(requireAdminActor(emitter))
 			r.Get("/admin/db-execution-credentials", handleListDBExecCredentials(deps.DBExecCredentialService))
 			r.Post("/admin/db-execution-credentials", handleCreateDBExecCredential(deps.DBExecCredentialService))

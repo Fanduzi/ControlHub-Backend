@@ -101,6 +101,7 @@ type consoleFeatures struct {
 }
 
 type identityResponse struct {
+	UserID      uint64          `json:"userId,omitempty"`
 	Email       string          `json:"email,omitempty"`
 	DisplayName string          `json:"displayName,omitempty"`
 	Role        string          `json:"role"`

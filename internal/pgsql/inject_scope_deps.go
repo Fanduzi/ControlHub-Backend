@@ -132,6 +132,112 @@ func (s *fromScope) resolveFields(fields []*pg.Node) (colRef, bool) {
 	return colRef{}, false
 }
 
+func (s *fromScope) allMaterialized() bool {
+	for sc := s; sc != nil; sc = sc.parent {
+		for _, it := range sc.items {
+			if !itemAllMaterialized(it) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func itemAllMaterialized(it *fromItemRef) bool {
+	if it == nil || it.layout == nil || it.layout.opaque {
+		return false
+	}
+	for _, ch := range it.children {
+		if !itemAllMaterialized(ch) {
+			return false
+		}
+	}
+	return true
+}
+
+func isPGSystemColumn(name string) bool {
+	switch strings.ToLower(name) {
+	case "ctid", "xmin", "xmax", "cmin", "cmax", "tableoid":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *fromScope) isAmbiguousFields(parts []string) bool {
+	if len(parts) == 1 {
+		for sc := s; sc != nil; sc = sc.parent {
+			n := 0
+			for _, it := range sc.items {
+				for i := range it.layout.cols {
+					c := &it.layout.cols[i]
+					if c.witness {
+						continue
+					}
+					if c.name == parts[0] {
+						n++
+					}
+				}
+			}
+			if n > 0 {
+				return n > 1
+			}
+		}
+		return false
+	}
+	for sc := s; sc != nil; sc = sc.parent {
+		if e := sc.byQual[partsKey(parts[:len(parts)-1]...)]; e != nil {
+			n := 0
+			pub := 0
+			colName := parts[len(parts)-1]
+			for i := range e.item.layout.cols {
+				c := &e.item.layout.cols[i]
+				if c.witness {
+					continue
+				}
+				if (e.ords == nil || ordIn(e.ords, pub)) && c.name == colName {
+					n++
+				}
+				pub++
+			}
+			return n > 1
+		}
+	}
+	return false
+}
+
+// unknownColumnError rejects an unresolvable ColumnRef as validation_failed
+// when every FROM item in the scope chain has a concrete (non-opaque) column
+// layout and the referenced column is neither ambiguous nor a PostgreSQL
+// system column. When any item is opaque, it returns nil so callers preserve
+// ProofUnresolved instead of falsely rejecting valid queries.
+func (s *fromScope) unknownColumnError(fields []*pg.Node) error {
+	if !s.allMaterialized() {
+		return nil
+	}
+	parts := make([]string, 0, len(fields))
+	for _, f := range fields {
+		sv := f.GetString_()
+		if sv == nil {
+			return nil
+		}
+		parts = append(parts, sv.GetSval())
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	if isPGSystemColumn(parts[len(parts)-1]) {
+		return nil
+	}
+	if s.isAmbiguousFields(parts) {
+		return nil
+	}
+	return &RejectError{
+		Code:    "validation_failed",
+		Message: fmt.Sprintf("unknown column %q", strings.Join(parts, ".")),
+	}
+}
+
 // itemByFields resolves a whole-item reference such as `orders` or
 // `app.orders` to its FROM item, as opposed to a public column slot.
 func (s *fromScope) itemByFields(fields []*pg.Node) *fromItemRef {
@@ -233,6 +339,10 @@ func (in *injector) publicCols(sel *pg.SelectStmt, items []*fromItemRef, dr *dep
 						RelationOID: it.relOID, AttributeNumber: 0}
 				}
 			} else {
+				if err := dr.sc.unknownColumnError(cr.GetFields()); err != nil {
+					in.err = err
+					return nil, nil, err
+				}
 				oc.depsComplete = false
 				oc.fdOrigin = FDOrigin{Kind: FDOriginUnresolved}
 			}
@@ -482,6 +592,10 @@ func (d *depResolver) exprDeps(root *pg.Node) ([]SourceRef, bool) {
 			} else if it := d.sc.itemByFields(fields); it != nil {
 				merge(d.in.wholeRowDeps(it))
 			} else {
+				if err := d.sc.unknownColumnError(fields); err != nil {
+					d.in.err = err
+					return false
+				}
 				complete = false
 			}
 			return false

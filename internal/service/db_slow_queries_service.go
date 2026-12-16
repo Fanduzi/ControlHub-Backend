@@ -68,6 +68,7 @@ func (s *DBDiagnosticsService) GetSlowQueriesTop(
 	resourceID uint64,
 	sortBy, schemaFilter string,
 	limit int,
+	includeSystem bool,
 ) (model.DBSlowQueryTopResponse, error) {
 	if resourceID == 0 {
 		return model.DBSlowQueryTopResponse{}, fmt.Errorf("%w: database id must be positive", ErrValidationFailed)
@@ -116,7 +117,7 @@ func (s *DBDiagnosticsService) GetSlowQueriesTop(
 	redacted := !canViewWholeInstanceSessionDetail(actor)
 	// Prevent scoped non-admin callers from probing specific schemas or custom
 	// ranking slices via scalar totals.
-	if redacted && (trimmedSchema != "" || normSort != model.DBSlowQuerySortTotalLatency) {
+	if redacted && (trimmedSchema != "" || normSort != model.DBSlowQuerySortTotalLatency || includeSystem) {
 		return model.DBSlowQueryTopResponse{
 			ResourceID:            state.Target.ResourceID,
 			ResourceName:          state.Live.ResourceName,
@@ -161,7 +162,7 @@ func (s *DBDiagnosticsService) GetSlowQueriesTop(
 	policy := s.dsnPolicy(timeout)
 	policy.IsProduction = strings.EqualFold(tier, "production") || s.cfg.IsProduction
 
-	isDefaultSnapshotProbe := trimmedSchema == "" && normSort == model.DBSlowQuerySortTotalLatency
+	isDefaultSnapshotProbe := trimmedSchema == "" && normSort == model.DBSlowQuerySortTotalLatency && !includeSystem
 	collectLimit := limit
 	if redacted {
 		// Fixed whole-instance top-20 aggregate independent of caller limit.
@@ -171,9 +172,10 @@ func (s *DBDiagnosticsService) GetSlowQueriesTop(
 	}
 
 	opts := dbdiag.SlowQueryCollectOptions{
-		SortBy:       normSort,
-		SchemaFilter: trimmedSchema,
-		Limit:        collectLimit,
+		SortBy:        normSort,
+		SchemaFilter:  trimmedSchema,
+		Limit:         collectLimit,
+		IncludeSystem: includeSystem,
 	}
 	var collectRes dbdiag.SlowQueryCollectResult
 	if sqCol, ok := s.collector.(DBSlowQueryCollector); ok {
@@ -185,6 +187,9 @@ func (s *DBDiagnosticsService) GetSlowQueriesTop(
 		} else {
 			filtered := make([]model.DBDiagSlowDigestItem, 0, len(ov.SlowDigests.Items))
 			for _, it := range ov.SlowDigests.Items {
+				if !includeSystem && dbdiag.IsSystemOrNoiseSlowDigest(it.SchemaName, it.DigestText) {
+					continue
+				}
 				if trimmedSchema != "" && it.SchemaName != trimmedSchema {
 					continue
 				}
@@ -286,7 +291,7 @@ func (s *DBDiagnosticsService) GetSlowQueriesTop(
 	for _, it := range items {
 		totalLatency += it.TotalLatencyMs
 		totalExecs += it.CountStar
-		if it.FullScanCount > 0 {
+		if model.IsEligibleFullTableScanDigest(it) {
 			fullScanDigests++
 		}
 	}
