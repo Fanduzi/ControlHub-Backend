@@ -189,3 +189,6 @@ If routes, handlers, or Dependencies struct change, update this file and root RE
 
 ## v1.11.0 Wave 2 Top SQL Slow Query Loop
 - `db_slow_queries_handlers.go` serves fresh operator-session-only `GET /databases/{id}/slow-queries/top`, `GET /databases/{id}/slow-queries/trends`, and `POST /databases/{id}/slow-queries/draft-index-change` (registered in `router_db_diagnostics.go`), enforcing strict JSON decoding, `Cache-Control: no-store`, bounded `limit`/`hours`, closed `sortBy` validation, and zero raw SQL literal exposure.
+
+## v1.12.0 Governed Asynchronous Data Export Tickets
+- `data_export_handlers.go` serves fresh human operator-session-only `GET/POST /data-exports`, `GET /data-exports/{id}`, `POST /data-exports/{id}/{approve,reject,cancel,revoke}`, and requester-only binary ZIP `GET /data-exports/{id}/download`, enforcing strict JSON decoding, `Cache-Control: no-store`, admin-only approval/rejection, non-viewer write guards, and `application/zip` + `X-ControlHub-Export-SHA256` download headers.

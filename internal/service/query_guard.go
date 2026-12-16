@@ -196,6 +196,29 @@ func (g *QueryGuard) GuardExplainSelect(statement string) (GuardedQuery, error) 
 	return guarded, err
 }
 
+// GuardExportSelect validates a bare single SELECT statement (rejecting SHOW,
+// EXPLAIN, DESCRIBE, multi-statement, INTO, locking reads, and unsafe
+// functions) and injects the governed row cap using governedFetch so exports
+// never stream unbounded result sets.
+func (g *QueryGuard) GuardExportSelect(statement string, maxRows int) (GuardedQuery, error) {
+	trimmed, err := trimQueryStatement(statement)
+	if err != nil {
+		return GuardedQuery{}, err
+	}
+	if maxRows <= 0 {
+		return GuardedQuery{}, ErrQueryLimitInvalid
+	}
+	stmt, err := g.parseSingleStatement(trimmed)
+	if err != nil {
+		return GuardedQuery{}, err
+	}
+	sel, ok := stmt.(*sqlparser.Select)
+	if !ok {
+		return GuardedQuery{}, ErrQueryStatementNotAllowed
+	}
+	return g.guardSelect(sel, trimmed, maxRows)
+}
+
 // GuardExplainSelectWithRelations validates a bare SELECT for Explain and
 // extracts its lexically-scoped table references so personal Explain can verify
 // disclosure approval before touching the target database.

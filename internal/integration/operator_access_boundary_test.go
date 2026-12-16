@@ -92,6 +92,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		GitOpsSQLService:             &boundaryGitOpsSQLStub{},
 		SQLRolloutService:            &boundarySQLRolloutStub{},
 		MCPGovernanceService:         &boundaryMCPGovernanceStub{},
+		DataExportService:            &boundaryDataExportStub{},
 		QueryCredentialSecretService: &boundaryQueryCredentialSecretStub{},
 		WorkbookEngineConfigService:  &boundaryWorkbookEngineConfigStub{},
 		EnvironmentService:           service.NewEnvironmentService(dictRepo),
@@ -216,6 +217,12 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		}
 		if op.Method == http.MethodPost && op.Path == "/query-access-requests/{id}/reject" {
 			return `{"decisionNote":"boundary rejection"}`
+		}
+		if op.Method == http.MethodPost && op.Path == "/data-exports" {
+			return fmt.Sprintf(`{"targetResourceId":%d,"databaseName":"orders","statement":"SELECT id FROM users","format":"csv","reason":"boundary export request"}`, targetID)
+		}
+		if op.Method == http.MethodPost && op.Path == "/data-exports/{id}/approve" {
+			return fmt.Sprintf(`{"expectedSpecSha256":"%s","note":"approved"}`, strings.Repeat("a", 64))
 		}
 		return boundaryBody(op)
 	}
@@ -2064,5 +2071,53 @@ func (*boundaryMCPGovernanceStub) ExplainDisclosure(_ context.Context, _ service
 		VisibilityScope: model.DisclosureExplainVisibilityShareableOnly,
 		DefaultPolicy:   model.DisclosureExplainDefaultPolicyBlocked,
 		Columns:         []model.DisclosureExplainColumn{},
+	}, nil
+}
+
+type boundaryDataExportStub struct{}
+
+func boundarySampleDataExportTicket(actor service.AuthenticatedUser, id uint64, status string) model.DataExportTicket {
+	now := time.Now().UTC()
+	return model.DataExportTicket{
+		ID: id, TargetResourceID: 22, TargetDisplayName: "Orders MySQL", TargetEnvironment: "staging", TargetTier: "staging",
+		Engine: model.DataExportEngineMySQL, DatabaseName: "orders",
+		Statement: "SELECT id FROM users", StatementSHA256: strings.Repeat("b", 64), StatementPreview: "SELECT id FROM users",
+		SpecSHA256: strings.Repeat("a", 64), Format: model.DataExportFormatCSV, MaxRows: 1000,
+		MaskingMode: model.DataExportMaskingModeRedactMasked, TTLHours: 24, MaxDownloads: 1,
+		Reason: "boundary test export", Status: status,
+		ProjectedColumns: []string{"id"}, MaskedColumns: []string{},
+		RequesterUserID: actor.ID, Version: 1, CreatedAt: now, UpdatedAt: now,
+	}
+}
+
+func (*boundaryDataExportStub) Submit(_ context.Context, actor service.AuthenticatedUser, _ model.DataExportCreateRequest) (model.DataExportTicket, error) {
+	return boundarySampleDataExportTicket(actor, 1, model.DataExportStatusPendingApproval), nil
+}
+func (*boundaryDataExportStub) List(_ context.Context, actor service.AuthenticatedUser, q model.DataExportListQuery) (model.DataExportListResponse, error) {
+	return model.DataExportListResponse{
+		Items:      []model.DataExportTicket{boundarySampleDataExportTicket(actor, 1, model.DataExportStatusPendingApproval)},
+		Pagination: model.NewPageInfo(q.Page, q.PageSize, 1),
+	}, nil
+}
+func (*boundaryDataExportStub) GetByID(_ context.Context, actor service.AuthenticatedUser, id uint64) (model.DataExportTicket, error) {
+	return boundarySampleDataExportTicket(actor, id, model.DataExportStatusPendingApproval), nil
+}
+func (*boundaryDataExportStub) Approve(_ context.Context, actor service.AuthenticatedUser, id uint64, _ model.DataExportApproveRequest) (model.DataExportTicket, error) {
+	return boundarySampleDataExportTicket(actor, id, model.DataExportStatusApproved), nil
+}
+func (*boundaryDataExportStub) Reject(_ context.Context, actor service.AuthenticatedUser, id uint64, _ model.DataExportDecisionRequest) (model.DataExportTicket, error) {
+	return boundarySampleDataExportTicket(actor, id, model.DataExportStatusRejected), nil
+}
+func (*boundaryDataExportStub) Cancel(_ context.Context, actor service.AuthenticatedUser, id uint64, _ model.DataExportDecisionRequest) (model.DataExportTicket, error) {
+	return boundarySampleDataExportTicket(actor, id, model.DataExportStatusCancelled), nil
+}
+func (*boundaryDataExportStub) Revoke(_ context.Context, actor service.AuthenticatedUser, id uint64, _ model.DataExportDecisionRequest) (model.DataExportTicket, error) {
+	return boundarySampleDataExportTicket(actor, id, model.DataExportStatusRevoked), nil
+}
+func (*boundaryDataExportStub) Download(_ context.Context, actor service.AuthenticatedUser, id uint64) (model.DataExportDownloadPayload, error) {
+	t := boundarySampleDataExportTicket(actor, id, model.DataExportStatusConsumed)
+	t.ArtifactSHA256 = strings.Repeat("c", 64)
+	return model.DataExportDownloadPayload{
+		Ticket: t, Filename: "controlhub-export-1.zip", ZipBytes: []byte("PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"),
 	}, nil
 }

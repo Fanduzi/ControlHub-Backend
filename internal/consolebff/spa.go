@@ -84,7 +84,7 @@ func isRolloutsConsoleRoute(p string) bool {
 // unauthenticated GET/HEAD requests regardless of Accept header.
 func isPureConsoleRoute(p string) bool {
 	switch p {
-	case "/", "/login", "/overview", "/cmdb", "/databases", "/databases/schema-diff", "/query", "/topology", "/audits", "/settings",
+	case "/", "/login", "/overview", "/cmdb", "/databases", "/databases/schema-diff", "/query", "/query/exports", "/topology", "/audits", "/settings",
 		"/status", "/schedules", "/expiry-radar":
 		return true
 	}

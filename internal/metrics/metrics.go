@@ -74,6 +74,7 @@ type Registry struct {
 	dbdiag        *dbdiagMetrics
 	sqlexec       *sqlExecMetrics
 	v110          *v110Metrics
+	dataExports   *dataExportMetrics
 }
 
 // NewRegistry creates a Registry initialized with the given build version.
@@ -94,6 +95,7 @@ func NewRegistry(buildVersion string) *Registry {
 		dbdiag:        newDBDiagMetrics(),
 		sqlexec:       newSQLExecMetrics(),
 		v110:          newV110Metrics(),
+		dataExports:   newDataExportMetrics(),
 	}
 }
 
@@ -327,6 +329,7 @@ func (r *Registry) WritePrometheus(w io.Writer) {
 	r.dbdiag.writePrometheus(&b)
 	r.sqlexec.writePrometheus(&b)
 	r.v110.writePrometheus(&b)
+	r.dataExports.writePrometheus(&b)
 
 	_, _ = io.WriteString(w, b.String())
 }

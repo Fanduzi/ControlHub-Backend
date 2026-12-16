@@ -4,6 +4,20 @@ All notable changes to ControlHub Backend are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.12.0] - 2026-12-16
+
+### Added
+- **Governed Asynchronous Data Export Tickets (`MySQL/Percona/MariaDB`, `TiDB`, `PostgreSQL`)**:
+  - Added migration `00066_governed_data_export_tickets.sql` creating `data_export_requests` and `data_export_artifacts` (zero seed rows, guarded downgrade `guard_v112_down()`, DeltaScope Up-only audit: 0 blockers / 0 warnings / 0 notices).
+  - Added binary envelope sealing (`credvault.Keyring.EncryptBytesContext` / `DecryptBytesContext`) supporting both local AES-256-GCM (`CHB1`) and external KMS DEK wrapping (`CHBE`) without base64 expansion so 12 MiB-capped deterministic export ZIPs fit cleanly inside `MEDIUMBLOB` on `read_only: true` HA containers.
+  - Added fresh human operator-session-only REST API (`GET/POST /data-exports`, `GET /data-exports/{id}`, `POST /data-exports/{id}/{approve,reject,cancel,revoke}`, requester-only binary ZIP `GET /data-exports/{id}/download`) and pure Console SPA route `/query/exports`, with live `AccessScope`, fail-closed production MFA, anti-TOCTOU `specSha256` approval pinning, non-self admin approval, production Step-Up TOTP, and immediate ciphertext purge on consume, revoke, or TTL expiry.
+  - Added multi-engine `DefaultDataExportRunner` and in-process HA `DataExportWorker` (`FOR UPDATE SKIP LOCKED`, max 1 running export per target, live disclosure re-verification at both submit and execute time, `[MASKED]` replacement for `masked_no_copy` columns, RFC 4180 CSV formula neutralization, deterministic NDJSON with unique column key disambiguation, `manifest.json` SHA-256 integrity, and periodic expiry/stale-lease sweeps).
+  - Added `//go:build multiengine` real-container verification matrix (`internal/integration/v112_multi_engine_matrix_test.go`) exercising `dbdiag`, `SchemaDiff`, and `DefaultDataExportRunner` end-to-end against live `mysql:5.7`, `mysql:8.0`, `percona/percona-server:8.0`, `mariadb:11.4`, `pingcap/tidb:v8.5.0`, and `postgres:16` containers.
+  - Added low-cardinality Prometheus counters `controlhub_data_exports_total` and `controlhub_data_export_downloads_total`, 5 controlled OpenAPI error codes (`206 -> 211`), ADR `docs/decisions/2026-12-16-v112-governed-data-export-tickets.md`, and updated OpenAPI, Helm, Compose, systemd, `opscli`, `agentbridge`, and `ddl-runner` release pins to `1.12.0` with zero new `go.mod` dependencies.
+
+### Fixed
+- **TiDB Default `READ ONLY` Transaction Compatibility**: Added `beginMySQLReadOnlyTx` (`internal/service/mysql_readonly_tx.go`) across MySQL-protocol target read paths (Query Workbench, Schema Browser, Schema Diff, SQL Prechecks, Disclosure Preflight, MCP Governance, and Data Exports). Clusters on MySQL/Percona/MariaDB continue using `START TRANSACTION READ ONLY` natively; only TiDB's specific Error `1235` (`function READ ONLY has only noop implementation in tidb now`) falls back to a rollback-only transaction while all other errors fail closed.
+
 ## [1.11.0] - 2026-12-16
 
 ### Added
