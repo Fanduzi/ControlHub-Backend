@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
-	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -32,7 +31,7 @@ const (
 	dataExportTimeoutProd    = 30 * time.Second
 	dataExportPreflightTime  = 15 * time.Second
 	dataExportMaxColumns     = 100
-	dataExportMaxCellBytes   = 65536
+	dataExportMaxCellBytes   = 4 * 1024 * 1024 // 4 MiB hard ceiling per cell; fails closed rather than silently truncating
 )
 
 // ErrDataExportTooLarge indicates the deterministic ZIP archive exceeded 12 MiB.
@@ -334,7 +333,10 @@ func (r *DefaultDataExportRunner) executeMySQL(ctx context.Context, ticket model
 				cells[i] = &m
 				continue
 			}
-			s := formatExportCellValue(v)
+			s, fErr := formatExportCellValue(v)
+			if fErr != nil {
+				return DataExportExecutionResult{}, fErr
+			}
 			cells[i] = &s
 		}
 		if err := writer.WriteRow(cells); err != nil {
@@ -583,8 +585,15 @@ func (r *DefaultDataExportRunner) executePostgreSQL(ctx context.Context, ticket 
 				cells[i] = &m
 				continue
 			}
-			s := formatExportBytes(vals[pos])
+			s, fErr := formatExportBytes(vals[pos])
+			if fErr != nil {
+				streamErr = fErr
+				break
+			}
 			cells[i] = &s
+		}
+		if streamErr != nil {
+			break
 		}
 		if err := writer.WriteRow(cells); err != nil {
 			streamErr = err
@@ -702,53 +711,47 @@ func extractPGDisclosureColumnNames(rw *pgsql.RewriteResult, plan *pgDisclosureP
 	return projected, masked
 }
 
-func formatExportCellValue(v any) string {
+func formatExportCellValue(v any) (string, error) {
 	switch x := v.(type) {
 	case nil:
-		return ""
+		return "", nil
 	case []byte:
 		return formatExportBytes(x)
 	case string:
-		return truncateExportCell(x)
+		return checkExportCellSize(x)
 	case time.Time:
-		return x.UTC().Format(time.RFC3339Nano)
+		return x.UTC().Format(time.RFC3339Nano), nil
 	case bool:
 		if x {
-			return "true"
+			return "true", nil
 		}
-		return "false"
+		return "false", nil
 	case int64:
-		return strconv.FormatInt(x, 10)
+		return strconv.FormatInt(x, 10), nil
 	case uint64:
-		return strconv.FormatUint(x, 10)
+		return strconv.FormatUint(x, 10), nil
 	case float64:
-		return strconv.FormatFloat(x, 'f', -1, 64)
+		return strconv.FormatFloat(x, 'f', -1, 64), nil
 	default:
-		return truncateExportCell(fmt.Sprint(x))
+		return checkExportCellSize(fmt.Sprint(x))
 	}
 }
 
-func formatExportBytes(b []byte) string {
+func formatExportBytes(b []byte) (string, error) {
 	if utf8.Valid(b) {
-		return truncateExportCell(string(b))
+		return checkExportCellSize(string(b))
 	}
-	maxRaw := dataExportMaxCellBytes / 2
-	if len(b) > maxRaw {
-		return "0x" + hex.EncodeToString(b[:maxRaw]) + "..."
+	if 2+len(b)*2 > dataExportMaxCellBytes {
+		return "", ErrDataExportTooLarge
 	}
-	return "0x" + hex.EncodeToString(b)
+	return "0x" + hex.EncodeToString(b), nil
 }
 
-func truncateExportCell(s string) string {
-	if len(s) <= dataExportMaxCellBytes {
-		return s
+func checkExportCellSize(s string) (string, error) {
+	if len(s) > dataExportMaxCellBytes {
+		return "", ErrDataExportTooLarge
 	}
-	// Back off to a valid UTF-8 rune boundary.
-	cut := dataExportMaxCellBytes
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut]
+	return s, nil
 }
 
 func sha256HexString(s string) string {
@@ -851,7 +854,6 @@ type exportArchiveBuilder struct {
 	dataHasher  hash.Hash
 	dataBytes   int64
 	entryWriter io.Writer
-	csvWriter   *csv.Writer
 }
 
 type boundedExportWriter struct {
@@ -923,17 +925,47 @@ func newExportArchiveBuilder(
 	b.entryWriter = &countingHashWriter{dst: ew, h: b.dataHasher, total: &b.dataBytes}
 
 	if ticket.Format == model.DataExportFormatCSV {
-		b.csvWriter = csv.NewWriter(b.entryWriter)
 		safeHeader := make([]string, len(columns))
 		for i, col := range columns {
 			safeHeader[i] = NeutralizeCSVFormula(col)
 		}
-		if err := b.csvWriter.Write(safeHeader); err != nil {
+		if err := writeRFC4180Record(b.entryWriter, safeHeader); err != nil {
 			_ = b.zw.Close()
 			return nil, mapArchiveWriteErr(err)
 		}
 	}
 	return b, nil
+}
+
+// writeRFC4180Record writes one RFC 4180 CSV record with CRLF line termination
+// while preserving embedded CR/LF bytes inside quoted fields verbatim.
+// Single-column empty records emit `""\r\n` so standard CSV readers (which
+// skip bare blank lines) preserve empty/NULL single-column rows accurately.
+func writeRFC4180Record(w io.Writer, record []string) error {
+	var buf bytes.Buffer
+	singleEmpty := len(record) == 1 && record[0] == ""
+	for i, field := range record {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		needsQuote := singleEmpty || strings.ContainsAny(field, ",\"\r\n")
+		if !needsQuote {
+			buf.WriteString(field)
+			continue
+		}
+		buf.WriteByte('"')
+		for j := 0; j < len(field); j++ {
+			if field[j] == '"' {
+				buf.WriteString(`""`)
+			} else {
+				buf.WriteByte(field[j])
+			}
+		}
+		buf.WriteByte('"')
+	}
+	buf.WriteString("\r\n")
+	_, err := w.Write(buf.Bytes())
+	return err
 }
 
 func (b *exportArchiveBuilder) WriteRow(cells []*string) error {
@@ -946,7 +978,7 @@ func (b *exportArchiveBuilder) WriteRow(cells []*string) error {
 			}
 			record[i] = NeutralizeCSVFormula(*cell)
 		}
-		if err := b.csvWriter.Write(record); err != nil {
+		if err := writeRFC4180Record(b.entryWriter, record); err != nil {
 			return mapArchiveWriteErr(err)
 		}
 		return nil
@@ -983,14 +1015,6 @@ func (b *exportArchiveBuilder) WriteRow(cells []*string) error {
 }
 
 func (b *exportArchiveBuilder) Finish(rowCount uint64, truncated bool) ([]byte, string, error) {
-	if b.csvWriter != nil {
-		b.csvWriter.Flush()
-		if err := b.csvWriter.Error(); err != nil {
-			_ = b.zw.Close()
-			return nil, "", mapArchiveWriteErr(err)
-		}
-	}
-
 	var reviewerID uint64
 	if b.ticket.ReviewerUserID != nil {
 		reviewerID = *b.ticket.ReviewerUserID

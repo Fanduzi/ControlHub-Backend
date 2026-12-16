@@ -430,13 +430,20 @@ func (r *DataExportRepository) ConsumeDownloadWithAudit(
 	ts := now.UTC().Truncate(time.Microsecond)
 	if locked.ExpiresAt != nil && !locked.ExpiresAt.After(ts) {
 		// Opportunistically mark expired & hard-delete artifact row so expired bytes never linger.
-		_, _ = tx.ExecContext(ctx, `
+		// Check every write and commit so a partial failure rolls back and stays retryable by sweep.
+		if _, err := tx.ExecContext(ctx, `
 			UPDATE data_export_requests
 			   SET status = 'expired', version = version + 1, updated_at = ?
 			 WHERE id = ? AND status = 'ready'
-		`, ts, id)
-		_, _ = tx.ExecContext(ctx, `DELETE FROM data_export_artifacts WHERE export_id = ?`, id)
-		_ = tx.Commit()
+		`, ts, id); err != nil {
+			return model.DataExportTicket{}, nil, fmt.Errorf("mark expired data export %d: %w", id, err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM data_export_artifacts WHERE export_id = ?`, id); err != nil {
+			return model.DataExportTicket{}, nil, fmt.Errorf("purge expired data export artifact %d: %w", id, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return model.DataExportTicket{}, nil, fmt.Errorf("commit expired data export %d: %w", id, err)
+		}
 		return model.DataExportTicket{}, nil, fmt.Errorf("%w: data export artifact has expired", service.ErrDataExportConflict)
 	}
 	if locked.DownloadCount >= locked.MaxDownloads {
@@ -551,9 +558,22 @@ func (r *DataExportRepository) ClaimNextApproved(ctx context.Context, workerID s
 		return model.DataExportTicket{}, false, fmt.Errorf("select next approved data export: %w", err)
 	}
 
-	// Acquire a locking read on (target_resource_id, 'running') in
-	// idx_data_exp_target_status so two replicas claiming different approved
-	// tickets for the same target cannot bypass max-1-running-per-target.
+	// Serialize per-target claims on the existing resources row using
+	// FOR UPDATE SKIP LOCKED so max-1-running-per-target holds under BOTH
+	// REPEATABLE READ and READ COMMITTED without blocking other targets.
+	var lockedTargetID uint64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT id
+		  FROM resources
+		 WHERE id = ?
+		 FOR UPDATE SKIP LOCKED
+	`, targetResourceID).Scan(&lockedTargetID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return model.DataExportTicket{}, false, nil
+		}
+		return model.DataExportTicket{}, false, fmt.Errorf("lock target resource %d for data export claim: %w", targetResourceID, err)
+	}
+
 	var runningCount int
 	if err := tx.QueryRowContext(ctx, `
 		SELECT COUNT(*)

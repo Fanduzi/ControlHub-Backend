@@ -11,6 +11,8 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -537,4 +539,357 @@ func TestDataExportService_ManifestJSONValid(t *testing.T) {
 	if manifest.SchemaVersion != model.DataExportManifestSchemaVersion || manifest.SchemaName != "public" {
 		t.Fatalf("unexpected manifest: %+v", manifest)
 	}
+}
+
+func TestExportCellFormatting_VerbatimAndFailClosed(t *testing.T) {
+	// P1 #1 regression: values at 65,535 / 65,536 / 65,537 bytes, multibyte UTF-8,
+	// and non-UTF-8 binary MUST be preserved 100% verbatim (never silently shortened).
+	for _, size := range []int{65535, 65536, 65537, 131072} {
+		val := strings.Repeat("a", size-1) + "Z"
+		got, err := formatExportCellValue(val)
+		if err != nil {
+			t.Fatalf("size=%d: unexpected error: %v", size, err)
+		}
+		if len(got) != size || got[len(got)-1] != 'Z' {
+			t.Fatalf("size=%d: value silently altered (len=%d tail=%q)", size, len(got), got[len(got)-1:])
+		}
+		gotBytes, err := formatExportBytes([]byte(val))
+		if err != nil || gotBytes != val {
+			t.Fatalf("formatExportBytes utf8 size=%d: err=%v len=%d", size, err, len(gotBytes))
+		}
+	}
+
+	// Multibyte UTF-8 crossing 65,536-byte boundary stays intact.
+	multi := strings.Repeat("中", 25000) // 75,000 bytes
+	gotMulti, err := formatExportBytes([]byte(multi))
+	if err != nil || gotMulti != multi {
+		t.Fatalf("multibyte UTF-8 altered: err=%v len=%d want=%d", err, len(gotMulti), len(multi))
+	}
+
+	// Non-UTF-8 binary above 32,768 bytes stays intact as 0x<hex> without "..." truncation.
+	rawBin := make([]byte, 40000)
+	for i := range rawBin {
+		rawBin[i] = 0xff
+	}
+	rawBin[len(rawBin)-1] = 0xab
+	gotBin, err := formatExportBytes(rawBin)
+	if err != nil {
+		t.Fatalf("binary 40000B error: %v", err)
+	}
+	if !strings.HasPrefix(gotBin, "0x") || !strings.HasSuffix(gotBin, "ab") || strings.HasSuffix(gotBin, "...") {
+		t.Fatalf("binary hex unexpected: prefix=%q suffix=%q len=%d", gotBin[:4], gotBin[len(gotBin)-4:], len(gotBin))
+	}
+
+	// Oversize cell above dataExportMaxCellBytes fails closed with ErrDataExportTooLarge.
+	hugeUTF8 := strings.Repeat("x", dataExportMaxCellBytes+1)
+	if _, err := formatExportCellValue(hugeUTF8); !errors.Is(err, ErrDataExportTooLarge) {
+		t.Fatalf("oversize UTF-8 = %v, want ErrDataExportTooLarge", err)
+	}
+	hugeBin := make([]byte, dataExportMaxCellBytes/2)
+	hugeBin[0] = 0xff
+	if _, err := formatExportBytes(hugeBin); !errors.Is(err, ErrDataExportTooLarge) {
+		t.Fatalf("oversize binary = %v, want ErrDataExportTooLarge", err)
+	}
+
+	// End-to-end archive round trip in both CSV and NDJSON for 65,537-byte value.
+	now := time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC)
+	val65537 := strings.Repeat("a", 65536) + "Z"
+	for _, format := range []string{model.DataExportFormatCSV, model.DataExportFormatJSON} {
+		ticket := model.DataExportTicket{
+			ID: 77, TargetResourceID: 5, Engine: "postgresql", DatabaseName: "appdb", SchemaName: "public",
+			StatementSHA256: strings.Repeat("1", 64), SpecSHA256: strings.Repeat("2", 64),
+			Format: format, MaxRows: 2, MaskingMode: model.DataExportMaskingModeRedactMasked, RequesterUserID: 3,
+		}
+		b, err := newExportArchiveBuilder(ticket, []string{"payload"}, nil, now, model.MaxDataExportArchiveBytes)
+		if err != nil {
+			t.Fatalf("builder %s: %v", format, err)
+		}
+		if err := b.WriteRow([]*string{&val65537}); err != nil {
+			t.Fatalf("WriteRow %s: %v", format, err)
+		}
+		zipBytes, _, err := b.Finish(1, false)
+		if err != nil {
+			t.Fatalf("Finish %s: %v", format, err)
+		}
+		zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+		if err != nil {
+			t.Fatalf("zip reader %s: %v", format, err)
+		}
+		rc, err := zr.File[0].Open()
+		if err != nil {
+			t.Fatalf("open %s: %v", format, err)
+		}
+		raw, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		if format == model.DataExportFormatCSV {
+			recs, err := csv.NewReader(bytes.NewReader(raw)).ReadAll()
+			if err != nil || len(recs) != 2 || recs[1][0] != val65537 {
+				t.Fatalf("csv round trip failed: err=%v rows=%d len=%d", err, len(recs), len(recs[1][0]))
+			}
+		} else {
+			var obj map[string]any
+			if err := json.Unmarshal(bytes.TrimSpace(raw), &obj); err != nil || obj["payload"] != val65537 {
+				t.Fatalf("ndjson round trip failed: err=%v", err)
+			}
+		}
+	}
+}
+
+func TestExportArchiveBuilder_SingleColumnEmptyAndCRLF(t *testing.T) {
+	// P2 #2 regression: single-column NULL and empty-string rows must survive CSV round trips
+	// with RFC 4180 CRLF endings while preserving embedded LF verbatim.
+	now := time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC)
+	ticket := model.DataExportTicket{
+		ID: 88, TargetResourceID: 5, Engine: "mysql", DatabaseName: "orders",
+		StatementSHA256: strings.Repeat("1", 64), SpecSHA256: strings.Repeat("2", 64),
+		Format: model.DataExportFormatCSV, MaxRows: 10, MaskingMode: model.DataExportMaskingModeRedactMasked,
+		RequesterUserID: 3,
+	}
+	b, err := newExportArchiveBuilder(ticket, []string{"note"}, nil, now, model.MaxDataExportArchiveBytes)
+	if err != nil {
+		t.Fatalf("builder: %v", err)
+	}
+	vA, vEmpty, vB, vLF, vQuote := "A", "", "B", "line1\nline2", `say "hi", ok`
+	rowsIn := [][]*string{
+		{&vA},
+		{nil},     // SQL NULL
+		{&vEmpty}, // empty string
+		{&vB},
+		{&vLF},
+		{&vQuote},
+	}
+	for _, r := range rowsIn {
+		if err := b.WriteRow(r); err != nil {
+			t.Fatalf("WriteRow: %v", err)
+		}
+	}
+	zipBytes, _, err := b.Finish(uint64(len(rowsIn)), false)
+	if err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	if err != nil {
+		t.Fatalf("zip reader: %v", err)
+	}
+	rc, err := zr.File[0].Open()
+	if err != nil {
+		t.Fatalf("open csv: %v", err)
+	}
+	rawBytes, _ := io.ReadAll(rc)
+	_ = rc.Close()
+
+	// Verify exact RFC 4180 CRLF record boundaries, quoted empty single-column lines,
+	// and unmutated embedded LF inside quoted field.
+	wantRaw := "note\r\nA\r\n\"\"\r\n\"\"\r\nB\r\n\"line1\nline2\"\r\n\"say \"\"hi\"\", ok\"\r\n"
+	if string(rawBytes) != wantRaw {
+		t.Fatalf("raw CSV mismatch:\ngot:  %q\nwant: %q", string(rawBytes), wantRaw)
+	}
+
+	parsed, err := csv.NewReader(bytes.NewReader(rawBytes)).ReadAll()
+	if err != nil {
+		t.Fatalf("csv.NewReader: %v", err)
+	}
+	if len(parsed) != 7 {
+		t.Fatalf("parsed CSV row count = %d, want 7 (header + 6 rows); parsed=%+v", len(parsed), parsed)
+	}
+	if parsed[1][0] != "A" || parsed[2][0] != "" || parsed[3][0] != "" || parsed[4][0] != "B" || parsed[5][0] != vLF || parsed[6][0] != vQuote {
+		t.Fatalf("parsed CSV values mismatch: %+v", parsed)
+	}
+}
+
+type workerLifecycleFakeRepo struct {
+	memDataExportRepo
+	mu                sync.Mutex
+	sweepCalls        atomic.Int64
+	claimCalls        atomic.Int64
+	continuousClaims  bool
+	blockRenewOnCtx   bool
+	renewEntered      chan struct{}
+	renewCtxCancelled atomic.Bool
+}
+
+func (r *workerLifecycleFakeRepo) ClaimNextApproved(ctx context.Context, workerID string, leaseTTL time.Duration, now time.Time) (model.DataExportTicket, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.continuousClaims {
+		id := uint64(r.claimCalls.Add(1))
+		t := model.DataExportTicket{
+			ID: id, TargetResourceID: 1, Engine: "mysql", DatabaseName: "orders",
+			Format: model.DataExportFormatCSV, MaxRows: 10, TTLHours: 24, Status: model.DataExportStatusRunning,
+		}
+		r.tickets[id] = t
+		r.lease[id] = workerID
+		return t, true, nil
+	}
+	return r.memDataExportRepo.ClaimNextApproved(ctx, workerID, leaseTTL, now)
+}
+
+func (r *workerLifecycleFakeRepo) RenewLease(ctx context.Context, id uint64, workerID string, leaseTTL time.Duration, now time.Time) (bool, error) {
+	if r.blockRenewOnCtx {
+		select {
+		case <-r.renewEntered:
+		default:
+			close(r.renewEntered)
+		}
+		<-ctx.Done()
+		r.renewCtxCancelled.Store(true)
+		return false, ctx.Err()
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.memDataExportRepo.RenewLease(ctx, id, workerID, leaseTTL, now)
+}
+
+func (r *workerLifecycleFakeRepo) CompleteWithArtifact(ctx context.Context, id uint64, workerID, keyID string, ciphertext []byte, artifactSHA256 string, plaintextBytes int, rowCount uint64, truncated bool, projectedCols, maskedCols []string, now time.Time) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.memDataExportRepo.CompleteWithArtifact(ctx, id, workerID, keyID, ciphertext, artifactSHA256, plaintextBytes, rowCount, truncated, projectedCols, maskedCols, now)
+}
+
+func (r *workerLifecycleFakeRepo) FailRunning(ctx context.Context, id uint64, workerID, errorCode, errorMessage string, now time.Time) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.memDataExportRepo.FailRunning(ctx, id, workerID, errorCode, errorMessage, now)
+}
+
+func (r *workerLifecycleFakeRepo) SweepExpiredArtifacts(ctx context.Context, now time.Time) ([]string, error) {
+	r.sweepCalls.Add(1)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.memDataExportRepo.SweepExpiredArtifacts(ctx, now)
+}
+
+func (r *workerLifecycleFakeRepo) SweepExpiredRunningLeases(ctx context.Context, now time.Time) ([]string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.memDataExportRepo.SweepExpiredRunningLeases(ctx, now)
+}
+
+type slowRunner struct {
+	delay time.Duration
+	res   DataExportExecutionResult
+	err   error
+}
+
+func (s *slowRunner) Preflight(_ context.Context, _ DataExportPreflightInput) (DataExportPreflightResult, error) {
+	return DataExportPreflightResult{}, nil
+}
+
+func (s *slowRunner) Execute(ctx context.Context, _ model.DataExportTicket, _ time.Time) (DataExportExecutionResult, error) {
+	if s.delay > 0 {
+		select {
+		case <-time.After(s.delay):
+		case <-ctx.Done():
+			return DataExportExecutionResult{}, ctx.Err()
+		}
+	}
+	if s.err != nil {
+		return DataExportExecutionResult{}, s.err
+	}
+	return s.res, nil
+}
+
+func TestDataExportWorker_SweepNotStarvedAndRenewCancelsAndTooLargePersists(t *testing.T) {
+	kr, err := credvault.NewKeyring("k1", bytes.Repeat([]byte{0x42}, credvault.KeySizeBytes), nil)
+	if err != nil {
+		t.Fatalf("keyring: %v", err)
+	}
+	clock := &stubDataExportClock{now: time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)}
+
+	// 1. P2 #4: Sweeper runs on schedule even while queue continuously claims approved work.
+	t.Run("sweep runs under continuous queue load", func(t *testing.T) {
+		repo := &workerLifecycleFakeRepo{
+			memDataExportRepo: *newMemDataExportRepo(),
+			continuousClaims:  true,
+		}
+		runner := &slowRunner{
+			delay: 25 * time.Millisecond,
+			res: DataExportExecutionResult{
+				ZipBytes: []byte("PK"), ArtifactSHA256: strings.Repeat("a", 64),
+				RowCount: 1, ProjectedColumns: []string{"id"},
+			},
+		}
+		w := NewDataExportWorker(repo, runner, kr, clock, DataExportWorkerOptions{
+			PollInterval:  10 * time.Millisecond,
+			SweepInterval: 30 * time.Millisecond,
+		})
+		w.Start()
+
+		deadline := time.Now().Add(1 * time.Second)
+		for time.Now().Before(deadline) {
+			if repo.sweepCalls.Load() >= 2 && repo.claimCalls.Load() >= 2 {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		_ = w.Close()
+		if repo.sweepCalls.Load() < 2 {
+			t.Fatalf("expected sweep loop to fire while queue stayed busy, got sweepCalls=%d claimCalls=%d",
+				repo.sweepCalls.Load(), repo.claimCalls.Load())
+		}
+	})
+
+	// 2. P2 #5: In-flight RenewLease receives context cancellation on completion so Close never hangs.
+	t.Run("in-flight RenewLease cancelled on worker Close", func(t *testing.T) {
+		repo := &workerLifecycleFakeRepo{
+			memDataExportRepo: *newMemDataExportRepo(),
+			blockRenewOnCtx:   true,
+			renewEntered:      make(chan struct{}),
+		}
+		now := clock.Now()
+		repo.tickets[1] = model.DataExportTicket{
+			ID: 1, TargetResourceID: 1, Engine: "mysql", DatabaseName: "orders",
+			Format: model.DataExportFormatCSV, MaxRows: 10, TTLHours: 24,
+			Status: model.DataExportStatusApproved, ApprovedAt: &now,
+		}
+		runner := &slowRunner{delay: 10 * time.Second}
+		w := NewDataExportWorker(repo, runner, kr, clock, DataExportWorkerOptions{})
+		w.renewInterval = 15 * time.Millisecond
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			_, err := w.RunOnce(ctx)
+			done <- err
+		}()
+		select {
+		case <-repo.renewEntered:
+		case <-time.After(1 * time.Second):
+			t.Fatal("RenewLease was never entered")
+		}
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(1 * time.Second):
+			t.Fatal("RunOnce did not exit promptly after context cancellation while RenewLease was blocked")
+		}
+		if !repo.renewCtxCancelled.Load() {
+			t.Fatal("expected blocked RenewLease context to be cancelled on shutdown")
+		}
+	})
+
+	// 3. P2 #7: Worker archive overflow persists status=failed, errorCode=data_export_too_large, zero artifact.
+	t.Run("archive overflow fails ticket with data_export_too_large and no artifact", func(t *testing.T) {
+		repo := &workerLifecycleFakeRepo{
+			memDataExportRepo: *newMemDataExportRepo(),
+		}
+		now := clock.Now()
+		repo.tickets[1] = model.DataExportTicket{
+			ID: 1, TargetResourceID: 1, Engine: "mysql", DatabaseName: "orders",
+			Format: model.DataExportFormatCSV, MaxRows: 10, TTLHours: 24,
+			Status: model.DataExportStatusApproved, ApprovedAt: &now,
+		}
+		runner := &slowRunner{err: ErrDataExportTooLarge}
+		w := NewDataExportWorker(repo, runner, kr, clock, DataExportWorkerOptions{})
+		claimed, err := w.RunOnce(context.Background())
+		if err != nil || !claimed {
+			t.Fatalf("RunOnce: claimed=%v err=%v", claimed, err)
+		}
+		got := repo.tickets[1]
+		if got.Status != model.DataExportStatusFailed || got.ErrorCode != "data_export_too_large" {
+			t.Fatalf("unexpected failed ticket: status=%q errorCode=%q", got.Status, got.ErrorCode)
+		}
+		if _, hasArt := repo.artifacts[1]; hasArt {
+			t.Fatal("oversize failed ticket must not persist any artifact")
+		}
+	})
 }

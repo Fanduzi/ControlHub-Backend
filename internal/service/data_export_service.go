@@ -628,6 +628,7 @@ type DataExportWorker struct {
 	pollInterval  time.Duration
 	leaseTTL      time.Duration
 	sweepInterval time.Duration
+	renewInterval time.Duration
 	logger        *slog.Logger
 
 	mu      sync.Mutex
@@ -698,10 +699,11 @@ func (w *DataExportWorker) Start() {
 	ctx, cancel := context.WithCancel(context.Background())
 	w.cancel = cancel
 	w.started = true
-	w.wg.Add(1)
+	w.wg.Add(2)
 	w.mu.Unlock()
 
 	go w.loop(ctx)
+	go w.sweepLoop(ctx)
 }
 
 // Close stops claiming new exports and waits for any active export to finish cleanly.
@@ -731,17 +733,10 @@ func (w *DataExportWorker) loop(ctx context.Context) {
 	pollTicker := time.NewTicker(w.pollInterval)
 	defer pollTicker.Stop()
 
-	sweepTicker := time.NewTicker(w.sweepInterval)
-	defer sweepTicker.Stop()
-
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-sweepTicker.C:
-			if _, err := w.SweepOnce(ctx); err != nil && ctx.Err() == nil {
-				w.logger.Warn("data export sweep failed", "worker_id", w.workerID, "err", err)
-			}
 		case <-pollTicker.C:
 			for ctx.Err() == nil {
 				claimed, err := w.RunOnce(ctx)
@@ -754,6 +749,24 @@ func (w *DataExportWorker) loop(ctx context.Context) {
 				if !claimed {
 					break
 				}
+			}
+		}
+	}
+}
+
+func (w *DataExportWorker) sweepLoop(ctx context.Context) {
+	defer w.wg.Done()
+
+	sweepTicker := time.NewTicker(w.sweepInterval)
+	defer sweepTicker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-sweepTicker.C:
+			if _, err := w.SweepOnce(ctx); err != nil && ctx.Err() == nil {
+				w.logger.Warn("data export sweep failed", "worker_id", w.workerID, "err", err)
 			}
 		}
 	}
@@ -798,14 +811,20 @@ func (w *DataExportWorker) RunOnce(ctx context.Context) (bool, error) {
 		return claimed, err
 	}
 
-	// Keep lease alive while streaming large tables.
+	// Keep lease alive while streaming large tables. Derive renewCtx from ctx
+	// with a per-call timeout so execution completion or worker Close cancels any
+	// in-flight RenewLease promptly instead of stalling shutdown.
 	execCtx, cancelExec := context.WithCancel(ctx)
 	defer cancelExec()
-	renewStop := make(chan struct{})
+	renewCtx, cancelRenew := context.WithCancel(ctx)
+	defer cancelRenew()
 	var renewWG sync.WaitGroup
-	renewInterval := w.leaseTTL / 3
-	if renewInterval < 5*time.Second {
-		renewInterval = 5 * time.Second
+	renewInterval := w.renewInterval
+	if renewInterval <= 0 {
+		renewInterval = w.leaseTTL / 3
+		if renewInterval < 5*time.Second {
+			renewInterval = 5 * time.Second
+		}
 	}
 	renewWG.Add(1)
 	go func() {
@@ -814,12 +833,17 @@ func (w *DataExportWorker) RunOnce(ctx context.Context) (bool, error) {
 		defer t.Stop()
 		for {
 			select {
-			case <-renewStop:
+			case <-renewCtx.Done():
 				return
 			case <-execCtx.Done():
 				return
 			case <-t.C:
-				ok, rErr := w.repo.RenewLease(context.Background(), ticket.ID, w.workerID, w.leaseTTL, w.clock.Now().UTC())
+				callCtx, callCancel := context.WithTimeout(renewCtx, 5*time.Second)
+				ok, rErr := w.repo.RenewLease(callCtx, ticket.ID, w.workerID, w.leaseTTL, w.clock.Now().UTC())
+				callCancel()
+				if renewCtx.Err() != nil {
+					return
+				}
 				if rErr != nil || !ok {
 					cancelExec()
 					return
@@ -829,7 +853,7 @@ func (w *DataExportWorker) RunOnce(ctx context.Context) (bool, error) {
 	}()
 
 	res, execErr := w.runner.Execute(execCtx, ticket, w.clock.Now().UTC())
-	close(renewStop)
+	cancelRenew()
 	renewWG.Wait()
 
 	// Finalization uses a bounded detached context so graceful shutdown does not

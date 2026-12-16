@@ -423,7 +423,7 @@ func writeDataExportError(w http.ResponseWriter, err error) {
 	case errors.Is(err, service.ErrInvalidMFACode):
 		writeJSONError(w, http.StatusUnauthorized, "invalid_mfa_code", "invalid or expired TOTP verification code")
 	case errors.Is(err, service.ErrMFAEnrollmentRequired):
-		writeJSONError(w, http.StatusForbidden, "mfa_required", "MFA enrollment is required to access production data exports")
+		writeJSONError(w, http.StatusForbidden, "mfa_enrollment_required", "MFA enrollment is required to access production data exports")
 	case errors.Is(err, service.ErrDataExportStepUpRequired):
 		writeJSONError(w, http.StatusForbidden, "data_export_step_up_required", err.Error())
 	case errors.Is(err, service.ErrDataExportSelfApprovalForbidden):

@@ -18,12 +18,12 @@ func TestV112DataExportsOpenAPIContract(t *testing.T) {
 	}
 
 	requiredPaths := map[string][]string{
-		"/data-exports":              {"GET", "POST"},
-		"/data-exports/{id}":         {"GET"},
-		"/data-exports/{id}/approve": {"POST"},
-		"/data-exports/{id}/reject":  {"POST"},
-		"/data-exports/{id}/cancel":  {"POST"},
-		"/data-exports/{id}/revoke":  {"POST"},
+		"/data-exports":               {"GET", "POST"},
+		"/data-exports/{id}":          {"GET"},
+		"/data-exports/{id}/approve":  {"POST"},
+		"/data-exports/{id}/reject":   {"POST"},
+		"/data-exports/{id}/cancel":   {"POST"},
+		"/data-exports/{id}/revoke":   {"POST"},
 		"/data-exports/{id}/download": {"GET"},
 	}
 	for path, methods := range requiredPaths {

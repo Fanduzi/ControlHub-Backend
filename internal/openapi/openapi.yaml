@@ -20450,7 +20450,9 @@ paths:
       summary: Get governed data export ticket detail
       description: >
         Returns full ticket metadata, SQL statement, projected/masked column lists,
-        approval specSha256, and download telemetry under live AccessScope.
+        approval specSha256, download telemetry, and asynchronous worker failure
+        codes (such as `data_export_too_large` when an approved export exceeds the
+        12 MiB compressed archive ceiling or per-cell limit) under live AccessScope.
       operationId: getDataExport
       security:
         - bearerAuth: []

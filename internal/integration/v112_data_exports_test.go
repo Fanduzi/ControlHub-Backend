@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
@@ -27,6 +28,7 @@ import (
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/repository/mysql"
 	"github.com/fan/controlhub/internal/serverboot"
+	"github.com/fan/controlhub/internal/service"
 	"github.com/fan/controlhub/internal/totp"
 )
 
@@ -620,5 +622,137 @@ func TestV112DataExports_LivePostgreSQLMaskingAndNDJSON(t *testing.T) {
 	}
 	if lines[0] != `{"id":"1","qty":"10","note":"[MASKED]"}` || lines[1] != `{"id":"2","qty":"20","note":null}` {
 		t.Fatalf("unexpected pg ndjson output:\n%s", string(ndjsonBytes))
+	}
+}
+
+func TestV112DataExports_ReadCommittedTargetSerialization(t *testing.T) {
+	ctx := context.Background()
+	db := setupIsolatedV160DB(t, "ch_v112_rc_it")
+
+	var envID, ownerID uint64
+	if err := db.QueryRow(`SELECT id FROM environments ORDER BY id ASC LIMIT 1`).Scan(&envID); err != nil {
+		t.Fatalf("find env: %v", err)
+	}
+	if err := db.QueryRow(`SELECT id FROM owners ORDER BY id ASC LIMIT 1`).Scan(&ownerID); err != nil {
+		t.Fatalf("find owner: %v", err)
+	}
+	reqUserID := insertAuthzTestUser(t, db, "v112-rc-req@example.com", "editor")
+	revUserID := insertAuthzTestUser(t, db, "v112-rc-rev@example.com", "admin")
+
+	resRepo := mysql.NewResourceRepository(db)
+	resA, err := resRepo.CreateResource(ctx, model.ResourceCreateInput{
+		ResourceType: "database_instance", Name: "rc-target-a", DisplayName: "rc-target-a",
+		EnvironmentID: envID, OwnerID: ownerID, LifecycleStatus: "active",
+	})
+	if err != nil {
+		t.Fatalf("create resA: %v", err)
+	}
+	resB, err := resRepo.CreateResource(ctx, model.ResourceCreateInput{
+		ResourceType: "database_instance", Name: "rc-target-b", DisplayName: "rc-target-b",
+		EnvironmentID: envID, OwnerID: ownerID, LifecycleStatus: "active",
+	})
+	if err != nil {
+		t.Fatalf("create resB: %v", err)
+	}
+
+	// Open a dedicated pool pinned to READ-COMMITTED via DSN parameter so every
+	// session runs at READ COMMITTED without mutating global server settings.
+	rcCfg, err := mysqldriver.ParseDSN(globalEnv.dsn)
+	if err != nil {
+		t.Fatalf("parse global dsn: %v", err)
+	}
+	rcCfg.DBName = "ch_v112_rc_it"
+	if rcCfg.Params == nil {
+		rcCfg.Params = map[string]string{}
+	}
+	rcCfg.Params["transaction_isolation"] = "'READ-COMMITTED'"
+	rcDB, err := sql.Open("mysql", rcCfg.FormatDSN())
+	if err != nil {
+		t.Fatalf("open rc pool: %v", err)
+	}
+	t.Cleanup(func() { _ = rcDB.Close() })
+	rcDB.SetMaxOpenConns(8)
+
+	var iso string
+	if err := rcDB.QueryRowContext(ctx, `SELECT @@SESSION.transaction_isolation`).Scan(&iso); err != nil {
+		t.Fatalf("read session isolation: %v", err)
+	}
+	if iso != "READ-COMMITTED" {
+		t.Fatalf("expected READ-COMMITTED session isolation, got %q", iso)
+	}
+
+	repo := mysql.NewDataExportRepository(rcDB)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	seedApproved := func(targetID uint64, suffix string) uint64 {
+		t.Helper()
+		rec, err := repo.CreateWithAudit(ctx, service.DataExportCreateRecord{
+			TargetResourceID: targetID, Engine: model.DataExportEngineMySQL, DatabaseName: "orders",
+			Statement: "SELECT 1", StatementSHA256: strings.Repeat(suffix, 64), StatementPreview: "SELECT 1",
+			SpecSHA256: strings.Repeat(suffix, 64), Format: model.DataExportFormatCSV, MaxRows: 100,
+			MaskingMode: model.DataExportMaskingModeRedactMasked, TTLHours: 24, MaxDownloads: 1,
+			Reason: "read committed race test", ProjectedColumns: []string{"1"}, MaskedColumns: []string{},
+			RequesterUserID: reqUserID,
+		}, now)
+		if err != nil {
+			t.Fatalf("create ticket %s: %v", suffix, err)
+		}
+		if _, err := rcDB.ExecContext(ctx, `
+			UPDATE data_export_requests
+			   SET status = 'approved', approved_at = ?, reviewer_user_id = ?
+			 WHERE id = ?
+		`, now, revUserID, rec.ID); err != nil {
+			t.Fatalf("approve ticket %d: %v", rec.ID, err)
+		}
+		return rec.ID
+	}
+
+	_ = seedApproved(resA.ID, "a")
+	_ = seedApproved(resA.ID, "b")
+	tB1 := seedApproved(resB.ID, "c")
+
+	type claimOut struct {
+		ticket  model.DataExportTicket
+		claimed bool
+		err     error
+	}
+	results := make(chan claimOut, 4)
+	start := make(chan struct{})
+	for i := 0; i < 4; i++ {
+		workerID := fmt.Sprintf("rc-worker-%d", i)
+		go func() {
+			<-start
+			tk, ok, err := repo.ClaimNextApproved(ctx, workerID, time.Minute, now)
+			results <- claimOut{ticket: tk, claimed: ok, err: err}
+		}()
+	}
+	close(start)
+
+	claimedA, claimedB := 0, 0
+	for i := 0; i < 4; i++ {
+		r := <-results
+		if r.err != nil {
+			t.Fatalf("concurrent ClaimNextApproved error: %v", r.err)
+		}
+		if !r.claimed {
+			continue
+		}
+		if r.ticket.TargetResourceID == resA.ID {
+			claimedA++
+		} else if r.ticket.TargetResourceID == resB.ID {
+			claimedB++
+		}
+	}
+	if claimedA != 1 {
+		t.Fatalf("READ COMMITTED concurrent claims for resA = %d, want strictly 1", claimedA)
+	}
+	if claimedB == 0 {
+		tk, ok, err := repo.ClaimNextApproved(ctx, "rc-worker-follow", time.Minute, now)
+		if err != nil || !ok || tk.ID != tB1 {
+			t.Fatalf("expected resB ticket %d to claim independently while resA is running; got ok=%v tk=%+v err=%v", tB1, ok, tk, err)
+		}
+		claimedB = 1
+	}
+	if claimedB != 1 {
+		t.Fatalf("expected resB to proceed independently, claimedB=%d", claimedB)
 	}
 }

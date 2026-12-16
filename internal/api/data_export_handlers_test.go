@@ -148,4 +148,21 @@ func TestDataExportHandlers_ValidationAndBinaryDownload(t *testing.T) {
 		!bytes.Equal(rec.Body.Bytes(), zipBody) {
 		t.Fatalf("unexpected download response headers=%v body=%q", rec.Header(), rec.Body.String())
 	}
+
+	// Missing MFA enrollment maps to 403 mfa_enrollment_required (never mfa_required).
+	stub.submitFn = func(_ context.Context, _ service.AuthenticatedUser, _ model.DataExportCreateRequest) (model.DataExportTicket, error) {
+		return model.DataExportTicket{}, service.ErrMFAEnrollmentRequired
+	}
+	req = httptest.NewRequest(http.MethodPost, "/data-exports", strings.NewReader(`{"targetResourceId":1,"databaseName":"app","statement":"SELECT 1","format":"csv","reason":"audit check"}`))
+	req.Header.Set("Authorization", "Bearer "+editorTok)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("unenrolled MFA POST /data-exports = %d, want 403", rec.Code)
+	}
+	errResp.Error = ""
+	_ = json.NewDecoder(rec.Body).Decode(&errResp)
+	if errResp.Error != "mfa_enrollment_required" {
+		t.Fatalf("error code = %q, want mfa_enrollment_required", errResp.Error)
+	}
 }
