@@ -31,6 +31,20 @@ func TestOpenAPIContractV111Wave2SlowQueries(t *testing.T) {
 		if item == nil || item.GetOperation(op.method) == nil {
 			t.Fatalf("OpenAPI missing %s %s", op.method, op.path)
 		}
+		sec := item.GetOperation(op.method).Security
+		if sec == nil || len(*sec) != 1 {
+			t.Fatalf("%s %s must require operator bearerAuth only", op.method, op.path)
+		}
+		if _, ok := (*sec)[0]["bearerAuth"]; !ok {
+			t.Fatalf("%s %s security = %+v, want bearerAuth", op.method, op.path, *sec)
+		}
+	}
+
+	draftOp := doc.Paths.Value("/databases/{id}/slow-queries/draft-index-change").Post
+	for _, code := range []string{"201", "400", "401", "403", "404", "413"} {
+		if draftOp.Responses.Value(code) == nil {
+			t.Fatalf("POST /databases/{id}/slow-queries/draft-index-change missing response %s", code)
+		}
 	}
 
 	requiredSchemas := []string{
@@ -47,7 +61,7 @@ func TestOpenAPIContractV111Wave2SlowQueries(t *testing.T) {
 		}
 	}
 
-	// Verify GET /databases/{id}/slow-queries/top sortBy closed enum.
+	// Verify GET /databases/{id}/slow-queries/top sortBy exact closed enum.
 	topOp := doc.Paths.Value("/databases/{id}/slow-queries/top").Get
 	var sortEnum []any
 	for _, p := range topOp.Parameters {
@@ -55,20 +69,24 @@ func TestOpenAPIContractV111Wave2SlowQueries(t *testing.T) {
 			sortEnum = p.Value.Schema.Value.Enum
 		}
 	}
-	for _, want := range []any{"total_latency", "avg_latency", "count", "rows_examined", "full_scan"} {
+	wantSorts := []any{"total_latency", "avg_latency", "count", "rows_examined", "full_scan"}
+	if len(sortEnum) != len(wantSorts) {
+		t.Fatalf("sortBy enum count = %d, want %d (%v)", len(sortEnum), len(wantSorts), sortEnum)
+	}
+	for _, want := range wantSorts {
 		if !slices.Contains(sortEnum, want) {
 			t.Fatalf("sortBy enum %v missing %v", sortEnum, want)
 		}
 	}
 
-	// Verify closed riskTags enum on DBSlowQueryTopItem.
+	// Verify exact closed riskTags enum on DBSlowQueryTopItem.
 	itemSchema := doc.Components.Schemas["DBSlowQueryTopItem"].Value
 	riskProp := itemSchema.Properties["riskTags"]
 	if riskProp == nil || riskProp.Value == nil || riskProp.Value.Items == nil || riskProp.Value.Items.Value == nil {
 		t.Fatal("DBSlowQueryTopItem.riskTags array schema missing")
 	}
 	riskEnum := riskProp.Value.Items.Value.Enum
-	for _, tag := range []any{
+	wantTags := []any{
 		"full_table_scan",
 		"temp_disk_table",
 		"high_rows_examined",
@@ -76,7 +94,11 @@ func TestOpenAPIContractV111Wave2SlowQueries(t *testing.T) {
 		"high_call_volume",
 		"low_cache_hit_ratio",
 		"high_cop_tasks",
-	} {
+	}
+	if len(riskEnum) != len(wantTags) {
+		t.Fatalf("riskTags enum count = %d, want %d (%v)", len(riskEnum), len(wantTags), riskEnum)
+	}
+	for _, tag := range wantTags {
 		if !slices.Contains(riskEnum, tag) {
 			t.Fatalf("DBSlowQueryTopItem.riskTags enum %v missing %v", riskEnum, tag)
 		}

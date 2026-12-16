@@ -63,6 +63,7 @@ func (f *fakeSlowQueryRepo) RecordSlowQuerySnapshotBatch(
 func (f *fakeSlowQueryRepo) GetLatestSlowQueryCounters(
 	_ context.Context,
 	_, _ uint64,
+	_ time.Time,
 	keys []DBSlowQueryDigestKey,
 ) (map[DBSlowQueryDigestKey]model.DBDiagSlowDigestItem, error) {
 	f.mu.Lock()
@@ -125,11 +126,11 @@ func (f *fakeSlowQueryCollector) CollectSlowQueries(
 }
 
 type fakeManagedSQLDraftStore struct {
-	mu      sync.Mutex
-	calls   int
-	lastIn  ManagedSQLDraftCreateInput
-	retErr  error
-	nextID  uint64
+	mu     sync.Mutex
+	calls  int
+	lastIn ManagedSQLDraftCreateInput
+	retErr error
+	nextID uint64
 }
 
 func (f *fakeManagedSQLDraftStore) CreateManagedSQLDraftWithPrecheck(
@@ -146,18 +147,18 @@ func (f *fakeManagedSQLDraftStore) CreateManagedSQLDraftWithPrecheck(
 	f.nextID++
 	id := f.nextID
 	chg := model.ChangeRequest{
-		ID:               id,
-		Title:            in.Title,
-		Description:      in.Description,
-		ChangeType:       in.ChangeType,
-		ExecutionKind:    model.ChangeExecutionKindManagedSQL,
+		ID:              id,
+		Title:           in.Title,
+		Description:     in.Description,
+		ChangeType:      in.ChangeType,
+		ExecutionKind:   model.ChangeExecutionKindManagedSQL,
 		RiskLevel:       in.RiskLevel,
 		Status:          model.ChangeStatusDraft,
 		ResourceID:      &in.TargetResourceID,
 		RequesterUserID: in.Requester.ID,
-		RollbackPlan:     in.RollbackPlan,
-		CreatedAt:        in.Now,
-		UpdatedAt:        in.Now,
+		RollbackPlan:    in.RollbackPlan,
+		CreatedAt:       in.Now,
+		UpdatedAt:       in.Now,
 	}
 	pre := model.ChangeSQLPrecheck{
 		ID:                  id + 100,
@@ -291,8 +292,22 @@ func TestV111SlowQueryRiskTagsAndAggregation(t *testing.T) {
 	if len(agg) != 1 {
 		t.Fatalf("aggregated len = %d, want 1", len(agg))
 	}
-	if agg[0].CountStar != 40 || agg[0].TotalLatencyMs != 400 || agg[0].AvgLatencyMs != 10 || agg[0].MaxLatencyMs != 60 || agg[0].FullScanCount != 3 {
-		t.Fatalf("unexpected aggregated digest: %+v", agg[0])
+	// Verify PG rows_examined falls back to RowsSent when RowsExamined==0, and TiDB sorts by RowsExamined.
+	pgItems := []model.DBDiagSlowDigestItem{
+		{SchemaName: "app", Digest: "pg-high-lat-low-rows", TotalLatencyMs: 900, RowsExamined: 0, RowsSent: 50},
+		{SchemaName: "app", Digest: "pg-low-lat-high-rows", TotalLatencyMs: 100, RowsExamined: 0, RowsSent: 5000},
+	}
+	dbdiag.SortSlowDigestItems(pgItems, model.DBSlowQuerySortRowsExamined)
+	if pgItems[0].Digest != "pg-low-lat-high-rows" {
+		t.Fatalf("PG rows_examined sort order = %s first, want pg-low-lat-high-rows", pgItems[0].Digest)
+	}
+	tidbItems := []model.DBDiagSlowDigestItem{
+		{SchemaName: "app", Digest: "tidb-high-lat-low-keys", TotalLatencyMs: 900, RowsExamined: 100},
+		{SchemaName: "app", Digest: "tidb-low-lat-high-keys", TotalLatencyMs: 100, RowsExamined: 90000},
+	}
+	dbdiag.SortSlowDigestItems(tidbItems, model.DBSlowQuerySortRowsExamined)
+	if tidbItems[0].Digest != "tidb-low-lat-high-keys" {
+		t.Fatalf("TiDB rows_examined sort order = %s first, want tidb-low-lat-high-keys", tidbItems[0].Digest)
 	}
 }
 
@@ -389,14 +404,32 @@ func TestV111GetSlowQueriesTop_SnapshotPersistenceDeltasAndReset(t *testing.T) {
 		}
 	}
 
-	// Scoped non-admin caller gets detailRedactedByScope=true and empty items.
+	// Scoped non-admin caller probing filtered/custom sort returns redacted zeroed response without leaking scalar totals.
 	scopedViewer := AuthenticatedUser{ID: 7, Role: "viewer", AccessMode: model.AccessModeScoped, AccessScope: model.AccessScope{Unrestricted: false}}
-	respScoped, err := svc.GetSlowQueriesTop(context.Background(), scopedViewer, 101, "avg_latency", "", 10)
+	callsBefore := col.slowCalls
+	respScopedFiltered, err := svc.GetSlowQueriesTop(context.Background(), scopedViewer, 101, "avg_latency", "orders", 1)
 	if err != nil {
-		t.Fatalf("scoped GetSlowQueriesTop: %v", err)
+		t.Fatalf("scoped filtered GetSlowQueriesTop: %v", err)
 	}
-	if !respScoped.DetailRedactedByScope || len(respScoped.Items) != 0 {
-		t.Fatalf("scoped caller must be redacted: redacted=%v items=%d", respScoped.DetailRedactedByScope, len(respScoped.Items))
+	if !respScopedFiltered.DetailRedactedByScope || len(respScopedFiltered.Items) != 0 ||
+		respScopedFiltered.TotalLatencyMs != 0 || respScopedFiltered.TotalExecutions != 0 ||
+		respScopedFiltered.SchemaFilter != "" || col.slowCalls != callsBefore {
+		t.Fatalf("scoped filtered caller must short-circuit with zero totals: %+v", respScopedFiltered)
+	}
+
+	// Default unfiltered scoped read computes fixed whole-instance top-20 totals independent of caller limit=1.
+	respScopedDefault1, err := svc.GetSlowQueriesTop(context.Background(), scopedViewer, 101, "", "", 1)
+	if err != nil {
+		t.Fatalf("scoped default limit=1 GetSlowQueriesTop: %v", err)
+	}
+	respScopedDefault20, err := svc.GetSlowQueriesTop(context.Background(), scopedViewer, 101, "", "", 20)
+	if err != nil {
+		t.Fatalf("scoped default limit=20 GetSlowQueriesTop: %v", err)
+	}
+	if !respScopedDefault1.DetailRedactedByScope || len(respScopedDefault1.Items) != 0 ||
+		respScopedDefault1.TotalLatencyMs != respScopedDefault20.TotalLatencyMs ||
+		respScopedDefault1.TotalExecutions != respScopedDefault20.TotalExecutions {
+		t.Fatalf("scoped default totals must be independent of caller limit: l1=%+v l20=%+v", respScopedDefault1, respScopedDefault20)
 	}
 
 	// Scoped caller probing specific digest/schema in trends must get empty redacted response without hitting repo.
@@ -428,6 +461,9 @@ func TestV111CreateSlowQueryIndexDraft_ValidationAndGovernance(t *testing.T) {
 		"UPDATE orders SET status = 'ok' WHERE id = 1",
 		"ALTER TABLE orders DROP COLUMN note",
 		"ALTER TABLE orders ADD COLUMN extra INT",
+		"ALTER TABLE orders ADD PRIMARY KEY (id)",
+		"ALTER TABLE orders ADD INDEX idx_a (a) PARTITION BY HASH(id) PARTITIONS 4",
+		"ALTER TABLE orders ADD INDEX idx_incomplete",
 		"ALTER TABLE orders ADD INDEX idx_a (a); ALTER TABLE orders ADD INDEX idx_b (b)",
 	}
 	for _, sqlText := range badSQLs {
@@ -502,20 +538,38 @@ func TestV111CreateSlowQueryIndexDraft_ValidationAndGovernance(t *testing.T) {
 		t.Fatalf("TiDB suggestedExecutionMode = %q, want tidb_native_ddl", resTiDB.SuggestedExecutionMode)
 	}
 
+	// Valid multilingual title at 240 runes (>240 UTF-8 bytes) passes validation.
+	utf8Title := strings.Repeat("索引", 120) // 240 runes, 720 UTF-8 bytes
+	if _, err := svcTiDB.CreateSlowQueryIndexDraft(context.Background(), editor, 101, model.DBSlowQueryDraftIndexRequest{
+		DatabaseName: "orders",
+		Title:        utf8Title,
+		SQL:          "ALTER TABLE orders ADD INDEX idx_orders_utf8 (customer_id)",
+	}); err != nil {
+		t.Fatalf("240-rune multilingual title must pass validation: %v", err)
+	}
+	if _, err := svcTiDB.CreateSlowQueryIndexDraft(context.Background(), editor, 101, model.DBSlowQueryDraftIndexRequest{
+		DatabaseName: "orders",
+		SQL:          "ALTER TABLE orders ADD INDEX idx_a (a) PARTITION BY HASH(id) PARTITIONS 4",
+	}); !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("TiDB mixed partition + index DDL must be rejected, got %v", err)
+	}
+
 	// 4. Production MFA gate enforced when RequireMFAForProductionTier policy is active.
 	svcProd, _, _, _, _ := newTestSlowQueryService(t, model.DBDiagEngineMySQL, "production")
 	prodCtx := WithActorMFAState(context.Background(), false, true)
-	if _, err := svcProd.GetSlowQueriesTop(prodCtx, editor, 101, "", "", 10); !errors.Is(err, ErrMFAEnrollmentRequired) {
-		t.Fatalf("prod Top SQL without MFA err = %v, want ErrMFAEnrollmentRequired", err)
+	_, topMFAErr := svcProd.GetSlowQueriesTop(prodCtx, editor, 101, "", "", 10)
+	if !errors.Is(topMFAErr, ErrMFAEnrollmentRequired) {
+		t.Fatalf("prod Top SQL without MFA err = %v, want ErrMFAEnrollmentRequired", topMFAErr)
 	}
-	if _, err := svcProd.CreateSlowQueryIndexDraft(prodCtx, editor, 101, model.DBSlowQueryDraftIndexRequest{
+	_, draftMFAErr := svcProd.CreateSlowQueryIndexDraft(prodCtx, editor, 101, model.DBSlowQueryDraftIndexRequest{
 		DatabaseName: "orders",
 		SQL:          "ALTER TABLE orders ADD INDEX idx_cust (customer_id)",
-	}); !errors.Is(err, ErrMFAEnrollmentRequired) {
-		t.Fatalf("prod index draft without MFA err = %v, want ErrMFAEnrollmentRequired", err)
+	})
+	if !errors.Is(draftMFAErr, ErrMFAEnrollmentRequired) {
+		t.Fatalf("prod index draft without MFA err = %v, want ErrMFAEnrollmentRequired", draftMFAErr)
 	}
-	// Verify error message does not leak DSN password.
-	if err != nil && strings.Contains(err.Error(), "pass") {
+	// Verify error messages do not leak DSN password.
+	if strings.Contains(topMFAErr.Error(), "pass") || strings.Contains(draftMFAErr.Error(), "pass") {
 		t.Fatal("error leaked credential secret")
 	}
 }

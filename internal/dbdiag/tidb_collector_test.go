@@ -272,18 +272,19 @@ func TestCollectTiDBSlowDigests_ClusterFallbackAndDDLJobsUTCAndNoQuery(t *testin
 	}
 	defer db.Close()
 
-	mock.ExpectQuery(`FROM INFORMATION_SCHEMA\.CLUSTER_STATEMENTS_SUMMARY`).
+	mock.ExpectQuery(`FROM INFORMATION_SCHEMA\.CLUSTER_STATEMENTS_SUMMARY[\s\S]*GROUP BY`).
 		WillReturnError(&mysqldriver.MySQLError{Number: 1109, Message: "Unknown table 'CLUSTER_STATEMENTS_SUMMARY'"})
-	mock.ExpectQuery(`FROM INFORMATION_SCHEMA\.STATEMENTS_SUMMARY`).
+	mock.ExpectQuery(`FROM INFORMATION_SCHEMA\.STATEMENTS_SUMMARY[\s\S]*GROUP BY`).
 		WillReturnRows(sqlmock.NewRows([]string{
-			"SCHEMA_NAME", "DIGEST", "DIGEST_TEXT", "EXEC_COUNT", "SUM_LATENCY", "AVG_LATENCY", "MAX_LATENCY", "SUM_COP_TASK_NUM", "AVG_PROCESSED_KEYS",
-		}).AddRow("orders", "deadbeef", "SELECT * FROM `orders` WHERE `id` = ?", uint64(42), uint64(250_000_000), uint64(5_950_000), uint64(20_000_000), uint64(12), 1234.5))
+			"schema_key", "digest_key", "sample_digest_text", "sum_exec", "sum_lat", "max_lat", "sum_cop", "sum_proc_keys",
+		}).AddRow("orders", "deadbeef", "SELECT * FROM `orders` WHERE `id` = ?", uint64(42), uint64(250_000_000), uint64(20_000_000), uint64(12), float64(42)*1234.5))
 
 	digests, err := CollectTiDBSlowDigests(context.Background(), db)
 	if err != nil {
 		t.Fatalf("CollectTiDBSlowDigests: %v", err)
 	}
-	if digests.Status != model.DBDiagCapAvailable || len(digests.Items) != 1 || digests.Items[0].Scope != "single_node" {
+	if digests.Status != model.DBDiagCapAvailable || len(digests.Items) != 1 || digests.Items[0].Scope != "single_node" ||
+		digests.Items[0].RowsExamined != 51849 || digests.Items[0].AvgProcessedKeys == nil || *digests.Items[0].AvgProcessedKeys != 1234.5 {
 		t.Fatalf("unexpected fallback digests: %+v", digests)
 	}
 

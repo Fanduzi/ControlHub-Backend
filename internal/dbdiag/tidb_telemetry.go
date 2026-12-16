@@ -3,7 +3,6 @@ package dbdiag
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -116,90 +115,14 @@ func CollectTiDBDeadlocksWithConfig(ctx context.Context, db *sql.DB, cfgInfo TiD
 	return out, nil
 }
 
-// CollectTiDBSlowDigests queries top-20 digests from
-// INFORMATION_SCHEMA.CLUSTER_STATEMENTS_SUMMARY (falling back to single-node
-// STATEMENTS_SUMMARY only if the cluster table is unsupported) strictly
-// without QUERY_SAMPLE_TEXT.
+// CollectTiDBSlowDigests delegates to the shared grouped CLUSTER_STATEMENTS_SUMMARY
+// / STATEMENTS_SUMMARY collector so overview, scheduled sweeps, and /slow-queries/top
+// emit consistent multi-node aggregates.
 func CollectTiDBSlowDigests(ctx context.Context, db *sql.DB) (model.DBDiagSlowDigestsSummary, error) {
-	out := model.DBDiagSlowDigestsSummary{
-		Status: model.DBDiagCapUnknown,
-		Items:  []model.DBDiagSlowDigestItem{},
-	}
-
-	items, err := queryTiDBStatementsSummary(ctx, db, "INFORMATION_SCHEMA.CLUSTER_STATEMENTS_SUMMARY", "cluster")
-	if err != nil {
-		if ctx.Err() != nil || isMySQLTransportOrTimeoutError(err) {
-			return out, err
-		}
-		if isMySQLTableOrSyntaxUnsupported(err) {
-			items, err = queryTiDBStatementsSummary(ctx, db, "INFORMATION_SCHEMA.STATEMENTS_SUMMARY", "single_node")
-			if err != nil {
-				if ctx.Err() != nil || isMySQLTransportOrTimeoutError(err) {
-					return out, err
-				}
-				out.Status = classifyMySQLPanelErr(err)
-				return out, nil
-			}
-		} else {
-			out.Status = classifyMySQLPanelErr(err)
-			return out, nil
-		}
-	}
-	out.Status = model.DBDiagCapAvailable
-	out.Items = items
-	return out, nil
-}
-
-func queryTiDBStatementsSummary(ctx context.Context, db *sql.DB, tableName, scope string) ([]model.DBDiagSlowDigestItem, error) {
-	rows, err := db.QueryContext(ctx, fmt.Sprintf(`
-		SELECT COALESCE(SCHEMA_NAME, ''),
-		       COALESCE(DIGEST, ''),
-		       DIGEST_TEXT,
-		       COALESCE(EXEC_COUNT, 0),
-		       COALESCE(SUM_LATENCY, 0),
-		       COALESCE(AVG_LATENCY, 0),
-		       COALESCE(MAX_LATENCY, 0),
-		       COALESCE(SUM_COP_TASK_NUM, 0),
-		       COALESCE(AVG_PROCESSED_KEYS, 0)
-		FROM %s
-		WHERE DIGEST IS NOT NULL AND DIGEST <> ''
-		ORDER BY SUM_LATENCY DESC
-		LIMIT ?
-	`, tableName), maxSlowDigestRows)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	items := make([]model.DBDiagSlowDigestItem, 0, maxSlowDigestRows)
-	for rows.Next() {
-		var (
-			schemaName, digest                   string
-			digestText                           sql.NullString
-			execCount, sumNs, avgNs, maxNs, copN uint64
-			avgKeys                              float64
-		)
-		if scanErr := rows.Scan(&schemaName, &digest, &digestText, &execCount, &sumNs, &avgNs, &maxNs, &copN, &avgKeys); scanErr != nil {
-			return nil, scanErr
-		}
-		safeText, unavailable := SanitizeNativeDigestText(digestText.String, digestText.Valid)
-		copCopy := copN
-		keysCopy := math.Round(avgKeys*100) / 100
-		items = append(items, model.DBDiagSlowDigestItem{
-			SchemaName:       sanitizeBoundedText(schemaName, maxSanitizedFieldLength),
-			Digest:           sanitizeBoundedText(digest, 64),
-			DigestText:       safeText,
-			TextUnavailable:  unavailable,
-			CountStar:        execCount,
-			TotalLatencyMs:   nanoToMs(sumNs),
-			AvgLatencyMs:     nanoToMs(avgNs),
-			MaxLatencyMs:     nanoToMs(maxNs),
-			CopTaskCount:     &copCopy,
-			AvgProcessedKeys: &keysCopy,
-			Scope:            scope,
-		})
-	}
-	return items, rows.Err()
+	return CollectTiDBSlowDigestsWithOptions(ctx, db, SlowQueryCollectOptions{
+		SortBy: model.DBSlowQuerySortTotalLatency,
+		Limit:  maxSlowDigestRows,
+	})
 }
 
 // CollectTiDBDDLJobs reads the last 20 non-sensitive columns from

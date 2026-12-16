@@ -6,6 +6,7 @@ import (
 	"math"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Closed sort keys for GET /databases/{id}/slow-queries/top.
@@ -166,14 +167,14 @@ type DBSlowQueryDraftIndexRequest struct {
 
 // Validate enforces bounded request fields before AST/engine validation.
 func (r DBSlowQueryDraftIndexRequest) Validate() error {
-	if len(strings.TrimSpace(r.Digest)) > 64 {
+	if utf8.RuneCountInString(strings.TrimSpace(r.Digest)) > 64 {
 		return errors.New("digest must be at most 64 characters")
 	}
 	db := strings.TrimSpace(r.DatabaseName)
-	if db == "" || len(db) > 128 {
+	if db == "" || utf8.RuneCountInString(db) > 128 {
 		return errors.New("databaseName is required and must be at most 128 characters")
 	}
-	if len(strings.TrimSpace(r.SchemaName)) > 128 {
+	if utf8.RuneCountInString(strings.TrimSpace(r.SchemaName)) > 128 {
 		return errors.New("schemaName must be at most 128 characters")
 	}
 	sqlText := strings.TrimSpace(r.SQL)
@@ -183,13 +184,13 @@ func (r DBSlowQueryDraftIndexRequest) Validate() error {
 	if len(sqlText) > 16384 {
 		return errors.New("sql must be at most 16384 bytes")
 	}
-	if len(strings.TrimSpace(r.Title)) > 240 {
+	if utf8.RuneCountInString(strings.TrimSpace(r.Title)) > 240 {
 		return errors.New("title must be at most 240 characters")
 	}
-	if len(strings.TrimSpace(r.Description)) > 4000 {
+	if utf8.RuneCountInString(strings.TrimSpace(r.Description)) > 4000 {
 		return errors.New("description must be at most 4000 characters")
 	}
-	if len(strings.TrimSpace(r.RollbackPlan)) > 4000 {
+	if utf8.RuneCountInString(strings.TrimSpace(r.RollbackPlan)) > 4000 {
 		return errors.New("rollbackPlan must be at most 4000 characters")
 	}
 	if risk := strings.ToLower(strings.TrimSpace(r.RiskLevel)); risk != "" {

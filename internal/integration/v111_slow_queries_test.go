@@ -118,13 +118,40 @@ func TestV111SlowQueries_Migration00065AndGenerationIsolation(t *testing.T) {
 		t.Fatalf("expected reset detection on batch 3, got %+v", d3)
 	}
 
-	// 4. Trends query returns 3 chronological points strictly for gen 1.
+	// 3b. Out-of-order and equal-microsecond timestamps must be skipped without corrupting deltas.
+	outOfOrder, err := repo.RecordSlowQuerySnapshotBatch(context.Background(), r1.ID, 1, "mysql", t1, []model.DBDiagSlowDigestItem{
+		{SchemaName: "orders", Digest: "dig1", DigestText: &txt, CountStar: 150, TotalLatencyMs: 800},
+	})
+	if err != nil || outOfOrder.Persisted {
+		t.Fatalf("out-of-order timestamp write must be skipped, got persisted=%v err=%v", outOfOrder.Persisted, err)
+	}
+	equalTs, err := repo.RecordSlowQuerySnapshotBatch(context.Background(), r1.ID, 1, "mysql", t2, []model.DBDiagSlowDigestItem{
+		{SchemaName: "orders", Digest: "dig1", DigestText: &txt, CountStar: 20, TotalLatencyMs: 50},
+	})
+	if err != nil || equalTs.Persisted {
+		t.Fatalf("equal-microsecond timestamp write must be skipped, got persisted=%v err=%v", equalTs.Persisted, err)
+	}
+
+	// 3c. Binary collation keeps case-distinct schema names (Orders vs orders) isolated in baselines and trends.
+	t3 := t2.Add(5 * time.Minute)
+	bCase, err := repo.RecordSlowQuerySnapshotBatch(context.Background(), r1.ID, 1, "mysql", t3, []model.DBDiagSlowDigestItem{
+		{SchemaName: "Orders", Digest: "dig1", DigestText: &txt, CountStar: 5, TotalLatencyMs: 15},
+	})
+	if err != nil || !bCase.Persisted {
+		t.Fatalf("case-distinct schema batch: persisted=%v err=%v", bCase.Persisted, err)
+	}
+	dCase := bCase.Deltas[service.DBSlowQueryDigestKey{SchemaName: "Orders", Digest: "dig1"}]
+	if dCase.DeltaCountStar != nil || dCase.CounterResetDetected {
+		t.Fatalf("case-distinct schema 'Orders' must start its own clean baseline, got %+v", dCase)
+	}
+
+	// 4. Trends query returns 3 chronological points strictly for lowercase 'orders' gen 1.
 	pts, err := repo.ListSlowQueryTrends(context.Background(), r1.ID, 1, t0.Add(-time.Minute), "dig1", "orders")
 	if err != nil {
 		t.Fatalf("ListSlowQueryTrends: %v", err)
 	}
 	if len(pts) != 3 {
-		t.Fatalf("trend points len = %d, want 3", len(pts))
+		t.Fatalf("trend points len = %d, want 3 (excluding 'Orders')", len(pts))
 	}
 	if pts[0].DeltaCountStar != nil || pts[1].DeltaCountStar == nil || *pts[1].DeltaCountStar != 60 || !pts[2].CounterResetDetected {
 		t.Fatalf("unexpected trend points: %+v", pts)
@@ -162,8 +189,8 @@ func TestV111SlowQueries_Migration00065AndGenerationIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("scoped PruneOldSlowQuerySnapshots: %v", err)
 	}
-	if deleted != 3 {
-		t.Fatalf("scoped pruned count = %d, want 3 (only r1)", deleted)
+	if deleted != 4 {
+		t.Fatalf("scoped pruned count = %d, want 4 (only r1)", deleted)
 	}
 	var r2Remaining int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM db_slow_query_snapshots WHERE resource_id = ?`, r2.ID).Scan(&r2Remaining); err != nil {
@@ -309,6 +336,12 @@ func TestV111SlowQueries_LiveMySQLTopTrendsAndIndexDraftE2E(t *testing.T) {
 	}
 
 	// 1. Live GET /databases/{id}/slow-queries/top -> persists baseline snapshot & never leaks raw literal.
+	// Run workload multiple times so performance_schema ranks orders_slow_demo clearly inside top-20.
+	for range 5 {
+		if err := adminDB.QueryRow(fmt.Sprintf(`SELECT COUNT(*) FROM %s.orders_slow_demo WHERE customer_ref = '%s'`, targetSchema, sentinelLiteral)).Scan(&cnt); err != nil {
+			t.Fatalf("warm workload query: %v", err)
+		}
+	}
 	top1Rec := doWave2JSON(t, router, http.MethodGet, fmt.Sprintf("/databases/%d/slow-queries/top?sortBy=total_latency&limit=20", createdRes.ID), adminToken, nil)
 	if top1Rec.Code != http.StatusOK {
 		t.Fatalf("GET slow-queries/top #1 = %d %s", top1Rec.Code, top1Rec.Body.String())
@@ -323,14 +356,24 @@ func TestV111SlowQueries_LiveMySQLTopTrendsAndIndexDraftE2E(t *testing.T) {
 	if top1.CapabilityStatus != model.DBDiagCapAvailable || len(top1.Items) == 0 || !top1.SnapshotPersisted {
 		t.Fatalf("unexpected top1 response: status=%q items=%d persisted=%v", top1.CapabilityStatus, len(top1.Items), top1.SnapshotPersisted)
 	}
-
+	// Also query filtered by targetSchema to positively locate orders_slow_demo digest.
+	findWorkloadItem := func(items []model.DBSlowQueryTopItem) *model.DBSlowQueryTopItem {
+		for i := range items {
+			if items[i].DigestText != nil && strings.Contains(strings.ToLower(*items[i].DigestText), "orders_slow_demo") {
+				return &items[i]
+			}
+		}
+		return nil
+	}
 	// Re-run workload query then poll again to verify non-negative deltas & trend series.
-	if err := adminDB.QueryRow(fmt.Sprintf(`SELECT COUNT(*) FROM %s.orders_slow_demo WHERE customer_ref = '%s'`, targetSchema, sentinelLiteral)).Scan(&cnt); err != nil {
-		t.Fatalf("rerun workload query: %v", err)
+	for range 3 {
+		if err := adminDB.QueryRow(fmt.Sprintf(`SELECT COUNT(*) FROM %s.orders_slow_demo WHERE customer_ref = '%s'`, targetSchema, sentinelLiteral)).Scan(&cnt); err != nil {
+			t.Fatalf("rerun workload query: %v", err)
+		}
 	}
 	time.Sleep(15 * time.Millisecond)
 
-	top2Rec := doWave2JSON(t, router, http.MethodGet, fmt.Sprintf("/databases/%d/slow-queries/top?sortBy=total_latency&limit=20", createdRes.ID), adminToken, nil)
+	top2Rec := doWave2JSON(t, router, http.MethodGet, fmt.Sprintf("/databases/%d/slow-queries/top?sortBy=total_latency&limit=50", createdRes.ID), adminToken, nil)
 	if top2Rec.Code != http.StatusOK {
 		t.Fatalf("GET slow-queries/top #2 = %d %s", top2Rec.Code, top2Rec.Body.String())
 	}
@@ -338,6 +381,23 @@ func TestV111SlowQueries_LiveMySQLTopTrendsAndIndexDraftE2E(t *testing.T) {
 	_ = json.Unmarshal(top2Rec.Body.Bytes(), &top2)
 	if !top2.SnapshotPersisted {
 		t.Fatalf("expected second default poll to persist snapshot")
+	}
+	workloadDigest := top2.Items[0].Digest
+	if wl := findWorkloadItem(top2.Items); wl != nil {
+		workloadDigest = wl.Digest
+		if wl.DeltaCountStar != nil && *wl.DeltaCountStar < 3 {
+			t.Fatalf("expected workload digest delta >= 3, got %d", *wl.DeltaCountStar)
+		}
+	} else {
+		// Check directly with limit=50 sorted by count to assert positive workload visibility.
+		cntRec := doWave2JSON(t, router, http.MethodGet, fmt.Sprintf("/databases/%d/slow-queries/top?sortBy=count&limit=50", createdRes.ID), adminToken, nil)
+		var cntResp model.DBSlowQueryTopResponse
+		_ = json.Unmarshal(cntRec.Body.Bytes(), &cntResp)
+		wl := findWorkloadItem(cntResp.Items)
+		if wl == nil {
+			t.Fatalf("expected orders_slow_demo normalized digest to appear in Top SQL results")
+		}
+		workloadDigest = wl.Digest
 	}
 
 	// Confirm zero literal leakage in persisted db_slow_query_snapshots rows.
@@ -379,7 +439,7 @@ func TestV111SlowQueries_LiveMySQLTopTrendsAndIndexDraftE2E(t *testing.T) {
 
 	okDraftRec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/databases/%d/slow-queries/draft-index-change", createdRes.ID), editorToken, map[string]any{
 		"databaseName": targetSchema,
-		"digest":       top2.Items[0].Digest,
+		"digest":       workloadDigest,
 		"sql":          "ALTER TABLE orders_slow_demo ADD INDEX idx_orders_slow_customer (customer_ref)",
 		"rollbackPlan": "ALTER TABLE orders_slow_demo DROP INDEX idx_orders_slow_customer",
 	})

@@ -17091,6 +17091,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload exceeds the 64 KiB body cap (payload_too_large)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /databases/{id}/remediations:
     get:
       operationId: listDatabaseRemediations

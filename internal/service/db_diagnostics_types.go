@@ -289,6 +289,7 @@ type DBSlowQueryRepository interface {
 	GetLatestSlowQueryCounters(
 		ctx context.Context,
 		resourceID, targetGeneration uint64,
+		atOrBefore time.Time,
 		keys []DBSlowQueryDigestKey,
 	) (map[DBSlowQueryDigestKey]model.DBDiagSlowDigestItem, error)
 	ListSlowQueryTrends(

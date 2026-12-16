@@ -176,6 +176,11 @@ func SortSlowDigestItems(items []model.DBDiagSlowDigestItem, sortBy string) {
 			if a.RowsExamined != b.RowsExamined {
 				return a.RowsExamined > b.RowsExamined
 			}
+			// PostgreSQL pg_stat_statements reports retrieved/affected rows in RowsSent
+			// rather than engine-side rows examined; keep Go sort aligned with SQL.
+			if a.RowsExamined == 0 && b.RowsExamined == 0 && a.RowsSent != b.RowsSent {
+				return a.RowsSent > b.RowsSent
+			}
 		case model.DBSlowQuerySortFullScan:
 			if a.FullScanCount != b.FullScanCount {
 				return a.FullScanCount > b.FullScanCount
@@ -533,7 +538,6 @@ func CollectPGSlowDigestsWithOptions(
 			TotalLatencyMs:  model.RoundTwoDecimals(totalMs),
 			AvgLatencyMs:    model.RoundTwoDecimals(meanMs),
 			MaxLatencyMs:    model.RoundTwoDecimals(maxMs),
-			RowsExamined:    rowsU,
 			RowsSent:        rowsU,
 			SharedBlksRead:  &readU,
 			SharedBlksHit:   &hitU,
@@ -631,14 +635,14 @@ func queryTiDBStatementsSummaryWithOptions(
 	tableName, scope string,
 	norm SlowQueryCollectOptions,
 ) ([]model.DBDiagSlowDigestItem, error) {
-	orderBy := "SUM_LATENCY DESC"
+	orderBy := "sum_lat DESC, schema_key ASC, digest_key ASC"
 	switch norm.SortBy {
 	case model.DBSlowQuerySortAvgLatency:
-		orderBy = "AVG_LATENCY DESC, SUM_LATENCY DESC"
+		orderBy = "CASE WHEN sum_exec > 0 THEN sum_lat / sum_exec ELSE 0 END DESC, sum_lat DESC, schema_key ASC, digest_key ASC"
 	case model.DBSlowQuerySortCount:
-		orderBy = "EXEC_COUNT DESC, SUM_LATENCY DESC"
+		orderBy = "sum_exec DESC, sum_lat DESC, schema_key ASC, digest_key ASC"
 	case model.DBSlowQuerySortRowsExamined:
-		orderBy = "AVG_PROCESSED_KEYS DESC, SUM_LATENCY DESC"
+		orderBy = "sum_proc_keys DESC, sum_lat DESC, schema_key ASC, digest_key ASC"
 	}
 	whereClause := "WHERE DIGEST IS NOT NULL AND DIGEST <> ''"
 	args := make([]any, 0, 2)
@@ -646,25 +650,22 @@ func queryTiDBStatementsSummaryWithOptions(
 		whereClause += " AND SCHEMA_NAME = ?"
 		args = append(args, norm.SchemaFilter)
 	}
-	// Fetch a small headroom when aggregating cluster rows across TiDB nodes.
-	fetchLimit := norm.Limit * 3
-	if fetchLimit > 150 {
-		fetchLimit = 150
-	}
-	args = append(args, fetchLimit)
+	args = append(args, norm.Limit)
 
+	// Group complete (SCHEMA_NAME, DIGEST) rows across TiDB nodes BEFORE ranking
+	// and limiting so multi-node leaders are never truncated before aggregation.
 	rows, err := db.QueryContext(ctx, fmt.Sprintf(`
-		SELECT COALESCE(SCHEMA_NAME, ''),
-		       COALESCE(DIGEST, ''),
-		       DIGEST_TEXT,
-		       COALESCE(EXEC_COUNT, 0),
-		       COALESCE(SUM_LATENCY, 0),
-		       COALESCE(AVG_LATENCY, 0),
-		       COALESCE(MAX_LATENCY, 0),
-		       COALESCE(SUM_COP_TASK_NUM, 0),
-		       COALESCE(AVG_PROCESSED_KEYS, 0)
+		SELECT COALESCE(SCHEMA_NAME, '') AS schema_key,
+		       COALESCE(DIGEST, '') AS digest_key,
+		       MAX(DIGEST_TEXT) AS sample_digest_text,
+		       COALESCE(SUM(COALESCE(EXEC_COUNT, 0)), 0) AS sum_exec,
+		       COALESCE(SUM(COALESCE(SUM_LATENCY, 0)), 0) AS sum_lat,
+		       COALESCE(MAX(COALESCE(MAX_LATENCY, 0)), 0) AS max_lat,
+		       COALESCE(SUM(COALESCE(SUM_COP_TASK_NUM, 0)), 0) AS sum_cop,
+		       COALESCE(SUM(COALESCE(AVG_PROCESSED_KEYS, 0) * COALESCE(EXEC_COUNT, 0)), 0) AS sum_proc_keys
 		FROM %s
 		%s
+		GROUP BY COALESCE(SCHEMA_NAME, ''), COALESCE(DIGEST, '')
 		ORDER BY %s
 		LIMIT ?
 	`, tableName, whereClause, orderBy), args...)
@@ -676,28 +677,39 @@ func queryTiDBStatementsSummaryWithOptions(
 	items := make([]model.DBDiagSlowDigestItem, 0, norm.Limit)
 	for rows.Next() {
 		var (
-			schemaName, digest                   string
-			digestText                           sql.NullString
-			execCount, sumNs, avgNs, maxNs, copN uint64
-			avgKeys                              float64
+			schemaName, digest           string
+			digestText                   sql.NullString
+			execCount, sumNs, maxNs, cop uint64
+			sumProcKeys                  float64
 		)
-		if scanErr := rows.Scan(&schemaName, &digest, &digestText, &execCount, &sumNs, &avgNs, &maxNs, &copN, &avgKeys); scanErr != nil {
+		if scanErr := rows.Scan(&schemaName, &digest, &digestText, &execCount, &sumNs, &maxNs, &cop, &sumProcKeys); scanErr != nil {
 			return nil, scanErr
 		}
 		safeText, unavailable := SanitizeNativeDigestText(digestText.String, digestText.Valid)
-		copCopy := copN
-		keysCopy := math.Round(avgKeys*100) / 100
+		copCopy := cop
+		totalMs := nanoToMs(sumNs)
+		avgMs := 0.0
+		avgKeys := 0.0
+		if execCount > 0 {
+			avgMs = model.RoundTwoDecimals(totalMs / float64(execCount))
+			avgKeys = model.RoundTwoDecimals(sumProcKeys / float64(execCount))
+		}
+		var rowsExamined uint64
+		if sumProcKeys > 0 {
+			rowsExamined = uint64(math.Round(sumProcKeys))
+		}
 		items = append(items, model.DBDiagSlowDigestItem{
 			SchemaName:       sanitizeBoundedText(schemaName, maxSanitizedFieldLength),
 			Digest:           sanitizeBoundedText(digest, 64),
 			DigestText:       safeText,
 			TextUnavailable:  unavailable,
 			CountStar:        execCount,
-			TotalLatencyMs:   nanoToMs(sumNs),
-			AvgLatencyMs:     nanoToMs(avgNs),
+			TotalLatencyMs:   totalMs,
+			AvgLatencyMs:     avgMs,
 			MaxLatencyMs:     nanoToMs(maxNs),
+			RowsExamined:     rowsExamined,
 			CopTaskCount:     &copCopy,
-			AvgProcessedKeys: &keysCopy,
+			AvgProcessedKeys: &avgKeys,
 			Scope:            scope,
 		})
 	}

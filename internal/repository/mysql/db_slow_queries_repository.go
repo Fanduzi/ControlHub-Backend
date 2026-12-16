@@ -86,6 +86,22 @@ func (r *DBDiagnosticsRepository) RecordSlowQuerySnapshotBatch(
 	}
 
 	capturedUTC := capturedAt.UTC().Truncate(time.Microsecond)
+	// Enforce strictly monotonic capture timestamps within a generation under
+	// the target row lock so overlapping probes completing out-of-order or at
+	// equal microseconds cannot trigger false resets or double-count buckets.
+	var latestCaptured sql.NullTime
+	if err := tx.QueryRowContext(ctx, `
+		select max(captured_at)
+		from db_slow_query_snapshots
+		where resource_id = ?
+		  and target_generation = ?
+	`, resourceID, expectedGeneration).Scan(&latestCaptured); err != nil {
+		return out, fmt.Errorf("read latest slow query snapshot timestamp: %w", err)
+	}
+	if latestCaptured.Valid && !capturedUTC.After(latestCaptured.Time.UTC().Truncate(time.Microsecond)) {
+		return out, nil
+	}
+
 	for _, item := range aggregated {
 		if strings.TrimSpace(item.Digest) == "" {
 			continue
@@ -205,12 +221,14 @@ func (r *DBDiagnosticsRepository) RecordSlowQuerySnapshotBatch(
 func (r *DBDiagnosticsRepository) GetLatestSlowQueryCounters(
 	ctx context.Context,
 	resourceID, targetGeneration uint64,
+	atOrBefore time.Time,
 	keys []service.DBSlowQueryDigestKey,
 ) (map[service.DBSlowQueryDigestKey]model.DBDiagSlowDigestItem, error) {
 	res := make(map[service.DBSlowQueryDigestKey]model.DBDiagSlowDigestItem, len(keys))
 	if resourceID == 0 || targetGeneration == 0 || len(keys) == 0 {
 		return res, nil
 	}
+	boundUTC := atOrBefore.UTC().Truncate(time.Microsecond)
 	for _, k := range keys {
 		if strings.TrimSpace(k.Digest) == "" {
 			continue
@@ -226,9 +244,10 @@ func (r *DBDiagnosticsRepository) GetLatestSlowQueryCounters(
 			  and target_generation = ?
 			  and digest = ?
 			  and schema_name = ?
+			  and captured_at <= ?
 			order by captured_at desc, id desc
 			limit 1
-		`, resourceID, targetGeneration, k.Digest, k.SchemaName).Scan(
+		`, resourceID, targetGeneration, k.Digest, k.SchemaName, boundUTC).Scan(
 			&countStar, &totalLatency, &rowsExamined, &fullScan,
 		)
 		if err != nil {
@@ -304,11 +323,11 @@ func (r *DBDiagnosticsRepository) ListSlowQueryTrends(
 	points := make([]model.DBSlowQueryTrendPoint, 0, 32)
 	for rows.Next() {
 		var (
-			capturedAt                          time.Time
-			digestCount, hasDeltaCount          int
-			dCount, dRows, dFull, cumCount      uint64
-			dLatency, cumLatency                float64
-			anyReset                            int
+			capturedAt                     time.Time
+			digestCount, hasDeltaCount     int
+			dCount, dRows, dFull, cumCount uint64
+			dLatency, cumLatency           float64
+			anyReset                       int
 		)
 		if scanErr := rows.Scan(
 			&capturedAt,

@@ -113,6 +113,25 @@ func (s *DBDiagnosticsService) GetSlowQueriesTop(
 		return model.DBSlowQueryTopResponse{}, ErrDBDiagTargetDrift
 	}
 
+	redacted := !canViewWholeInstanceSessionDetail(actor)
+	// Prevent scoped non-admin callers from probing specific schemas or custom
+	// ranking slices via scalar totals.
+	if redacted && (trimmedSchema != "" || normSort != model.DBSlowQuerySortTotalLatency) {
+		return model.DBSlowQueryTopResponse{
+			ResourceID:            state.Target.ResourceID,
+			ResourceName:          state.Live.ResourceName,
+			TargetGeneration:      state.Target.TargetGeneration,
+			Engine:                state.Target.Engine,
+			CapturedAt:            s.clock.Now().UTC(),
+			DetailRedactedByScope: true,
+			CapabilityStatus:      model.DBDiagCapUnknown,
+			SortBy:                model.DBSlowQuerySortTotalLatency,
+			SchemaFilter:          "",
+			Limit:                 limit,
+			Items:                 []model.DBSlowQueryTopItem{},
+		}, nil
+	}
+
 	cred, err := s.repo.GetCredentialByID(ctx, state.Target.DiagCredentialID)
 	if err != nil {
 		return model.DBSlowQueryTopResponse{}, err
@@ -144,7 +163,10 @@ func (s *DBDiagnosticsService) GetSlowQueriesTop(
 
 	isDefaultSnapshotProbe := trimmedSchema == "" && normSort == model.DBSlowQuerySortTotalLatency
 	collectLimit := limit
-	if isDefaultSnapshotProbe && collectLimit < 20 {
+	if redacted {
+		// Fixed whole-instance top-20 aggregate independent of caller limit.
+		collectLimit = 20
+	} else if isDefaultSnapshotProbe && collectLimit < 20 {
 		collectLimit = 20
 	}
 
@@ -229,7 +251,7 @@ func (s *DBDiagnosticsService) GetSlowQueriesTop(
 				for _, it := range items[20:] {
 					extraKeys = append(extraKeys, DBSlowQueryDigestKey{SchemaName: it.SchemaName, Digest: it.Digest})
 				}
-				if prevMap, pErr := s.slowQueryRepo.GetLatestSlowQueryCounters(ctx, state.Target.ResourceID, state.Target.TargetGeneration, extraKeys); pErr == nil {
+				if prevMap, pErr := s.slowQueryRepo.GetLatestSlowQueryCounters(ctx, state.Target.ResourceID, state.Target.TargetGeneration, capturedAt, extraKeys); pErr == nil {
 					for _, it := range items[20:] {
 						k := DBSlowQueryDigestKey{SchemaName: it.SchemaName, Digest: it.Digest}
 						if prev, ok := prevMap[k]; ok {
@@ -243,7 +265,7 @@ func (s *DBDiagnosticsService) GetSlowQueriesTop(
 			for _, it := range items {
 				keys = append(keys, DBSlowQueryDigestKey{SchemaName: it.SchemaName, Digest: it.Digest})
 			}
-			if prevMap, pErr := s.slowQueryRepo.GetLatestSlowQueryCounters(ctx, state.Target.ResourceID, state.Target.TargetGeneration, keys); pErr == nil {
+			if prevMap, pErr := s.slowQueryRepo.GetLatestSlowQueryCounters(ctx, state.Target.ResourceID, state.Target.TargetGeneration, capturedAt, keys); pErr == nil {
 				for _, it := range items {
 					k := DBSlowQueryDigestKey{SchemaName: it.SchemaName, Digest: it.Digest}
 					if prev, ok := prevMap[k]; ok {
@@ -254,7 +276,7 @@ func (s *DBDiagnosticsService) GetSlowQueriesTop(
 		}
 	}
 
-	if len(items) > limit {
+	if !redacted && len(items) > limit {
 		items = items[:limit]
 	}
 
@@ -309,7 +331,7 @@ func (s *DBDiagnosticsService) GetSlowQueriesTop(
 	}
 
 	// Whole-instance digest detail protection matching GetOverview.
-	if !canViewWholeInstanceSessionDetail(actor) {
+	if redacted {
 		resp.DetailRedactedByScope = true
 		resp.Items = []model.DBSlowQueryTopItem{}
 	}
@@ -482,8 +504,8 @@ func (s *DBDiagnosticsService) CreateSlowQueryIndexDraft(
 	if title == "" {
 		if digestRef != "" {
 			shortDigest := digestRef
-			if len(shortDigest) > 12 {
-				shortDigest = shortDigest[:12]
+			if runes := []rune(shortDigest); len(runes) > 12 {
+				shortDigest = string(runes[:12])
 			}
 			title = fmt.Sprintf("Slow query index optimization (%s · %s)", dbName, shortDigest)
 		} else {
@@ -591,24 +613,37 @@ func validateSlowQueryIndexDDL(engine, databaseName, schemaName, rawSQL string) 
 		return mode, nil
 	}
 
-	// For MySQL/Percona/MariaDB/TiDB, require ALTER TABLE with strictly
-	// ADD INDEX / ADD KEY clauses (plus optional ALGORITHM/LOCK stripped by compiler).
+	// For MySQL/Percona/MariaDB/TiDB, require strict DDL parsing of ALTER TABLE
+	// / CREATE INDEX with strictly secondary ADD INDEX / ADD KEY clauses (rejecting
+	// PRIMARY KEY rebuilds, partition mutations, and partial definitions).
 	parser, pErr := sqlparser.New(sqlparser.Options{MySQLServerVersion: "8.0.40"})
 	if pErr != nil {
 		return "", fmt.Errorf("initialize SQL parser: %v", pErr)
 	}
-	stmt, parseErr := parser.Parse(rawSQL)
+	stmt, parseErr := parser.ParseStrictDDL(rawSQL)
 	if parseErr != nil {
-		return "", fmt.Errorf("parse ALTER TABLE index DDL: %v", parseErr)
+		return "", fmt.Errorf("parse strict index DDL: %v", parseErr)
 	}
 	alter, ok := stmt.(*sqlparser.AlterTable)
 	if !ok {
 		return "", errors.New("index optimization draft requires ALTER TABLE ... ADD [UNIQUE|FULLTEXT] INDEX")
 	}
+	if alter.PartitionSpec != nil || alter.PartitionOption != nil {
+		return "", errors.New("index optimization draft must not include partition changes")
+	}
 	addIdxCount := 0
 	for _, opt := range alter.AlterOptions {
-		switch opt.(type) {
+		switch typed := opt.(type) {
 		case *sqlparser.AddIndexDefinition:
+			if typed.IndexDefinition == nil || typed.IndexDefinition.Info == nil {
+				return "", errors.New("index definition is incomplete")
+			}
+			if typed.IndexDefinition.Info.Type == sqlparser.IndexTypePrimary {
+				return "", errors.New("PRIMARY KEY changes are not allowed in slow query index drafts")
+			}
+			if len(typed.IndexDefinition.Columns) == 0 {
+				return "", errors.New("index definition must specify at least one column")
+			}
 			addIdxCount++
 		case sqlparser.AlgorithmValue, *sqlparser.LockOption:
 			continue

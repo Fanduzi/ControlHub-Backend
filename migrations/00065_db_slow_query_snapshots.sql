@@ -8,7 +8,7 @@ CREATE TABLE IF NOT EXISTS db_slow_query_snapshots (
     target_generation BIGINT UNSIGNED NOT NULL COMMENT 'Target binding generation when this snapshot was captured (isolates history across rebinds)',
     engine VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT 'Target database engine family (mysql, tidb, postgresql)',
     captured_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) COMMENT 'UTC timestamp when this slow query snapshot was captured',
-    schema_name VARCHAR(128) NOT NULL DEFAULT '' COMMENT 'Normalized database or schema name associated with this statement digest',
+    schema_name VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL DEFAULT '' COMMENT 'Normalized database or schema name associated with this statement digest (exact binary collation matching Go collector keys)',
     digest VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT 'Engine-native normalized statement digest or PostgreSQL queryid',
     digest_text VARCHAR(512) NULL COMMENT 'Sanitized engine-native normalized digest template (NULL when withheld or PostgreSQL queryid-only; zero raw SQL literals)',
     count_star BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT 'Cumulative statement execution count at capture time',
