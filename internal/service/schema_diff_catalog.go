@@ -87,7 +87,7 @@ func (s *SchemaDiffService) readMySQLSnapshot(
 	}
 	defer release()
 
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := beginMySQLReadOnlyTx(ctx, db)
 	if err != nil {
 		return snap, mapDiffTargetError(ctx, err)
 	}

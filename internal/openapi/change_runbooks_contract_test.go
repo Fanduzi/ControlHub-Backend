@@ -18,8 +18,8 @@ func TestOpenAPIV130ChangeGovernanceAndRunbooksContract(t *testing.T) {
 	}
 
 	// v1.9.0 advances platform OpenAPI info.version to 1.9.0.
-	if doc.Info == nil || doc.Info.Version != "1.11.0" {
-		t.Fatalf("info.version = %q, want 1.11.0", doc.Info.Version)
+	if doc.Info == nil || doc.Info.Version != "1.12.0" {
+		t.Fatalf("info.version = %q, want 1.12.0", doc.Info.Version)
 	}
 
 	requiredOps := []struct {

@@ -310,7 +310,7 @@ func searchMySQLCatalog(ctx context.Context, poolCache *TargetPoolCache, dsn, te
 		return nil, ErrSchemaBackendError
 	}
 	defer release()
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := beginMySQLReadOnlyTx(ctx, db)
 	if err != nil {
 		return nil, ErrSchemaBackendError
 	}

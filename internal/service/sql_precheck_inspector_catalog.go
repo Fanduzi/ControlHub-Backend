@@ -71,7 +71,7 @@ func (s *SQLPrecheckInspector) fetchMySQLTableMetadata(
 	}
 	defer release()
 
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := beginMySQLReadOnlyTx(ctx, db)
 	if err != nil {
 		return nil, nil, err
 	}

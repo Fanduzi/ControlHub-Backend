@@ -80,7 +80,7 @@ func (e *MySQLQueryExecutor) queryGuarded(ctx context.Context, dsn string, guard
 	defer release()
 
 	// Read-only transaction as defense in depth behind the SQL guard.
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := beginMySQLReadOnlyTx(ctx, db)
 	if err != nil {
 		return QueryDatabaseResult{}, err
 	}
@@ -110,7 +110,7 @@ func (e *MySQLQueryExecutor) QueryRelatedRecords(ctx context.Context, dsn string
 	}
 	defer release()
 
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := beginMySQLReadOnlyTx(ctx, db)
 	if err != nil {
 		return QueryDatabaseResult{}, err
 	}

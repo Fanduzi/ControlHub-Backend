@@ -85,6 +85,9 @@ type Parts struct {
 	// WebhookDispatcher, AuditGroupCommitter, ControlPlaneStore, TargetPools,
 	// and VaultKeyring.
 	SQLExecWorker *service.SQLExecWorker
+	// DataExportWorker runs the background HA governed asynchronous data export loop.
+	// Closed STRICTLY BEFORE TargetPools and VaultKeyring.
+	DataExportWorker *service.DataExportWorker
 	// CHPreview tracks active ClickHouse lease locks across single or multi-target
 	// directories; released cleanly by Close().
 	CHPreview *service.CHPreview
@@ -97,6 +100,9 @@ type Parts struct {
 func (p Parts) Close() {
 	if p.SQLExecWorker != nil {
 		_ = p.SQLExecWorker.Close()
+	}
+	if p.DataExportWorker != nil {
+		_ = p.DataExportWorker.Close()
 	}
 	if p.CHPreview != nil {
 		_ = p.CHPreview.Close()
@@ -471,6 +477,23 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		RealClock{},
 	).WithTargetPoolCache(targetPools).WithPGHTTPEntries(cfg.PGHTTPEntries)
 
+	dataExportRepo := mysql.NewDataExportRepository(db)
+	dataExportRunner := service.NewDefaultDataExportRunner(accessResolver, queryDisclosureSvc, queryDisclosureRepo, targetPools)
+	dataExportSvc := service.NewDataExportService(dataExportRepo, dataExportRunner, credKeyring, userMFASvc, RealClock{})
+	var dataExportWorker *service.DataExportWorker
+	if db != nil && credKeyring != nil {
+		dataExportWorker = service.NewDataExportWorker(dataExportRepo, dataExportRunner, credKeyring, RealClock{}, service.DataExportWorkerOptions{
+			WorkerID: "exp-" + replicaID,
+		})
+		if metricsRegistry != nil {
+			dataExportSvc.WithMetricsObserver(metricsRegistry)
+			dataExportWorker.WithMetricsObserver(metricsRegistry)
+		}
+		dataExportWorker.Start()
+	} else if metricsRegistry != nil {
+		dataExportSvc.WithMetricsObserver(metricsRegistry)
+	}
+
 	loginRateLimiter := api.NewLoginRateLimiter(time.Now)
 	if db != nil {
 		loginRateLimiter.WithStore(mysql.NewLoginRateLimitRepository(db))
@@ -526,6 +549,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			GitOpsSQLService:               sqlExec.gitopsSvc,
 			SQLRolloutService:              sqlExec.rolloutSvc,
 			MCPGovernanceService:           mcpGovernanceSvc,
+			DataExportService:              dataExportSvc,
 			PersonalQueryBudget:            personalBudget,
 			ReadinessChecker:               readinessChecker,
 			MetricsRegistry:                metricsRegistry,
@@ -582,6 +606,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			SQLExecService:        sqlExec.execSvc,
 			DBDDLRunnerService:    sqlExec.runnerSvc,
 			SQLExecWorker:         sqlExec.worker,
+			DataExportWorker:      dataExportWorker,
 			CHPreview:             preview,
 			VaultKeyring:          credKeyring,
 		}

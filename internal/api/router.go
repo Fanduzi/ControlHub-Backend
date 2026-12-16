@@ -61,6 +61,7 @@ type Dependencies struct {
 	GitOpsSQLService           gitopsSQLAPI
 	SQLRolloutService          sqlRolloutAPI
 	MCPGovernanceService       mcpGovernanceAPI
+	DataExportService          dataExportAPI
 	PersonalQueryBudget        service.PersonalQueryBudget
 	ReadinessChecker           readinessChecker
 	MetricsRegistry            *metrics.Registry
@@ -582,6 +583,7 @@ func NewRouter(deps Dependencies) *chi.Mux {
 	registerPhase3Routes(router, deps, requireUser, emitter)
 	registerDBDiagnosticsRoutes(router, deps, emitter)
 	registerSQLExecRoutes(router, deps, requireUser, emitter)
+	registerDataExportRoutes(router, deps, emitter)
 	registerComplianceAndKMSSecurityRoutes(router, deps, emitter)
 	if deps.QueryCredentialSecretService != nil {
 		router.Group(func(r chi.Router) {

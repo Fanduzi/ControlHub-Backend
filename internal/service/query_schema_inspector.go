@@ -193,7 +193,7 @@ func (s *MySQLSchemaInspector) ListDatabases(ctx context.Context, dsn string, q 
 	}
 	defer release()
 
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := beginMySQLReadOnlyTx(ctx, db)
 	if err != nil {
 		return nil, model.PageInfo{}, err
 	}
@@ -259,7 +259,7 @@ func (s *MySQLSchemaInspector) ListObjects(ctx context.Context, dsn string, data
 	}
 	defer release()
 
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := beginMySQLReadOnlyTx(ctx, db)
 	if err != nil {
 		return nil, model.PageInfo{}, err
 	}
@@ -325,7 +325,7 @@ func (s *MySQLSchemaInspector) GetObjectDetails(ctx context.Context, dsn string,
 	}
 	defer release()
 
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := beginMySQLReadOnlyTx(ctx, db)
 	if err != nil {
 		return nil, err
 	}
@@ -363,7 +363,7 @@ func (s *MySQLSchemaInspector) GetTableDefinition(ctx context.Context, dsn strin
 	}
 	defer release()
 
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := beginMySQLReadOnlyTx(ctx, db)
 	if err != nil {
 		return nil, err
 	}

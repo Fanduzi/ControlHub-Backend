@@ -402,6 +402,15 @@ func All() []Operation {
 		{AuthenticatedRead, "GET", "/mcp/capabilities", "/mcp/capabilities"},
 		{FreshAnyRole, "POST", "/changes/sql-draft", "/changes/sql-draft"},
 		{AuthenticatedRead, "GET", "/query/disclosure-explain", "/query/disclosure-explain?targetResourceId=22&databaseName=orders&tableName=users"},
+		// Phase 6 (v1.12.0): Governed Asynchronous Data Export Tickets (fresh human operator sessions only; zero machine credentials).
+		{FreshAnyRole, "GET", "/data-exports", "/data-exports"},
+		{FreshAnyRole, "POST", "/data-exports", "/data-exports"},
+		{FreshAnyRole, "GET", "/data-exports/{id}", "/data-exports/1"},
+		{RouterAdmin, "POST", "/data-exports/{id}/approve", "/data-exports/1/approve"},
+		{RouterAdmin, "POST", "/data-exports/{id}/reject", "/data-exports/1/reject"},
+		{FreshAnyRole, "POST", "/data-exports/{id}/cancel", "/data-exports/1/cancel"},
+		{FreshAnyRole, "POST", "/data-exports/{id}/revoke", "/data-exports/1/revoke"},
+		{FreshAnyRole, "GET", "/data-exports/{id}/download", "/data-exports/1/download"},
 		// Conditional saved-statement mutations (38R, service-level scope/owner policy).
 		{ConditionalSavedStatementMutation, "POST", "/query-targets/{id}/saved-statements", "/query-targets/22/saved-statements"},
 		{ConditionalSavedStatementMutation, "PUT", "/query-targets/{id}/saved-statements/{statementId}", "/query-targets/22/saved-statements/1"},
