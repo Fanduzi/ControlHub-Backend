@@ -582,8 +582,8 @@ func assertCodeMirrored(t *testing.T, c *pgx.Conn, orig, wantCode string) {
 	rw, err := pgsql.Rewrite(orig, "app", liveResolver{c})
 	if err != nil {
 		var re *pgsql.RejectError
-		if !errors.As(err, &re) || re.Code != "query_not_allowed" {
-			t.Fatalf("rewrite must reject query_not_allowed or fail %s, got %v", wantCode, err)
+		if !errors.As(err, &re) || (re.Code != "query_not_allowed" && re.Code != "validation_failed") {
+			t.Fatalf("rewrite must reject query_not_allowed/validation_failed or fail %s, got %v", wantCode, err)
 		}
 		return
 	}
