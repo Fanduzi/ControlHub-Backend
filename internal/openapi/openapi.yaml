@@ -17780,17 +17780,24 @@ paths:
       summary: Inspect PostgreSQL table bloat, autovacuum health, unused indexes, and sequential-scan hotspots
       description: >
         Fresh operator-session-only read-only PostgreSQL system-catalog advisor
-        querying pg_stat_user_tables, pg_stat_user_indexes, pg_index, and
-        pg_constraint (strictly zero user row data and zero pg_stat_activity.query
-        or pg_stat_statements.query SQL text). Returns top-30 table bloat and
-        autovacuum health items with deterministic severity and quoted
-        VACUUM (ANALYZE) suggestions, top-30 unused non-primary/non-unique/non-constraint
+        querying pg_stat_user_tables, pg_stat_user_indexes, pg_index, pg_class,
+        and pg_constraint (strictly zero user row data and zero
+        pg_stat_activity.query or pg_stat_statements.query SQL text). Returns
+        top-30 table bloat and autovacuum health items (ordered by 2-decimal
+        rounded dead-tuple ratio descending, then dead tuples and table size)
+        with deterministic severity and quoted VACUUM (ANALYZE) suggestions,
+        top-30 unused non-primary/non-unique/non-constraint/non-partition-leaf
         indexes with DROP INDEX CONCURRENTLY suggestions, and top-20
-        sequential-scan hotspots. Enforces live AccessScope (404 out-of-scope),
-        fail-closed production MFA (403 mfa_enrollment_required), PostgreSQL-only
-        engine validation (400 validation_failed for non-PostgreSQL engines),
-        endpoint drift refusal (409 db_diag_target_drift), and whole-instance
-        detail redaction for scoped operators.
+        sequential-scan hotspots. Checks current_setting('track_counts') first
+        and withholds count-dependent unused-index drop candidates (returning
+        empty unusedIndexes and zero unusedIndexReclaimableBytes), hotspot
+        entries, and bloat recommendations when statistics tracking is disabled.
+        Enforces live AccessScope (404 out-of-scope), fail-closed production MFA
+        (403 mfa_enrollment_required), production target verified-TLS and
+        least-privilege checks, PostgreSQL-only engine validation (400
+        validation_failed for non-PostgreSQL engines), endpoint drift refusal
+        (409 db_diag_target_drift), and whole-instance detail redaction for
+        scoped operators.
       tags: [Database Diagnostics]
       security:
         - bearerAuth: []

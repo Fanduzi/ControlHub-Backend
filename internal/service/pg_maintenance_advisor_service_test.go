@@ -284,7 +284,7 @@ func TestGetPGMaintenanceAdvisor_ValidationErrorsAndSecurityGates(t *testing.T) 
 
 	t.Run("overprivileged PG credential in production returns ErrDBDiagCredentialOverprivileged", func(t *testing.T) {
 		svc, _, col := newTestPGAdvisorService(t, model.DBDiagEnginePostgreSQL, "production")
-		svc.cfg.IsProduction = true
+		svc.cfg.IsProduction = false
 		col.err = dbdiag.ErrCredentialOverprivileged
 		prodCtx := WithActorMFAState(context.Background(), true, true)
 		_, err := svc.GetPGMaintenanceAdvisor(prodCtx, admin, 101)
@@ -292,7 +292,80 @@ func TestGetPGMaintenanceAdvisor_ValidationErrorsAndSecurityGates(t *testing.T) 
 			t.Fatalf("err = %v, want ErrDBDiagCredentialOverprivileged", err)
 		}
 		if !col.lastPolicy.IsProduction {
-			t.Fatal("expected policy.IsProduction=true when service runs in production mode")
+			t.Fatal("expected policy.IsProduction=true for production target even when cfg.IsProduction=false")
+		}
+	})
+
+	t.Run("policy.IsProduction follows target tier when deployment cfg.IsProduction is false", func(t *testing.T) {
+		cases := []struct {
+			name           string
+			cfgIsProd      bool
+			tier           string
+			wantPolicyProd bool
+			wantTimeout    time.Duration
+		}{
+			{
+				name:           "nonprod deployment + production tier enforces production policy",
+				cfgIsProd:      false,
+				tier:           "production",
+				wantPolicyProd: true,
+				wantTimeout:    dbDiagProdTimeout,
+			},
+			{
+				name:           "nonprod deployment + missing tier fails closed to production policy",
+				cfgIsProd:      false,
+				tier:           "",
+				wantPolicyProd: true,
+				wantTimeout:    dbDiagProdTimeout,
+			},
+			{
+				name:           "nonprod deployment + staging tier uses nonproduction policy",
+				cfgIsProd:      false,
+				tier:           "staging",
+				wantPolicyProd: false,
+				wantTimeout:    dbDiagNonProdTimeout,
+			},
+			{
+				name:           "production deployment + staging tier keeps production policy",
+				cfgIsProd:      true,
+				tier:           "staging",
+				wantPolicyProd: true,
+				wantTimeout:    dbDiagProdTimeout,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				svc, _, col := newTestPGAdvisorService(t, model.DBDiagEnginePostgreSQL, tc.tier)
+				svc.cfg.IsProduction = tc.cfgIsProd
+				ctx := WithActorMFAState(context.Background(), true, true)
+				if _, err := svc.GetPGMaintenanceAdvisor(ctx, admin, 101); err != nil {
+					t.Fatalf("GetPGMaintenanceAdvisor: %v", err)
+				}
+				if col.calls != 1 {
+					t.Fatalf("collector calls = %d, want 1", col.calls)
+				}
+				if col.lastPolicy.IsProduction != tc.wantPolicyProd {
+					t.Fatalf("policy.IsProduction = %v, want %v", col.lastPolicy.IsProduction, tc.wantPolicyProd)
+				}
+				if col.lastPolicy.MaxTimeout != tc.wantTimeout {
+					t.Fatalf("policy.MaxTimeout = %v, want %v", col.lastPolicy.MaxTimeout, tc.wantTimeout)
+				}
+			})
+		}
+	})
+
+	t.Run("plaintext DSN rejected for production target when cfg.IsProduction is false", func(t *testing.T) {
+		svc, _, col := newTestPGAdvisorService(t, model.DBDiagEnginePostgreSQL, "production")
+		svc.cfg.IsProduction = false
+		col.err = dbdiag.ErrDSNTLSRequired
+		prodCtx := WithActorMFAState(context.Background(), true, true)
+		_, err := svc.GetPGMaintenanceAdvisor(prodCtx, admin, 101)
+		if !errors.Is(err, ErrValidationFailed) {
+			t.Fatalf("err = %v, want ErrValidationFailed", err)
+		}
+		if !col.lastPolicy.IsProduction {
+			t.Fatal("expected policy.IsProduction=true when target tier is production")
 		}
 	})
 }

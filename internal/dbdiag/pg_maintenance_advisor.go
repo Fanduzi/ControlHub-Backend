@@ -28,7 +28,7 @@ type RawPGTableMaintenance struct {
 }
 
 // RawPGUnusedIndex holds raw read-only statistics from pg_stat_user_indexes
-// joined with pg_index and pg_constraint.
+// joined with pg_index, pg_class, and pg_constraint.
 type RawPGUnusedIndex struct {
 	SchemaName     string
 	TableName      string
@@ -37,6 +37,7 @@ type RawPGUnusedIndex struct {
 	IdxScan        uint64
 	IsUnique       bool
 	IsPrimary      bool
+	IsPartition    bool
 }
 
 // RawPGSeqScanHotspot holds raw read-only sequential-scan statistics from
@@ -53,11 +54,100 @@ type RawPGSeqScanHotspot struct {
 // PGMaintenanceAdvisorResult carries the bounded catalog snapshot collected from
 // a live PostgreSQL diagnostic target.
 type PGMaintenanceAdvisorResult struct {
-	CollectedAt     time.Time
-	Tables          []RawPGTableMaintenance
-	UnusedIndexes   []RawPGUnusedIndex
-	SeqScanHotspots []RawPGSeqScanHotspot
+	CollectedAt         time.Time
+	TrackCountsDisabled bool
+	Tables              []RawPGTableMaintenance
+	UnusedIndexes       []RawPGUnusedIndex
+	SeqScanHotspots     []RawPGSeqScanHotspot
 }
+
+const (
+	pgTrackCountsQuery = `SELECT pg_catalog.current_setting('track_counts')`
+
+	pgTableMaintenanceQuery = `
+		SELECT COALESCE(s.schemaname::text, ''),
+		       COALESCE(s.relname::text, ''),
+		       GREATEST(COALESCE(s.n_live_tup, 0), 0)::bigint,
+		       GREATEST(COALESCE(s.n_dead_tup, 0), 0)::bigint,
+		       GREATEST(COALESCE(pg_catalog.pg_total_relation_size(s.relid), 0), 0)::bigint,
+		       GREATEST(COALESCE(s.seq_scan, 0), 0)::bigint,
+		       GREATEST(COALESCE(s.idx_scan, 0), 0)::bigint,
+		       s.last_vacuum,
+		       s.last_autovacuum,
+		       GREATEST(s.last_analyze, s.last_autoanalyze)
+		FROM pg_catalog.pg_stat_user_tables s
+		WHERE COALESCE(s.schemaname::text, '') NOT IN ('pg_catalog', 'information_schema')
+		  AND NOT pg_catalog.starts_with(COALESCE(s.schemaname::text, ''), 'pg_toast')
+		  AND NOT pg_catalog.starts_with(COALESCE(s.schemaname::text, ''), 'pg_temp')
+		ORDER BY
+		    CASE
+		        WHEN GREATEST(COALESCE(s.n_live_tup, 0), 0)::numeric + GREATEST(COALESCE(s.n_dead_tup, 0), 0)::numeric > 0
+		            THEN pg_catalog.round(
+		                (GREATEST(COALESCE(s.n_dead_tup, 0), 0)::numeric * 100) /
+		                (GREATEST(COALESCE(s.n_live_tup, 0), 0)::numeric + GREATEST(COALESCE(s.n_dead_tup, 0), 0)::numeric),
+		                2
+		            )
+		        ELSE 0::numeric
+		    END DESC,
+		    GREATEST(COALESCE(s.n_dead_tup, 0), 0) DESC,
+		    GREATEST(COALESCE(pg_catalog.pg_total_relation_size(s.relid), 0), 0) DESC,
+		    COALESCE(s.schemaname::text, '') COLLATE "C" ASC,
+		    COALESCE(s.relname::text, '') COLLATE "C" ASC
+		LIMIT $1
+	`
+
+	pgUnusedIndexesQuery = `
+		SELECT COALESCE(s.schemaname::text, ''),
+		       COALESCE(s.relname::text, ''),
+		       COALESCE(s.indexrelname::text, ''),
+		       GREATEST(COALESCE(pg_catalog.pg_relation_size(s.indexrelid), 0), 0)::bigint,
+		       GREATEST(COALESCE(s.idx_scan, 0), 0)::bigint,
+		       COALESCE(i.indisunique, false),
+		       COALESCE(i.indisprimary, false),
+		       COALESCE(ic.relispartition, false)
+		FROM pg_catalog.pg_stat_user_indexes s
+		JOIN pg_catalog.pg_index i ON i.indexrelid = s.indexrelid
+		JOIN pg_catalog.pg_class ic ON ic.oid = s.indexrelid
+		WHERE COALESCE(s.idx_scan, 0) = 0
+		  AND NOT COALESCE(i.indisprimary, false)
+		  AND NOT COALESCE(i.indisunique, false)
+		  AND NOT COALESCE(ic.relispartition, false)
+		  AND NOT EXISTS (
+		      SELECT 1
+		      FROM pg_catalog.pg_constraint c
+		      WHERE c.conindid = i.indexrelid
+		  )
+		  AND COALESCE(s.schemaname::text, '') NOT IN ('pg_catalog', 'information_schema')
+		  AND NOT pg_catalog.starts_with(COALESCE(s.schemaname::text, ''), 'pg_toast')
+		  AND NOT pg_catalog.starts_with(COALESCE(s.schemaname::text, ''), 'pg_temp')
+		ORDER BY GREATEST(COALESCE(pg_catalog.pg_relation_size(s.indexrelid), 0), 0) DESC,
+		         COALESCE(s.schemaname::text, '') COLLATE "C" ASC,
+		         COALESCE(s.relname::text, '') COLLATE "C" ASC,
+		         COALESCE(s.indexrelname::text, '') COLLATE "C" ASC
+		LIMIT $1
+	`
+
+	pgSeqScanHotspotsQuery = `
+		SELECT COALESCE(s.schemaname::text, ''),
+		       COALESCE(s.relname::text, ''),
+		       GREATEST(COALESCE(s.n_live_tup, 0), 0)::bigint,
+		       GREATEST(COALESCE(s.seq_scan, 0), 0)::bigint,
+		       GREATEST(COALESCE(s.idx_scan, 0), 0)::bigint,
+		       GREATEST(COALESCE(pg_catalog.pg_total_relation_size(s.relid), 0), 0)::bigint
+		FROM pg_catalog.pg_stat_user_tables s
+		WHERE GREATEST(COALESCE(s.seq_scan, 0), 0) > 100
+		  AND GREATEST(COALESCE(s.n_live_tup, 0), 0) >= 10000
+		  AND GREATEST(COALESCE(s.seq_scan, 0), 0)::numeric > GREATEST(COALESCE(s.idx_scan, 0), 0)::numeric * 3
+		  AND COALESCE(s.schemaname::text, '') NOT IN ('pg_catalog', 'information_schema')
+		  AND NOT pg_catalog.starts_with(COALESCE(s.schemaname::text, ''), 'pg_toast')
+		  AND NOT pg_catalog.starts_with(COALESCE(s.schemaname::text, ''), 'pg_temp')
+		ORDER BY GREATEST(COALESCE(s.seq_scan, 0), 0) DESC,
+		         GREATEST(COALESCE(s.n_live_tup, 0), 0) DESC,
+		         COALESCE(s.schemaname::text, '') COLLATE "C" ASC,
+		         COALESCE(s.relname::text, '') COLLATE "C" ASC
+		LIMIT $1
+	`
+)
 
 // CollectPGMaintenanceAdvisor dispatches the PostgreSQL maintenance & index
 // advisor probe to the hardened PostgreSQL collector.
@@ -73,8 +163,9 @@ func (m *MultiEngineCollector) CollectPGMaintenanceAdvisor(
 // CollectPGMaintenanceAdvisor opens a host/port-pinned read-only PostgreSQL
 // connection (default_transaction_read_only=on, statement_timeout<=5s) and
 // executes strictly read-only catalog queries against pg_stat_user_tables,
-// pg_stat_user_indexes, pg_index, and pg_constraint. It NEVER reads user table
-// rows or pg_stat_activity.query / pg_stat_statements.query text.
+// pg_stat_user_indexes, pg_index, pg_class, and pg_constraint after verifying
+// current_setting('track_counts'). It NEVER reads user table rows or
+// pg_stat_activity.query / pg_stat_statements.query text.
 func (c *PGCollector) CollectPGMaintenanceAdvisor(
 	ctx context.Context,
 	rawDSN string,
@@ -109,25 +200,59 @@ func (c *PGCollector) CollectPGMaintenanceAdvisor(
 		return PGMaintenanceAdvisorResult{}, ErrTargetUnreachable
 	}
 
-	tables, err := collectPGTableMaintenanceTx(ctx, tx)
-	if err != nil || ctx.Err() != nil {
-		return PGMaintenanceAdvisorResult{}, ErrTargetUnreachable
-	}
-	unusedIndexes, err := collectPGUnusedIndexesTx(ctx, tx)
-	if err != nil || ctx.Err() != nil {
-		return PGMaintenanceAdvisorResult{}, ErrTargetUnreachable
-	}
-	seqScanHotspots, err := collectPGSeqScanHotspotsTx(ctx, tx)
+	trackCountsOn, err := collectPGTrackCountsEnabledTx(ctx, tx)
 	if err != nil || ctx.Err() != nil {
 		return PGMaintenanceAdvisorResult{}, ErrTargetUnreachable
 	}
 
+	tables, err := collectPGTableMaintenanceTx(ctx, tx)
+	if err != nil || ctx.Err() != nil {
+		return PGMaintenanceAdvisorResult{}, ErrTargetUnreachable
+	}
+
+	unusedIndexes := []RawPGUnusedIndex{}
+	seqScanHotspots := []RawPGSeqScanHotspot{}
+	if trackCountsOn {
+		unusedIndexes, err = collectPGUnusedIndexesTx(ctx, tx)
+		if err != nil || ctx.Err() != nil {
+			return PGMaintenanceAdvisorResult{}, ErrTargetUnreachable
+		}
+		seqScanHotspots, err = collectPGSeqScanHotspotsTx(ctx, tx)
+		if err != nil || ctx.Err() != nil {
+			return PGMaintenanceAdvisorResult{}, ErrTargetUnreachable
+		}
+	}
+
 	return PGMaintenanceAdvisorResult{
-		CollectedAt:     now,
-		Tables:          tables,
-		UnusedIndexes:   unusedIndexes,
-		SeqScanHotspots: seqScanHotspots,
+		CollectedAt:         now,
+		TrackCountsDisabled: !trackCountsOn,
+		Tables:              tables,
+		UnusedIndexes:       unusedIndexes,
+		SeqScanHotspots:     seqScanHotspots,
 	}, nil
+}
+
+func collectPGTrackCountsEnabledTx(ctx context.Context, tx pgx.Tx) (bool, error) {
+	sub, err := tx.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = sub.Rollback(context.Background()) }()
+
+	var setting string
+	if err := sub.QueryRow(ctx, pgTrackCountsQuery).Scan(&setting); err != nil {
+		if ctx.Err() != nil || isPGTransportOrTimeoutError(err) {
+			return false, err
+		}
+		if isPGPermissionDenied(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if err := sub.Commit(ctx); err != nil {
+		return false, err
+	}
+	return strings.ToLower(strings.TrimSpace(setting)) == "on", nil
 }
 
 func collectPGTableMaintenanceTx(ctx context.Context, tx pgx.Tx) ([]RawPGTableMaintenance, error) {
@@ -137,65 +262,7 @@ func collectPGTableMaintenanceTx(ctx context.Context, tx pgx.Tx) ([]RawPGTableMa
 	}
 	defer func() { _ = sub.Rollback(context.Background()) }()
 
-	rows, err := sub.Query(ctx, `
-		SELECT COALESCE(s.schemaname, ''),
-		       COALESCE(s.relname, ''),
-		       GREATEST(COALESCE(s.n_live_tup, 0), 0)::bigint,
-		       GREATEST(COALESCE(s.n_dead_tup, 0), 0)::bigint,
-		       GREATEST(COALESCE(pg_catalog.pg_total_relation_size(s.relid), 0), 0)::bigint,
-		       GREATEST(COALESCE(s.seq_scan, 0), 0)::bigint,
-		       GREATEST(COALESCE(s.idx_scan, 0), 0)::bigint,
-		       s.last_vacuum,
-		       s.last_autovacuum,
-		       GREATEST(s.last_analyze, s.last_autoanalyze)
-		FROM pg_catalog.pg_stat_user_tables s
-		WHERE COALESCE(s.schemaname, '') NOT IN ('pg_catalog', 'information_schema')
-		  AND COALESCE(s.schemaname, '') NOT LIKE 'pg_toast%'
-		  AND COALESCE(s.schemaname, '') NOT LIKE 'pg_temp%'
-		ORDER BY
-		    CASE
-		        WHEN GREATEST(COALESCE(s.n_dead_tup, 0), 0) >= 100000
-		             AND (GREATEST(COALESCE(s.n_live_tup, 0), 0) + GREATEST(COALESCE(s.n_dead_tup, 0), 0)) > 0
-		             AND (GREATEST(COALESCE(s.n_dead_tup, 0), 0)::double precision /
-		                  (GREATEST(COALESCE(s.n_live_tup, 0), 0) + GREATEST(COALESCE(s.n_dead_tup, 0), 0))::double precision) * 100.0 >= 10.0
-		            THEN 3
-		        WHEN GREATEST(COALESCE(s.n_dead_tup, 0), 0) >= 10000
-		             AND (GREATEST(COALESCE(s.n_live_tup, 0), 0) + GREATEST(COALESCE(s.n_dead_tup, 0), 0)) > 0
-		             AND (GREATEST(COALESCE(s.n_dead_tup, 0), 0)::double precision /
-		                  (GREATEST(COALESCE(s.n_live_tup, 0), 0) + GREATEST(COALESCE(s.n_dead_tup, 0), 0))::double precision) * 100.0 >= 20.0
-		            THEN 3
-		        WHEN GREATEST(COALESCE(s.n_dead_tup, 0), 0) >= 1000
-		             AND (GREATEST(COALESCE(s.n_live_tup, 0), 0) + GREATEST(COALESCE(s.n_dead_tup, 0), 0)) > 0
-		             AND (GREATEST(COALESCE(s.n_dead_tup, 0), 0)::double precision /
-		                  (GREATEST(COALESCE(s.n_live_tup, 0), 0) + GREATEST(COALESCE(s.n_dead_tup, 0), 0))::double precision) * 100.0 >= 10.0
-		            THEN 2
-		        WHEN GREATEST(COALESCE(s.n_dead_tup, 0), 0) >= 10000
-		             AND (GREATEST(COALESCE(s.n_live_tup, 0), 0) + GREATEST(COALESCE(s.n_dead_tup, 0), 0)) > 0
-		             AND (GREATEST(COALESCE(s.n_dead_tup, 0), 0)::double precision /
-		                  (GREATEST(COALESCE(s.n_live_tup, 0), 0) + GREATEST(COALESCE(s.n_dead_tup, 0), 0))::double precision) * 100.0 >= 5.0
-		            THEN 2
-		        WHEN GREATEST(s.last_analyze, s.last_autoanalyze) IS NULL
-		             AND s.last_vacuum IS NULL
-		             AND s.last_autovacuum IS NULL
-		             AND GREATEST(COALESCE(s.n_live_tup, 0), 0) >= 10000
-		            THEN 2
-		        WHEN GREATEST(COALESCE(s.seq_scan, 0), 0) > 100
-		             AND GREATEST(COALESCE(s.n_live_tup, 0), 0) >= 10000
-		             AND GREATEST(COALESCE(s.seq_scan, 0), 0)::numeric > GREATEST(COALESCE(s.idx_scan, 0), 0)::numeric * 3
-		            THEN 1
-		        ELSE 0
-		    END DESC,
-		    GREATEST(COALESCE(s.n_dead_tup, 0), 0) DESC,
-		    CASE
-		        WHEN (GREATEST(COALESCE(s.n_live_tup, 0), 0) + GREATEST(COALESCE(s.n_dead_tup, 0), 0)) > 0
-		            THEN GREATEST(COALESCE(s.n_dead_tup, 0), 0)::double precision /
-		                 (GREATEST(COALESCE(s.n_live_tup, 0), 0) + GREATEST(COALESCE(s.n_dead_tup, 0), 0))::double precision
-		        ELSE 0
-		    END DESC,
-		    COALESCE(s.schemaname, '') ASC,
-		    COALESCE(s.relname, '') ASC
-		LIMIT $1
-	`, model.PGAdvisorMaxTables)
+	rows, err := sub.Query(ctx, pgTableMaintenanceQuery, model.PGAdvisorMaxTables)
 	if err != nil {
 		if ctx.Err() != nil || isPGTransportOrTimeoutError(err) {
 			return nil, err
@@ -260,33 +327,7 @@ func collectPGUnusedIndexesTx(ctx context.Context, tx pgx.Tx) ([]RawPGUnusedInde
 	}
 	defer func() { _ = sub.Rollback(context.Background()) }()
 
-	rows, err := sub.Query(ctx, `
-		SELECT COALESCE(s.schemaname, ''),
-		       COALESCE(s.relname, ''),
-		       COALESCE(s.indexrelname, ''),
-		       GREATEST(COALESCE(pg_catalog.pg_relation_size(s.indexrelid), 0), 0)::bigint,
-		       GREATEST(COALESCE(s.idx_scan, 0), 0)::bigint,
-		       COALESCE(i.indisunique, false),
-		       COALESCE(i.indisprimary, false)
-		FROM pg_catalog.pg_stat_user_indexes s
-		JOIN pg_catalog.pg_index i ON i.indexrelid = s.indexrelid
-		WHERE COALESCE(s.idx_scan, 0) = 0
-		  AND NOT COALESCE(i.indisprimary, false)
-		  AND NOT COALESCE(i.indisunique, false)
-		  AND NOT EXISTS (
-		      SELECT 1
-		      FROM pg_catalog.pg_constraint c
-		      WHERE c.conindid = i.indexrelid
-		  )
-		  AND COALESCE(s.schemaname, '') NOT IN ('pg_catalog', 'information_schema')
-		  AND COALESCE(s.schemaname, '') NOT LIKE 'pg_toast%'
-		  AND COALESCE(s.schemaname, '') NOT LIKE 'pg_temp%'
-		ORDER BY GREATEST(COALESCE(pg_catalog.pg_relation_size(s.indexrelid), 0), 0) DESC,
-		         COALESCE(s.schemaname, '') ASC,
-		         COALESCE(s.relname, '') ASC,
-		         COALESCE(s.indexrelname, '') ASC
-		LIMIT $1
-	`, model.PGAdvisorMaxUnusedIndexes)
+	rows, err := sub.Query(ctx, pgUnusedIndexesQuery, model.PGAdvisorMaxUnusedIndexes)
 	if err != nil {
 		if ctx.Err() != nil || isPGTransportOrTimeoutError(err) {
 			return nil, err
@@ -303,11 +344,11 @@ func collectPGUnusedIndexesTx(ctx context.Context, tx pgx.Tx) ([]RawPGUnusedInde
 		var (
 			schemaName, tableName, indexName string
 			sizeBytes, idxSc                 int64
-			isUnique, isPrimary              bool
+			isUnique, isPrimary, isPartition bool
 		)
 		if scanErr := rows.Scan(
 			&schemaName, &tableName, &indexName,
-			&sizeBytes, &idxSc, &isUnique, &isPrimary,
+			&sizeBytes, &idxSc, &isUnique, &isPrimary, &isPartition,
 		); scanErr != nil {
 			return nil, scanErr
 		}
@@ -319,6 +360,7 @@ func collectPGUnusedIndexesTx(ctx context.Context, tx pgx.Tx) ([]RawPGUnusedInde
 			IdxScan:        nonNegUint64(idxSc),
 			IsUnique:       isUnique,
 			IsPrimary:      isPrimary,
+			IsPartition:    isPartition,
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -337,26 +379,7 @@ func collectPGSeqScanHotspotsTx(ctx context.Context, tx pgx.Tx) ([]RawPGSeqScanH
 	}
 	defer func() { _ = sub.Rollback(context.Background()) }()
 
-	rows, err := sub.Query(ctx, `
-		SELECT COALESCE(s.schemaname, ''),
-		       COALESCE(s.relname, ''),
-		       GREATEST(COALESCE(s.n_live_tup, 0), 0)::bigint,
-		       GREATEST(COALESCE(s.seq_scan, 0), 0)::bigint,
-		       GREATEST(COALESCE(s.idx_scan, 0), 0)::bigint,
-		       GREATEST(COALESCE(pg_catalog.pg_total_relation_size(s.relid), 0), 0)::bigint
-		FROM pg_catalog.pg_stat_user_tables s
-		WHERE GREATEST(COALESCE(s.seq_scan, 0), 0) > 100
-		  AND GREATEST(COALESCE(s.n_live_tup, 0), 0) >= 10000
-		  AND GREATEST(COALESCE(s.seq_scan, 0), 0)::numeric > GREATEST(COALESCE(s.idx_scan, 0), 0)::numeric * 3
-		  AND COALESCE(s.schemaname, '') NOT IN ('pg_catalog', 'information_schema')
-		  AND COALESCE(s.schemaname, '') NOT LIKE 'pg_toast%'
-		  AND COALESCE(s.schemaname, '') NOT LIKE 'pg_temp%'
-		ORDER BY GREATEST(COALESCE(s.seq_scan, 0), 0) DESC,
-		         GREATEST(COALESCE(s.n_live_tup, 0), 0) DESC,
-		         COALESCE(s.schemaname, '') ASC,
-		         COALESCE(s.relname, '') ASC
-		LIMIT $1
-	`, model.PGAdvisorMaxSeqScanHotspots)
+	rows, err := sub.Query(ctx, pgSeqScanHotspotsQuery, model.PGAdvisorMaxSeqScanHotspots)
 	if err != nil {
 		if ctx.Err() != nil || isPGTransportOrTimeoutError(err) {
 			return nil, err
@@ -411,17 +434,30 @@ func EvaluatePGMaintenanceAdvisor(
 		if isPGSystemSchemaName(raw.SchemaName) {
 			continue
 		}
-		ratioPct, severity, action, suggestedSQL := model.ClassifyPGTableMaintenance(
-			raw.SchemaName,
-			raw.TableName,
-			raw.LiveTuples,
-			raw.DeadTuples,
-			raw.SeqScan,
-			raw.IdxScan,
-			raw.LastVacuumAt,
-			raw.LastAutovacuumAt,
-			raw.LastAnalyzeAt,
+		var (
+			ratioPct     float64
+			severity     string
+			action       string
+			suggestedSQL string
 		)
+		if res.TrackCountsDisabled {
+			ratioPct = model.ComputePGDeadTupleRatioPct(raw.LiveTuples, raw.DeadTuples)
+			severity = model.PGAdvisorSeverityHealthy
+			action = model.PGAdvisorActionNone
+			suggestedSQL = ""
+		} else {
+			ratioPct, severity, action, suggestedSQL = model.ClassifyPGTableMaintenance(
+				raw.SchemaName,
+				raw.TableName,
+				raw.LiveTuples,
+				raw.DeadTuples,
+				raw.SeqScan,
+				raw.IdxScan,
+				raw.LastVacuumAt,
+				raw.LastAutovacuumAt,
+				raw.LastAnalyzeAt,
+			)
+		}
 		tables = append(tables, model.PGTableMaintenanceItem{
 			SchemaName:        raw.SchemaName,
 			TableName:         raw.TableName,
@@ -440,16 +476,14 @@ func EvaluatePGMaintenanceAdvisor(
 		})
 	}
 	sort.Slice(tables, func(i, j int) bool {
-		ri := pgTableSeverityRank(tables[i].Severity, tables[i].RecommendedAction)
-		rj := pgTableSeverityRank(tables[j].Severity, tables[j].RecommendedAction)
-		if ri != rj {
-			return ri > rj
+		if tables[i].DeadTupleRatioPct != tables[j].DeadTupleRatioPct {
+			return tables[i].DeadTupleRatioPct > tables[j].DeadTupleRatioPct
 		}
 		if tables[i].DeadTuples != tables[j].DeadTuples {
 			return tables[i].DeadTuples > tables[j].DeadTuples
 		}
-		if tables[i].DeadTupleRatioPct != tables[j].DeadTupleRatioPct {
-			return tables[i].DeadTupleRatioPct > tables[j].DeadTupleRatioPct
+		if tables[i].TableSizeBytes != tables[j].TableSizeBytes {
+			return tables[i].TableSizeBytes > tables[j].TableSizeBytes
 		}
 		if tables[i].SchemaName != tables[j].SchemaName {
 			return tables[i].SchemaName < tables[j].SchemaName
@@ -461,89 +495,93 @@ func EvaluatePGMaintenanceAdvisor(
 	}
 
 	unused := make([]model.PGUnusedIndexItem, 0, len(res.UnusedIndexes))
-	for _, raw := range res.UnusedIndexes {
-		if isPGSystemSchemaName(raw.SchemaName) {
-			continue
+	if !res.TrackCountsDisabled {
+		for _, raw := range res.UnusedIndexes {
+			if isPGSystemSchemaName(raw.SchemaName) {
+				continue
+			}
+			if raw.IdxScan != 0 || raw.IsPrimary || raw.IsUnique || raw.IsPartition {
+				continue
+			}
+			unused = append(unused, model.PGUnusedIndexItem{
+				SchemaName:     raw.SchemaName,
+				TableName:      raw.TableName,
+				IndexName:      raw.IndexName,
+				IndexSizeBytes: raw.IndexSizeBytes,
+				IdxScan:        raw.IdxScan,
+				IsUnique:       raw.IsUnique,
+				IsPrimary:      raw.IsPrimary,
+				SuggestedSQL:   model.FormatPGDropIndexConcurrentlySQL(raw.SchemaName, raw.IndexName),
+			})
 		}
-		if raw.IdxScan != 0 || raw.IsPrimary || raw.IsUnique {
-			continue
-		}
-		unused = append(unused, model.PGUnusedIndexItem{
-			SchemaName:     raw.SchemaName,
-			TableName:      raw.TableName,
-			IndexName:      raw.IndexName,
-			IndexSizeBytes: raw.IndexSizeBytes,
-			IdxScan:        raw.IdxScan,
-			IsUnique:       raw.IsUnique,
-			IsPrimary:      raw.IsPrimary,
-			SuggestedSQL:   model.FormatPGDropIndexConcurrentlySQL(raw.SchemaName, raw.IndexName),
+		sort.Slice(unused, func(i, j int) bool {
+			if unused[i].IndexSizeBytes != unused[j].IndexSizeBytes {
+				return unused[i].IndexSizeBytes > unused[j].IndexSizeBytes
+			}
+			if unused[i].SchemaName != unused[j].SchemaName {
+				return unused[i].SchemaName < unused[j].SchemaName
+			}
+			if unused[i].TableName != unused[j].TableName {
+				return unused[i].TableName < unused[j].TableName
+			}
+			return unused[i].IndexName < unused[j].IndexName
 		})
-	}
-	sort.Slice(unused, func(i, j int) bool {
-		if unused[i].IndexSizeBytes != unused[j].IndexSizeBytes {
-			return unused[i].IndexSizeBytes > unused[j].IndexSizeBytes
+		if len(unused) > model.PGAdvisorMaxUnusedIndexes {
+			unused = unused[:model.PGAdvisorMaxUnusedIndexes]
 		}
-		if unused[i].SchemaName != unused[j].SchemaName {
-			return unused[i].SchemaName < unused[j].SchemaName
-		}
-		if unused[i].TableName != unused[j].TableName {
-			return unused[i].TableName < unused[j].TableName
-		}
-		return unused[i].IndexName < unused[j].IndexName
-	})
-	if len(unused) > model.PGAdvisorMaxUnusedIndexes {
-		unused = unused[:model.PGAdvisorMaxUnusedIndexes]
 	}
 
-	type tblKey struct {
-		schema string
-		table  string
-	}
-	seenHotspot := make(map[tblKey]struct{}, len(res.SeqScanHotspots))
 	hotspots := make([]model.PGSeqScanHotspotItem, 0, len(res.SeqScanHotspots))
-	addHotspot := func(schemaName, tableName string, liveTuples, seqScan, idxScan, tableSizeBytes uint64) {
-		if isPGSystemSchemaName(schemaName) {
-			return
+	if !res.TrackCountsDisabled {
+		type tblKey struct {
+			schema string
+			table  string
 		}
-		if !model.IsPGSeqScanHotspot(liveTuples, seqScan, idxScan) {
-			return
+		seenHotspot := make(map[tblKey]struct{}, len(res.SeqScanHotspots))
+		addHotspot := func(schemaName, tableName string, liveTuples, seqScan, idxScan, tableSizeBytes uint64) {
+			if isPGSystemSchemaName(schemaName) {
+				return
+			}
+			if !model.IsPGSeqScanHotspot(liveTuples, seqScan, idxScan) {
+				return
+			}
+			k := tblKey{schema: schemaName, table: tableName}
+			if _, dup := seenHotspot[k]; dup {
+				return
+			}
+			seenHotspot[k] = struct{}{}
+			hotspots = append(hotspots, model.PGSeqScanHotspotItem{
+				SchemaName:     schemaName,
+				TableName:      tableName,
+				LiveTuples:     liveTuples,
+				SeqScan:        seqScan,
+				IdxScan:        idxScan,
+				SeqScanPct:     model.ComputePGSeqScanPct(seqScan, idxScan),
+				TableSizeBytes: tableSizeBytes,
+				Guidance:       model.BuildPGSeqScanGuidance(idxScan),
+			})
 		}
-		k := tblKey{schema: schemaName, table: tableName}
-		if _, dup := seenHotspot[k]; dup {
-			return
+		for _, raw := range res.SeqScanHotspots {
+			addHotspot(raw.SchemaName, raw.TableName, raw.LiveTuples, raw.SeqScan, raw.IdxScan, raw.TableSizeBytes)
 		}
-		seenHotspot[k] = struct{}{}
-		hotspots = append(hotspots, model.PGSeqScanHotspotItem{
-			SchemaName:     schemaName,
-			TableName:      tableName,
-			LiveTuples:     liveTuples,
-			SeqScan:        seqScan,
-			IdxScan:        idxScan,
-			SeqScanPct:     model.ComputePGSeqScanPct(seqScan, idxScan),
-			TableSizeBytes: tableSizeBytes,
-			Guidance:       model.BuildPGSeqScanGuidance(idxScan),
+		for _, raw := range res.Tables {
+			addHotspot(raw.SchemaName, raw.TableName, raw.LiveTuples, raw.SeqScan, raw.IdxScan, raw.TableSizeBytes)
+		}
+		sort.Slice(hotspots, func(i, j int) bool {
+			if hotspots[i].SeqScan != hotspots[j].SeqScan {
+				return hotspots[i].SeqScan > hotspots[j].SeqScan
+			}
+			if hotspots[i].LiveTuples != hotspots[j].LiveTuples {
+				return hotspots[i].LiveTuples > hotspots[j].LiveTuples
+			}
+			if hotspots[i].SchemaName != hotspots[j].SchemaName {
+				return hotspots[i].SchemaName < hotspots[j].SchemaName
+			}
+			return hotspots[i].TableName < hotspots[j].TableName
 		})
-	}
-	for _, raw := range res.SeqScanHotspots {
-		addHotspot(raw.SchemaName, raw.TableName, raw.LiveTuples, raw.SeqScan, raw.IdxScan, raw.TableSizeBytes)
-	}
-	for _, raw := range res.Tables {
-		addHotspot(raw.SchemaName, raw.TableName, raw.LiveTuples, raw.SeqScan, raw.IdxScan, raw.TableSizeBytes)
-	}
-	sort.Slice(hotspots, func(i, j int) bool {
-		if hotspots[i].SeqScan != hotspots[j].SeqScan {
-			return hotspots[i].SeqScan > hotspots[j].SeqScan
+		if len(hotspots) > model.PGAdvisorMaxSeqScanHotspots {
+			hotspots = hotspots[:model.PGAdvisorMaxSeqScanHotspots]
 		}
-		if hotspots[i].LiveTuples != hotspots[j].LiveTuples {
-			return hotspots[i].LiveTuples > hotspots[j].LiveTuples
-		}
-		if hotspots[i].SchemaName != hotspots[j].SchemaName {
-			return hotspots[i].SchemaName < hotspots[j].SchemaName
-		}
-		return hotspots[i].TableName < hotspots[j].TableName
-	})
-	if len(hotspots) > model.PGAdvisorMaxSeqScanHotspots {
-		hotspots = hotspots[:model.PGAdvisorMaxSeqScanHotspots]
 	}
 
 	summary := model.PGMaintenanceAdvisorSummary{
@@ -577,26 +615,11 @@ func EvaluatePGMaintenanceAdvisor(
 	}
 }
 
-func pgTableSeverityRank(severity, action string) int {
-	switch severity {
-	case model.PGAdvisorSeverityCritical:
-		return 3
-	case model.PGAdvisorSeverityWarning:
-		if action == model.PGAdvisorActionVacuumAnalyze {
-			return 2
-		}
-		return 1
-	default:
-		return 0
-	}
-}
-
 func isPGSystemSchemaName(schema string) bool {
-	s := strings.ToLower(strings.TrimSpace(schema))
-	return s == "pg_catalog" ||
-		s == "information_schema" ||
-		strings.HasPrefix(s, "pg_toast") ||
-		strings.HasPrefix(s, "pg_temp")
+	return schema == "pg_catalog" ||
+		schema == "information_schema" ||
+		strings.HasPrefix(schema, "pg_toast") ||
+		strings.HasPrefix(schema, "pg_temp")
 }
 
 func nonNegUint64(v int64) uint64 {

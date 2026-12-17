@@ -11,9 +11,9 @@ import (
 )
 
 // GetPGMaintenanceAdvisor executes strictly read-only PostgreSQL system-catalog
-// queries (pg_stat_user_tables, pg_stat_user_indexes, pg_index, pg_constraint)
-// to report table bloat & autovacuum health, unused non-constraint indexes, and
-// sequential-scan hotspots.
+// queries (pg_stat_user_tables, pg_stat_user_indexes, pg_index, pg_class,
+// pg_constraint) to report table bloat & autovacuum health, unused
+// non-constraint/non-partition-leaf indexes, and sequential-scan hotspots.
 //
 // Enforces live AccessScope (404 out-of-scope), fail-closed production MFA
 // (403 mfa_enrollment_required), PostgreSQL-only engine validation (400
@@ -102,6 +102,7 @@ func (s *DBDiagnosticsService) GetPGMaintenanceAdvisor(
 		Port: state.Live.ProfilePort,
 	}
 	policy := s.dsnPolicy(timeout)
+	policy.IsProduction = isProdTarget
 
 	raw, collectErr := collector.CollectPGMaintenanceAdvisor(probeCtx, dsn, policy, pin)
 	if collectErr != nil {
