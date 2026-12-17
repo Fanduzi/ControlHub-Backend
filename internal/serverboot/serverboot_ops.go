@@ -34,6 +34,7 @@ type opsSubsystems struct {
 	ciIntegrationSvc    *service.CIIntegrationService
 	scheduledJobSvc     *service.ScheduledJobService
 	expiryRadarSvc      *service.ExpiryRadarService
+	dbHealthDigestSvc   *service.DBHealthDigestService
 	statusPageSvc       *service.StatusPageService
 	builtinScheduler    *service.BuiltinScheduler
 	escalationTicker    *service.EscalationTicker
@@ -157,6 +158,7 @@ func buildOpsSubsystems(
 		ciIntegrationSvc:    ciIntegrationSvc,
 		scheduledJobSvc:     sched.scheduledJobSvc,
 		expiryRadarSvc:      sched.expiryRadarSvc,
+		dbHealthDigestSvc:   sched.dbHealthDigestSvc,
 		statusPageSvc:       sched.statusPageSvc,
 		builtinScheduler:    sched.builtinScheduler,
 		escalationTicker:    escalationTicker,

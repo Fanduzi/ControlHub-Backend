@@ -167,7 +167,8 @@ func MarshalSanitizedGovernancePayload(in GovernancePayloadInput) (string, error
 	}
 	if in.EventType == model.WebhookEventChangeSubmitted ||
 		in.EventType == model.WebhookEventRunbookApprovalRequested ||
-		in.EventType == model.WebhookEventQueryAccessSubmitted {
+		in.EventType == model.WebhookEventQueryAccessSubmitted ||
+		in.EventType == model.WebhookEventDataExportSubmitted {
 		summary["imApprovalEligible"] = in.IMApprovalEligible
 	}
 	if in.WindowKind != "" {
@@ -295,6 +296,174 @@ func MarshalSanitizedDBRemediationPayload(in DBRemediationPayloadInput) (string,
 	return string(raw), nil
 }
 
+// DataExportPayloadInput supplies strictly allowlisted non-secret fields
+// DataExportPayloadInput supplies strictly allowlisted non-secret fields
+// serialized into ops_event_outbox.payload_json for data_export.submitted.
+// NEVER include raw SQL statements, credentials, email addresses, or free-text
+// user justification content. Reason is inspected only to set hasJustification
+// and is NEVER copied into durable outbox JSON.
+type DataExportPayloadInput struct {
+	OccurredAt         time.Time
+	TicketID           uint64
+	TargetResourceID   uint64
+	TargetName         string
+	Engine             string
+	DatabaseName       string
+	SchemaName         string
+	Format             string
+	MaxRows            int
+	MaskingMode        string
+	Reason             string
+	Status             string
+	RequesterUserID    uint64
+	RequesterName      string
+	EnvironmentTier    string
+	IMApprovalEligible bool
+}
+
+const dataExportControlledReasonIndicator = "Review justification in ControlHub Console"
+
+// MarshalSanitizedDataExportPayload builds an allowlist-only JSON payload for
+// data_export.submitted governance outbox events with a strict zero-raw-content
+// guarantee: raw SQL, result rows, and free-text justification are never
+// serialized into ops_event_outbox or outbound webhook cards.
+func MarshalSanitizedDataExportPayload(in DataExportPayloadInput) (string, error) {
+	occurredAt := in.OccurredAt.UTC()
+	if occurredAt.IsZero() {
+		occurredAt = time.Now().UTC()
+	}
+	actorID := in.RequesterUserID
+	resID := in.TargetResourceID
+	cleanRequester := sanitizeBoundedText(outboundEmailTokenRegexp.ReplaceAllString(in.RequesterName, "[redacted]"), 80)
+	if cleanRequester == "" || strings.Contains(cleanRequester, "@") {
+		cleanRequester = fmt.Sprintf("user#%d", in.RequesterUserID)
+	}
+	summary := map[string]any{
+		"entityType":         model.IMCallbackEntityDataExportTicket,
+		"entityId":           in.TicketID,
+		"entityKey":          fmt.Sprintf("EXP-%06d", in.TicketID),
+		"ticketId":           in.TicketID,
+		"requesterUserId":    in.RequesterUserID,
+		"requester":          cleanRequester,
+		"targetName":         sanitizeBoundedText(in.TargetName, 120),
+		"engine":             sanitizeBoundedText(in.Engine, 16),
+		"databaseName":       sanitizeBoundedText(in.DatabaseName, 128),
+		"format":             sanitizeBoundedText(in.Format, 16),
+		"maxRows":            in.MaxRows,
+		"maskingMode":        sanitizeBoundedText(in.MaskingMode, 32),
+		"hasJustification":   strings.TrimSpace(in.Reason) != "",
+		"reason":             dataExportControlledReasonIndicator,
+		"status":             sanitizeBoundedText(in.Status, 32),
+		"environmentTier":    sanitizeBoundedText(in.EnvironmentTier, 32),
+		"imApprovalEligible": in.IMApprovalEligible,
+		"consolePath":        fmt.Sprintf("/query/exports?ticketId=%d", in.TicketID),
+	}
+	if in.SchemaName != "" {
+		summary["schemaName"] = sanitizeBoundedText(in.SchemaName, 128)
+	}
+	ev := model.GovernanceWebhookEvent{
+		EventType:        model.WebhookEventDataExportSubmitted,
+		OccurredAt:       occurredAt,
+		ActorUserID:      &actorID,
+		TargetResourceID: &resID,
+		Summary:          summary,
+	}
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return "", fmt.Errorf("marshal sanitized data export outbox payload: %w", err)
+	}
+	return string(raw), nil
+}
+
+// DBHealthDigestPayloadInput supplies strictly allowlisted non-secret fields
+// serialized into ops_event_outbox.payload_json for db.health_digest.
+type DBHealthDigestPayloadInput struct {
+	JobID   uint64
+	JobName string
+	Summary model.DBHealthDigestSummary
+}
+
+// MarshalSanitizedDBHealthDigestPayload builds an allowlist-only JSON payload
+// for db.health_digest scheduled governance outbox events.
+func MarshalSanitizedDBHealthDigestPayload(in DBHealthDigestPayloadInput) (string, error) {
+	occurredAt := in.Summary.GeneratedAt.UTC()
+	if occurredAt.IsZero() {
+		occurredAt = time.Now().UTC()
+	}
+	degraded := make([]map[string]any, 0, len(in.Summary.TopDegradedTargets))
+	for _, t := range in.Summary.TopDegradedTargets {
+		entry := map[string]any{
+			"resourceId":  t.ResourceID,
+			"displayName": sanitizeBoundedText(t.DisplayName, 120),
+			"engine":      sanitizeBoundedText(t.Engine, 16),
+			"status":      sanitizeBoundedText(t.Status, 16),
+		}
+		if t.EnvironmentName != "" {
+			entry["environmentName"] = sanitizeBoundedText(t.EnvironmentName, 64)
+		}
+		if t.ReplicationLagMs != nil {
+			entry["replicationLagMs"] = *t.ReplicationLagMs
+		}
+		if t.BlockedSessions != nil {
+			entry["blockedSessions"] = *t.BlockedSessions
+		}
+		if t.MaxLockWaitMs != nil {
+			entry["maxLockWaitMs"] = *t.MaxLockWaitMs
+		}
+		if t.DeadlockDelta != nil {
+			entry["deadlockDelta"] = *t.DeadlockDelta
+		}
+		if t.PGXIDFreezePct != nil {
+			entry["pgXidFreezeRatioPct"] = *t.PGXIDFreezePct
+		}
+		degraded = append(degraded, entry)
+	}
+	slowQueries := make([]map[string]any, 0, len(in.Summary.TopSlowQueries))
+	for _, sq := range in.Summary.TopSlowQueries {
+		entry := map[string]any{
+			"resourceId":     sq.ResourceID,
+			"displayName":    sanitizeBoundedText(sq.DisplayName, 120),
+			"engine":         sanitizeBoundedText(sq.Engine, 16),
+			"schemaName":     sanitizeBoundedText(sq.SchemaName, 128),
+			"digest":         sanitizeBoundedText(sq.Digest, 64),
+			"countStar":      sq.CountStar,
+			"totalLatencyMs": sq.TotalLatencyMs,
+			"avgLatencyMs":   sq.AvgLatencyMs,
+			"fullScanCount":  sq.FullScanCount,
+		}
+		if sq.DigestPreview != "" {
+			entry["digestPreview"] = sanitizeBoundedText(sq.DigestPreview, 160)
+		}
+		if sq.DeltaLatencyMs != nil {
+			entry["deltaTotalLatencyMs"] = *sq.DeltaLatencyMs
+		}
+		slowQueries = append(slowQueries, entry)
+	}
+	summary := map[string]any{
+		"jobId":              in.JobID,
+		"jobName":            sanitizeBoundedText(in.JobName, 128),
+		"generatedAt":        occurredAt.Format(time.RFC3339),
+		"lookbackHours":      in.Summary.LookbackHours,
+		"fleetHealth":        in.Summary.FleetHealth,
+		"topDegradedTargets": degraded,
+		"topSlowQueries":     slowQueries,
+		"pendingApprovals":   in.Summary.PendingApprovals,
+		"openIncidentsCount": in.Summary.OpenIncidentsCount,
+		"markdownPreview":    sanitizeMultilineBoundedText(in.Summary.MarkdownPreview, 3000),
+		"consolePath":        "/schedules",
+	}
+	ev := model.GovernanceWebhookEvent{
+		EventType:  model.WebhookEventDBHealthDigest,
+		OccurredAt: occurredAt,
+		Summary:    summary,
+	}
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return "", fmt.Errorf("marshal sanitized db health digest outbox payload: %w", err)
+	}
+	return string(raw), nil
+}
+
 func extractPreferredWebhookID(summary map[string]any) uint64 {
 	if len(summary) == 0 {
 		return 0
@@ -355,6 +524,25 @@ func sanitizeBoundedText(raw string, maxRunes int) string {
 	count := 0
 	for _, r := range strings.TrimSpace(raw) {
 		if r < 0x20 || r == 0x7f {
+			r = ' '
+		}
+		if count >= maxRunes {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func sanitizeMultilineBoundedText(raw string, maxRunes int) string {
+	var b strings.Builder
+	count := 0
+	for _, r := range strings.TrimSpace(raw) {
+		if r == '\r' {
+			continue
+		}
+		if (r < 0x20 && r != '\n' && r != '\t') || r == 0x7f {
 			r = ' '
 		}
 		if count >= maxRunes {

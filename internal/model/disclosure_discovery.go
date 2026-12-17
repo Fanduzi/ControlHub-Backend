@@ -12,15 +12,23 @@ const (
 	DisclosureDiscoveryStateAlreadyMasked       = "already_masked"
 )
 
-// Tightening-only disclosure actions permitted via apply-suggestions.
-// Note: fail-closed unconfigured columns stay absent and are NEVER bulk-added
-// as masked_no_copy rows.
+// Disclosure actions permitted via apply-suggestions.
+// Administrators may tighten exposed_raw rows (to masked_no_copy or delete back
+// to fail-closed blocked) and also create explicit masked_no_copy policies for
+// unconfigured_blocked sensitive columns in bulk.
 const (
 	DisclosureTightenToMasked   = "tighten_to_masked"
+	DisclosureActionMask        = "mask"
 	DisclosureTightenDeleteRow  = "delete_policy"
 	DisclosureRecommendKeepBlk  = "keep_blocked"
 	DisclosureRecommendKeepMask = "keep_masked"
 )
+
+// IsDisclosureMaskAction reports whether action requests applying masked_no_copy
+// (tightening exposed_raw or creating a masked policy for unconfigured_blocked).
+func IsDisclosureMaskAction(action string) bool {
+	return action == DisclosureTightenToMasked || action == DisclosureActionMask
+}
 
 const MaxDisclosureDiscoveryApplyItems = 200
 
@@ -61,6 +69,9 @@ type DisclosureDiscoveryItem struct {
 	Category          string               `json:"category"`
 	Confidence        string               `json:"confidence"`
 	Reason            string               `json:"reason"`
+	MatchSource       string               `json:"matchSource,omitempty"`
+	BusinessNote      string               `json:"businessNote,omitempty"`
+	Tags              []string             `json:"tags,omitempty"`
 	PolicyState       string               `json:"policyState"`
 	CurrentPolicyID   *uint64              `json:"currentPolicyId,omitempty"`
 	CurrentMode       ResultDisclosureMode `json:"currentMode"`
@@ -78,6 +89,7 @@ type DisclosureDiscoverySummary struct {
 	UnconfiguredBlocked  int `json:"unconfiguredBlockedCount"`
 	AlreadyMaskedCount   int `json:"alreadyMaskedCount"`
 	ActionableExposedRaw int `json:"actionableExposedRawCount"`
+	BusinessNoteMatched  int `json:"businessNoteMatchedCount,omitempty"`
 }
 
 // DisclosureDiscoveryResponse returns the sorted, tightening-only scan results.
@@ -93,19 +105,17 @@ type DisclosureDiscoveryResponse struct {
 	Items            []DisclosureDiscoveryItem  `json:"items"`
 }
 
-// DisclosureDiscoveryApplyItem selects one exposed_raw policy to tighten.
+// DisclosureDiscoveryApplyItem selects one exposed_raw policy to tighten/delete
+// or one unconfigured_blocked sensitive column to explicitly mask (policyId=0).
 type DisclosureDiscoveryApplyItem struct {
-	PolicyID   uint64 `json:"policyId"`
+	PolicyID   uint64 `json:"policyId,omitempty"`
 	ObjectName string `json:"objectName"`
 	ColumnName string `json:"columnName"`
-	Action     string `json:"action"` // tighten_to_masked | delete_policy
+	Action     string `json:"action"` // tighten_to_masked | mask | delete_policy
 }
 
-// Validate validates one tightening selection item.
+// Validate validates one discovery apply selection item.
 func (i DisclosureDiscoveryApplyItem) Validate() error {
-	if i.PolicyID == 0 {
-		return fmt.Errorf("policyId must be positive")
-	}
 	if err := ValidateIdentifierShape("objectName", i.ObjectName, true); err != nil {
 		return err
 	}
@@ -113,10 +123,15 @@ func (i DisclosureDiscoveryApplyItem) Validate() error {
 		return err
 	}
 	switch i.Action {
-	case DisclosureTightenToMasked, DisclosureTightenDeleteRow:
+	case DisclosureTightenToMasked, DisclosureActionMask:
+		return nil
+	case DisclosureTightenDeleteRow:
+		if i.PolicyID == 0 {
+			return fmt.Errorf("policyId must be positive for %s", DisclosureTightenDeleteRow)
+		}
 		return nil
 	default:
-		return fmt.Errorf("action must be %q or %q", DisclosureTightenToMasked, DisclosureTightenDeleteRow)
+		return fmt.Errorf("action must be %q, %q, or %q", DisclosureTightenToMasked, DisclosureActionMask, DisclosureTightenDeleteRow)
 	}
 }
 
@@ -152,10 +167,12 @@ func (r DisclosureDiscoveryApplyRequest) Validate() error {
 		if err := it.Validate(); err != nil {
 			return err
 		}
-		if _, dup := seenIDs[it.PolicyID]; dup {
-			return fmt.Errorf("duplicate policyId %d in items", it.PolicyID)
+		if it.PolicyID > 0 {
+			if _, dup := seenIDs[it.PolicyID]; dup {
+				return fmt.Errorf("duplicate policyId %d in items", it.PolicyID)
+			}
+			seenIDs[it.PolicyID] = struct{}{}
 		}
-		seenIDs[it.PolicyID] = struct{}{}
 		colKey := it.ObjectName + "\x00" + it.ColumnName
 		if _, dup := seenCols[colKey]; dup {
 			return fmt.Errorf("duplicate column %s.%s in items", it.ObjectName, it.ColumnName)
@@ -168,6 +185,7 @@ func (r DisclosureDiscoveryApplyRequest) Validate() error {
 // DisclosureDiscoveryApplyResponse reports exact counts committed.
 type DisclosureDiscoveryApplyResponse struct {
 	UpdatedToMaskedCount int `json:"updatedToMaskedCount"`
+	CreatedMaskedCount   int `json:"createdMaskedCount,omitempty"`
 	DeletedPolicyCount   int `json:"deletedPolicyCount"`
 	TotalTightenedCount  int `json:"totalTightenedCount"`
 }

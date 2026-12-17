@@ -339,8 +339,9 @@ func (r *IMApprovalRepository) ProcessIMRunbookExecutionDecision(
 }
 
 // ProcessIMQueryAccessDecision approves or rejects a pending non-production
-// target_access query_access_request strictly for an admin operator.
-// Production targets and export_exception requests are hard-blocked (ADR-7).
+// query_access_request (target_access, export_exception, or disclosure_reveal)
+// strictly for an admin operator. Production targets and agent/MCP-origin
+// requests remain hard-blocked (ADR-7 & v1.10.0 P0-6).
 func (r *IMApprovalRepository) ProcessIMQueryAccessDecision(
 	ctx context.Context,
 	actor service.AuthenticatedUser,
@@ -360,47 +361,79 @@ func (r *IMApprovalRepository) ProcessIMQueryAccessDecision(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	query := `
-		select qar.id, qar.kind, qar.target_resource_id, qar.requester_user_id,
-		       qar.actor_machine_principal_id,
-		       qar.requested_duration_minutes, qar.status, r.archived_at, e.tier
-		from query_access_requests qar
-		join resources r on r.id = qar.target_resource_id
-		join environments e on e.id = r.environment_id
-		where qar.id = ?
-	`
-	args := []any{reqID}
-	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
-		query += " and (" + pred + ")"
-		args = append(args, predArgs...)
-	}
-	query += " for update of qar"
-
+	// Lock order: 1) query_access_requests (FOR UPDATE), 2) resources (FOR UPDATE),
+	// 3) environments (FOR SHARE). This serializes any concurrent resource
+	// environment reassignment or archive edit against the IM approval commit
+	// under READ COMMITTED without risking a lock-order cycle with resource edits.
 	var (
 		id              uint64
 		kind            string
 		targetResID     uint64
+		databaseName    string
+		schemaName      string
+		objectName      string
+		columnName      string
 		requesterID     uint64
 		actorMachineID  sql.Null[uint64]
 		durationMinutes int
 		status          string
-		archivedAt      sql.NullTime
-		envTier         string
 	)
-	if err := tx.QueryRowContext(ctx, query, args...).Scan(
-		&id, &kind, &targetResID, &requesterID, &actorMachineID, &durationMinutes, &status, &archivedAt, &envTier,
+	if err := tx.QueryRowContext(ctx, `
+		select qar.id, qar.kind, qar.target_resource_id, qar.database_name,
+		       qar.schema_name, qar.object_name, qar.column_name,
+		       qar.requester_user_id, qar.actor_machine_principal_id,
+		       qar.requested_duration_minutes, qar.status
+		from query_access_requests qar
+		where qar.id = ?
+		for update
+	`, reqID).Scan(
+		&id, &kind, &targetResID, &databaseName, &schemaName, &objectName, &columnName,
+		&requesterID, &actorMachineID, &durationMinutes, &status,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", service.ErrQueryAccessRequestNotFound
 		}
 		return "", fmt.Errorf("lock query access request for im decision: %w", err)
 	}
+
+	resQuery := `
+		select r.environment_id, r.archived_at
+		from resources r
+		where r.id = ?
+	`
+	resArgs := []any{targetResID}
+	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
+		resQuery += " and (" + pred + ")"
+		resArgs = append(resArgs, predArgs...)
+	}
+	resQuery += " for update"
+
+	var (
+		envID      sql.Null[uint64]
+		archivedAt sql.NullTime
+	)
+	if err := tx.QueryRowContext(ctx, resQuery, resArgs...).Scan(&envID, &archivedAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", service.ErrQueryAccessRequestNotFound
+		}
+		return "", fmt.Errorf("lock target resource for im query access decision: %w", err)
+	}
 	if archivedAt.Valid {
 		return "", service.ErrQueryAccessRequestNotFound
 	}
-	// ADR-7 & v1.10.0 P0-6 HARD BOUNDARY: blocks production targets, export_exception,
-	// AND agent/MCP-origin JIT requests from IM one-click approval!
-	if !model.IsNonProductionEnvironmentTier(&envTier) || kind != string(model.QueryAccessRequestKindTargetAccess) || actorMachineID.Valid {
+	var envTierNull sql.NullString
+	if envID.Valid {
+		if err := tx.QueryRowContext(ctx, `select tier from environments where id = ? for share`, envID.V).Scan(&envTierNull); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", fmt.Errorf("read target environment tier for im query access decision: %w", err)
+		}
+	}
+	// ADR-7 & v1.10.0 P0-6 HARD BOUNDARY: blocks production targets AND
+	// agent/MCP-origin JIT requests from IM one-click approval; admits
+	// non-production target_access, export_exception, and disclosure_reveal.
+	allowedKind := kind == string(model.QueryAccessRequestKindTargetAccess) ||
+		kind == string(model.QueryAccessRequestKindExportException) ||
+		kind == string(model.QueryAccessRequestKindDisclosureReveal)
+	if !model.IsNonProductionEnvironmentTier(nullStringToPtr(envTierNull)) || !allowedKind || actorMachineID.Valid {
 		return "", service.ErrIMCallbackProductionForbidden
 	}
 	if requesterID == actor.ID {
@@ -408,6 +441,24 @@ func (r *IMApprovalRepository) ProcessIMQueryAccessDecision(
 	}
 	if status != string(model.QueryAccessRequestStatusPending) {
 		return "", service.ErrQueryAccessRequestConflict
+	}
+
+	appendRevealScopeChanges := func(changes []model.AuditChange) []model.AuditChange {
+		if databaseName != "" {
+			changes = append(changes, model.AuditChange{Field: "databaseName", Operation: model.AuditChangeAdd, After: databaseName})
+		}
+		if kind == string(model.QueryAccessRequestKindDisclosureReveal) {
+			if schemaName != "" {
+				changes = append(changes, model.AuditChange{Field: "schemaName", Operation: model.AuditChangeAdd, After: schemaName})
+			}
+			if objectName != "" {
+				changes = append(changes, model.AuditChange{Field: "objectName", Operation: model.AuditChangeAdd, After: objectName})
+			}
+			if columnName != "" {
+				changes = append(changes, model.AuditChange{Field: "columnName", Operation: model.AuditChangeAdd, After: columnName})
+			}
+		}
+		return changes
 	}
 
 	nowMS := now.UTC().Truncate(time.Millisecond)
@@ -431,14 +482,16 @@ func (r *IMApprovalRepository) ProcessIMQueryAccessDecision(
 		`, actor.ID, note, durationMinutes, nowMS, expiresAt, nowMS, id, actor.ID); err != nil {
 			return "", fmt.Errorf("im approve query access request: %w", err)
 		}
-		changes := append([]model.AuditChange{
+		changes := []model.AuditChange{
 			{Field: "requestId", Operation: model.AuditChangeAdd, After: id},
 			{Field: "kind", Operation: model.AuditChangeAdd, After: kind},
 			{Field: "requesterUserId", Operation: model.AuditChangeAdd, After: requesterID},
 			{Field: "status", Operation: model.AuditChangeUpdate, Before: string(model.QueryAccessRequestStatusPending), After: string(model.QueryAccessRequestStatusApproved)},
 			{Field: "approvedDurationMinutes", Operation: model.AuditChangeAdd, After: durationMinutes},
 			{Field: "expiresAt", Operation: model.AuditChangeAdd, After: expiresAt.UTC().Format(time.RFC3339)},
-		}, imAuditChannelChanges(auditCtx)...)
+		}
+		changes = appendRevealScopeChanges(changes)
+		changes = append(changes, imAuditChannelChanges(auditCtx)...)
 		if err := insertAuditEventWithChanges(ctx, tx, actor.ID, targetResID, "query_access_request.approved", "approved", changes); err != nil {
 			return "", err
 		}
@@ -462,13 +515,15 @@ func (r *IMApprovalRepository) ProcessIMQueryAccessDecision(
 		`, actor.ID, note, nowMS, id, actor.ID); err != nil {
 			return "", fmt.Errorf("im reject query access request: %w", err)
 		}
-		changes := append([]model.AuditChange{
+		changes := []model.AuditChange{
 			{Field: "requestId", Operation: model.AuditChangeAdd, After: id},
 			{Field: "kind", Operation: model.AuditChangeAdd, After: kind},
 			{Field: "requesterUserId", Operation: model.AuditChangeAdd, After: requesterID},
 			{Field: "status", Operation: model.AuditChangeUpdate, Before: string(model.QueryAccessRequestStatusPending), After: string(model.QueryAccessRequestStatusRejected)},
 			{Field: "decisionNote", Operation: model.AuditChangeAdd, After: note},
-		}, imAuditChannelChanges(auditCtx)...)
+		}
+		changes = appendRevealScopeChanges(changes)
+		changes = append(changes, imAuditChannelChanges(auditCtx)...)
 		if err := insertAuditEventWithChanges(ctx, tx, actor.ID, targetResID, "query_access_request.rejected", "rejected", changes); err != nil {
 			return "", err
 		}
@@ -476,6 +531,173 @@ func (r *IMApprovalRepository) ProcessIMQueryAccessDecision(
 			return "", fmt.Errorf("commit im reject query access tx: %w", err)
 		}
 		return string(model.QueryAccessRequestStatusRejected), nil
+
+	default:
+		return "", service.ErrIMCallbackProductionForbidden
+	}
+}
+
+// ProcessIMDataExportDecision approves or rejects a pending non-production
+// governed data_export_requests ticket strictly for an admin operator.
+// Production targets and unknown tiers are hard-blocked (ADR-7).
+func (r *IMApprovalRepository) ProcessIMDataExportDecision(
+	ctx context.Context,
+	actor service.AuthenticatedUser,
+	ticketID uint64,
+	action string,
+	reason string,
+	auditCtx service.IMApprovalAuditContext,
+	now time.Time,
+) (string, error) {
+	if actor.Role != "admin" {
+		return "", service.ErrQueryCredentialForbidden
+	}
+
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return "", fmt.Errorf("begin im data export decision tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Lock order: 1) data_export_requests (FOR UPDATE), 2) resources (FOR UPDATE),
+	// 3) environments (FOR SHARE). Serializes concurrent inventory environment
+	// reassignment or archival against the IM approval commit under READ COMMITTED.
+	var (
+		id          uint64
+		targetResID uint64
+		requesterID uint64
+		specSHA256  string
+		status      string
+	)
+	if err := tx.QueryRowContext(ctx, `
+		select d.id, d.target_resource_id, d.requester_user_id, d.spec_sha256, d.status
+		from data_export_requests d
+		where d.id = ?
+		for update
+	`, ticketID).Scan(
+		&id, &targetResID, &requesterID, &specSHA256, &status,
+	); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", service.ErrDataExportNotFound
+		}
+		return "", fmt.Errorf("lock data export ticket for im decision: %w", err)
+	}
+
+	resQuery := `
+		select r.environment_id, r.archived_at
+		from resources r
+		where r.id = ?
+	`
+	resArgs := []any{targetResID}
+	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
+		resQuery += " and (" + pred + ")"
+		resArgs = append(resArgs, predArgs...)
+	}
+	resQuery += " for update"
+
+	var (
+		envID      sql.Null[uint64]
+		archivedAt sql.NullTime
+	)
+	if err := tx.QueryRowContext(ctx, resQuery, resArgs...).Scan(&envID, &archivedAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", service.ErrDataExportNotFound
+		}
+		return "", fmt.Errorf("lock target resource for im data export decision: %w", err)
+	}
+	if archivedAt.Valid {
+		return "", service.ErrDataExportNotFound
+	}
+	var envTierNull sql.NullString
+	if envID.Valid {
+		if err := tx.QueryRowContext(ctx, `select tier from environments where id = ? for share`, envID.V).Scan(&envTierNull); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", fmt.Errorf("read target environment tier for im data export decision: %w", err)
+		}
+	}
+	// ADR-7 HARD NON-PRODUCTION BOUNDARY: production or unknown tiers require Console Step-Up TOTP.
+	if !model.IsNonProductionEnvironmentTier(nullStringToPtr(envTierNull)) {
+		return "", service.ErrIMCallbackProductionForbidden
+	}
+	if requesterID == actor.ID {
+		return "", service.ErrDataExportSelfApprovalForbidden
+	}
+	if status != model.DataExportStatusPendingApproval {
+		return "", service.ErrDataExportConflict
+	}
+
+	ts := now.UTC().Truncate(time.Microsecond)
+	switch action {
+	case model.IMCallbackActionApprove:
+		note := reason
+		if note == "" {
+			note = "Approved via IM callback"
+		}
+		res, err := tx.ExecContext(ctx, `
+			update data_export_requests
+			set status = 'approved',
+			    reviewer_user_id = ?,
+			    decision_note = ?,
+			    approved_at = ?,
+			    version = version + 1,
+			    updated_at = ?
+			where id = ?
+			  and status = 'pending_approval'
+			  and requester_user_id <> ?
+		`, actor.ID, note, ts, ts, id, actor.ID)
+		if err != nil {
+			return "", fmt.Errorf("im approve data export ticket: %w", err)
+		}
+		if aff, _ := res.RowsAffected(); aff == 0 {
+			return "", service.ErrDataExportConflict
+		}
+		changes := append([]model.AuditChange{
+			{Field: "exportId", Operation: model.AuditChangeUpdate, After: id},
+			{Field: "status", Operation: model.AuditChangeUpdate, Before: model.DataExportStatusPendingApproval, After: model.DataExportStatusApproved},
+			{Field: "specSha256", Operation: model.AuditChangeUpdate, After: specSHA256},
+		}, imAuditChannelChanges(auditCtx)...)
+		if err := insertAuditEventWithChanges(ctx, tx, actor.ID, targetResID, "data_export.approved", "succeeded", changes); err != nil {
+			return "", err
+		}
+		if err := tx.Commit(); err != nil {
+			return "", fmt.Errorf("commit im approve data export tx: %w", err)
+		}
+		return model.DataExportStatusApproved, nil
+
+	case model.IMCallbackActionReject:
+		note := reason
+		if note == "" {
+			note = "Rejected via IM callback"
+		}
+		res, err := tx.ExecContext(ctx, `
+			update data_export_requests
+			set status = 'rejected',
+			    reviewer_user_id = ?,
+			    decision_note = ?,
+			    rejected_at = ?,
+			    version = version + 1,
+			    updated_at = ?
+			where id = ?
+			  and status = 'pending_approval'
+			  and requester_user_id <> ?
+		`, actor.ID, note, ts, ts, id, actor.ID)
+		if err != nil {
+			return "", fmt.Errorf("im reject data export ticket: %w", err)
+		}
+		if aff, _ := res.RowsAffected(); aff == 0 {
+			return "", service.ErrDataExportConflict
+		}
+		changes := append([]model.AuditChange{
+			{Field: "exportId", Operation: model.AuditChangeUpdate, After: id},
+			{Field: "status", Operation: model.AuditChangeUpdate, Before: model.DataExportStatusPendingApproval, After: model.DataExportStatusRejected},
+			{Field: "decisionNote", Operation: model.AuditChangeAdd, After: note},
+		}, imAuditChannelChanges(auditCtx)...)
+		if err := insertAuditEventWithChanges(ctx, tx, actor.ID, targetResID, "data_export.rejected", "succeeded", changes); err != nil {
+			return "", err
+		}
+		if err := tx.Commit(); err != nil {
+			return "", fmt.Errorf("commit im reject data export tx: %w", err)
+		}
+		return model.DataExportStatusRejected, nil
 
 	default:
 		return "", service.ErrIMCallbackProductionForbidden

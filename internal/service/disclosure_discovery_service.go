@@ -32,12 +32,21 @@ type DisclosureDiscoveryStore interface {
 	ApplyTighteningBatchWithAudit(ctx context.Context, actorUserID, targetResourceID uint64, database, schema string, items []model.DisclosureDiscoveryApplyItem) (model.DisclosureDiscoveryApplyResponse, error)
 }
 
-// DisclosureDiscoveryService scans read-only column metadata (zero row reads)
-// and lets administrators atomically tighten exposed_raw policies without ever
-// weakening fail-closed absent/blocked columns.
+// DisclosureCatalogNotesReader loads team Data Dictionary business notes and
+// tags for columns across the bounded set of scanned tables in one exact
+// (targetResourceID, database, schema) scope.
+type DisclosureCatalogNotesReader interface {
+	ListColumnNotesByScope(ctx context.Context, targetResourceID uint64, database, schema string, tableNames []string) ([]model.SchemaCatalogNote, error)
+}
+
+// DisclosureDiscoveryService scans read-only column metadata (zero row reads),
+// enriched with team Data Dictionary business notes/tags, and lets
+// administrators atomically tighten exposed_raw policies or explicitly mask
+// unconfigured_blocked sensitive columns in bulk.
 type DisclosureDiscoveryService struct {
 	access        *TargetAccessResolver
 	store         DisclosureDiscoveryStore
+	notesReader   DisclosureCatalogNotesReader
 	poolCache     *TargetPoolCache
 	clock         Clock
 	onDiscovery   func(engine, action string)
@@ -67,6 +76,15 @@ func NewDisclosureDiscoveryService(
 func (s *DisclosureDiscoveryService) WithTargetPoolCache(cache *TargetPoolCache) *DisclosureDiscoveryService {
 	if s != nil {
 		s.poolCache = cache
+	}
+	return s
+}
+
+// WithCatalogNotesReader attaches the Data Dictionary notes reader so Discover
+// enriches metadata classification with team business notes and tags.
+func (s *DisclosureDiscoveryService) WithCatalogNotesReader(reader DisclosureCatalogNotesReader) *DisclosureDiscoveryService {
+	if s != nil {
+		s.notesReader = reader
 	}
 	return s
 }
@@ -135,20 +153,50 @@ func (s *DisclosureDiscoveryService) ApplySuggestions(
 		return empty, ErrDisclosureDiscoveryStale
 	}
 
+	canonicalTarget := model.QueryTarget{
+		ResourceID: scan.TargetResourceID,
+		ConnectionContext: model.QueryTargetConnectionContext{
+			Engine: canonicalDisclosureEngine(scan.Engine),
+		},
+	}
 	byKey := make(map[string]model.DisclosureDiscoveryItem, len(scan.Items))
 	for _, it := range scan.Items {
 		byKey[it.ObjectName+"\x00"+it.ColumnName] = it
 	}
 	for _, sel := range req.Items {
+		if err := validatePolicyScope(canonicalTarget, scan.SchemaName, scan.DatabaseName, sel.ObjectName, sel.ColumnName); err != nil {
+			return empty, fmt.Errorf("%w: %v", ErrValidationFailed, err)
+		}
 		found, ok := byKey[sel.ObjectName+"\x00"+sel.ColumnName]
 		if !ok {
 			return empty, ErrDisclosureDiscoveryStale
 		}
-		if !found.Actionable || found.PolicyState != model.DisclosureDiscoveryStateExposedRaw || found.CurrentPolicyID == nil {
-			return empty, fmt.Errorf("%w: only exposed_raw columns can be tightened via discovery", ErrValidationFailed)
+		if !found.Actionable {
+			return empty, fmt.Errorf("%w: column %s.%s is not actionable in state %s", ErrValidationFailed, sel.ObjectName, sel.ColumnName, found.PolicyState)
 		}
-		if *found.CurrentPolicyID != sel.PolicyID {
-			return empty, ErrDisclosureDiscoveryStale
+		switch found.PolicyState {
+		case model.DisclosureDiscoveryStateExposedRaw:
+			if found.CurrentPolicyID == nil {
+				return empty, ErrDisclosureDiscoveryStale
+			}
+			if sel.PolicyID == 0 {
+				return empty, fmt.Errorf("%w: policyId is required for exposed_raw column %s.%s", ErrValidationFailed, sel.ObjectName, sel.ColumnName)
+			}
+			if *found.CurrentPolicyID != sel.PolicyID {
+				return empty, ErrDisclosureDiscoveryStale
+			}
+		case model.DisclosureDiscoveryStateUnconfiguredBlocked:
+			if found.CurrentPolicyID != nil {
+				return empty, ErrDisclosureDiscoveryStale
+			}
+			if sel.PolicyID != 0 {
+				return empty, fmt.Errorf("%w: policyId must be omitted or 0 for unconfigured_blocked column %s.%s", ErrValidationFailed, sel.ObjectName, sel.ColumnName)
+			}
+			if !model.IsDisclosureMaskAction(sel.Action) {
+				return empty, fmt.Errorf("%w: unconfigured_blocked column %s.%s only supports mask actions", ErrValidationFailed, sel.ObjectName, sel.ColumnName)
+			}
+		default:
+			return empty, fmt.Errorf("%w: column %s.%s cannot be modified in state %s", ErrValidationFailed, sel.ObjectName, sel.ColumnName, found.PolicyState)
 		}
 	}
 
@@ -252,25 +300,67 @@ func (s *DisclosureDiscoveryService) runDiscoveryScan(
 		polMap[colScopeKey{obj: p.ObjectName, col: p.ColumnName}] = p
 	}
 
+	notesMap := make(map[colScopeKey]model.SchemaCatalogNote)
+	if s.notesReader != nil && len(cols) > 0 {
+		scannedTablesSet := make(map[string]struct{}, tableCount)
+		scannedTables := make([]string, 0, tableCount)
+		for _, col := range cols {
+			if col.TableName == "" {
+				continue
+			}
+			if _, seen := scannedTablesSet[col.TableName]; !seen {
+				scannedTablesSet[col.TableName] = struct{}{}
+				scannedTables = append(scannedTables, col.TableName)
+			}
+		}
+		slices.Sort(scannedTables)
+		if len(scannedTables) > 0 {
+			notes, nErr := s.notesReader.ListColumnNotesByScope(ctx, target.ResourceID, dbName, schemaName, scannedTables)
+			if nErr != nil {
+				return empty, fmt.Errorf("%w: %v", ErrSchemaBackendError, nErr)
+			}
+			for _, n := range notes {
+				if n.Column != "" {
+					notesMap[colScopeKey{obj: n.Table, col: n.Column}] = n
+				}
+			}
+		}
+	}
+
+	canonicalTarget := target
+	canonicalTarget.ConnectionContext.Engine = canonicalDisclosureEngine(engine)
+
 	items := make([]model.DisclosureDiscoveryItem, 0)
 	summary := model.DisclosureDiscoverySummary{
 		ScannedTables:  tableCount,
 		ScannedColumns: len(cols),
 	}
 	for _, col := range cols {
+		if note, hasNote := notesMap[colScopeKey{obj: col.TableName, col: col.ColumnName}]; hasNote {
+			col.BusinessNote = note.BusinessNote
+			col.Tags = note.Tags
+		}
 		match, hit := dataclassification.Classify(col)
 		if !hit {
 			continue
 		}
 		summary.SensitiveColumns++
+		if match.MatchSource == dataclassification.MatchSourceBusinessNote || match.MatchSource == dataclassification.MatchSourceTag {
+			summary.BusinessNoteMatched++
+		}
 		item := model.DisclosureDiscoveryItem{
-			ObjectName: col.TableName,
-			ColumnName: col.ColumnName,
-			DataType:   col.DataType,
-			RuleID:     match.RuleID,
-			Category:   match.Category,
-			Confidence: match.Confidence,
-			Reason:     match.Reason,
+			ObjectName:   col.TableName,
+			ColumnName:   col.ColumnName,
+			DataType:     col.DataType,
+			RuleID:       match.RuleID,
+			Category:     match.Category,
+			Confidence:   match.Confidence,
+			Reason:       match.Reason,
+			MatchSource:  match.MatchSource,
+			BusinessNote: strings.TrimSpace(col.BusinessNote),
+		}
+		if len(col.Tags) > 0 {
+			item.Tags = slices.Clone(col.Tags)
 		}
 		if pol, exists := polMap[colScopeKey{obj: col.TableName, col: col.ColumnName}]; exists {
 			pid := pol.ID
@@ -305,9 +395,22 @@ func (s *DisclosureDiscoveryService) runDiscoveryScan(
 		} else {
 			item.PolicyState = model.DisclosureDiscoveryStateUnconfiguredBlocked
 			item.CurrentMode = model.ResultDisclosureBlocked
-			item.Actionable = false
-			item.AllowedActions = []string{}
-			item.RecommendedAction = model.DisclosureRecommendKeepBlk
+			// Only declare an absent column actionable if the canonical
+			// engine-specific policy management APIs can create AND later
+			// update/delete a policy for this exact identifier tuple.
+			if validatePolicyScope(canonicalTarget, schemaName, dbName, col.TableName, col.ColumnName) == nil {
+				item.Actionable = true
+				item.AllowedActions = []string{model.DisclosureTightenToMasked}
+				if match.CredentialRisk {
+					item.RecommendedAction = model.DisclosureRecommendKeepBlk
+				} else {
+					item.RecommendedAction = model.DisclosureTightenToMasked
+				}
+			} else {
+				item.Actionable = false
+				item.AllowedActions = []string{}
+				item.RecommendedAction = model.DisclosureRecommendKeepBlk
+			}
 			summary.UnconfiguredBlocked++
 		}
 		items = append(items, item)
@@ -372,6 +475,13 @@ func discoveryStateRank(state string) int {
 	}
 }
 
+func canonicalDisclosureEngine(engine string) string {
+	if isPGEngine(engine) {
+		return "postgresql"
+	}
+	return engine
+}
+
 func computeDiscoveryScanSHA256(
 	targetID uint64,
 	dbName, schemaName string,
@@ -379,22 +489,37 @@ func computeDiscoveryScanSHA256(
 	items []model.DisclosureDiscoveryItem,
 ) (string, error) {
 	type hashItem struct {
-		ObjectName      string  `json:"objectName"`
-		ColumnName      string  `json:"columnName"`
-		RuleID          string  `json:"ruleId"`
-		PolicyState     string  `json:"policyState"`
-		CurrentPolicyID *uint64 `json:"currentPolicyId,omitempty"`
-		CurrentMode     string  `json:"currentMode"`
+		ObjectName      string   `json:"objectName"`
+		ColumnName      string   `json:"columnName"`
+		DataType        string   `json:"dataType"`
+		RuleID          string   `json:"ruleId"`
+		MatchSource     string   `json:"matchSource"`
+		BusinessNote    string   `json:"businessNote"`
+		Tags            []string `json:"tags,omitempty"`
+		PolicyState     string   `json:"policyState"`
+		CurrentPolicyID *uint64  `json:"currentPolicyId,omitempty"`
+		CurrentMode     string   `json:"currentMode"`
+		Actionable      bool     `json:"actionable"`
 	}
 	payloadItems := make([]hashItem, 0, len(items))
 	for _, it := range items {
+		var sortedTags []string
+		if len(it.Tags) > 0 {
+			sortedTags = slices.Clone(it.Tags)
+			slices.Sort(sortedTags)
+		}
 		payloadItems = append(payloadItems, hashItem{
 			ObjectName:      it.ObjectName,
 			ColumnName:      it.ColumnName,
+			DataType:        it.DataType,
 			RuleID:          it.RuleID,
+			MatchSource:     it.MatchSource,
+			BusinessNote:    it.BusinessNote,
+			Tags:            sortedTags,
 			PolicyState:     it.PolicyState,
 			CurrentPolicyID: it.CurrentPolicyID,
 			CurrentMode:     string(it.CurrentMode),
+			Actionable:      it.Actionable,
 		})
 	}
 	raw, err := json.Marshal(struct {

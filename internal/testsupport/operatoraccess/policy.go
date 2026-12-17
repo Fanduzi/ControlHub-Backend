@@ -259,6 +259,7 @@ func All() []Operation {
 		{AuthenticatedRead, "GET", "/ops/schedules/{id}/runs", "/ops/schedules/1/runs"},
 		{FreshAnyRole, "POST", "/ops/schedules/{id}/trigger", "/ops/schedules/1/trigger"},
 		{AuthenticatedRead, "GET", "/ops/expiry-radar", "/ops/expiry-radar"},
+		{AuthenticatedRead, "GET", "/ops/db-health-digest/preview", "/ops/db-health-digest/preview"},
 		// Phase 2 (v1.6.0 Wave 2): Authenticated Zero-Trust Company Status Page & Curated Stakeholder Updates.
 		{AuthenticatedRead, "GET", "/status/overview", "/status/overview"},
 		{AuthenticatedRead, "GET", "/incidents/{id}/status-updates", "/incidents/1/status-updates"},

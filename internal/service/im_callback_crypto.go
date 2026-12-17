@@ -504,12 +504,18 @@ func parseWeComDecryptedPayload(expectedTenantID, tsStr, nonce string, raw []byt
 	return finalizeParsedIMCallback(expectedTenantID, extUser, act, nonceSeed)
 }
 
-// verifyAndParseDingTalkCallback verifies DingTalk timestamp (ms, +/-300s) and
-// sign = Base64(HMAC-SHA256(signingSecret, ts+"\n"+signingSecret)) plus corpId.
+// verifyAndParseDingTalkCallback verifies DingTalk timestamp (ms, +/-300s),
+// sign = Base64(HMAC-SHA256(signingSecret, ts+"\n"+signingSecret)), AND the
+// mandatory raw-body integrity header X-ControlHub-Body-Signature =
+// "sha256=" + hex(HMAC-SHA256(signingSecret, ts+"."+rawBody)) plus corpId.
+// Timestamp-only DingTalk requests without verified raw-body integrity are
+// unconditionally rejected for state-changing decisions (ADR-6); operators
+// without body-signing middleware continue to review via DingTalk Console URLs.
 func verifyAndParseDingTalkCallback(signingSecret, expectedTenantID string, headers IMCallbackHeaders, rawBody []byte, now time.Time) (ParsedIMCallback, error) {
 	tsStr := strings.TrimSpace(headers.DingTalkTimestamp)
 	signStr := strings.TrimSpace(headers.DingTalkSign)
-	if _, ok := verifyUnixMillisWindow(tsStr, now); !ok || signStr == "" || signingSecret == "" {
+	bodySig := strings.TrimSpace(headers.DingTalkBodySignature)
+	if _, ok := verifyUnixMillisWindow(tsStr, now); !ok || signStr == "" || bodySig == "" || signingSecret == "" {
 		return ParsedIMCallback{}, ErrIMCallbackUnauthorized
 	}
 	providedBytes, err := base64.StdEncoding.DecodeString(signStr)
@@ -523,18 +529,16 @@ func verifyAndParseDingTalkCallback(signingSecret, expectedTenantID string, head
 	if subtle.ConstantTimeCompare(providedBytes, mac.Sum(nil)) != 1 {
 		return ParsedIMCallback{}, ErrIMCallbackUnauthorized
 	}
-	if bodySig := strings.TrimSpace(headers.DingTalkBodySignature); bodySig != "" {
-		bSig, decErr := hex.DecodeString(strings.ToLower(strings.TrimPrefix(bodySig, "sha256=")))
-		if decErr != nil || len(bSig) != 32 {
-			return ParsedIMCallback{}, ErrIMCallbackUnauthorized
-		}
-		bmac := hmac.New(sha256.New, []byte(signingSecret))
-		_, _ = bmac.Write([]byte(tsStr))
-		_, _ = bmac.Write([]byte("."))
-		_, _ = bmac.Write(rawBody)
-		if subtle.ConstantTimeCompare(bSig, bmac.Sum(nil)) != 1 {
-			return ParsedIMCallback{}, ErrIMCallbackUnauthorized
-		}
+	bSig, decErr := hex.DecodeString(strings.ToLower(strings.TrimPrefix(bodySig, "sha256=")))
+	if decErr != nil || len(bSig) != 32 {
+		return ParsedIMCallback{}, ErrIMCallbackUnauthorized
+	}
+	bmac := hmac.New(sha256.New, []byte(signingSecret))
+	_, _ = bmac.Write([]byte(tsStr))
+	_, _ = bmac.Write([]byte("."))
+	_, _ = bmac.Write(rawBody)
+	if subtle.ConstantTimeCompare(bSig, bmac.Sum(nil)) != 1 {
+		return ParsedIMCallback{}, ErrIMCallbackUnauthorized
 	}
 
 	var env struct {
@@ -628,7 +632,10 @@ func finalizeParsedIMCallback(tenantID, extUser string, act imActionPayload, non
 	}
 	entityType := strings.ToLower(strings.TrimSpace(act.EntityType))
 	switch entityType {
-	case model.IMCallbackEntityChangeRequest, model.IMCallbackEntityRunbookExecution, model.IMCallbackEntityQueryAccessRequest:
+	case model.IMCallbackEntityChangeRequest,
+		model.IMCallbackEntityRunbookExecution,
+		model.IMCallbackEntityQueryAccessRequest,
+		model.IMCallbackEntityDataExportTicket:
 	default:
 		return ParsedIMCallback{}, fmt.Errorf("%w: unsupported entityType %q", ErrValidationFailed, act.EntityType)
 	}

@@ -111,7 +111,7 @@ type WebhookRepository interface {
 // WebhookTestDeliverer sends synchronous test pings and manual replays to a
 // webhook target through the shared SSRF-guarded HTTP client.
 type WebhookTestDeliverer interface {
-	DeliverTest(ctx context.Context, webhookID uint64, targetURL, signingSecret, payloadFormat string, actorUserID uint64) model.GovernanceWebhookTestResult
+	DeliverTest(ctx context.Context, webhookID uint64, targetURL, signingSecret, payloadFormat string, actorUserID uint64, eventType string) model.GovernanceWebhookTestResult
 	SendReplay(ctx context.Context, targetURL, signingSecret, payloadFormat, eventType string, payloadJSON []byte) webhook.ReplaySendOutcome
 }
 
@@ -378,9 +378,13 @@ func (s *WebhookService) decryptWebhookURL(rec model.GovernanceWebhookRecord) (s
 	return decrypted, nil
 }
 
-func (s *WebhookService) TestPing(ctx context.Context, actor AuthenticatedUser, id uint64) (model.GovernanceWebhookTestResult, error) {
+func (s *WebhookService) TestPing(ctx context.Context, actor AuthenticatedUser, id uint64, eventType string) (model.GovernanceWebhookTestResult, error) {
 	if actor.ID == 0 || id == 0 {
 		return model.GovernanceWebhookTestResult{}, fmt.Errorf("%w: valid webhook id and actor are required", ErrValidationFailed)
+	}
+	normEventType, err := model.NormalizeGovernanceWebhookTestEventType(eventType)
+	if err != nil {
+		return model.GovernanceWebhookTestResult{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
 	}
 	rec, err := s.repo.GetWebhookByID(ctx, id)
 	if err != nil {
@@ -400,7 +404,7 @@ func (s *WebhookService) TestPing(ctx context.Context, actor AuthenticatedUser, 
 			ErrorCode: "dispatcher_unavailable",
 		}, nil
 	}
-	return s.deliverer.DeliverTest(ctx, rec.ID, targetURL, secret, rec.PayloadFormat, actor.ID), nil
+	return s.deliverer.DeliverTest(ctx, rec.ID, targetURL, secret, rec.PayloadFormat, actor.ID, normEventType), nil
 }
 
 // ListDeliveries returns recent delivery outcomes for one governance webhook.

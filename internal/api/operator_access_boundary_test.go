@@ -76,6 +76,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	deps.ComplianceService = &stubComplianceBoundaryAPI{}
 	deps.ScheduledJobService = &stubScheduledJobBoundaryAPI{}
 	deps.ExpiryRadarService = &stubExpiryRadarBoundaryAPI{}
+	deps.DBHealthDigestService = &stubDBHealthDigestBoundaryAPI{}
 	deps.StatusPageService = &stubStatusPageBoundaryAPI{}
 	deps.SQLPrecheckService = &stubSQLPrecheckBoundaryAPI{}
 	deps.SQLAuditRuleService = &stubSQLAuditRuleBoundaryAPI{}
@@ -343,6 +344,7 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 	deps.ComplianceService = &stubComplianceBoundaryAPI{}
 	deps.ScheduledJobService = &stubScheduledJobBoundaryAPI{}
 	deps.ExpiryRadarService = &stubExpiryRadarBoundaryAPI{}
+	deps.DBHealthDigestService = &stubDBHealthDigestBoundaryAPI{}
 	deps.StatusPageService = &stubStatusPageBoundaryAPI{}
 	deps.SQLPrecheckService = &stubSQLPrecheckBoundaryAPI{}
 	deps.SQLAuditRuleService = &stubSQLAuditRuleBoundaryAPI{}
@@ -423,6 +425,7 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 		{http.MethodGet, "/ops/schedules/1", ""},
 		{http.MethodGet, "/ops/schedules/1/runs", ""},
 		{http.MethodGet, "/ops/expiry-radar", ""},
+		{http.MethodGet, "/ops/db-health-digest/preview", ""},
 		{http.MethodGet, "/status/overview", ""},
 		{http.MethodGet, "/incidents/1/status-updates", ""},
 		{http.MethodGet, "/changes/1/sql-prechecks", ""},
@@ -1768,6 +1771,18 @@ type stubExpiryRadarBoundaryAPI struct{}
 
 func (*stubExpiryRadarBoundaryAPI) List(context.Context, service.AuthenticatedUser, model.ExpiryRadarListQuery) (model.ExpiryRadarListResponse, error) {
 	return model.ExpiryRadarListResponse{Items: []model.ExpiryRadarItem{}, PageInfo: model.NewPageInfo(1, 20, 0)}, nil
+}
+
+type stubDBHealthDigestBoundaryAPI struct{}
+
+func (*stubDBHealthDigestBoundaryAPI) Preview(_ context.Context, _ service.AuthenticatedUser, lookbackHours int) (model.DBHealthDigestSummary, error) {
+	return model.DBHealthDigestSummary{
+		GeneratedAt:        time.Now().UTC(),
+		LookbackHours:      lookbackHours,
+		TopDegradedTargets: []model.DBHealthDigestDegradedTarget{},
+		TopSlowQueries:     []model.DBHealthDigestSlowQuery{},
+		MarkdownPreview:    "### ControlHub Daily Database Health Digest",
+	}, nil
 }
 
 type stubStatusPageBoundaryAPI struct{}

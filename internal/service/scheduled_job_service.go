@@ -33,6 +33,19 @@ type ScheduledJobRepository interface {
 	CompleteJobRunWithFence(ctx context.Context, in ScheduledJobCompletionInput) (bool, error)
 }
 
+// ScheduledJobOutboxEvent describes an optional durable ops_event_outbox row
+// inserted atomically inside CompleteJobRunWithFence only when the lease fence
+// still matches, preventing duplicate or orphan outbox rows after failover.
+type ScheduledJobOutboxEvent struct {
+	AggregateType string
+	EventType     string
+	AggregateID   uint64
+	EventVersion  uint64
+	DedupeKey     string
+	OwningTeamID  *uint64
+	PayloadJSON   string
+}
+
 // ScheduledJobCompletionInput carries the fenced completion payload for one run.
 type ScheduledJobCompletionInput struct {
 	JobID        uint64
@@ -44,6 +57,7 @@ type ScheduledJobCompletionInput struct {
 	SummaryJSON  string
 	ErrorCode    string
 	ErrorSummary string
+	OutboxEvent  *ScheduledJobOutboxEvent
 }
 
 // ScheduledJobService validates cron schedules, cadence floors, closed job

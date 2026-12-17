@@ -36,7 +36,7 @@ const (
 	aiProxyMaxTokensCap              = 32768
 	aiProxyDefaultAnthropicMaxTokens = 2048
 	aiProxyAnthropicVersion          = "2023-06-01"
-	aiProxyUserAgent                 = "ControlHub-AI-Proxy/1.17.0"
+	aiProxyUserAgent                 = "ControlHub-AI-Proxy/1.18.0"
 )
 
 var (

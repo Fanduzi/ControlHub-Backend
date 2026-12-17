@@ -14,7 +14,9 @@ import (
 	"github.com/fan/controlhub/internal/service"
 )
 
-type stubWebhookBoundaryAPI struct{}
+type stubWebhookBoundaryAPI struct {
+	lastTestEventType string
+}
 
 func (*stubWebhookBoundaryAPI) List(context.Context) ([]model.GovernanceWebhook, error) {
 	return []model.GovernanceWebhook{}, nil
@@ -77,7 +79,8 @@ func (*stubWebhookBoundaryAPI) RewrapAll(context.Context, service.AuthenticatedU
 	}, nil
 }
 
-func (*stubWebhookBoundaryAPI) TestPing(context.Context, service.AuthenticatedUser, uint64) (model.GovernanceWebhookTestResult, error) {
+func (s *stubWebhookBoundaryAPI) TestPing(_ context.Context, _ service.AuthenticatedUser, _ uint64, eventType string) (model.GovernanceWebhookTestResult, error) {
+	s.lastTestEventType = eventType
 	code := http.StatusOK
 	return model.GovernanceWebhookTestResult{
 		Delivered:  true,
@@ -131,7 +134,7 @@ func (f *failingWebhookAPI) Delete(context.Context, service.AuthenticatedUser, u
 func (f *failingWebhookAPI) RewrapAll(context.Context, service.AuthenticatedUser) (model.QueryCredentialSecretRewrapResult, error) {
 	return model.QueryCredentialSecretRewrapResult{}, f.err
 }
-func (f *failingWebhookAPI) TestPing(context.Context, service.AuthenticatedUser, uint64) (model.GovernanceWebhookTestResult, error) {
+func (f *failingWebhookAPI) TestPing(context.Context, service.AuthenticatedUser, uint64, string) (model.GovernanceWebhookTestResult, error) {
 	return model.GovernanceWebhookTestResult{}, f.err
 }
 func (f *failingWebhookAPI) ListDeliveries(context.Context, uint64, int) ([]model.GovernanceWebhookDelivery, error) {
@@ -155,7 +158,8 @@ func TestWebhookHandlers_StrictJSONErrorsAndHeaders(t *testing.T) {
 	}
 
 	// List includes supportedEvents and no-store header.
-	r := makeRouter(&stubWebhookBoundaryAPI{})
+	stub := &stubWebhookBoundaryAPI{}
+	r := makeRouter(stub)
 	req := httptest.NewRequest(http.MethodGet, "/admin/webhooks", nil)
 	req.Header.Set("Authorization", "Bearer "+adminToken)
 	rec := httptest.NewRecorder()
@@ -246,6 +250,34 @@ func TestWebhookHandlers_StrictJSONErrorsAndHeaders(t *testing.T) {
 	nfDelivRouter.ServeHTTP(nfDelivRec, nfDelivReq)
 	if nfDelivRec.Code != http.StatusNotFound || !strings.Contains(nfDelivRec.Body.String(), `"webhook_delivery_not_found"`) {
 		t.Fatalf("missing delivery = %d %s", nfDelivRec.Code, nfDelivRec.Body.String())
+	}
+
+	// Test webhook accepts empty body (default webhook.test) as well as optional eventType previews,
+	// while rejecting unknown keys or null eventType.
+	emptyTestReq := httptest.NewRequest(http.MethodPost, "/admin/webhooks/1/test", nil)
+	emptyTestReq.Header.Set("Authorization", "Bearer "+adminToken)
+	emptyTestRec := httptest.NewRecorder()
+	r.ServeHTTP(emptyTestRec, emptyTestReq)
+	if emptyTestRec.Code != http.StatusOK || stub.lastTestEventType != "" {
+		t.Fatalf("empty POST /admin/webhooks/1/test = %d eventType=%q body=%s", emptyTestRec.Code, stub.lastTestEventType, emptyTestRec.Body.String())
+	}
+
+	for _, evType := range []string{model.WebhookEventDataExportSubmitted, model.WebhookEventDBHealthDigest, model.WebhookEventTestPing} {
+		evReq := httptest.NewRequest(http.MethodPost, "/admin/webhooks/1/test", bytes.NewBufferString(`{"eventType":"`+evType+`"}`))
+		evReq.Header.Set("Authorization", "Bearer "+adminToken)
+		evRec := httptest.NewRecorder()
+		r.ServeHTTP(evRec, evReq)
+		if evRec.Code != http.StatusOK || stub.lastTestEventType != evType {
+			t.Fatalf("POST /admin/webhooks/1/test (%s) = %d got=%q body=%s", evType, evRec.Code, stub.lastTestEventType, evRec.Body.String())
+		}
+	}
+
+	badTestReq := httptest.NewRequest(http.MethodPost, "/admin/webhooks/1/test", bytes.NewBufferString(`{"eventType":null}`))
+	badTestReq.Header.Set("Authorization", "Bearer "+adminToken)
+	badTestRec := httptest.NewRecorder()
+	r.ServeHTTP(badTestRec, badTestReq)
+	if badTestRec.Code != http.StatusBadRequest || !strings.Contains(badTestRec.Body.String(), `"validation_failed"`) {
+		t.Fatalf("null eventType = %d %s", badTestRec.Code, badTestRec.Body.String())
 	}
 
 	// Rewrap accepts empty or {} body with Cache-Control: no-store and rejects unknown fields.

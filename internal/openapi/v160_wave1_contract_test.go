@@ -15,8 +15,8 @@ func TestOpenAPIV160Wave1SchedulerAndExpiryRadarContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load openapi.yaml: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.17.0" {
-		t.Fatalf("info.version = %v, want 1.17.0", doc.Info)
+	if doc.Info == nil || doc.Info.Version != "1.18.0" {
+		t.Fatalf("info.version = %v, want 1.18.0", doc.Info)
 	}
 
 	// Verify all 8 Wave 1 routes exist and stay strictly operator-session-only (bearerAuth only).
@@ -76,7 +76,7 @@ func TestOpenAPIV160Wave1SchedulerAndExpiryRadarContract(t *testing.T) {
 			gotKinds = append(gotKinds, s)
 		}
 	}
-	wantKinds := []string{"active_health_probe", "tls_cert_scan", "expiry_radar_sweep", "runbook_dry_run", "db_diagnostics_sweep"}
+	wantKinds := []string{"active_health_probe", "tls_cert_scan", "expiry_radar_sweep", "runbook_dry_run", "db_diagnostics_sweep", "db_health_digest"}
 	if !slices.Equal(gotKinds, wantKinds) {
 		t.Fatalf("ScheduledJobKind enum = %v, want %v", gotKinds, wantKinds)
 	}

@@ -16,6 +16,7 @@ const (
 	ScheduledJobKindExpiryRadarSweep   = "expiry_radar_sweep"
 	ScheduledJobKindRunbookDryRun      = "runbook_dry_run"
 	ScheduledJobKindDBDiagnosticsSweep = "db_diagnostics_sweep"
+	ScheduledJobKindDBHealthDigest     = "db_health_digest"
 )
 
 // Closed scheduled job status and run lifecycle states.
@@ -56,10 +57,11 @@ func ValidateScheduledJobKind(raw string) (string, error) {
 		ScheduledJobKindTLSCertScan,
 		ScheduledJobKindExpiryRadarSweep,
 		ScheduledJobKindRunbookDryRun,
-		ScheduledJobKindDBDiagnosticsSweep:
+		ScheduledJobKindDBDiagnosticsSweep,
+		ScheduledJobKindDBHealthDigest:
 		return v, nil
 	default:
-		return "", errors.New("jobKind must be one of active_health_probe, tls_cert_scan, expiry_radar_sweep, runbook_dry_run, db_diagnostics_sweep")
+		return "", errors.New("jobKind must be one of active_health_probe, tls_cert_scan, expiry_radar_sweep, runbook_dry_run, db_diagnostics_sweep, db_health_digest")
 	}
 }
 
@@ -70,7 +72,8 @@ func MinCadenceForScheduledJobKind(kind string) time.Duration {
 		return 60 * time.Second
 	case ScheduledJobKindTLSCertScan,
 		ScheduledJobKindExpiryRadarSweep,
-		ScheduledJobKindRunbookDryRun:
+		ScheduledJobKindRunbookDryRun,
+		ScheduledJobKindDBHealthDigest:
 		return 5 * time.Minute
 	default:
 		return 5 * time.Minute
@@ -223,6 +226,26 @@ func ValidateAndCanonicalizeScheduledJobConfig(kind string, raw json.RawMessage)
 		}
 		if cfg.RetentionDays < MinDBDiagRetentionDays || cfg.RetentionDays > MaxDBDiagRetentionDays {
 			return "", fmt.Errorf("configJson.retentionDays must be between %d and %d", MinDBDiagRetentionDays, MaxDBDiagRetentionDays)
+		}
+		out, err := json.Marshal(cfg)
+		return string(out), err
+
+	case ScheduledJobKindDBHealthDigest:
+		var cfg DBHealthDigestJobConfig
+		if err := decodeStrictJSON(trimmed, &cfg); err != nil {
+			return "", fmt.Errorf("invalid db_health_digest configJson: %w", err)
+		}
+		if cfg.LookbackHours == 0 {
+			cfg.LookbackHours = DefaultDBHealthDigestLookbackHours
+		}
+		if cfg.LookbackHours < MinDBHealthDigestLookbackHours || cfg.LookbackHours > MaxDBHealthDigestLookbackHours {
+			return "", fmt.Errorf("configJson.lookbackHours must be between %d and %d", MinDBHealthDigestLookbackHours, MaxDBHealthDigestLookbackHours)
+		}
+		if cfg.TopLimit == 0 {
+			cfg.TopLimit = DefaultDBHealthDigestTopLimit
+		}
+		if cfg.TopLimit < MinDBHealthDigestTopLimit || cfg.TopLimit > MaxDBHealthDigestTopLimit {
+			return "", fmt.Errorf("configJson.topLimit must be between %d and %d", MinDBHealthDigestTopLimit, MaxDBHealthDigestTopLimit)
 		}
 		out, err := json.Marshal(cfg)
 		return string(out), err

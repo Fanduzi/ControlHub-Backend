@@ -656,7 +656,7 @@ func TestV140Wave2IMCallbacksZeroTrustAndBoundary(t *testing.T) {
 		t.Fatalf("remaining nonces after prune = %d err=%v, want 0", remainingNonces, err)
 	}
 
-	// Happy path 2: DingTalk rejects staging medium-risk change_request!
+	// Happy path 2: DingTalk rejects staging medium-risk change_request (strictly requiring signed body)!
 	{
 		dingBody := []byte(fmt.Sprintf(`{"corpId":"DING_W2_CORP","userId":"ding_approver","outTrackId":"ding-track-1","value":{"entityType":"change_request","entityId":%d,"action":"reject","reason":"needs staging soak"}}`, stgLowChg2ID))
 		// P1-1 regression: DingTalk timestamp/sign in URL query string ONLY (no headers) MUST be rejected with 401!
@@ -667,10 +667,26 @@ func TestV140Wave2IMCallbacksZeroTrustAndBoundary(t *testing.T) {
 		router.ServeHTTP(qRec, qReq)
 		assertAPIErrorCode(t, qRec, http.StatusUnauthorized, "unauthorized")
 
+		// v1.18 P1-2 regression: DingTalk timestamp+sign WITHOUT X-ControlHub-Body-Signature MUST be rejected with 401!
+		tsOnlyReq := httptest.NewRequest(http.MethodPost, "/api/v1/im-callbacks/"+dingCfg.CallbackKey, bytes.NewReader(dingBody))
+		tsOnlyReq.Header.Set("Content-Type", "application/json")
+		tsOnlyReq.Header.Set("timestamp", tsMs)
+		tsOnlyReq.Header.Set("sign", signDingTalkWave2(dingSecret, tsMs))
+		tsOnlyRec := httptest.NewRecorder()
+		router.ServeHTTP(tsOnlyRec, tsOnlyReq)
+		assertAPIErrorCode(t, tsOnlyRec, http.StatusUnauthorized, "unauthorized")
+
+		bodyMac := hmac.New(sha256.New, []byte(dingSecret))
+		_, _ = bodyMac.Write([]byte(tsMs))
+		_, _ = bodyMac.Write([]byte("."))
+		_, _ = bodyMac.Write(dingBody)
+		bodySig := "sha256=" + hex.EncodeToString(bodyMac.Sum(nil))
+
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/im-callbacks/"+dingCfg.CallbackKey, bytes.NewReader(dingBody))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("timestamp", tsMs)
 		req.Header.Set("sign", signDingTalkWave2(dingSecret, tsMs))
+		req.Header.Set("X-ControlHub-Body-Signature", bodySig)
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
@@ -769,7 +785,7 @@ func TestV140Wave2IMCallbacksZeroTrustAndBoundary(t *testing.T) {
 		}
 	}
 
-	// Query access requests: staging target_access (eligible) vs prod target_access & staging export_exception (FORBIDDEN!).
+	// Query access requests: staging target_access & export_exception (eligible) vs prod target_access & prod export_exception (FORBIDDEN!).
 	resRepo := mysql.NewResourceRepository(db)
 	stgDB, err := resRepo.CreateResource(context.Background(), model.ResourceCreateInput{
 		ResourceType: model.ResourceTypeDatabaseInstance, ResourceSubtype: "mysql", Name: "im-stg-db", DisplayName: "IM Stg DB",
@@ -800,11 +816,11 @@ func TestV140Wave2IMCallbacksZeroTrustAndBoundary(t *testing.T) {
 		return uint64(id)
 	}
 	stgQARID := insertQAR(stgDB.ID, "target_access")
-	stgExportQARID := insertQAR(stgDB.ID, "export_exception")
+	prodExportQARID := insertQAR(prodDB.ID, "export_exception")
 	prodQARID := insertQAR(prodDB.ID, "target_access")
 
 	assertAPIErrorCode(t, sendSlack("T_W2_SLACK", "U_ADMIN", "query_access_request", prodQARID, "approve", "104.1", ""), http.StatusForbidden, "im_callback_production_forbidden")
-	assertAPIErrorCode(t, sendSlack("T_W2_SLACK", "U_ADMIN", "query_access_request", stgExportQARID, "approve", "104.2", ""), http.StatusForbidden, "im_callback_production_forbidden")
+	assertAPIErrorCode(t, sendSlack("T_W2_SLACK", "U_ADMIN", "query_access_request", prodExportQARID, "approve", "104.2", ""), http.StatusForbidden, "im_callback_production_forbidden")
 	// Non-admin editor MUST NOT approve query_access_request via IM callback!
 	assertAPIErrorCode(t, sendSlack("T_W2_SLACK", "U_APPROVER", "query_access_request", stgQARID, "approve", "104.3", ""), http.StatusForbidden, "forbidden")
 

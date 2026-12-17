@@ -26,7 +26,7 @@ const (
 	DefaultWorkerCount   = 4
 	DefaultAttemptTime   = 5 * time.Second
 	DefaultDrainTimeout  = 3 * time.Second
-	webhookUserAgent     = "ControlHub-Webhook/1.17.0"
+	webhookUserAgent     = "ControlHub-Webhook/1.18.0"
 	wecomBurstCapacity   = 20.0
 	wecomRefillPerSecond = 20.0 / 60.0 // 20 messages per minute per WeCom bot
 )
@@ -84,6 +84,7 @@ type DispatcherOptions struct {
 	AttemptTime   time.Duration
 	Backoffs      []time.Duration
 	AllowPrivate  bool
+	ConsoleOrigin string
 	HTTPClient    *http.Client
 	Now           func() time.Time
 }
@@ -105,12 +106,13 @@ type wecomTokenBucket struct {
 // Dispatcher asynchronously fans out governance events to matching active
 // webhooks using a fixed worker pool and bounded queue. Emit never blocks.
 type Dispatcher struct {
-	store        TargetStore
-	cipher       *SecretCipher
-	httpClient   *http.Client
-	allowPrivate bool
-	backoffs     []time.Duration
-	now          func() time.Time
+	store         TargetStore
+	cipher        *SecretCipher
+	httpClient    *http.Client
+	allowPrivate  bool
+	consoleOrigin string
+	backoffs      []time.Duration
+	now           func() time.Time
 
 	wecomMu      sync.Mutex
 	wecomBuckets map[uint64]*wecomTokenBucket
@@ -155,16 +157,17 @@ func NewDispatcher(store TargetStore, cipher *SecretCipher, opts DispatcherOptio
 
 	ctx, cancel := context.WithCancel(context.Background())
 	d := &Dispatcher{
-		store:        store,
-		cipher:       cipher,
-		httpClient:   httpClient,
-		allowPrivate: opts.AllowPrivate,
-		backoffs:     backoffs,
-		now:          nowFn,
-		wecomBuckets: make(map[uint64]*wecomTokenBucket),
-		queue:        make(chan model.GovernanceWebhookEvent, qCap),
-		ctx:          ctx,
-		cancel:       cancel,
+		store:         store,
+		cipher:        cipher,
+		httpClient:    httpClient,
+		allowPrivate:  opts.AllowPrivate,
+		consoleOrigin: normalizeConsoleOrigin(opts.ConsoleOrigin),
+		backoffs:      backoffs,
+		now:           nowFn,
+		wecomBuckets:  make(map[uint64]*wecomTokenBucket),
+		queue:         make(chan model.GovernanceWebhookEvent, qCap),
+		ctx:           ctx,
+		cancel:        cancel,
 	}
 	for range workers {
 		d.wg.Add(1)
@@ -238,24 +241,17 @@ func (d *Dispatcher) FailedCount() int64 {
 	return d.failed.Load()
 }
 
-// DeliverTest sends a single synchronous webhook.test ping using payloadFormat,
-// persists the delivery outcome, and reports the structured result without
-// exposing secret material.
-func (d *Dispatcher) DeliverTest(ctx context.Context, webhookID uint64, targetURL, signingSecret, payloadFormat string, actorUserID uint64) model.GovernanceWebhookTestResult {
+// DeliverTest sends a single synchronous test delivery (default webhook.test,
+// or synthetic non-actionable data_export.submitted / db.health_digest preview)
+// using payloadFormat, persists the delivery outcome, and reports the
+// structured result without exposing secret material.
+func (d *Dispatcher) DeliverTest(ctx context.Context, webhookID uint64, targetURL, signingSecret, payloadFormat string, actorUserID uint64, eventType string) model.GovernanceWebhookTestResult {
 	deliveryID := newDeliveryID()
 	start := d.now().UTC()
 	format := normalizePayloadFormat(payloadFormat)
-	ev := model.GovernanceWebhookEvent{
-		EventType:   model.WebhookEventTestPing,
-		OccurredAt:  start,
-		ActorUserID: &actorUserID,
-		Summary: map[string]any{
-			"webhookId": webhookID,
-			"test":      true,
-		},
-	}
+	ev := buildSyntheticTestWebhookEvent(eventType, webhookID, actorUserID, start)
 
-	body, err := FormatPayload(format, deliveryID, ev)
+	body, err := FormatPayloadWithOptions(format, deliveryID, ev, FormatOptions{ConsoleOrigin: d.consoleOrigin})
 	var statusCode *int
 	var errCode string
 	if err != nil {
@@ -363,7 +359,7 @@ func (d *Dispatcher) DeliverOnce(
 		}
 		targetURL = decryptedURL
 	}
-	body, fmtErr := FormatPayload(format, deliveryID, ev)
+	body, fmtErr := FormatPayloadWithOptions(format, deliveryID, ev, FormatOptions{ConsoleOrigin: d.consoleOrigin})
 	if fmtErr != nil {
 		d.failed.Add(1)
 		return DeliverOnceOutcome{Retryable: false, ErrorCode: "encode_failed"}
@@ -516,7 +512,7 @@ func (d *Dispatcher) processEvent(ev model.GovernanceWebhookEvent) {
 			}
 			targetURL = decryptedURL
 		}
-		body, err := FormatPayload(format, deliveryID, ev)
+		body, err := FormatPayloadWithOptions(format, deliveryID, ev, FormatOptions{ConsoleOrigin: d.consoleOrigin})
 		if err != nil {
 			d.failed.Add(1)
 			continue
@@ -728,6 +724,99 @@ func SignPayload(secret, timestamp string, body []byte) string {
 	mac.Write([]byte("."))
 	mac.Write(body)
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+func buildSyntheticTestWebhookEvent(eventType string, webhookID, actorUserID uint64, now time.Time) model.GovernanceWebhookEvent {
+	norm, err := model.NormalizeGovernanceWebhookTestEventType(eventType)
+	if err != nil {
+		norm = model.WebhookEventTestPing
+	}
+	switch norm {
+	case model.WebhookEventDataExportSubmitted:
+		return model.GovernanceWebhookEvent{
+			EventType:   model.WebhookEventDataExportSubmitted,
+			OccurredAt:  now,
+			ActorUserID: &actorUserID,
+			Summary: map[string]any{
+				"webhookId":          webhookID,
+				"test":               true,
+				"entityType":         model.IMCallbackEntityDataExportTicket,
+				"entityId":           uint64(0),
+				"entityKey":          "EXP-TEST",
+				"requester":          "test-operator",
+				"targetName":         "sample-staging-db",
+				"databaseName":       "sample_db",
+				"maxRows":            uint64(1000),
+				"maskingMode":        "masked",
+				"reason":             "Review justification in ControlHub Console",
+				"environmentTier":    model.EnvironmentTierStaging,
+				"imApprovalEligible": false,
+				"consolePath":        "/query/exports",
+			},
+		}
+	case model.WebhookEventDBHealthDigest:
+		return model.GovernanceWebhookEvent{
+			EventType:   model.WebhookEventDBHealthDigest,
+			OccurredAt:  now,
+			ActorUserID: &actorUserID,
+			Summary: map[string]any{
+				"webhookId":          webhookID,
+				"test":               true,
+				"jobName":            "Test DB Health Digest",
+				"generatedAt":        now.UTC().Format(time.RFC3339),
+				"lookbackHours":      24,
+				"openIncidentsCount": 1,
+				"consolePath":        "/db-diagnostics",
+				"fleetHealth": map[string]any{
+					"totalTargets":     3,
+					"healthyCount":     1,
+					"warningCount":     1,
+					"criticalCount":    0,
+					"unreachableCount": 1,
+				},
+				"topDegradedTargets": []any{
+					map[string]any{
+						"resourceId":       0,
+						"displayName":      "sample-replica-db",
+						"engine":           "mysql",
+						"environmentName":  "staging",
+						"status":           "warning",
+						"replicationLagMs": 1200,
+					},
+				},
+				"topSlowQueries": []any{
+					map[string]any{
+						"resourceId":          0,
+						"displayName":         "sample-replica-db",
+						"schemaName":          "sample_db",
+						"digest":              "sample_digest_01",
+						"totalLatencyMs":      12400.0,
+						"deltaTotalLatencyMs": 420.5,
+						"avgLatencyMs":        42.0,
+						"countStar":           10,
+					},
+				},
+				"pendingApprovals": map[string]any{
+					"pendingChanges":             1,
+					"pendingDataExports":         1,
+					"pendingQueryAccessRequests": 1,
+					"pendingDisclosureReveals":   0,
+					"totalPending":               3,
+				},
+				"markdownPreview": "### ControlHub Daily Database Health Digest (Test Preview)\n- **Fleet Health:** 1 healthy / 1 warning / 0 critical / 1 unreachable (total 3)\n- **Open DB Incidents:** 1",
+			},
+		}
+	default:
+		return model.GovernanceWebhookEvent{
+			EventType:   model.WebhookEventTestPing,
+			OccurredAt:  now,
+			ActorUserID: &actorUserID,
+			Summary: map[string]any{
+				"webhookId": webhookID,
+				"test":      true,
+			},
+		}
+	}
 }
 
 func newDeliveryID() string {

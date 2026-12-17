@@ -79,6 +79,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		ComplianceService:            &boundaryComplianceStub{},
 		ScheduledJobService:          &boundaryScheduledJobStub{},
 		ExpiryRadarService:           &boundaryExpiryRadarStub{},
+		DBHealthDigestService:        &boundaryDBHealthDigestStub{},
 		StatusPageService:            &boundaryStatusPageStub{},
 		SQLPrecheckService:           &boundarySQLPrecheckStub{},
 		SQLAuditRuleService:          &boundarySQLAuditRuleStub{},
@@ -932,7 +933,7 @@ func (*boundaryWebhookStub) RewrapAll(context.Context, service.AuthenticatedUser
 	}, nil
 }
 
-func (*boundaryWebhookStub) TestPing(context.Context, service.AuthenticatedUser, uint64) (model.GovernanceWebhookTestResult, error) {
+func (*boundaryWebhookStub) TestPing(context.Context, service.AuthenticatedUser, uint64, string) (model.GovernanceWebhookTestResult, error) {
 	code := http.StatusOK
 	return model.GovernanceWebhookTestResult{
 		Delivered:  true,
@@ -1566,6 +1567,18 @@ type boundaryExpiryRadarStub struct{}
 
 func (*boundaryExpiryRadarStub) List(context.Context, service.AuthenticatedUser, model.ExpiryRadarListQuery) (model.ExpiryRadarListResponse, error) {
 	return model.ExpiryRadarListResponse{Items: []model.ExpiryRadarItem{}, PageInfo: model.NewPageInfo(1, 20, 0)}, nil
+}
+
+type boundaryDBHealthDigestStub struct{}
+
+func (*boundaryDBHealthDigestStub) Preview(_ context.Context, _ service.AuthenticatedUser, lookbackHours int) (model.DBHealthDigestSummary, error) {
+	return model.DBHealthDigestSummary{
+		GeneratedAt:        time.Now().UTC(),
+		LookbackHours:      lookbackHours,
+		TopDegradedTargets: []model.DBHealthDigestDegradedTarget{},
+		TopSlowQueries:     []model.DBHealthDigestSlowQuery{},
+		MarkdownPreview:    "### ControlHub Daily Database Health Digest",
+	}, nil
 }
 
 type boundaryStatusPageStub struct{}
