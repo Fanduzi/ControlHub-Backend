@@ -59,13 +59,15 @@ type SQLAuditRuleOverrideInput struct {
 }
 
 // SQLAuditRulePolicyUpdateRequest is the payload for PUT /admin/sql-audit-rules.
+// EnvironmentID is required and non-null; explicit 0 targets Global Default.
 type SQLAuditRulePolicyUpdateRequest struct {
-	EnvironmentID uint64                      `json:"environmentId"`
+	EnvironmentID *uint64                     `json:"environmentId"`
 	Rules         []SQLAuditRuleOverrideInput `json:"rules"`
 }
 
 // SQLAuditRulePolicyResetRequest is the payload for POST /admin/sql-audit-rules/reset.
+// EnvironmentID is required and non-null; explicit 0 targets Global Default.
 type SQLAuditRulePolicyResetRequest struct {
-	EnvironmentID uint64 `json:"environmentId"`
-	Preset        string `json:"preset"`
+	EnvironmentID *uint64 `json:"environmentId"`
+	Preset        string  `json:"preset"`
 }

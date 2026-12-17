@@ -324,6 +324,7 @@ func (s *SQLPrecheckService) Attach(
 			s.recordPrecheck(lintRes.Engine, lintRes.RiskLevel, "rejected", mode, started)
 			return model.ChangeSQLPrecheck{}, ErrSQLPrecheckTargetUnsupported
 		}
+		highRowsEnabled := policy.IsEnabled(sqllint.RuleLiveImpactHighRows)
 		outcome, inspErr := s.inspector.Inspect(ctx, SQLPrecheckInspectionInput{
 			Actor:             actor,
 			LintResult:        lintRes,
@@ -331,6 +332,7 @@ func (s *SQLPrecheckService) Attach(
 			Database:          dbName,
 			Schema:            schemaName,
 			HighRowsThreshold: int64(policy.Threshold(sqllint.RuleLiveImpactHighRows)),
+			HighRowsEnabled:   &highRowsEnabled,
 		})
 		if inspErr != nil {
 			s.recordPrecheck(lintRes.Engine, lintRes.RiskLevel, "rejected", mode, started)

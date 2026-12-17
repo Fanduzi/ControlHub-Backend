@@ -364,3 +364,227 @@ func TestLintWithPolicy_InheritanceLockedRulesAndRiskRecalculation(t *testing.T)
 		t.Fatalf("expected env-overridden critical DDL_MAX_INDEXES_PER_TABLE, got risk=%s critical=%v findings=%+v", idxRes.RiskLevel, idxRes.HasCriticalFindings, idxRes.Findings)
 	}
 }
+
+func TestLintWithPolicy_CTASAndPGPrimaryKeyExemptions(t *testing.T) {
+	strictPK := BuildEffectivePolicy([]RuleOverride{
+		{RuleCode: RuleDDLRequirePrimaryKey, Enabled: true, Severity: SeverityCritical},
+	}, nil)
+
+	mysqlCases := []struct {
+		name       string
+		sql        string
+		wantStrict bool
+	}{
+		{name: "CTAS without TableSpec", sql: `CREATE TABLE copy_t AS SELECT 1 AS id`, wantStrict: true},
+		{name: "CTAS with column list missing PK", sql: `CREATE TABLE copy_t (id INT) AS SELECT 1 AS id`, wantStrict: true},
+		{name: "CTAS with explicit PK", sql: `CREATE TABLE copy_t (id INT PRIMARY KEY) AS SELECT 1 AS id`, wantStrict: false},
+		{name: "CREATE TABLE LIKE remains exempt", sql: `CREATE TABLE copy_like LIKE orders_pk`, wantStrict: false},
+	}
+	for _, tc := range mysqlCases {
+		t.Run("mysql/"+tc.name, func(t *testing.T) {
+			strictRes, err := LintWithPolicy(EngineMySQL, tc.sql, strictPK)
+			if err != nil {
+				t.Fatalf("strict LintWithPolicy error: %v", err)
+			}
+			hasPKFinding := false
+			for _, f := range strictRes.Findings {
+				if f.RuleCode == RuleDDLRequirePrimaryKey && f.Severity == SeverityCritical {
+					hasPKFinding = true
+				}
+				if f.RuleCode == RuleSQLParseError {
+					t.Fatalf("fully parsed MySQL statement unexpectedly emitted SQL_PARSE_ERROR: %+v", strictRes.Findings)
+				}
+			}
+			if hasPKFinding != tc.wantStrict {
+				t.Fatalf("strict hasPKFinding=%v, want %v (findings=%+v)", hasPKFinding, tc.wantStrict, strictRes.Findings)
+			}
+			if tc.wantStrict && (!strictRes.HasCriticalFindings || strictRes.RiskLevel != SeverityCritical) {
+				t.Fatalf("strict risk=%s critical=%v, want critical/true", strictRes.RiskLevel, strictRes.HasCriticalFindings)
+			}
+
+			defRes, err := Lint(EngineMySQL, tc.sql)
+			if err != nil {
+				t.Fatalf("default Lint error: %v", err)
+			}
+			if len(defRes.Findings) != 0 {
+				t.Fatalf("default Lint must remain backward compatible with 0 findings, got %+v", defRes.Findings)
+			}
+		})
+	}
+
+	pgCases := []struct {
+		name       string
+		sql        string
+		wantStrict bool
+	}{
+		{name: "CTAS table without column list", sql: `CREATE TABLE copy_t AS SELECT 1 AS id`, wantStrict: true},
+		{name: "CTAS table with column list", sql: `CREATE TABLE copy_t (id) AS SELECT 1`, wantStrict: true},
+		{name: "CREATE MATERIALIZED VIEW excluded", sql: `CREATE MATERIALIZED VIEW mv_copy AS SELECT 1 AS id`, wantStrict: false},
+		{name: "plain LIKE missing PK", sql: `CREATE TABLE child_plain (LIKE parent)`, wantStrict: true},
+		{name: "LIKE INCLUDING CONSTRAINTS missing PK", sql: `CREATE TABLE child_c (LIKE parent INCLUDING CONSTRAINTS)`, wantStrict: true},
+		{name: "LIKE INCLUDING ALL EXCLUDING INDEXES missing PK", sql: `CREATE TABLE child_ex (LIKE parent INCLUDING ALL EXCLUDING INDEXES)`, wantStrict: true},
+		{name: "LIKE INCLUDING INDEXES exempt", sql: `CREATE TABLE child_idx (LIKE parent INCLUDING INDEXES)`, wantStrict: false},
+		{name: "LIKE INCLUDING ALL exempt", sql: `CREATE TABLE child_all (LIKE parent INCLUDING ALL)`, wantStrict: false},
+		{name: "plain LIKE with explicit PK", sql: `CREATE TABLE child_like_pk (LIKE parent, PRIMARY KEY (id))`, wantStrict: false},
+		{name: "INHERITS missing PK", sql: `CREATE TABLE child_inh () INHERITS (parent)`, wantStrict: true},
+		{name: "INHERITS with explicit PK", sql: `CREATE TABLE child_inh_pk (id INT PRIMARY KEY) INHERITS (parent)`, wantStrict: false},
+		{name: "CREATE TABLE OF type missing PK", sql: `CREATE TABLE typed OF business_type`, wantStrict: true},
+		{name: "CREATE TABLE OF type with explicit PK", sql: `CREATE TABLE typed_pk OF business_type (PRIMARY KEY (id))`, wantStrict: false},
+		{name: "PARTITION OF range child exempt", sql: `CREATE TABLE orders_2026 PARTITION OF orders_good FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')`, wantStrict: false},
+		{name: "PARTITION OF default child exempt", sql: `CREATE TABLE orders_def PARTITION OF orders_good DEFAULT`, wantStrict: false},
+	}
+	for _, tc := range pgCases {
+		t.Run("pg/"+tc.name, func(t *testing.T) {
+			strictRes, err := LintWithPolicy(EnginePostgreSQL, tc.sql, strictPK)
+			if err != nil {
+				t.Fatalf("strict LintWithPolicy error: %v", err)
+			}
+			hasPKFinding := false
+			for _, f := range strictRes.Findings {
+				if f.RuleCode == RuleDDLRequirePrimaryKey && f.Severity == SeverityCritical {
+					hasPKFinding = true
+				}
+			}
+			if hasPKFinding != tc.wantStrict {
+				t.Fatalf("strict hasPKFinding=%v, want %v (findings=%+v)", hasPKFinding, tc.wantStrict, strictRes.Findings)
+			}
+			if tc.wantStrict && (!strictRes.HasCriticalFindings || strictRes.RiskLevel != SeverityCritical) {
+				t.Fatalf("strict risk=%s critical=%v, want critical/true", strictRes.RiskLevel, strictRes.HasCriticalFindings)
+			}
+
+			defRes, err := Lint(EnginePostgreSQL, tc.sql)
+			if err != nil {
+				t.Fatalf("default Lint error: %v", err)
+			}
+			if len(defRes.Findings) != 0 {
+				t.Fatalf("default Lint must remain backward compatible with 0 findings, got %+v", defRes.Findings)
+			}
+		})
+	}
+}
+
+func TestLintWithPolicy_MySQLPartialASTFailClosed(t *testing.T) {
+	strictPolicy := BuildEffectivePolicy([]RuleOverride{
+		{RuleCode: RuleDDLRequirePrimaryKey, Enabled: true, Severity: SeverityCritical},
+		{RuleCode: RuleDDLRequireTableComment, Enabled: true, Severity: SeverityMedium},
+		{RuleCode: RuleDDLRequireColumnComment, Enabled: true, Severity: SeverityLow},
+		{RuleCode: RuleDDLRequireUTF8MB4, Enabled: true, Severity: SeverityHigh},
+		{RuleCode: RuleDDLMaxIndexesPerTable, Enabled: true, Severity: SeverityHigh, ThresholdInt: intPtr(5)},
+		{RuleCode: RuleDDLDisallowForeignKey, Enabled: true, Severity: SeverityHigh},
+	}, nil)
+
+	singleSchemaRulePolicy := BuildEffectivePolicy([]RuleOverride{
+		{RuleCode: RuleDDLRequireUTF8MB4, Enabled: true, Severity: SeverityMedium},
+	}, nil)
+
+	partialDDLs := []struct {
+		name string
+		sql  string
+	}{
+		{name: "CREATE TABLE AUTOEXTEND_SIZE", sql: `CREATE TABLE with_size (id INT) AUTOEXTEND_SIZE=4M`},
+		{name: "CREATE TABLE SECONDARY_ENGINE", sql: `CREATE TABLE with_attr (id INT) SECONDARY_ENGINE=NULL`},
+		{name: "ALTER TABLE AUTOEXTEND_SIZE", sql: `ALTER TABLE partial_alter ADD COLUMN new_col INT, AUTOEXTEND_SIZE=4M`},
+	}
+
+	for _, tc := range partialDDLs {
+		t.Run(tc.name, func(t *testing.T) {
+			for policyName, pol := range map[string]EffectivePolicy{
+				"prod_strict":   strictPolicy,
+				"single_schema": singleSchemaRulePolicy,
+			} {
+				res, err := LintWithPolicy(EngineMySQL, tc.sql, pol)
+				if err != nil {
+					t.Fatalf("%s LintWithPolicy error: %v", policyName, err)
+				}
+				hasParseErr := false
+				for _, f := range res.Findings {
+					if f.RuleCode == RuleSQLParseError {
+						hasParseErr = true
+					}
+				}
+				if !hasParseErr || SeverityRank(res.RiskLevel) < SeverityRank(SeverityHigh) {
+					t.Fatalf("%s expected SQL_PARSE_ERROR with risk>=high on partial MySQL AST, got risk=%s findings=%+v",
+						policyName, res.RiskLevel, res.Findings)
+				}
+			}
+
+			// Default Lint preserves legacy output (no schema inspection rules enabled).
+			defRes, err := Lint(EngineMySQL, tc.sql)
+			if err != nil {
+				t.Fatalf("default Lint error: %v", err)
+			}
+			if len(defRes.Findings) != 0 {
+				t.Fatalf("default Lint must preserve legacy output for partial DDL, got %+v", defRes.Findings)
+			}
+		})
+	}
+
+	t.Run("partial ALTER TABLE still invokes fallback destructive scanner", func(t *testing.T) {
+		res, err := LintWithPolicy(EngineMySQL, `ALTER TABLE partial_alter DROP PARTITION p0, AUTOEXTEND_SIZE=4M`, strictPolicy)
+		if err != nil {
+			t.Fatalf("LintWithPolicy error: %v", err)
+		}
+		got := map[string]bool{}
+		for _, f := range res.Findings {
+			got[f.RuleCode] = true
+		}
+		if !got[RuleSQLParseError] || !got[RuleDestructiveDropOrTruncate] {
+			t.Fatalf("expected both SQL_PARSE_ERROR and DESTRUCTIVE_DROP_OR_TRUNCATE from fallback scan, got %+v", res.Findings)
+		}
+	})
+
+	t.Run("fully parsed compliant control produces zero findings", func(t *testing.T) {
+		ctrlSQL := `CREATE TABLE fully_parsed_ctrl (id INT PRIMARY KEY COMMENT 'pk') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='ctrl'`
+		res, err := LintWithPolicy(EngineMySQL, ctrlSQL, strictPolicy)
+		if err != nil {
+			t.Fatalf("LintWithPolicy control error: %v", err)
+		}
+		if len(res.Findings) != 0 || res.RiskLevel != SeverityLow {
+			t.Fatalf("fully parsed compliant control expected 0 findings, got risk=%s findings=%+v", res.RiskLevel, res.Findings)
+		}
+	})
+}
+
+func TestLintWithPolicy_MySQLInlineKeyPrimaryKeySynonym(t *testing.T) {
+	strictPolicy := BuildEffectivePolicy([]RuleOverride{
+		{RuleCode: RuleDDLRequirePrimaryKey, Enabled: true, Severity: SeverityCritical},
+		{RuleCode: RuleDDLRequireTableComment, Enabled: true, Severity: SeverityMedium},
+		{RuleCode: RuleDDLRequireColumnComment, Enabled: true, Severity: SeverityLow},
+		{RuleCode: RuleDDLRequireUTF8MB4, Enabled: true, Severity: SeverityHigh},
+		{RuleCode: RuleDDLMaxIndexesPerTable, Enabled: true, Severity: SeverityHigh, ThresholdInt: intPtr(5)},
+		{RuleCode: RuleDDLDisallowForeignKey, Enabled: true, Severity: SeverityHigh},
+	}, nil)
+
+	t.Run("inline KEY accepted as primary key synonym", func(t *testing.T) {
+		sql := `CREATE TABLE with_comment (id INT KEY COMMENT 'id') COMMENT='test'`
+		res, err := LintWithPolicy(EngineMySQL, sql, strictPolicy)
+		if err != nil {
+			t.Fatalf("LintWithPolicy error: %v", err)
+		}
+		if len(res.Findings) != 0 || res.HasCriticalFindings {
+			t.Fatalf("inline KEY should satisfy DDL_REQUIRE_PRIMARY_KEY, got %+v", res.Findings)
+		}
+	})
+
+	t.Run("inline PRIMARY KEY accepted", func(t *testing.T) {
+		sql := `CREATE TABLE with_pk (id INT PRIMARY KEY COMMENT 'id') COMMENT='test'`
+		res, err := LintWithPolicy(EngineMySQL, sql, strictPolicy)
+		if err != nil {
+			t.Fatalf("LintWithPolicy error: %v", err)
+		}
+		if len(res.Findings) != 0 || res.HasCriticalFindings {
+			t.Fatalf("inline PRIMARY KEY should pass cleanly, got %+v", res.Findings)
+		}
+	})
+
+	t.Run("non-primary inline UNIQUE still triggers DDL_REQUIRE_PRIMARY_KEY", func(t *testing.T) {
+		sql := `CREATE TABLE with_unique (id INT UNIQUE COMMENT 'id') COMMENT='test'`
+		res, err := LintWithPolicy(EngineMySQL, sql, strictPolicy)
+		if err != nil {
+			t.Fatalf("LintWithPolicy error: %v", err)
+		}
+		if !res.HasCriticalFindings || len(res.Findings) != 1 || res.Findings[0].RuleCode != RuleDDLRequirePrimaryKey {
+			t.Fatalf("non-primary UNIQUE control must fail DDL_REQUIRE_PRIMARY_KEY, got %+v", res.Findings)
+		}
+	})
+}

@@ -2,6 +2,7 @@ package openapi_test
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/getkin/kin-openapi/openapi3"
@@ -46,6 +47,15 @@ func TestOpenAPIV1140SQLAuditRuleEngineContract(t *testing.T) {
 		if _, hasScope := op.Extensions["x-machine-scope"]; hasScope {
 			t.Fatalf("%s %s must not declare x-machine-scope", rt.method, rt.path)
 		}
+		if op.Responses.Value("403") == nil {
+			t.Fatalf("%s %s must document 403", rt.method, rt.path)
+		}
+		if rt.path == "/sql-audit-rules" && rt.method == "GET" {
+			resp403 := op.Responses.Value("403")
+			if resp403.Value == nil || resp403.Value.Description == nil || !strings.Contains(*resp403.Value.Description, "machine_scope_denied") {
+				t.Fatalf("GET /sql-audit-rules 403 description must document machine_scope_denied, got %#v", resp403)
+			}
+		}
 		if op.Responses.Value("404") == nil {
 			t.Fatalf("%s %s must document 404 for unknown environmentId", rt.method, rt.path)
 		}
@@ -85,8 +95,16 @@ func TestOpenAPIV1140SQLAuditRuleEngineContract(t *testing.T) {
 	if slices.Contains(lintReq.Required, "environmentId") {
 		t.Fatal("SQLLintRequest.environmentId must remain optional for backward compatibility")
 	}
-	if doc.Paths.Find("/changes/sql-lint").Post.Responses.Value("404") == nil {
+	lintPost := doc.Paths.Find("/changes/sql-lint").Post
+	if lintPost.Responses.Value("404") == nil {
 		t.Fatal("POST /changes/sql-lint must document 404 when explicit environmentId does not exist")
+	}
+	lintDesc := strings.ToLower(lintPost.Description)
+	if strings.Contains(lintDesc, "without touching any database") ||
+		!strings.Contains(lintDesc, "metadata") ||
+		!strings.Contains(lintDesc, "no target") ||
+		!strings.Contains(lintDesc, "persists no precheck") {
+		t.Fatalf("POST /changes/sql-lint description must accurately reflect metadata DB policy read and no target DB / no precheck persistence, got %q", lintPost.Description)
 	}
 
 	// Nullable OpenAPI 3.1 oneOf branches on SQLAuditRulePolicyItem.

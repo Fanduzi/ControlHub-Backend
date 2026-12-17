@@ -2449,19 +2449,27 @@ func (*stubSQLAuditRuleBoundaryAPI) GetPolicy(_ context.Context, environmentID u
 }
 
 func (*stubSQLAuditRuleBoundaryAPI) Update(_ context.Context, _ service.AuthenticatedUser, req model.SQLAuditRulePolicyUpdateRequest) (model.SQLAuditRulePolicyResponse, error) {
+	var envID uint64
+	if req.EnvironmentID != nil {
+		envID = *req.EnvironmentID
+	}
 	return model.SQLAuditRulePolicyResponse{
-		EnvironmentID:   req.EnvironmentID,
+		EnvironmentID:   envID,
 		EnvironmentName: "Global Default",
-		IsGlobalDefault: req.EnvironmentID == 0,
+		IsGlobalDefault: envID == 0,
 		Rules:           []model.SQLAuditRulePolicyItem{},
 	}, nil
 }
 
 func (*stubSQLAuditRuleBoundaryAPI) Reset(_ context.Context, _ service.AuthenticatedUser, req model.SQLAuditRulePolicyResetRequest) (model.SQLAuditRulePolicyResponse, error) {
+	var envID uint64
+	if req.EnvironmentID != nil {
+		envID = *req.EnvironmentID
+	}
 	return model.SQLAuditRulePolicyResponse{
-		EnvironmentID:   req.EnvironmentID,
+		EnvironmentID:   envID,
 		EnvironmentName: "Global Default",
-		IsGlobalDefault: req.EnvironmentID == 0,
+		IsGlobalDefault: envID == 0,
 		Rules:           []model.SQLAuditRulePolicyItem{},
 	}, nil
 }

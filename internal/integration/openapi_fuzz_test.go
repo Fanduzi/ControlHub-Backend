@@ -216,7 +216,8 @@ func TestOpenAPIFuzz(t *testing.T) {
 	sqlExecCfg := config.SQLExecConfig{IsProduction: true, AllowPrivate: false}
 	dbExecCredSvc := service.NewDBExecCredentialService(sqlExecCredRepo, credKeyring, sqlExecCfg, wallClock{})
 	dbDDLRunnerSvc := service.NewDBDDLRunnerService(sqlExecRunnerRepo, credKeyring, wallClock{})
-	sqlExecPlanSvc := service.NewSQLExecPlanService(sqlExecPlanRepo, sqlExecCredRepo, credKeyring, sqlExecCfg, nil, wallClock{})
+	sqlExecPlanSvc := service.NewSQLExecPlanService(sqlExecPlanRepo, sqlExecCredRepo, credKeyring, sqlExecCfg, nil, wallClock{}).
+		WithSQLAuditRuleService(sqlAuditRuleSvc)
 	sqlExecSvc := service.NewSQLExecService(sqlExecRepo, userMFAService, wallClock{}).WithRollbackSupport(credKeyring, sqlExecCfg)
 	gitopsSQLSvc := service.NewGitOpsSQLService(mysql.NewGitOpsSQLRepository(db), alertRateLimitRepo, credKeyring, nil, wallClock{}).
 		WithSSRFPolicy(sqlExecCfg.SSRFPolicy(), false)

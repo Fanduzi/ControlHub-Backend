@@ -54,7 +54,7 @@ func TestOpenAPIUsesTheOperatorAccessBoundary(t *testing.T) {
 				if resp.Value != nil && resp.Value.Description != nil {
 					desc = strings.ToLower(*resp.Value.Description)
 				}
-				if !strings.Contains(desc, "mfa") ||
+				if (!strings.Contains(desc, "mfa") && !strings.Contains(desc, "machine_scope_denied")) ||
 					strings.Contains(desc, "admin") ||
 					strings.Contains(desc, "editor") ||
 					strings.Contains(desc, "viewer") ||

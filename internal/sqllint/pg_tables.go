@@ -202,6 +202,16 @@ func collectPGNodeTables(node *pg.Node, idx int, parentCTEs map[string]bool) []T
 	case *pg.Node_CreateStmt:
 		return appendPGRangeVar(nil, n.CreateStmt.GetRelation(), idx, nil, true, false)
 
+	case *pg.Node_CreateTableAsStmt:
+		var refs []TableRef
+		if n.CreateTableAsStmt.GetInto() != nil && n.CreateTableAsStmt.GetInto().GetRel() != nil {
+			refs = appendPGRangeVar(refs, n.CreateTableAsStmt.GetInto().GetRel(), idx, nil, true, false)
+		}
+		if n.CreateTableAsStmt.GetQuery() != nil {
+			refs = append(refs, collectPGNodeTables(n.CreateTableAsStmt.GetQuery(), idx, parentCTEs)...)
+		}
+		return refs
+
 	case *pg.Node_AlterTableStmt:
 		return appendPGRangeVar(nil, n.AlterTableStmt.GetRelation(), idx, nil, true, true)
 

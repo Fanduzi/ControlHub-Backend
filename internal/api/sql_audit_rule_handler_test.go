@@ -15,8 +15,10 @@ import (
 )
 
 type apiFakeSQLAuditRuleRepo struct {
-	envs map[uint64]string
-	rows map[uint64]map[string]model.SQLAuditRulePolicyRecord
+	envs        map[uint64]string
+	rows        map[uint64]map[string]model.SQLAuditRulePolicyRecord
+	upsertCalls int
+	resetCalls  int
 }
 
 func newAPIFakeSQLAuditRuleRepo() *apiFakeSQLAuditRuleRepo {
@@ -76,6 +78,7 @@ func (r *apiFakeSQLAuditRuleRepo) UpsertSQLAuditRulePoliciesWithAudit(
 			UpdatedAt:       time.Date(2026, 12, 17, 8, 30, 0, 0, time.UTC),
 		}
 	}
+	r.upsertCalls++
 	return nil
 }
 
@@ -113,6 +116,7 @@ func (r *apiFakeSQLAuditRuleRepo) ReplaceSQLAuditRulePoliciesWithAudit(
 			}
 		}
 	}
+	r.resetCalls++
 	return nil
 }
 
@@ -232,5 +236,75 @@ func TestSQLAuditRuleHandlers_EndToEnd(t *testing.T) {
 	_ = json.Unmarshal(lintRecAfter.Body.Bytes(), &lintRespAfter)
 	if len(lintRespAfter.Findings) != 0 || lintRespAfter.HasCriticalFindings {
 		t.Fatalf("expected 0 findings after reset default, got %+v", lintRespAfter)
+	}
+
+	// 7. P1 #1 regression: omitted or null environmentId MUST return 400 validation_failed
+	// without mutating Global Default (environmentId=0) or recording any audit write;
+	// explicit environmentId=0 remains valid on both write routes.
+	if rec := doReq(http.MethodPut, "/admin/sql-audit-rules", `{"environmentId":0,"rules":[{"ruleCode":"DDL_REQUIRE_PRIMARY_KEY","enabled":true,"severity":"high"}]}`, adminTok); rec.Code != http.StatusOK {
+		t.Fatalf("explicit global PUT (environmentId=0) = %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	beforeUpserts := ruleRepo.upsertCalls
+	beforeResets := ruleRepo.resetCalls
+
+	for _, tc := range []struct {
+		name   string
+		method string
+		path   string
+		body   string
+	}{
+		{
+			name:   "PUT omitted environmentId",
+			method: http.MethodPut,
+			path:   "/admin/sql-audit-rules",
+			body:   `{"rules":[{"ruleCode":"DDL_REQUIRE_PRIMARY_KEY","enabled":false,"severity":"low"}]}`,
+		},
+		{
+			name:   "PUT null environmentId",
+			method: http.MethodPut,
+			path:   "/admin/sql-audit-rules",
+			body:   `{"environmentId":null,"rules":[{"ruleCode":"DDL_REQUIRE_PRIMARY_KEY","enabled":false,"severity":"low"}]}`,
+		},
+		{
+			name:   "POST reset omitted environmentId",
+			method: http.MethodPost,
+			path:   "/admin/sql-audit-rules/reset",
+			body:   `{"preset":"default"}`,
+		},
+		{
+			name:   "POST reset null environmentId",
+			method: http.MethodPost,
+			path:   "/admin/sql-audit-rules/reset",
+			body:   `{"environmentId":null,"preset":"default"}`,
+		},
+	} {
+		rec := doReq(tc.method, tc.path, tc.body, adminTok)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"error":"validation_failed"`) {
+			t.Fatalf("%s = %d %s, want 400 validation_failed", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+	if ruleRepo.upsertCalls != beforeUpserts || ruleRepo.resetCalls != beforeResets {
+		t.Fatalf("rejected omitted/null environmentId mutated repo/audit: upsertCalls %d->%d, resetCalls %d->%d",
+			beforeUpserts, ruleRepo.upsertCalls, beforeResets, ruleRepo.resetCalls)
+	}
+	globalRec, exists := ruleRepo.rows[0][sqllint.RuleDDLRequirePrimaryKey]
+	if !exists || !globalRec.Enabled || globalRec.Severity != sqllint.SeverityHigh {
+		t.Fatalf("Global Default row must remain untouched after rejected writes, got exists=%v rec=%+v", exists, globalRec)
+	}
+
+	// Explicit environmentId=0 reset still succeeds and clears Global Default.
+	if rec := doReq(http.MethodPost, "/admin/sql-audit-rules/reset", `{"environmentId":0,"preset":"default"}`, adminTok); rec.Code != http.StatusOK {
+		t.Fatalf("explicit global POST reset (environmentId=0) = %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	if len(ruleRepo.rows[0]) != 0 || ruleRepo.resetCalls != beforeResets+1 {
+		t.Fatalf("explicit global reset should clear env 0 rows and record audit, rows=%+v resets=%d", ruleRepo.rows[0], ruleRepo.resetCalls)
+	}
+
+	// Optional default on GET /sql-audit-rules and POST /changes/sql-lint stays preserved.
+	if rec := doReq(http.MethodGet, "/sql-audit-rules", "", viewerTok); rec.Code != http.StatusOK {
+		t.Fatalf("GET /sql-audit-rules without query = %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(http.MethodPost, "/changes/sql-lint", `{"engine":"mysql","sql":"SELECT 1 LIMIT 1"}`, editorTok); rec.Code != http.StatusOK {
+		t.Fatalf("POST /changes/sql-lint without environmentId = %d %s, want 200", rec.Code, rec.Body.String())
 	}
 }

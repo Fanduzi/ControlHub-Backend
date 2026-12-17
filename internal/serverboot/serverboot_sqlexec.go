@@ -27,6 +27,7 @@ func buildSQLExecSubsystems(
 	cfg config.Config,
 	keyring *credvault.Keyring,
 	stepUp service.SQLExecStepUpVerifier,
+	auditRules service.SQLAuditRulePolicyResolver,
 	replicaID string,
 	metricsRegistry *metrics.Registry,
 ) sqlExecSubsystems {
@@ -60,7 +61,8 @@ func buildSQLExecSubsystems(
 	credSvc := service.NewDBExecCredentialService(credRepo, keyring, cfg.SQLExec, RealClock{})
 	runnerSvc := service.NewDBDDLRunnerService(runnerRepo, keyring, RealClock{}).
 		WithBinlogServerAuth(cfg.DBDiagnostics.BinlogServerAuthToken, cfg.DBDiagnostics.BinlogServerAuthHeader)
-	planSvc := service.NewSQLExecPlanService(planRepo, credRepo, keyring, cfg.SQLExec, dsClient, RealClock{})
+	planSvc := service.NewSQLExecPlanService(planRepo, credRepo, keyring, cfg.SQLExec, dsClient, RealClock{}).
+		WithSQLAuditRuleService(auditRules)
 	execSvc := service.NewSQLExecService(execRepo, stepUp, RealClock{}).WithRollbackSupport(keyring, cfg.SQLExec)
 	gitopsRepo := mysql.NewGitOpsSQLRepository(db)
 	alertRateLimitRepo := mysql.NewAlertIngestRateLimitRepository(db)

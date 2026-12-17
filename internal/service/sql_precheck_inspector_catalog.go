@@ -398,14 +398,16 @@ func summarizeNormalizedExplain(
 	risks []model.ExplainRisk,
 	truncated bool,
 	highRowsThresh int64,
+	highRowsEnabled bool,
 ) (model.StatementExplainImpact, []sqllint.Finding) {
 	if highRowsThresh <= 0 {
 		highRowsThresh = precheckHighRowsThresh
 	}
-	medRowsThresh := uint64(precheckMedRowsThresh)
+	batchRowsThresh := uint64(precheckMedRowsThresh)
 	highThreshU64 := uint64(highRowsThresh)
-	if highThreshU64 < medRowsThresh {
-		medRowsThresh = highThreshU64
+	fullScanHighThresh := batchRowsThresh
+	if highThreshU64 < fullScanHighThresh {
+		fullScanHighThresh = highThreshU64
 	}
 	item := model.StatementExplainImpact{
 		StatementIndex: cand.StatementIndex,
@@ -439,7 +441,7 @@ func summarizeNormalizedExplain(
 	}
 
 	var findings []sqllint.Finding
-	if hasRows && (maxRows >= highThreshU64 || (item.FullTableScan && maxRows >= medRowsThresh)) {
+	if highRowsEnabled && hasRows && (maxRows >= highThreshU64 || (item.FullTableScan && maxRows >= fullScanHighThresh)) {
 		findings = append(findings, sqllint.Finding{
 			RuleCode:       sqllint.RuleLiveImpactHighRows,
 			Severity:       sqllint.SeverityHigh,
@@ -448,7 +450,7 @@ func summarizeNormalizedExplain(
 			Message:        fmt.Sprintf("Read-only EXPLAIN estimates %d rows (fullTableScan=%v)", maxRows, item.FullTableScan),
 			Suggestion:     "Add or refine an indexed WHERE predicate or execute in bounded chunks.",
 		})
-	} else if hasRows && maxRows >= medRowsThresh && (cand.Kind == "update" || cand.Kind == "delete") {
+	} else if hasRows && maxRows >= batchRowsThresh && (cand.Kind == "update" || cand.Kind == "delete") {
 		findings = append(findings, sqllint.Finding{
 			RuleCode:       sqllint.RuleDMLUnboundedBatch,
 			Severity:       sqllint.SeverityMedium,

@@ -44,6 +44,14 @@ type SQLPrecheckInspectionInput struct {
 	Database          string
 	Schema            string
 	HighRowsThreshold int64 // optional; <= 0 defaults to precheckHighRowsThresh (100000)
+	HighRowsEnabled   *bool // optional; nil defaults to true (enabled)
+}
+
+func (in SQLPrecheckInspectionInput) highRowsEnabled() bool {
+	if in.HighRowsEnabled == nil {
+		return true
+	}
+	return *in.HighRowsEnabled
 }
 
 // SQLPrecheckInspectionOutcome is the sanitized live impact result plus derived live findings.
@@ -347,7 +355,7 @@ func (s *SQLPrecheckInspector) inspectMySQL(
 			continue
 		}
 		succeededExplains++
-		item, extra := summarizeNormalizedExplain(cand, norm.Nodes, norm.Risks, norm.Truncated, in.HighRowsThreshold)
+		item, extra := summarizeNormalizedExplain(cand, norm.Nodes, norm.Risks, norm.Truncated, in.HighRowsThreshold, in.highRowsEnabled())
 		impact.Explains = append(impact.Explains, item)
 		liveFindings = append(liveFindings, extra...)
 	}
@@ -495,7 +503,7 @@ func (s *SQLPrecheckInspector) inspectPG(
 			continue
 		}
 		succeededExplains++
-		item, extra := summarizeNormalizedExplain(cand, norm.Nodes, norm.Risks, norm.Truncated, in.HighRowsThreshold)
+		item, extra := summarizeNormalizedExplain(cand, norm.Nodes, norm.Risks, norm.Truncated, in.HighRowsThreshold, in.highRowsEnabled())
 		impact.Explains = append(impact.Explains, item)
 		liveFindings = append(liveFindings, extra...)
 	}

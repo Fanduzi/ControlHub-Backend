@@ -129,7 +129,7 @@ func TestV1140SQLAuditRulePoliciesMySQL(t *testing.T) {
 		t.Fatalf("editor PUT /admin/sql-audit-rules = %d, want 403", rec.Code)
 	}
 
-	// 4. Locked rule refusal (cannot disable or downgrade).
+	// 4. Locked rule refusal (cannot disable or downgrade) and explicit non-null environmentId enforcement.
 	if rec := doJSON(http.MethodPut, "/admin/sql-audit-rules", adminTok, map[string]any{
 		"environmentId": 0,
 		"rules":         []map[string]any{{"ruleCode": "RCE_FILE_EXFIL", "enabled": false, "severity": "critical"}},
@@ -141,6 +141,42 @@ func TestV1140SQLAuditRulePoliciesMySQL(t *testing.T) {
 		"rules":         []map[string]any{{"ruleCode": "SQL_PARSE_ERROR", "enabled": true, "severity": "medium"}},
 	}); rec.Code != http.StatusBadRequest {
 		t.Fatalf("downgrade locked rule = %d %s, want 400", rec.Code, rec.Body.String())
+	}
+	for _, badScope := range []struct {
+		name    string
+		method  string
+		path    string
+		payload map[string]any
+	}{
+		{"PUT omitted environmentId", http.MethodPut, "/admin/sql-audit-rules", map[string]any{
+			"rules": []map[string]any{{"ruleCode": "DDL_REQUIRE_PRIMARY_KEY", "enabled": true, "severity": "critical"}},
+		}},
+		{"PUT null environmentId", http.MethodPut, "/admin/sql-audit-rules", map[string]any{
+			"environmentId": nil,
+			"rules":         []map[string]any{{"ruleCode": "DDL_REQUIRE_PRIMARY_KEY", "enabled": true, "severity": "critical"}},
+		}},
+		{"POST reset omitted environmentId", http.MethodPost, "/admin/sql-audit-rules/reset", map[string]any{
+			"preset": "prod_strict",
+		}},
+		{"POST reset null environmentId", http.MethodPost, "/admin/sql-audit-rules/reset", map[string]any{
+			"environmentId": nil,
+			"preset":        "prod_strict",
+		}},
+	} {
+		rec := doJSON(badScope.method, badScope.path, adminTok, badScope.payload)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"error":"validation_failed"`) {
+			t.Fatalf("%s = %d %s, want 400 validation_failed", badScope.name, rec.Code, rec.Body.String())
+		}
+	}
+	var preWritePolicyRows, preWriteAuditRows int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sql_audit_rule_policies`).Scan(&preWritePolicyRows); err != nil {
+		t.Fatalf("count sql_audit_rule_policies: %v", err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM audit_events WHERE event_type IN ('sql_audit_rules.updated', 'sql_audit_rules.reset')`).Scan(&preWriteAuditRows); err != nil {
+		t.Fatalf("count sql_audit_rules audit_events: %v", err)
+	}
+	if preWritePolicyRows != 0 || preWriteAuditRows != 0 {
+		t.Fatalf("rejected writes must not touch DB or audit, got policyRows=%d auditRows=%d", preWritePolicyRows, preWriteAuditRows)
 	}
 
 	// 5. Global override -> inherited by Production -> overridden by Production env override -> audited!

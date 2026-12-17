@@ -111,7 +111,19 @@ func analyzeMySQLStatement(stmtSQL string, idx int, policy EffectivePolicy) (Sta
 		summary.Kind = StatementKindDDL
 		summary.Candidate.SkipReason = ExplainSkipDDL
 		summary.Tables = appendMySQLTableRef(summary.Tables, s.Table, idx, true, true)
-		findings = append(findings, inspectMySQLAlterTable(s, idx, policy)...)
+		if !s.IsFullyParsed() && policyHasMySQLSchemaInspection(policy) {
+			findings = append(findings, scanFallbackTokens(stmtSQL, EngineMySQL, idx)...)
+			findings = append(findings, Finding{
+				RuleCode:       RuleSQLParseError,
+				Severity:       SeverityHigh,
+				Category:       CategorySyntax,
+				StatementIndex: idx,
+				Message:        "MySQL parser only partially parsed ALTER TABLE statement (fail-closed inspection applied)",
+				Suggestion:     "Remove unsupported vendor DDL options or review manually so schema governance rules can inspect the full AST.",
+			})
+		} else {
+			findings = append(findings, inspectMySQLAlterTable(s, idx, policy)...)
+		}
 
 	case *sqlparser.CreateTable:
 		summary.Kind = StatementKindDDL
@@ -120,7 +132,19 @@ func analyzeMySQLStatement(stmtSQL string, idx int, policy EffectivePolicy) (Sta
 		if s.Select != nil {
 			summary.Tables = append(summary.Tables, collectMySQLTableStatementRefs(s.Select, idx, nil)...)
 		}
-		findings = append(findings, inspectMySQLCreateTable(s, idx, policy)...)
+		if !s.IsFullyParsed() && policyHasMySQLSchemaInspection(policy) {
+			findings = append(findings, scanFallbackTokens(stmtSQL, EngineMySQL, idx)...)
+			findings = append(findings, Finding{
+				RuleCode:       RuleSQLParseError,
+				Severity:       SeverityHigh,
+				Category:       CategorySyntax,
+				StatementIndex: idx,
+				Message:        "MySQL parser only partially parsed CREATE TABLE statement (fail-closed inspection applied)",
+				Suggestion:     "Remove unsupported vendor DDL options or review manually so schema governance rules can inspect the full AST.",
+			})
+		} else {
+			findings = append(findings, inspectMySQLCreateTable(s, idx, policy)...)
+		}
 
 	case *sqlparser.CreateView:
 		summary.Kind = StatementKindDDL
@@ -375,8 +399,30 @@ func inspectMySQLCommonNodes(stmt sqlparser.Statement, idx int) []Finding {
 	return findings
 }
 
+func policyHasMySQLSchemaInspection(policy EffectivePolicy) bool {
+	return policy.IsEnabled(RuleDDLRequirePrimaryKey) ||
+		policy.IsEnabled(RuleDDLRequireTableComment) ||
+		policy.IsEnabled(RuleDDLRequireColumnComment) ||
+		policy.IsEnabled(RuleDDLRequireUTF8MB4) ||
+		policy.IsEnabled(RuleDDLMaxIndexesPerTable) ||
+		policy.IsEnabled(RuleDDLDisallowForeignKey)
+}
+
 func inspectMySQLCreateTable(ct *sqlparser.CreateTable, idx int, policy EffectivePolicy) []Finding {
-	if ct == nil || ct.OptLike != nil || ct.TableSpec == nil {
+	if ct == nil || ct.OptLike != nil {
+		return nil
+	}
+	if ct.TableSpec == nil {
+		if ct.Select != nil && policy.IsEnabled(RuleDDLRequirePrimaryKey) {
+			return []Finding{{
+				RuleCode:       RuleDDLRequirePrimaryKey,
+				Severity:       SeverityHigh,
+				Category:       CategorySchema,
+				StatementIndex: idx,
+				Message:        "CREATE TABLE ... AS SELECT does not define a PRIMARY KEY",
+				Suggestion:     "Add an explicit PRIMARY KEY column or constraint to ensure InnoDB clustered index and replication safety.",
+			}}
+		}
 		return nil
 	}
 	ts := ct.TableSpec
@@ -385,7 +431,8 @@ func inspectMySQLCreateTable(ct *sqlparser.CreateTable, idx int, policy Effectiv
 	if policy.IsEnabled(RuleDDLRequirePrimaryKey) {
 		hasPK := false
 		for _, col := range ts.Columns {
-			if col != nil && col.Type != nil && col.Type.Options != nil && col.Type.Options.KeyOpt == sqlparser.ColKeyPrimary {
+			if col != nil && col.Type != nil && col.Type.Options != nil &&
+				(col.Type.Options.KeyOpt == sqlparser.ColKeyPrimary || col.Type.Options.KeyOpt == sqlparser.ColKey) {
 				hasPK = true
 				break
 			}

@@ -10,6 +10,11 @@ import (
 	"github.com/fan/controlhub/internal/pgsql"
 )
 
+// pgTableLikeIndexesBit mirrors PostgreSQL's CREATE_TABLE_LIKE_INDEXES = 1 << 6
+// bitmask from parsenodes.h (also set by CREATE_TABLE_LIKE_ALL and cleared by
+// EXCLUDING INDEXES).
+const pgTableLikeIndexesBit uint32 = 1 << 6
+
 var pgRCEFuncs = map[string]bool{
 	"lo_import":           true,
 	"lo_export":           true,
@@ -569,6 +574,26 @@ func inspectPGNode(node *pg.Node, stmtSQL string, idx int, isRoot bool, summary 
 		}
 		findings = append(findings, inspectPGCreateTable(n.CreateStmt, idx, policy)...)
 
+	case *pg.Node_CreateTableAsStmt:
+		if isRoot {
+			summary.Kind = StatementKindDDL
+			summary.Candidate.SkipReason = ExplainSkipDDL
+		}
+		if n.CreateTableAsStmt.GetObjtype() == pg.ObjectType_OBJECT_TABLE && policy.IsEnabled(RuleDDLRequirePrimaryKey) {
+			findings = append(findings, Finding{
+				RuleCode:       RuleDDLRequirePrimaryKey,
+				Severity:       SeverityHigh,
+				Category:       CategorySchema,
+				StatementIndex: idx,
+				Message:        "CREATE TABLE ... AS SELECT does not define a PRIMARY KEY",
+				Suggestion:     "Define the table explicitly with a PRIMARY KEY before inserting rows to guarantee unique row identity and logical replication support.",
+			})
+		}
+		if q := n.CreateTableAsStmt.GetQuery(); q != nil {
+			sub := StatementSummary{Index: idx}
+			findings = append(findings, inspectPGNode(q, "", idx, false, &sub, policy)...)
+		}
+
 	case *pg.Node_ViewStmt, *pg.Node_RenameStmt:
 		if isRoot {
 			summary.Kind = StatementKindDDL
@@ -778,7 +803,7 @@ func inspectPGCreateTable(cs *pg.CreateStmt, idx int, policy EffectivePolicy) []
 	}
 	var (
 		hasPK             bool
-		hasLike           bool
+		copiesLikeIndexes bool
 		hasFK             bool
 		secondaryIdxCount int
 		findings          []Finding
@@ -801,8 +826,10 @@ func inspectPGCreateTable(cs *pg.CreateStmt, idx int, policy EffectivePolicy) []
 		if elt == nil {
 			continue
 		}
-		if elt.GetTableLikeClause() != nil {
-			hasLike = true
+		if like := elt.GetTableLikeClause(); like != nil {
+			if (like.GetOptions() & pgTableLikeIndexesBit) != 0 {
+				copiesLikeIndexes = true
+			}
 			continue
 		}
 		if c := elt.GetConstraint(); c != nil {
@@ -819,8 +846,11 @@ func inspectPGCreateTable(cs *pg.CreateStmt, idx int, policy EffectivePolicy) []
 		inspectConstraint(cn.GetConstraint())
 	}
 
-	inheritsStructure := hasLike || cs.GetPartbound() != nil || len(cs.GetInhRelations()) > 0 || cs.GetOfTypename() != nil
-	if !hasPK && !inheritsStructure && policy.IsEnabled(RuleDDLRequirePrimaryKey) {
+	// Only partition children (PARTITION OF) and LIKE clauses that copy indexes
+	// (INCLUDING INDEXES / INCLUDING ALL without EXCLUDING INDEXES) can inherit a PK.
+	// Plain LIKE, INHERITS, and CREATE TABLE ... OF type do NOT inherit a primary key.
+	pkExempt := copiesLikeIndexes || cs.GetPartbound() != nil
+	if !hasPK && !pkExempt && policy.IsEnabled(RuleDDLRequirePrimaryKey) {
 		findings = append(findings, Finding{
 			RuleCode:       RuleDDLRequirePrimaryKey,
 			Severity:       SeverityHigh,

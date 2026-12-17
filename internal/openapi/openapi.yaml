@@ -15861,10 +15861,12 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
   /changes/sql-lint:
     post:
-      summary: Stateless SQL change lint preview
+      summary: SQL change lint preview
       description: >
         Runs the pure-Go two-pass SQL change linter (MySQL/TiDB or PostgreSQL)
-        without touching any database or persisting evidence. Admits non-viewer
+        using the live effective SQL audit rule policy read from the metadata
+        database (Global Default or explicit environmentId). Makes no target
+        database connection and persists no precheck evidence. Admits non-viewer
         operator sessions or personal machine tokens carrying sql_change:draft.
       operationId: lintChangeSQL
       security:
@@ -16173,6 +16175,12 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "401":
           description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Machine credential rejected (machine_scope_denied)
           content:
             application/json:
               schema:

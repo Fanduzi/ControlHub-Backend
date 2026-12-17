@@ -38,6 +38,7 @@ type SQLExecPlanService struct {
 	keyring    *credvault.Keyring
 	cfg        config.SQLExecConfig
 	deltaScope SQLExecDeltaScopeAuditor
+	auditRules SQLAuditRulePolicyResolver
 	clock      Clock
 	inspectFn  sqlExecTableInspectorFunc
 }
@@ -69,6 +70,16 @@ func NewSQLExecPlanService(
 func (s *SQLExecPlanService) WithTableInspector(fn sqlExecTableInspectorFunc) *SQLExecPlanService {
 	if s != nil && fn != nil {
 		s.inspectFn = fn
+	}
+	return s
+}
+
+// WithSQLAuditRuleService attaches the live per-environment SQL audit rule
+// resolver so inline SQL auto-prechecks enforce the change's environment policy
+// (falling back to sqllint.Lint when nil).
+func (s *SQLExecPlanService) WithSQLAuditRuleService(resolver SQLAuditRulePolicyResolver) *SQLExecPlanService {
+	if s != nil {
+		s.auditRules = resolver
 	}
 	return s
 }
@@ -238,7 +249,23 @@ func (s *SQLExecPlanService) CompileAndAttach(
 	)
 	lintDialect := sqlLintDialectForExecEngine(cred.Engine)
 	if strings.TrimSpace(req.SQL) != "" {
-		lintRes, lErr := sqllint.Lint(lintDialect, req.SQL)
+		var (
+			lintRes sqllint.Result
+			lErr    error
+		)
+		if s.auditRules != nil {
+			envID := uint64(0)
+			if parent.ScopeEnvironmentID != nil {
+				envID = *parent.ScopeEnvironmentID
+			}
+			policy, pErr := s.auditRules.ResolveEffectivePolicy(ctx, envID)
+			if pErr != nil {
+				return model.ChangeSQLExecutionPlan{}, pErr
+			}
+			lintRes, lErr = sqllint.LintWithPolicy(lintDialect, req.SQL, policy)
+		} else {
+			lintRes, lErr = sqllint.Lint(lintDialect, req.SQL)
+		}
 		if lErr != nil {
 			if errors.Is(lErr, sqllint.ErrInvalidInput) {
 				return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: %v", ErrValidationFailed, lErr)

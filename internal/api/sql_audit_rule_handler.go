@@ -57,6 +57,10 @@ func handleUpdateSQLAuditRules(svc sqlAuditRuleAPI) http.HandlerFunc {
 			writeJSONError(w, status, code, msg)
 			return
 		}
+		if req.EnvironmentID == nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", "environmentId is required")
+			return
+		}
 		resp, err := svc.Update(r.Context(), actor, req)
 		if err != nil {
 			writeSQLAuditRuleError(w, err)
@@ -80,6 +84,10 @@ func handleResetSQLAuditRules(svc sqlAuditRuleAPI) http.HandlerFunc {
 		var req model.SQLAuditRulePolicyResetRequest
 		if status, code, msg, ok := decodeGovernanceJSONBody(r, sqlAuditRuleResetMaxBodyBytes, false, &req); !ok {
 			writeJSONError(w, status, code, msg)
+			return
+		}
+		if req.EnvironmentID == nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", "environmentId is required")
 			return
 		}
 		resp, err := svc.Reset(r.Context(), actor, req)

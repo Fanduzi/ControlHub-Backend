@@ -116,6 +116,10 @@ func (r *fakeSQLAuditRuleRepo) ReplaceSQLAuditRulePoliciesWithAudit(
 	return nil
 }
 
+func uint64PtrVal(v uint64) *uint64 {
+	return &v
+}
+
 func findRuleItem(t *testing.T, resp model.SQLAuditRulePolicyResponse, code string) model.SQLAuditRulePolicyItem {
 	t.Helper()
 	for _, item := range resp.Rules {
@@ -156,7 +160,7 @@ func TestSQLAuditRuleService_InheritanceUpdateAndPresets(t *testing.T) {
 
 	// 3. Global override propagates to environments as source=global_override.
 	_, err = svc.Update(ctx, admin, model.SQLAuditRulePolicyUpdateRequest{
-		EnvironmentID: 0,
+		EnvironmentID: uint64PtrVal(0),
 		Rules: []model.SQLAuditRuleOverrideInput{
 			{RuleCode: sqllint.RuleDDLRequirePrimaryKey, Enabled: boolPtr(true), Severity: sqllint.SeverityHigh},
 			{RuleCode: sqllint.RuleDDLMaxIndexesPerTable, Enabled: boolPtr(true), Severity: sqllint.SeverityMedium, ThresholdInt: intPtrVal(8)},
@@ -182,7 +186,7 @@ func TestSQLAuditRuleService_InheritanceUpdateAndPresets(t *testing.T) {
 
 	// 4. Environment override takes precedence and inherits global threshold when thresholdInt is omitted.
 	_, err = svc.Update(ctx, admin, model.SQLAuditRulePolicyUpdateRequest{
-		EnvironmentID: 1,
+		EnvironmentID: uint64PtrVal(1),
 		Rules: []model.SQLAuditRuleOverrideInput{
 			{RuleCode: sqllint.RuleDDLMaxIndexesPerTable, Enabled: boolPtr(true), Severity: sqllint.SeverityCritical},
 		},
@@ -197,7 +201,7 @@ func TestSQLAuditRuleService_InheritanceUpdateAndPresets(t *testing.T) {
 	}
 
 	// 5. Named presets: prod_strict, staging_standard, dev_relaxed, default.
-	strictResp, err := svc.Reset(ctx, admin, model.SQLAuditRulePolicyResetRequest{EnvironmentID: 1, Preset: model.SQLAuditRulePresetProdStrict})
+	strictResp, err := svc.Reset(ctx, admin, model.SQLAuditRulePolicyResetRequest{EnvironmentID: uint64PtrVal(1), Preset: model.SQLAuditRulePresetProdStrict})
 	if err != nil {
 		t.Fatalf("Reset prod_strict: %v", err)
 	}
@@ -217,7 +221,7 @@ func TestSQLAuditRuleService_InheritanceUpdateAndPresets(t *testing.T) {
 		t.Fatalf("prod_strict DDL_REQUIRE_COLUMN_COMMENT = %+v", it)
 	}
 
-	stgResp, err := svc.Reset(ctx, admin, model.SQLAuditRulePolicyResetRequest{EnvironmentID: 2, Preset: model.SQLAuditRulePresetStagingStandard})
+	stgResp, err := svc.Reset(ctx, admin, model.SQLAuditRulePolicyResetRequest{EnvironmentID: uint64PtrVal(2), Preset: model.SQLAuditRulePresetStagingStandard})
 	if err != nil {
 		t.Fatalf("Reset staging_standard: %v", err)
 	}
@@ -228,7 +232,7 @@ func TestSQLAuditRuleService_InheritanceUpdateAndPresets(t *testing.T) {
 		t.Fatalf("staging_standard DDL_DISALLOW_FOREIGN_KEY should be disabled: %+v", it)
 	}
 
-	devResp, err := svc.Reset(ctx, admin, model.SQLAuditRulePolicyResetRequest{EnvironmentID: 3, Preset: model.SQLAuditRulePresetDevRelaxed})
+	devResp, err := svc.Reset(ctx, admin, model.SQLAuditRulePolicyResetRequest{EnvironmentID: uint64PtrVal(3), Preset: model.SQLAuditRulePresetDevRelaxed})
 	if err != nil {
 		t.Fatalf("Reset dev_relaxed: %v", err)
 	}
@@ -240,7 +244,7 @@ func TestSQLAuditRuleService_InheritanceUpdateAndPresets(t *testing.T) {
 	}
 
 	// Resetting env 1 to "default" clears env overrides so it falls back to global overrides.
-	defResp, err := svc.Reset(ctx, admin, model.SQLAuditRulePolicyResetRequest{EnvironmentID: 1, Preset: model.SQLAuditRulePresetDefault})
+	defResp, err := svc.Reset(ctx, admin, model.SQLAuditRulePolicyResetRequest{EnvironmentID: uint64PtrVal(1), Preset: model.SQLAuditRulePresetDefault})
 	if err != nil {
 		t.Fatalf("Reset default: %v", err)
 	}
@@ -258,12 +262,12 @@ func TestSQLAuditRuleService_ValidationAndLockedRefusals(t *testing.T) {
 
 	// Non-admin refused.
 	if _, err := svc.Update(ctx, editor, model.SQLAuditRulePolicyUpdateRequest{
-		EnvironmentID: 0,
+		EnvironmentID: uint64PtrVal(0),
 		Rules:         []model.SQLAuditRuleOverrideInput{{RuleCode: sqllint.RuleDDLLockRisk, Enabled: boolPtr(true), Severity: sqllint.SeverityLow}},
 	}); !errors.Is(err, ErrQueryCredentialForbidden) {
 		t.Fatalf("editor update err = %v, want ErrQueryCredentialForbidden", err)
 	}
-	if _, err := svc.Reset(ctx, editor, model.SQLAuditRulePolicyResetRequest{EnvironmentID: 0, Preset: model.SQLAuditRulePresetDefault}); !errors.Is(err, ErrQueryCredentialForbidden) {
+	if _, err := svc.Reset(ctx, editor, model.SQLAuditRulePolicyResetRequest{EnvironmentID: uint64PtrVal(0), Preset: model.SQLAuditRulePresetDefault}); !errors.Is(err, ErrQueryCredentialForbidden) {
 		t.Fatalf("editor reset err = %v, want ErrQueryCredentialForbidden", err)
 	}
 
@@ -273,18 +277,23 @@ func TestSQLAuditRuleService_ValidationAndLockedRefusals(t *testing.T) {
 		want error
 	}{
 		{
+			name: "missing nil environmentId",
+			req:  model.SQLAuditRulePolicyUpdateRequest{EnvironmentID: nil, Rules: []model.SQLAuditRuleOverrideInput{{RuleCode: sqllint.RuleDDLLockRisk, Enabled: boolPtr(true), Severity: sqllint.SeverityLow}}},
+			want: ErrValidationFailed,
+		},
+		{
 			name: "empty rules",
-			req:  model.SQLAuditRulePolicyUpdateRequest{EnvironmentID: 0, Rules: nil},
+			req:  model.SQLAuditRulePolicyUpdateRequest{EnvironmentID: uint64PtrVal(0), Rules: nil},
 			want: ErrValidationFailed,
 		},
 		{
 			name: "unknown ruleCode",
-			req:  model.SQLAuditRulePolicyUpdateRequest{EnvironmentID: 0, Rules: []model.SQLAuditRuleOverrideInput{{RuleCode: "NO_SUCH_RULE", Enabled: boolPtr(true), Severity: sqllint.SeverityLow}}},
+			req:  model.SQLAuditRulePolicyUpdateRequest{EnvironmentID: uint64PtrVal(0), Rules: []model.SQLAuditRuleOverrideInput{{RuleCode: "NO_SUCH_RULE", Enabled: boolPtr(true), Severity: sqllint.SeverityLow}}},
 			want: ErrValidationFailed,
 		},
 		{
 			name: "duplicate ruleCode",
-			req: model.SQLAuditRulePolicyUpdateRequest{EnvironmentID: 0, Rules: []model.SQLAuditRuleOverrideInput{
+			req: model.SQLAuditRulePolicyUpdateRequest{EnvironmentID: uint64PtrVal(0), Rules: []model.SQLAuditRuleOverrideInput{
 				{RuleCode: sqllint.RuleDDLLockRisk, Enabled: boolPtr(true), Severity: sqllint.SeverityLow},
 				{RuleCode: sqllint.RuleDDLLockRisk, Enabled: boolPtr(true), Severity: sqllint.SeverityHigh},
 			}},
@@ -292,47 +301,47 @@ func TestSQLAuditRuleService_ValidationAndLockedRefusals(t *testing.T) {
 		},
 		{
 			name: "missing enabled",
-			req:  model.SQLAuditRulePolicyUpdateRequest{EnvironmentID: 0, Rules: []model.SQLAuditRuleOverrideInput{{RuleCode: sqllint.RuleDDLLockRisk, Severity: sqllint.SeverityLow}}},
+			req:  model.SQLAuditRulePolicyUpdateRequest{EnvironmentID: uint64PtrVal(0), Rules: []model.SQLAuditRuleOverrideInput{{RuleCode: sqllint.RuleDDLLockRisk, Severity: sqllint.SeverityLow}}},
 			want: ErrValidationFailed,
 		},
 		{
 			name: "invalid severity",
-			req:  model.SQLAuditRulePolicyUpdateRequest{EnvironmentID: 0, Rules: []model.SQLAuditRuleOverrideInput{{RuleCode: sqllint.RuleDDLLockRisk, Enabled: boolPtr(true), Severity: "extreme"}}},
+			req:  model.SQLAuditRulePolicyUpdateRequest{EnvironmentID: uint64PtrVal(0), Rules: []model.SQLAuditRuleOverrideInput{{RuleCode: sqllint.RuleDDLLockRisk, Enabled: boolPtr(true), Severity: "extreme"}}},
 			want: ErrValidationFailed,
 		},
 		{
 			name: "disable locked RCE_FILE_EXFIL",
-			req:  model.SQLAuditRulePolicyUpdateRequest{EnvironmentID: 0, Rules: []model.SQLAuditRuleOverrideInput{{RuleCode: sqllint.RuleRCEFileExfil, Enabled: boolPtr(false), Severity: sqllint.SeverityCritical}}},
+			req:  model.SQLAuditRulePolicyUpdateRequest{EnvironmentID: uint64PtrVal(0), Rules: []model.SQLAuditRuleOverrideInput{{RuleCode: sqllint.RuleRCEFileExfil, Enabled: boolPtr(false), Severity: sqllint.SeverityCritical}}},
 			want: ErrValidationFailed,
 		},
 		{
 			name: "downgrade locked PRIVILEGE_ESCALATION",
-			req:  model.SQLAuditRulePolicyUpdateRequest{EnvironmentID: 0, Rules: []model.SQLAuditRuleOverrideInput{{RuleCode: sqllint.RulePrivilegeEscalation, Enabled: boolPtr(true), Severity: sqllint.SeverityHigh}}},
+			req:  model.SQLAuditRulePolicyUpdateRequest{EnvironmentID: uint64PtrVal(0), Rules: []model.SQLAuditRuleOverrideInput{{RuleCode: sqllint.RulePrivilegeEscalation, Enabled: boolPtr(true), Severity: sqllint.SeverityHigh}}},
 			want: ErrValidationFailed,
 		},
 		{
 			name: "downgrade locked SQL_PARSE_ERROR",
-			req:  model.SQLAuditRulePolicyUpdateRequest{EnvironmentID: 0, Rules: []model.SQLAuditRuleOverrideInput{{RuleCode: sqllint.RuleSQLParseError, Enabled: boolPtr(true), Severity: sqllint.SeverityMedium}}},
+			req:  model.SQLAuditRulePolicyUpdateRequest{EnvironmentID: uint64PtrVal(0), Rules: []model.SQLAuditRuleOverrideInput{{RuleCode: sqllint.RuleSQLParseError, Enabled: boolPtr(true), Severity: sqllint.SeverityMedium}}},
 			want: ErrValidationFailed,
 		},
 		{
 			name: "thresholdInt on non-threshold rule",
-			req:  model.SQLAuditRulePolicyUpdateRequest{EnvironmentID: 0, Rules: []model.SQLAuditRuleOverrideInput{{RuleCode: sqllint.RuleDDLLockRisk, Enabled: boolPtr(true), Severity: sqllint.SeverityHigh, ThresholdInt: intPtrVal(5)}}},
+			req:  model.SQLAuditRulePolicyUpdateRequest{EnvironmentID: uint64PtrVal(0), Rules: []model.SQLAuditRuleOverrideInput{{RuleCode: sqllint.RuleDDLLockRisk, Enabled: boolPtr(true), Severity: sqllint.SeverityHigh, ThresholdInt: intPtrVal(5)}}},
 			want: ErrValidationFailed,
 		},
 		{
 			name: "thresholdInt below min on LIVE_IMPACT_HIGH_ROWS",
-			req:  model.SQLAuditRulePolicyUpdateRequest{EnvironmentID: 0, Rules: []model.SQLAuditRuleOverrideInput{{RuleCode: sqllint.RuleLiveImpactHighRows, Enabled: boolPtr(true), Severity: sqllint.SeverityHigh, ThresholdInt: intPtrVal(500)}}},
+			req:  model.SQLAuditRulePolicyUpdateRequest{EnvironmentID: uint64PtrVal(0), Rules: []model.SQLAuditRuleOverrideInput{{RuleCode: sqllint.RuleLiveImpactHighRows, Enabled: boolPtr(true), Severity: sqllint.SeverityHigh, ThresholdInt: intPtrVal(500)}}},
 			want: ErrValidationFailed,
 		},
 		{
 			name: "thresholdInt above max on DDL_MAX_INDEXES_PER_TABLE",
-			req:  model.SQLAuditRulePolicyUpdateRequest{EnvironmentID: 0, Rules: []model.SQLAuditRuleOverrideInput{{RuleCode: sqllint.RuleDDLMaxIndexesPerTable, Enabled: boolPtr(true), Severity: sqllint.SeverityMedium, ThresholdInt: intPtrVal(65)}}},
+			req:  model.SQLAuditRulePolicyUpdateRequest{EnvironmentID: uint64PtrVal(0), Rules: []model.SQLAuditRuleOverrideInput{{RuleCode: sqllint.RuleDDLMaxIndexesPerTable, Enabled: boolPtr(true), Severity: sqllint.SeverityMedium, ThresholdInt: intPtrVal(65)}}},
 			want: ErrValidationFailed,
 		},
 		{
 			name: "nonexistent environmentId",
-			req:  model.SQLAuditRulePolicyUpdateRequest{EnvironmentID: 404, Rules: []model.SQLAuditRuleOverrideInput{{RuleCode: sqllint.RuleDDLLockRisk, Enabled: boolPtr(true), Severity: sqllint.SeverityLow}}},
+			req:  model.SQLAuditRulePolicyUpdateRequest{EnvironmentID: uint64PtrVal(404), Rules: []model.SQLAuditRuleOverrideInput{{RuleCode: sqllint.RuleDDLLockRisk, Enabled: boolPtr(true), Severity: sqllint.SeverityLow}}},
 			want: ErrEnvironmentNotFound,
 		},
 	}
@@ -344,18 +353,27 @@ func TestSQLAuditRuleService_ValidationAndLockedRefusals(t *testing.T) {
 			}
 		})
 	}
+	if repo.updatedAuditCnt != 0 || len(repo.rows) != 0 {
+		t.Fatalf("failed Update validations must not write rows or audit: updatedAuditCnt=%d rows=%+v", repo.updatedAuditCnt, repo.rows)
+	}
 
 	// Upgrading locked SQL_PARSE_ERROR from high to critical is allowed.
 	if _, err := svc.Update(ctx, admin, model.SQLAuditRulePolicyUpdateRequest{
-		EnvironmentID: 0,
+		EnvironmentID: uint64PtrVal(0),
 		Rules:         []model.SQLAuditRuleOverrideInput{{RuleCode: sqllint.RuleSQLParseError, Enabled: boolPtr(true), Severity: sqllint.SeverityCritical}},
 	}); err != nil {
 		t.Fatalf("upgrading locked SQL_PARSE_ERROR to critical should succeed, got %v", err)
 	}
 
-	// Invalid preset rejected.
-	if _, err := svc.Reset(ctx, admin, model.SQLAuditRulePolicyResetRequest{EnvironmentID: 0, Preset: "yolo"}); !errors.Is(err, ErrValidationFailed) {
+	// Missing nil environmentId and invalid preset rejected on Reset without touching DB/audit.
+	if _, err := svc.Reset(ctx, admin, model.SQLAuditRulePolicyResetRequest{EnvironmentID: nil, Preset: model.SQLAuditRulePresetDefault}); !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("nil environmentId reset err = %v, want ErrValidationFailed", err)
+	}
+	if _, err := svc.Reset(ctx, admin, model.SQLAuditRulePolicyResetRequest{EnvironmentID: uint64PtrVal(0), Preset: "yolo"}); !errors.Is(err, ErrValidationFailed) {
 		t.Fatalf("invalid preset err = %v, want ErrValidationFailed", err)
+	}
+	if repo.resetAuditCnt != 0 {
+		t.Fatalf("failed Reset validations must not write audit: resetAuditCnt=%d", repo.resetAuditCnt)
 	}
 }
 
@@ -403,10 +421,10 @@ func TestSQLPrecheckService_AppliesLivePerEnvironmentAuditPolicy(t *testing.T) {
 	editor := AuthenticatedUser{ID: 7, Role: "editor"}
 
 	// Configure Production (env 1) with prod_strict; leave Development (env 3) as dev_relaxed.
-	if _, err := ruleSvc.Reset(ctx, admin, model.SQLAuditRulePolicyResetRequest{EnvironmentID: 1, Preset: model.SQLAuditRulePresetProdStrict}); err != nil {
+	if _, err := ruleSvc.Reset(ctx, admin, model.SQLAuditRulePolicyResetRequest{EnvironmentID: uint64PtrVal(1), Preset: model.SQLAuditRulePresetProdStrict}); err != nil {
 		t.Fatalf("reset prod_strict: %v", err)
 	}
-	if _, err := ruleSvc.Reset(ctx, admin, model.SQLAuditRulePolicyResetRequest{EnvironmentID: 3, Preset: model.SQLAuditRulePresetDevRelaxed}); err != nil {
+	if _, err := ruleSvc.Reset(ctx, admin, model.SQLAuditRulePolicyResetRequest{EnvironmentID: uint64PtrVal(3), Preset: model.SQLAuditRulePresetDevRelaxed}); err != nil {
 		t.Fatalf("reset dev_relaxed: %v", err)
 	}
 
@@ -496,5 +514,109 @@ func TestSQLPrecheckService_AppliesLivePerEnvironmentAuditPolicy(t *testing.T) {
 	finalTierA, tierRisk, tierCrit, _ := prodPolicy.ApplyFindings(rawTierA)
 	if !tierCrit || tierRisk != sqllint.SeverityCritical || len(finalTierA) != 1 || finalTierA[0].RuleCode != sqllint.RuleLiveImpactHighRows || finalTierA[0].Severity != sqllint.SeverityCritical {
 		t.Fatalf("prod_strict Tier A expected critical LIVE_IMPACT_HIGH_ROWS at 60000 rows, got risk=%s crit=%v findings=%+v", tierRisk, tierCrit, finalTierA)
+	}
+}
+
+// TestSQLPrecheckTierB_DisabledHighRowsDoesNotSuppressBatchRule reproduces P1 #4:
+// a filtered PostgreSQL UPDATE has no static batch finding; when LIVE_IMPACT_HIGH_ROWS
+// is disabled (regardless of its stored threshold: 50,000, 20,000, or 5,000), Tier B
+// must skip the disabled high-row branch so an enabled DML_UNBOUNDED_BATCH (>= 10,000 rows)
+// is never suppressed, while preserving existing full-scan behavior when enabled.
+func TestSQLPrecheckTierB_DisabledHighRowsDoesNotSuppressBatchRule(t *testing.T) {
+	sqlText := `UPDATE orders SET archived = true WHERE id > 100`
+	indexScan25k, err := NewPGExplainNormalizer().Normalize(pgRawPlan(t, `[{"Plan":{"Node Type":"Index Scan","Index Name":"orders_pkey","Relation Name":"orders","Plan Rows":25000,"Plans":[]}}]`))
+	if err != nil {
+		t.Fatalf("normalize 25k index scan: %v", err)
+	}
+	indexScan7k, err := NewPGExplainNormalizer().Normalize(pgRawPlan(t, `[{"Plan":{"Node Type":"Index Scan","Index Name":"orders_pkey","Relation Name":"orders","Plan Rows":7000,"Plans":[]}}]`))
+	if err != nil {
+		t.Fatalf("normalize 7k index scan: %v", err)
+	}
+	seqScan25k, err := NewPGExplainNormalizer().Normalize(pgRawPlan(t, `[{"Plan":{"Node Type":"Seq Scan","Relation Name":"orders","Plan Rows":25000,"Plans":[]}}]`))
+	if err != nil {
+		t.Fatalf("normalize 25k seq scan: %v", err)
+	}
+
+	// Both disabled thresholds (50,000 and 20,000) must produce the exact same result on 25,000 rows:
+	// raw Tier B finding = DML_UNBOUNDED_BATCH; after policy filter = critical, 1 finding.
+	for _, disabledThresh := range []int{50000, 20000, 5000} {
+		pol := sqllint.BuildEffectivePolicy([]sqllint.RuleOverride{
+			{RuleCode: sqllint.RuleLiveImpactHighRows, Enabled: false, Severity: sqllint.SeverityHigh, ThresholdInt: intPtrVal(disabledThresh)},
+			{RuleCode: sqllint.RuleDMLUnboundedBatch, Enabled: true, Severity: sqllint.SeverityCritical},
+		}, nil)
+		lintRes, lErr := sqllint.LintWithPolicy(sqllint.EnginePostgreSQL, sqlText, pol)
+		if lErr != nil {
+			t.Fatalf("LintWithPolicy: %v", lErr)
+		}
+		if len(lintRes.Statements) != 1 || lintRes.Statements[0].Candidate.Kind != "update" || lintRes.Statements[0].Candidate.SkipReason != "" {
+			t.Fatalf("expected guarded PG update Tier B candidate, got %+v", lintRes.Statements)
+		}
+		cand := lintRes.Statements[0].Candidate
+
+		_, rawFindings := summarizeNormalizedExplain(
+			cand,
+			indexScan25k.Nodes,
+			indexScan25k.Risks,
+			indexScan25k.Truncated,
+			int64(pol.Threshold(sqllint.RuleLiveImpactHighRows)),
+			pol.IsEnabled(sqllint.RuleLiveImpactHighRows),
+		)
+		if len(rawFindings) != 1 || rawFindings[0].RuleCode != sqllint.RuleDMLUnboundedBatch {
+			t.Fatalf("disabled threshold=%d raw Tier B findings = %+v, want [DML_UNBOUNDED_BATCH]", disabledThresh, rawFindings)
+		}
+
+		allRaw := append(append([]sqllint.Finding(nil), lintRes.Findings...), rawFindings...)
+		finalFindings, riskLevel, hasCritical, _ := pol.ApplyFindings(allRaw)
+		if !hasCritical || riskLevel != sqllint.SeverityCritical || len(finalFindings) != 1 || finalFindings[0].RuleCode != sqllint.RuleDMLUnboundedBatch || finalFindings[0].Severity != sqllint.SeverityCritical {
+			t.Fatalf("disabled threshold=%d final result = risk=%s crit=%v findings=%+v, want critical DML_UNBOUNDED_BATCH",
+				disabledThresh, riskLevel, hasCritical, finalFindings)
+		}
+
+		// Independent 10,000-row batch cutoff must NOT be lowered by a disabled 5,000 high-row threshold.
+		_, raw7k := summarizeNormalizedExplain(
+			cand,
+			indexScan7k.Nodes,
+			indexScan7k.Risks,
+			indexScan7k.Truncated,
+			int64(pol.Threshold(sqllint.RuleLiveImpactHighRows)),
+			pol.IsEnabled(sqllint.RuleLiveImpactHighRows),
+		)
+		if len(raw7k) != 0 {
+			t.Fatalf("disabled threshold=%d on 7,000 rows must keep 10,000-row batch cutoff, got %+v", disabledThresh, raw7k)
+		}
+
+		// Even a 25,000-row Seq Scan emits DML_UNBOUNDED_BATCH when LIVE_IMPACT_HIGH_ROWS is disabled.
+		_, rawSeqDisabled := summarizeNormalizedExplain(
+			cand,
+			seqScan25k.Nodes,
+			seqScan25k.Risks,
+			seqScan25k.Truncated,
+			int64(pol.Threshold(sqllint.RuleLiveImpactHighRows)),
+			pol.IsEnabled(sqllint.RuleLiveImpactHighRows),
+		)
+		if len(rawSeqDisabled) != 1 || rawSeqDisabled[0].RuleCode != sqllint.RuleDMLUnboundedBatch {
+			t.Fatalf("disabled high-row on 25k Seq Scan = %+v, want [DML_UNBOUNDED_BATCH]", rawSeqDisabled)
+		}
+	}
+
+	// Preserve existing full-scan behavior when LIVE_IMPACT_HIGH_ROWS IS enabled.
+	enabledPol := sqllint.BuildEffectivePolicy([]sqllint.RuleOverride{
+		{RuleCode: sqllint.RuleLiveImpactHighRows, Enabled: true, Severity: sqllint.SeverityHigh, ThresholdInt: intPtrVal(50000)},
+		{RuleCode: sqllint.RuleDMLUnboundedBatch, Enabled: true, Severity: sqllint.SeverityCritical},
+	}, nil)
+	lintRes, err := sqllint.LintWithPolicy(sqllint.EnginePostgreSQL, sqlText, enabledPol)
+	if err != nil {
+		t.Fatalf("LintWithPolicy enabled: %v", err)
+	}
+	_, rawSeqEnabled := summarizeNormalizedExplain(
+		lintRes.Statements[0].Candidate,
+		seqScan25k.Nodes,
+		seqScan25k.Risks,
+		seqScan25k.Truncated,
+		int64(enabledPol.Threshold(sqllint.RuleLiveImpactHighRows)),
+		enabledPol.IsEnabled(sqllint.RuleLiveImpactHighRows),
+	)
+	if len(rawSeqEnabled) != 1 || rawSeqEnabled[0].RuleCode != sqllint.RuleLiveImpactHighRows {
+		t.Fatalf("enabled high-row on 25k Seq Scan must preserve LIVE_IMPACT_HIGH_ROWS, got %+v", rawSeqEnabled)
 	}
 }

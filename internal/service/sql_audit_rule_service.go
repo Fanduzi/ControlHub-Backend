@@ -158,7 +158,11 @@ func (s *SQLAuditRuleService) Update(
 	if actor.ID == 0 || !isAdmin(actor) {
 		return model.SQLAuditRulePolicyResponse{}, ErrQueryCredentialForbidden
 	}
-	if req.EnvironmentID > math.MaxInt64 {
+	if req.EnvironmentID == nil {
+		return model.SQLAuditRulePolicyResponse{}, fmt.Errorf("%w: environmentId is required", ErrValidationFailed)
+	}
+	envID := *req.EnvironmentID
+	if envID > math.MaxInt64 {
 		return model.SQLAuditRulePolicyResponse{}, fmt.Errorf("%w: environmentId out of range", ErrValidationFailed)
 	}
 	if len(req.Rules) == 0 {
@@ -215,14 +219,14 @@ func (s *SQLAuditRuleService) Update(
 		})
 	}
 
-	envName, _, err := s.resolveEnvironmentLabel(ctx, req.EnvironmentID)
+	envName, _, err := s.resolveEnvironmentLabel(ctx, envID)
 	if err != nil {
 		return model.SQLAuditRulePolicyResponse{}, err
 	}
-	if err := s.repo.UpsertSQLAuditRulePoliciesWithAudit(ctx, actor.ID, req.EnvironmentID, envName, overrides); err != nil {
+	if err := s.repo.UpsertSQLAuditRulePoliciesWithAudit(ctx, actor.ID, envID, envName, overrides); err != nil {
 		return model.SQLAuditRulePolicyResponse{}, err
 	}
-	return s.GetPolicy(ctx, req.EnvironmentID)
+	return s.GetPolicy(ctx, envID)
 }
 
 // Reset atomically replaces stored overrides for req.EnvironmentID with a named
@@ -236,7 +240,11 @@ func (s *SQLAuditRuleService) Reset(
 	if actor.ID == 0 || !isAdmin(actor) {
 		return model.SQLAuditRulePolicyResponse{}, ErrQueryCredentialForbidden
 	}
-	if req.EnvironmentID > math.MaxInt64 {
+	if req.EnvironmentID == nil {
+		return model.SQLAuditRulePolicyResponse{}, fmt.Errorf("%w: environmentId is required", ErrValidationFailed)
+	}
+	envID := *req.EnvironmentID
+	if envID > math.MaxInt64 {
 		return model.SQLAuditRulePolicyResponse{}, fmt.Errorf("%w: environmentId out of range", ErrValidationFailed)
 	}
 	preset := strings.TrimSpace(req.Preset)
@@ -245,14 +253,14 @@ func (s *SQLAuditRuleService) Reset(
 		return model.SQLAuditRulePolicyResponse{}, fmt.Errorf("%w: preset must be one of default, dev_relaxed, staging_standard, prod_strict", ErrValidationFailed)
 	}
 
-	envName, _, err := s.resolveEnvironmentLabel(ctx, req.EnvironmentID)
+	envName, _, err := s.resolveEnvironmentLabel(ctx, envID)
 	if err != nil {
 		return model.SQLAuditRulePolicyResponse{}, err
 	}
-	if err := s.repo.ReplaceSQLAuditRulePoliciesWithAudit(ctx, actor.ID, req.EnvironmentID, envName, preset, overrides); err != nil {
+	if err := s.repo.ReplaceSQLAuditRulePoliciesWithAudit(ctx, actor.ID, envID, envName, preset, overrides); err != nil {
 		return model.SQLAuditRulePolicyResponse{}, err
 	}
-	return s.GetPolicy(ctx, req.EnvironmentID)
+	return s.GetPolicy(ctx, envID)
 }
 
 func (s *SQLAuditRuleService) resolveEnvironmentLabel(ctx context.Context, environmentID uint64) (string, bool, error) {
