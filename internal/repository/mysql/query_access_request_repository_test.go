@@ -100,3 +100,39 @@ func TestQueryAccessRequestRepository_ListActiveGrantsBatchesAndPicksLatestPerKi
 		t.Fatalf("sqlmock expectations: %v", err)
 	}
 }
+
+func TestQueryAccessRequestRepository_CreateWithAuditLocksRequesterUserRowForDisclosureReveal(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock.New: %v", err)
+	}
+	defer db.Close()
+
+	repo := NewQueryAccessRequestRepository(db)
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT id FROM users WHERE id = \? FOR UPDATE`).
+		WithArgs(uint64(7)).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(uint64(7)))
+	mock.ExpectQuery(`SELECT 1\s+FROM query_access_requests`).
+		WithArgs(uint64(7), uint64(23), "orders", "orders", "", "customers", "email").
+		WillReturnRows(sqlmock.NewRows([]string{"1"}).AddRow(1))
+	mock.ExpectRollback()
+
+	_, err = repo.CreateWithAudit(context.Background(), 7, model.QueryAccessRequestCreateInput{
+		Kind:                     model.QueryAccessRequestKindDisclosureReveal,
+		TargetResourceID:         23,
+		DatabaseName:             "orders",
+		ObjectName:               "customers",
+		ColumnName:               "email",
+		Reason:                   "Concurrent duplicate",
+		RequestedDurationMinutes: 15,
+	}, now, "query_access_request.submitted", "submitted", nil)
+	if !errors.Is(err, service.ErrQueryAccessRequestConflict) {
+		t.Fatalf("CreateWithAudit duplicate = %v, want ErrQueryAccessRequestConflict", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("sqlmock expectations: %v", err)
+	}
+}

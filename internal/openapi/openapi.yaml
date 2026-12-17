@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ControlHub API
-  version: 1.16.1
+  version: 1.17.0
   description: >
     The Operator Access Boundary requires a Backend Bearer Credential for all
     operational APIs. Authenticated editors can read Inventory and use governed
@@ -2629,16 +2629,19 @@ paths:
                 message: active query not found
   /query-access-requests:
     post:
-      summary: Submit a controlled query access or export exception request
+      summary: Submit a controlled query access, export exception, or temporary disclosure reveal request
       operationId: createQueryAccessRequest
       description: >
-        Creates a pending time-bounded query access or export exception request
-        for an existing active database_instance target. Fresh operator sessions
-        may submit target_access or export_exception requests. Personal machine
-        tokens with query_access:request may submit target_access requests only
-        (attributed to the personal credential owner and stamped with
-        actorMachinePrincipalId; export_exception and service principals are
-        denied).
+        Creates a pending time-bounded query access, export exception, or
+        column-scoped temporary plaintext reveal (disclosure_reveal) request for
+        an existing active database_instance target. Fresh operator sessions may
+        submit target_access, export_exception, or disclosure_reveal requests
+        (disclosure_reveal requires an existing masked_no_copy disclosure policy
+        for the exact column and bounds requestedDurationMinutes to 15, 30, 60,
+        or 240 minutes). Personal machine tokens with query_access:request may
+        submit target_access requests only (attributed to the personal credential
+        owner and stamped with actorMachinePrincipalId; export_exception,
+        disclosure_reveal, and service principals are denied).
       security:
         - bearerAuth: []
         - machineCredential: []
@@ -2669,13 +2672,19 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Missing query_access:request scope, service principal forbidden, export_exception forbidden for personal tokens, or production MFA enrollment required (mfa_enrollment_required)
+          description: Missing query_access:request scope, service principal forbidden, export_exception or disclosure_reveal forbidden for personal tokens, or production MFA enrollment required (mfa_enrollment_required)
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: Target database_instance resource not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Duplicate active pending disclosure_reveal request for the same column scope
           content:
             application/json:
               schema:
@@ -2696,14 +2705,17 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
     get:
-      summary: List controlled query access and export exception requests
+      summary: List controlled query access, export exception, and disclosure reveal requests
       operationId: listQueryAccessRequests
       description: >
         Returns up to 200 query access requests ordered newest first.
         Non-admin operators and personal machine tokens with query_access:request
         always see only the requester's own requests regardless of the scope
-        filter. Administrators see all requests by default or only their own when
-        scope=mine. Service principals are denied.
+        filter. Personal machine tokens are additionally restricted to
+        target_access requests (implicit listing filters to target_access before
+        pagination; explicit disclosure_reveal or export_exception filters return
+        403 machine_scope_denied). Administrators see all requests by default or
+        only their own when scope=mine. Service principals are denied.
       security:
         - bearerAuth: []
         - machineCredential: []
@@ -2757,7 +2769,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Missing query_access:request scope, service principal forbidden, or production MFA enrollment required (mfa_enrollment_required)
+          description: Missing query_access:request scope, service principal forbidden, disallowed kind for personal tokens (machine_scope_denied), or production MFA enrollment required (mfa_enrollment_required)
           content:
             application/json:
               schema:
@@ -2847,9 +2859,13 @@ paths:
       operationId: approveQueryAccessRequest
       description: >
         Approves another operator's pending query access request for a bounded
-        duration (60, 240, or 1440 minutes, defaulting to requestedDurationMinutes).
-        Requires a fresh administrator session and blocks self-approval with
-        403 self_approval_forbidden. Machine credentials cannot call this endpoint.
+        duration (60, 240, or 1440 minutes for target_access/export_exception;
+        15, 30, 60, or 240 minutes and <= requestedDurationMinutes for
+        disclosure_reveal; defaulting to requestedDurationMinutes). Requires a
+        fresh administrator session, enforces production MFA enrollment when the
+        target is production (mfa_enrollment_required), and blocks self-approval
+        with 403 self_approval_forbidden. Machine credentials cannot call this
+        endpoint.
       security:
         - bearerAuth: []
       parameters:
@@ -2888,7 +2904,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Admin role required, machine credential denied, or requester attempted self-approval
+          description: Admin role required, machine credential denied, production MFA enrollment required (mfa_enrollment_required), or requester attempted self-approval
           content:
             application/json:
               schema:
@@ -24964,6 +24980,31 @@ components:
         copyAllowed:
           type: boolean
           description: Whether the cell value may be copied to the clipboard.
+        sourceDatabase:
+          type: string
+          maxLength: 128
+          description: Optional resolved source database name when the projected column maps to a single underlying table column (e.g. explicit cross-database qualifier or execution database).
+        sourceSchema:
+          type: string
+          maxLength: 128
+          description: Optional resolved source schema name when the projected column maps to a single underlying table column (e.g. PostgreSQL schema).
+        sourceTable:
+          type: string
+          maxLength: 128
+          description: Optional resolved source table or view name when the projected column maps to a single underlying table column.
+        sourceColumn:
+          type: string
+          maxLength: 128
+          description: Optional resolved source column name when the projected column maps to a single underlying table column.
+        revealGrantId:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Active disclosure_reveal grant ID that temporarily elevated this masked_no_copy column to plaintext for the authenticated human operator.
+        revealGrantExpiresAt:
+          type: string
+          format: date-time
+          description: UTC expiration timestamp of the active disclosure_reveal grant when revealGrantId is present.
     QueryExecuteResponse:
       type: object
       required: [executionId, status, targetResourceId, engine, columns, rows, rowCount, truncated, durationMs, limitApplied, executedAt]
@@ -25568,7 +25609,7 @@ components:
           format: date-time
     QueryAccessRequestKind:
       type: string
-      enum: [target_access, export_exception]
+      enum: [target_access, export_exception, disclosure_reveal]
     QueryAccessRequestStatus:
       type: string
       enum: [pending, approved, rejected, revoked, canceled]
@@ -25608,6 +25649,9 @@ components:
         - targetDisplayName
         - targetEngine
         - databaseName
+        - schemaName
+        - objectName
+        - columnName
         - requesterUserId
         - requesterEmail
         - reason
@@ -25641,6 +25685,18 @@ components:
         databaseName:
           type: string
           maxLength: 128
+        schemaName:
+          type: string
+          maxLength: 128
+          description: Optional schema scope for disclosure_reveal requests; empty string for target_access, export_exception, or MySQL/TiDB targets.
+        objectName:
+          type: string
+          maxLength: 128
+          description: Target table or view name for disclosure_reveal requests; empty string for target_access or export_exception.
+        columnName:
+          type: string
+          maxLength: 128
+          description: Target column name for disclosure_reveal requests; empty string for target_access or export_exception.
         requesterUserId:
           type: integer
           format: int64
@@ -25659,7 +25715,7 @@ components:
           maxLength: 500
         requestedDurationMinutes:
           type: integer
-          enum: [60, 240, 1440]
+          enum: [15, 30, 60, 240, 1440]
         status:
           $ref: "#/components/schemas/QueryAccessRequestStatus"
         effectiveStatus:
@@ -25680,7 +25736,7 @@ components:
         approvedDurationMinutes:
           oneOf:
             - type: integer
-              enum: [60, 240, 1440]
+              enum: [15, 30, 60, 240, 1440]
             - $ref: "#/components/schemas/QueryAccessNullableValue"
         approvedAt:
           oneOf:
@@ -25712,13 +25768,14 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/QueryAccessRequest"
-    CreateQueryAccessRequestBody:
+    CreateLegacyQueryAccessRequestBody:
       type: object
       additionalProperties: false
       required: [kind, targetResourceId, reason, requestedDurationMinutes]
       properties:
         kind:
-          $ref: "#/components/schemas/QueryAccessRequestKind"
+          type: string
+          enum: [target_access, export_exception]
         targetResourceId:
           type: integer
           format: int64
@@ -25726,6 +25783,7 @@ components:
         databaseName:
           type: string
           maxLength: 128
+          description: Optional target database name; empty string means target-wide.
         reason:
           type: string
           minLength: 1
@@ -25733,13 +25791,56 @@ components:
         requestedDurationMinutes:
           type: integer
           enum: [60, 240, 1440]
+    CreateDisclosureRevealQueryAccessRequestBody:
+      type: object
+      additionalProperties: false
+      required: [kind, targetResourceId, databaseName, objectName, columnName, reason, requestedDurationMinutes]
+      properties:
+        kind:
+          type: string
+          enum: [disclosure_reveal]
+        targetResourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        databaseName:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Required target database name for disclosure_reveal requests.
+        schemaName:
+          type: string
+          maxLength: 128
+          description: Optional schema scope for disclosure_reveal (defaults for PostgreSQL targets if omitted; must be empty for MySQL/TiDB).
+        objectName:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Required target table or view name for disclosure_reveal requests.
+        columnName:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Required target column name for disclosure_reveal requests.
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+        requestedDurationMinutes:
+          type: integer
+          enum: [15, 30, 60, 240]
+    CreateQueryAccessRequestBody:
+      description: Kind-specific request payload for target_access/export_exception vs column-scoped disclosure_reveal requests.
+      oneOf:
+        - $ref: "#/components/schemas/CreateLegacyQueryAccessRequestBody"
+        - $ref: "#/components/schemas/CreateDisclosureRevealQueryAccessRequestBody"
     ApproveQueryAccessRequestBody:
       type: object
       additionalProperties: false
       properties:
         approvedDurationMinutes:
           type: integer
-          enum: [60, 240, 1440]
+          enum: [15, 30, 60, 240, 1440]
         decisionNote:
           type: string
           maxLength: 500
@@ -31900,7 +32001,7 @@ components:
       properties:
         grantKind:
           type: string
-          enum: [target_access, export_exception]
+          enum: [target_access, export_exception, disclosure_reveal]
         databaseName:
           type: string
         approvedDurationMinutes:

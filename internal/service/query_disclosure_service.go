@@ -8,7 +8,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/go-sql-driver/mysql"
 
@@ -286,25 +288,88 @@ type QueryDisclosureBulkWriter interface {
 	BulkUpsertWithAudit(ctx context.Context, actorUserID uint64, req model.ResultDisclosurePolicyBulkRequest) (upserted int, deleted int, err error)
 }
 
+// ActiveRevealGrantReader returns active, unexpired, non-revoked temporary
+// plaintext reveal grants for one human operator on a target and database.
+type ActiveRevealGrantReader interface {
+	ListActiveRevealGrants(ctx context.Context, callerUserID, targetResourceID uint64, databaseName string, now time.Time) ([]model.QueryDisclosureRevealGrant, error)
+}
+
+type disclosureRevealCallerContextKey struct{}
+
+// withDisclosureRevealCaller attaches a verified human operator user ID to ctx
+// so interactive query execution can evaluate that operator's active
+// disclosure_reveal grants. Never called for machine credentials or data exports.
+func withDisclosureRevealCaller(ctx context.Context, userID uint64) context.Context {
+	if userID == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, disclosureRevealCallerContextKey{}, userID)
+}
+
+func disclosureRevealCallerFromContext(ctx context.Context) (uint64, bool) {
+	if ctx == nil || IsPersonalMachineContext(ctx) {
+		return 0, false
+	}
+	uid, ok := ctx.Value(disclosureRevealCallerContextKey{}).(uint64)
+	if !ok || uid == 0 {
+		return 0, false
+	}
+	return uid, true
+}
+
 // DisclosurePlan is the resolved disclosure decision for a query's columns.
 type DisclosurePlan struct {
-	Columns []ColumnDisclosure
+	TargetResourceID uint64
+	Columns          []ColumnDisclosure
 }
 
 // ColumnDisclosure is the per-column disclosure decision.
 type ColumnDisclosure struct {
-	Provenance  ColumnProvenance
-	Mode        model.ResultDisclosureMode
-	CopyAllowed bool
+	Provenance           ColumnProvenance
+	Mode                 model.ResultDisclosureMode
+	CopyAllowed          bool
+	RevealGrantID        uint64
+	RevealGrantExpiresAt *time.Time
+}
+
+func collectPlanRevealGrantIDs(plan DisclosurePlan) []uint64 {
+	var ids []uint64
+	for _, col := range plan.Columns {
+		if col.RevealGrantID == 0 {
+			continue
+		}
+		if !slices.Contains(ids, col.RevealGrantID) {
+			ids = append(ids, col.RevealGrantID)
+		}
+	}
+	slices.Sort(ids)
+	return ids
 }
 
 // QueryDisclosureService evaluates and applies result-disclosure policies.
 type QueryDisclosureService struct {
-	policies    QueryDisclosureReader
-	writer      QueryDisclosureWriter
-	inspector   QuerySchemaInspector
-	targets     QueryTargetRepository
-	schemaCache *QuerySchemaCache
+	policies     QueryDisclosureReader
+	writer       QueryDisclosureWriter
+	inspector    QuerySchemaInspector
+	targets      QueryTargetRepository
+	schemaCache  *QuerySchemaCache
+	revealGrants ActiveRevealGrantReader
+	clock        Clock
+}
+
+// WithRevealGrants wires the live active disclosure_reveal grant reader used
+// during interactive human-operator query execution preflight.
+func (s *QueryDisclosureService) WithRevealGrants(reader ActiveRevealGrantReader, clock Clock) *QueryDisclosureService {
+	s.revealGrants = reader
+	s.clock = clock
+	return s
+}
+
+func (s *QueryDisclosureService) now() time.Time {
+	if s != nil && s.clock != nil {
+		return s.clock.Now().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // WithSchemaCache enables bounded TTL caching of target table/column metadata
@@ -575,14 +640,29 @@ func (s *QueryDisclosureService) PreflightRelatedRecords(
 	projection := ProjectionPlan{Columns: make([]ColumnProvenance, 0, len(detail.Columns))}
 	for _, col := range detail.Columns {
 		projection.Columns = append(projection.Columns, ColumnProvenance{
-			OutputName:     col.Name,
-			SourceDatabase: referencedDatabase,
-			SourceObject:   referencedTable,
-			SourceColumn:   col.Name,
+			OutputName:           col.Name,
+			SourceDatabase:       referencedDatabase,
+			SourceObject:         referencedTable,
+			SourceColumn:         col.Name,
+			ExpandedFromWildcard: true,
 		})
 	}
 
 	return s.buildDisclosurePlan(ctx, targetResourceID, projection)
+}
+
+func validateWildcardColumnName(idx int, cd ColumnDisclosure, actualName string) error {
+	if !cd.Provenance.ExpandedFromWildcard {
+		return nil
+	}
+	expectedName := cd.Provenance.OutputName
+	if expectedName == "" {
+		expectedName = cd.Provenance.SourceColumn
+	}
+	if expectedName == "" || actualName != expectedName {
+		return fmt.Errorf("%w: wildcard column %d name mismatch (expected %q, got %q)", ErrQueryDisclosureBlocked, idx, expectedName, actualName)
+	}
+	return nil
 }
 
 // Apply transforms result rows according to the disclosure plan. For
@@ -591,8 +671,11 @@ func (s *QueryDisclosureService) PreflightRelatedRecords(
 // rows and updated column metadata with DisplayMode/CopyAllowed.
 //
 // Returns an error if the plan column count doesn't match the result column
-// count — this catches schema drift between preflight and execution that could
-// otherwise leak unplanned raw values.
+// count, or if any wildcard-expanded column's expected name/order disagrees
+// with the actual column returned by the executor — catching schema drift
+// (including same-width column reordering or replacement while metadata is
+// cached) that could otherwise leak unplanned raw values or mis-apply a reveal
+// grant. Any detected drift invalidates the target's cached schema metadata.
 //
 // Defensive validation: each ColumnDisclosure is validated before copying rows.
 // Invalid mode/copy pairs, blocked mode, empty mode, or unknown values cause
@@ -607,11 +690,17 @@ func (s *QueryDisclosureService) Apply(
 	}
 
 	if len(plan.Columns) != len(columns) {
+		s.InvalidateTargetSchemaCache(plan.TargetResourceID)
 		return nil, nil, fmt.Errorf("%w: plan has %d columns but result has %d", ErrQueryDisclosureBlocked, len(plan.Columns), len(columns))
 	}
 
-	// Defensive validation: verify each column disclosure before copying rows.
+	// Defensive validation: verify wildcard column alignment and each column
+	// disclosure decision before copying any row values.
 	for i, cd := range plan.Columns {
+		if err := validateWildcardColumnName(i, cd, columns[i].Name); err != nil {
+			s.InvalidateTargetSchemaCache(plan.TargetResourceID)
+			return nil, nil, err
+		}
 		if err := cd.Mode.Validate(); err != nil {
 			return nil, nil, fmt.Errorf("%w: column %d has invalid mode: %v", ErrQueryDisclosureBlocked, i, err)
 		}
@@ -623,12 +712,25 @@ func (s *QueryDisclosureService) Apply(
 		}
 	}
 
-	// Update column metadata with disclosure decisions.
+	// Update column metadata with disclosure decisions and provenance.
 	outColumns := make([]model.QueryResultColumn, len(columns))
 	copy(outColumns, columns)
 	for i, cd := range plan.Columns {
 		outColumns[i].DisplayMode = cd.Mode
 		outColumns[i].CopyAllowed = cd.CopyAllowed
+		if cd.Provenance.SourceObject != "" && cd.Provenance.SourceColumn != "" {
+			outColumns[i].SourceDatabase = cd.Provenance.SourceDatabase
+			outColumns[i].SourceSchema = cd.Provenance.SourceSchema
+			outColumns[i].SourceTable = cd.Provenance.SourceObject
+			outColumns[i].SourceColumn = cd.Provenance.SourceColumn
+		}
+		if cd.RevealGrantID != 0 {
+			outColumns[i].RevealGrantID = cd.RevealGrantID
+			if cd.RevealGrantExpiresAt != nil {
+				exp := cd.RevealGrantExpiresAt.UTC()
+				outColumns[i].RevealGrantExpiresAt = &exp
+			}
+		}
 	}
 
 	// Transform row values for masked columns.
@@ -653,7 +755,10 @@ func (s *QueryDisclosureService) Apply(
 // exact policy. Literal-only columns (empty source fields) are automatically
 // marked raw_copy_allowed without a policy lookup.
 func (s *QueryDisclosureService) buildDisclosurePlan(ctx context.Context, targetResourceID uint64, projection ProjectionPlan) (DisclosurePlan, error) {
-	plan := DisclosurePlan{Columns: make([]ColumnDisclosure, 0, len(projection.Columns))}
+	plan := DisclosurePlan{
+		TargetResourceID: targetResourceID,
+		Columns:          make([]ColumnDisclosure, 0, len(projection.Columns)),
+	}
 
 	var batchPolicies map[DisclosurePolicyScope]model.ResultDisclosurePolicy
 	haveBatch := false
@@ -792,7 +897,97 @@ func (s *QueryDisclosureService) buildDisclosurePlan(ctx context.Context, target
 	if len(blockedCols) > 0 {
 		return DisclosurePlan{}, NewDisclosureBlockedError(blockedCols)
 	}
+	if err := s.applyActiveRevealGrants(ctx, targetResourceID, &plan); err != nil {
+		return DisclosurePlan{}, err
+	}
 	return plan, nil
+}
+
+// applyActiveRevealGrants elevates masked_no_copy projected columns to
+// raw_copy_allowed ONLY for the exact human operator holding an active,
+// unexpired, non-revoked disclosure_reveal grant matching the exact canonical
+// five-part column scope. Absent/blocked columns are already rejected before
+// this runs; machine callers and data exports never attach a reveal caller.
+func (s *QueryDisclosureService) applyActiveRevealGrants(ctx context.Context, targetResourceID uint64, plan *DisclosurePlan) error {
+	if s == nil || s.revealGrants == nil || plan == nil || targetResourceID == 0 {
+		return nil
+	}
+	callerUserID, ok := disclosureRevealCallerFromContext(ctx)
+	if !ok {
+		return nil
+	}
+	databases := make([]string, 0, 1)
+	seenDB := make(map[string]struct{}, 1)
+	for _, col := range plan.Columns {
+		if col.Mode != model.ResultDisclosureMaskedNoCopy {
+			continue
+		}
+		if col.Provenance.SourceDatabase == "" || col.Provenance.SourceObject == "" || col.Provenance.SourceColumn == "" {
+			continue
+		}
+		if _, dup := seenDB[col.Provenance.SourceDatabase]; !dup {
+			seenDB[col.Provenance.SourceDatabase] = struct{}{}
+			databases = append(databases, col.Provenance.SourceDatabase)
+		}
+	}
+	if len(databases) == 0 {
+		return nil
+	}
+
+	now := s.now()
+	activeByScope := make(map[DisclosurePolicyScope]model.QueryDisclosureRevealGrant)
+	for _, dbName := range databases {
+		grants, err := s.revealGrants.ListActiveRevealGrants(ctx, callerUserID, targetResourceID, dbName, now)
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrQueryDisclosureBackendFailure, err)
+		}
+		for _, g := range grants {
+			if g.RequestID == 0 || g.RequesterUserID != callerUserID || g.TargetResourceID != targetResourceID || g.DatabaseName != dbName {
+				continue
+			}
+			exp := g.ExpiresAt.UTC()
+			if !exp.After(now) {
+				continue
+			}
+			g.ExpiresAt = exp
+			key := DisclosurePolicyScope{
+				Database: g.DatabaseName,
+				Schema:   g.SchemaName,
+				Object:   g.ObjectName,
+				Column:   g.ColumnName,
+			}
+			cur, exists := activeByScope[key]
+			if !exists || g.ExpiresAt.After(cur.ExpiresAt) || (g.ExpiresAt.Equal(cur.ExpiresAt) && g.RequestID > cur.RequestID) {
+				activeByScope[key] = g
+			}
+		}
+	}
+	if len(activeByScope) == 0 {
+		return nil
+	}
+
+	for i := range plan.Columns {
+		if plan.Columns[i].Mode != model.ResultDisclosureMaskedNoCopy {
+			continue
+		}
+		prov := plan.Columns[i].Provenance
+		key := DisclosurePolicyScope{
+			Database: prov.SourceDatabase,
+			Schema:   prov.SourceSchema,
+			Object:   prov.SourceObject,
+			Column:   prov.SourceColumn,
+		}
+		grant, matched := activeByScope[key]
+		if !matched {
+			continue
+		}
+		exp := grant.ExpiresAt.UTC()
+		plan.Columns[i].Mode = model.ResultDisclosureRawCopyAllowed
+		plan.Columns[i].CopyAllowed = true
+		plan.Columns[i].RevealGrantID = grant.RequestID
+		plan.Columns[i].RevealGrantExpiresAt = &exp
+	}
+	return nil
 }
 
 // validatePolicyScope is the canonical scope-validation path shared by create,

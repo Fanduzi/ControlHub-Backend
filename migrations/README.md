@@ -7,6 +7,7 @@ Forward and rollback MySQL schema/data migrations applied in numeric order.
 | File | Responsibility |
 |------|---------------|
 | embed.go | Exposes `migrations.FS` (`//go:embed *.sql`) and `LatestVersion()` so the single `controlhub` binary can run explicit `controlhub migrate <up\|status\|down-one>` and verify applied schema head in `GET /readyz` |
+| 00070_query_disclosure_reveal_grants.sql | Extends `query_access_requests` with `utf8mb4_0900_bin` column-scope fields (`schema_name`, `object_name`, `column_name`), enforces per-kind duration/ceiling and scope CHECK constraints (`chk_qar_kind`, `chk_qar_requested_duration`, `chk_qar_approved_duration`, `chk_qar_scope_by_kind`), adds `idx_qar_reveal_active`, and protects rollback via `guard_v117_down`. |
 | 00043_query_access_requests.sql | Stores time-bounded controlled query access and export exception approval requests with target/user FKs, closed kind/status/duration CHECK constraints, and requester/active-grant/status indexes. |
 | 00044_audit_and_claim_indexes.sql | Adds composite ordering/filtering indexes on `audit_events(created_at, id)`, `audit_events(target_resource_id, created_at, id)`, and `query_execution_claims(target_resource_id, execution_id, claimed_at)`. |
 | 00045_control_plane_epoch.sql | Adds single-row monotonic `control_plane_epoch(id, epoch, updated_at)` counter (seeded at `(1, 1)`) for cross-replica RCU control-plane snapshot invalidation and linearizability. |

@@ -413,6 +413,10 @@ func (s *QueryExecutionService) executePGClaimedPrepared(ctx context.Context, p 
 		(p.identity.Kind == model.QueryExecutionActorUser || p.identity.PersonalOwnerID != 0)
 	execCtx, untrack := s.trackActiveQuery(ctx, target, p.identity, p.database, p.schema)
 	defer untrack()
+	var revealCallerUserID uint64
+	if p.identity.Kind == model.QueryExecutionActorUser && p.identity.PersonalOwnerID == 0 && !IsPersonalMachineContext(ctx) {
+		revealCallerUserID = p.identity.ID
+	}
 	res, ev, execErr := s.pgOutcomeFn(execCtx, PGDisclosureInput{
 		Execute: PGExecuteInput{
 			observeLockWait: observeLock,
@@ -428,8 +432,11 @@ func (s *QueryExecutionService) executePGClaimedPrepared(ctx context.Context, p 
 			navigation:          p.navigation,
 			PoolCache:           s.poolCache,
 		},
-		TargetResourceID: p.targetID,
-		Policies:         s.pgPolicies,
+		TargetResourceID:   p.targetID,
+		Policies:           s.pgPolicies,
+		RevealGrants:       s.revealGrants,
+		RevealCallerUserID: revealCallerUserID,
+		RevealClock:        s.clock,
 	})
 	untrack()
 
@@ -530,6 +537,9 @@ func (s *QueryExecutionService) executePGClaimedPrepared(ctx context.Context, p 
 		rec.ActorUserID = p.identity.ID
 		if status == model.QueryExecutionSuccess && p.kind.persistsStatement() {
 			rec.FullStatement = p.statement
+		}
+		if status == model.QueryExecutionSuccess && res != nil {
+			rec.RevealGrantIDs = collectPGRevealGrantIDs(res)
 		}
 	} else {
 		rec.ActorMachinePrincipalID = p.identity.ID
@@ -669,11 +679,21 @@ func pgDecisionRowsDisclosed(rows [][]any) [][]*string {
 func pgDisclosedModelColumns(cols []PGDisclosedColumn) []model.QueryResultColumn {
 	out := make([]model.QueryResultColumn, len(cols))
 	for i, c := range cols {
+		var expCopy *time.Time
+		if c.RevealGrantExpiresAt != nil {
+			exp := c.RevealGrantExpiresAt.UTC()
+			expCopy = &exp
+		}
 		out[i] = model.QueryResultColumn{
-			Name:         c.Name,
-			DatabaseType: c.DatabaseType,
-			DisplayMode:  c.DisplayMode,
-			CopyAllowed:  c.CopyAllowed,
+			Name:                 c.Name,
+			DatabaseType:         c.DatabaseType,
+			DisplayMode:          c.DisplayMode,
+			CopyAllowed:          c.CopyAllowed,
+			SourceSchema:         c.SourceSchema,
+			SourceTable:          c.SourceTable,
+			SourceColumn:         c.SourceColumn,
+			RevealGrantID:        c.RevealGrantID,
+			RevealGrantExpiresAt: expCopy,
 		}
 	}
 	return out

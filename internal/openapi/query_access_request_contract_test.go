@@ -24,7 +24,7 @@ func TestOpenAPIQueryAccessRequestContract(t *testing.T) {
 		statuses     []string
 		machineScope string
 	}{
-		{"/query-access-requests", "POST", []string{"201", "400", "401", "403", "404", "429", "502"}, "query_access:request"},
+		{"/query-access-requests", "POST", []string{"201", "400", "401", "403", "404", "409", "429", "502"}, "query_access:request"},
 		{"/query-access-requests", "GET", []string{"200", "400", "401", "403", "429", "502"}, "query_access:request"},
 		{"/query-access-requests/{id}/cancel", "POST", []string{"200", "400", "401", "403", "404", "409"}, ""},
 		{"/query-access-requests/{id}/approve", "POST", []string{"200", "400", "401", "403", "404", "409"}, ""},
@@ -64,7 +64,7 @@ func TestOpenAPIQueryAccessRequestContract(t *testing.T) {
 	}
 
 	// Verify request/response enums and schemas.
-	if got := doc.Components.Schemas["QueryAccessRequestKind"].Value.Enum; !slices.Equal(got, []any{"target_access", "export_exception"}) {
+	if got := doc.Components.Schemas["QueryAccessRequestKind"].Value.Enum; !slices.Equal(got, []any{"target_access", "export_exception", "disclosure_reveal"}) {
 		t.Fatalf("QueryAccessRequestKind enum = %v", got)
 	}
 	if got := doc.Components.Schemas["QueryAccessRequestStatus"].Value.Enum; !slices.Equal(got, []any{"pending", "approved", "rejected", "revoked", "canceled"}) {
@@ -80,7 +80,8 @@ func TestOpenAPIQueryAccessRequestContract(t *testing.T) {
 	}
 	for _, field := range []string{
 		"id", "kind", "targetResourceId", "targetDisplayName", "targetEngine",
-		"databaseName", "requesterUserId", "requesterEmail", "reason",
+		"databaseName", "schemaName", "objectName", "columnName",
+		"requesterUserId", "requesterEmail", "reason",
 		"requestedDurationMinutes", "status", "effectiveStatus",
 		"reviewerUserId", "reviewerEmail", "decisionNote",
 		"approvedDurationMinutes", "approvedAt", "expiresAt", "revokedAt",

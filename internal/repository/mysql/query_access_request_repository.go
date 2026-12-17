@@ -20,6 +20,9 @@ const selectQueryAccessRequestSQL = `SELECT
 	COALESCE(r.display_name, ''),
 	COALESCE(NULLIF(p.engine, ''), COALESCE(r.resource_subtype, '')),
 	qar.database_name,
+	qar.schema_name,
+	qar.object_name,
+	qar.column_name,
 	qar.requester_user_id,
 	COALESCE(req_u.email, ''),
 	qar.actor_machine_principal_id,
@@ -94,6 +97,109 @@ func (r *QueryAccessRequestRepository) GetQueryTargetTier(ctx context.Context, t
 	return true, nullStringToPtr(tier), nil
 }
 
+// GetQueryTargetInfo resolves whether targetResourceID refers to an active
+// in-scope database_instance and returns its engine and environment tier.
+func (r *QueryAccessRequestRepository) GetQueryTargetInfo(ctx context.Context, targetResourceID uint64) (bool, string, *string, error) {
+	query := `SELECT COALESCE(NULLIF(p.engine, ''), COALESCE(r.resource_subtype, '')), e.tier
+FROM resources r
+LEFT JOIN resource_profiles_database_instance p ON p.resource_id = r.id
+LEFT JOIN environments e ON e.id = r.environment_id
+WHERE r.id = ? AND r.resource_type = 'database_instance' AND r.archived_at IS NULL`
+	args := []any{targetResourceID}
+	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
+		query += " AND (" + pred + ")"
+		args = append(args, predArgs...)
+	}
+	query += " LIMIT 1"
+	var (
+		engine string
+		tier   sql.NullString
+	)
+	err := r.db.QueryRowContext(ctx, query, args...).Scan(&engine, &tier)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, "", nil, nil
+	}
+	if err != nil {
+		return false, "", nil, fmt.Errorf("lookup query target info: %w", err)
+	}
+	return true, engine, nullStringToPtr(tier), nil
+}
+
+// GetPGDefaultSchema resolves the configured default_schema for a PostgreSQL
+// query connection row, returning empty string when no connection row exists.
+func (r *QueryAccessRequestRepository) GetPGDefaultSchema(ctx context.Context, targetResourceID uint64, databaseName string) (string, error) {
+	var defaultSchema string
+	err := r.db.QueryRowContext(
+		ctx,
+		`SELECT default_schema
+		 FROM query_target_credentials
+		 WHERE resource_id = ? AND database_name = ? AND database_name COLLATE utf8mb4_0900_bin = ?
+		 LIMIT 1`,
+		targetResourceID, databaseName, databaseName,
+	).Scan(&defaultSchema)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("lookup pg default schema: %w", err)
+	}
+	return defaultSchema, nil
+}
+
+// LookupDisclosurePolicyMode returns the exact configured disclosure mode for
+// the five-part canonical scope, or (mode="", found=false) when unconfigured.
+func (r *QueryAccessRequestRepository) LookupDisclosurePolicyMode(ctx context.Context, targetResourceID uint64, database, schema, object, column string) (model.ResultDisclosureMode, bool, error) {
+	var mode string
+	err := r.db.QueryRowContext(
+		ctx,
+		`SELECT mode
+		 FROM query_result_disclosure_policies
+		 WHERE target_resource_id = ?
+		   AND database_name = ?
+		   AND schema_name = ?
+		   AND object_name = ?
+		   AND column_name = ?
+		 LIMIT 1`,
+		targetResourceID, database, schema, object, column,
+	).Scan(&mode)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("lookup disclosure policy mode: %w", err)
+	}
+	return model.ResultDisclosureMode(mode), true, nil
+}
+
+// HasPendingDisclosureReveal reports whether requesterUserID already has an
+// active pending disclosure_reveal request for the exact column scope.
+func (r *QueryAccessRequestRepository) HasPendingDisclosureReveal(ctx context.Context, requesterUserID, targetResourceID uint64, database, schema, object, column string) (bool, error) {
+	var exists int
+	err := r.db.QueryRowContext(
+		ctx,
+		`SELECT 1
+		 FROM query_access_requests
+		 WHERE requester_user_id = ?
+		   AND target_resource_id = ?
+		   AND kind = 'disclosure_reveal'
+		   AND status = 'pending'
+		   AND database_name = ?
+		   AND database_name COLLATE utf8mb4_0900_bin = ?
+		   AND schema_name = ?
+		   AND object_name = ?
+		   AND column_name = ?
+		 LIMIT 1`,
+		requesterUserID, targetResourceID, database, database, schema, object, column,
+	).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check pending disclosure reveal request: %w", err)
+	}
+	return true, nil
+}
+
 // Create inserts a pending query access request and returns the hydrated row.
 func (r *QueryAccessRequestRepository) Create(ctx context.Context, requesterUserID uint64, input model.QueryAccessRequestCreateInput, now time.Time) (model.QueryAccessRequest, error) {
 	ts := now.UTC().Truncate(time.Millisecond)
@@ -105,12 +211,16 @@ func (r *QueryAccessRequestRepository) Create(ctx context.Context, requesterUser
 	res, err := r.db.ExecContext(
 		ctx,
 		`INSERT INTO query_access_requests (
-			kind, target_resource_id, database_name, requester_user_id, actor_machine_principal_id,
+			kind, target_resource_id, database_name, schema_name, object_name, column_name,
+			requester_user_id, actor_machine_principal_id,
 			reason, requested_duration_minutes, status, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
 		string(input.Kind),
 		input.TargetResourceID,
 		input.DatabaseName,
+		input.SchemaName,
+		input.ObjectName,
+		input.ColumnName,
 		requesterUserID,
 		nullableUint64Ptr(actorMachineID),
 		input.Reason,
@@ -316,6 +426,7 @@ func (r *QueryAccessRequestRepository) ListActiveGrantsForTargets(ctx context.Co
 FROM query_access_requests
 WHERE requester_user_id = ?
   AND target_resource_id IN (` + buildInClause(len(uniqueIDs)) + `)
+  AND kind IN ('target_access', 'export_exception')
   AND status = 'approved'
   AND expires_at > ?
 ORDER BY expires_at DESC, approved_at DESC, id DESC`
@@ -367,6 +478,72 @@ ORDER BY expires_at DESC, approved_at DESC, id DESC`
 	return result, nil
 }
 
+// ListActiveRevealGrants returns active, unexpired, non-revoked disclosure_reveal
+// grants for the exact (callerUserID, targetResourceID, databaseName) tuple.
+func (r *QueryAccessRequestRepository) ListActiveRevealGrants(
+	ctx context.Context,
+	callerUserID, targetResourceID uint64,
+	databaseName string,
+	now time.Time,
+) ([]model.QueryDisclosureRevealGrant, error) {
+	if callerUserID == 0 || targetResourceID == 0 || databaseName == "" {
+		return nil, nil
+	}
+	nowUTC := now.UTC()
+	rows, err := r.db.QueryContext(
+		ctx,
+		`SELECT id, requester_user_id, target_resource_id, database_name, schema_name, object_name, column_name, expires_at
+		 FROM query_access_requests
+		 WHERE requester_user_id = ?
+		   AND target_resource_id = ?
+		   AND kind = 'disclosure_reveal'
+		   AND status = 'approved'
+		   AND database_name = ?
+		   AND database_name COLLATE utf8mb4_0900_bin = ?
+		   AND revoked_at IS NULL
+		   AND expires_at > ?
+		 ORDER BY expires_at DESC, id DESC`,
+		callerUserID, targetResourceID, databaseName, databaseName, nowUTC,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list active disclosure reveal grants: %w", err)
+	}
+	defer rows.Close()
+
+	grants := make([]model.QueryDisclosureRevealGrant, 0)
+	for rows.Next() {
+		var (
+			g         model.QueryDisclosureRevealGrant
+			expiresAt sql.NullTime
+		)
+		if err := rows.Scan(
+			&g.RequestID,
+			&g.RequesterUserID,
+			&g.TargetResourceID,
+			&g.DatabaseName,
+			&g.SchemaName,
+			&g.ObjectName,
+			&g.ColumnName,
+			&expiresAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan active disclosure reveal grant: %w", err)
+		}
+		if !expiresAt.Valid {
+			continue
+		}
+		exp := expiresAt.Time.UTC()
+		if !exp.After(nowUTC) {
+			continue
+		}
+		g.ExpiresAt = exp
+		grants = append(grants, g)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate active disclosure reveal grants: %w", err)
+	}
+	return grants, nil
+}
+
 // InsertAuditEventWithChanges writes a structured audit_events entry using the
 // shared MySQL audit helper.
 func (r *QueryAccessRequestRepository) InsertAuditEventWithChanges(ctx context.Context, actorUserID uint64, targetResourceID uint64, eventType string, result string, changes []model.AuditChange) error {
@@ -394,15 +571,53 @@ func (r *QueryAccessRequestRepository) CreateWithAudit(
 		id := pc.MachinePrincipalID
 		actorMachineID = &id
 	}
+	if input.Kind == model.QueryAccessRequestKindDisclosureReveal {
+		// Serialize concurrent reveal submissions for the same requester on the
+		// existing user row before checking pending duplicates so InnoDB empty-range
+		// gap locks cannot deadlock into a 500 instead of clean 201 + 409 outcomes.
+		var lockedUserID uint64
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM users WHERE id = ? FOR UPDATE`, requesterUserID).Scan(&lockedUserID); err != nil {
+			return model.QueryAccessRequest{}, fmt.Errorf("lock requester user for disclosure reveal: %w", err)
+		}
+		var dup int
+		err := tx.QueryRowContext(
+			ctx,
+			`SELECT 1
+			 FROM query_access_requests
+			 WHERE requester_user_id = ?
+			   AND target_resource_id = ?
+			   AND kind = 'disclosure_reveal'
+			   AND status = 'pending'
+			   AND database_name = ?
+			   AND database_name COLLATE utf8mb4_0900_bin = ?
+			   AND schema_name = ?
+			   AND object_name = ?
+			   AND column_name = ?
+			 LIMIT 1 FOR UPDATE`,
+			requesterUserID, input.TargetResourceID,
+			input.DatabaseName, input.DatabaseName,
+			input.SchemaName, input.ObjectName, input.ColumnName,
+		).Scan(&dup)
+		if err == nil {
+			return model.QueryAccessRequest{}, service.ErrQueryAccessRequestConflict
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return model.QueryAccessRequest{}, fmt.Errorf("check duplicate pending disclosure reveal: %w", err)
+		}
+	}
 	res, err := tx.ExecContext(
 		ctx,
 		`INSERT INTO query_access_requests (
-			kind, target_resource_id, database_name, requester_user_id, actor_machine_principal_id,
+			kind, target_resource_id, database_name, schema_name, object_name, column_name,
+			requester_user_id, actor_machine_principal_id,
 			reason, requested_duration_minutes, status, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
 		string(input.Kind),
 		input.TargetResourceID,
 		input.DatabaseName,
+		input.SchemaName,
+		input.ObjectName,
+		input.ColumnName,
 		requesterUserID,
 		nullableUint64Ptr(actorMachineID),
 		input.Reason,
@@ -617,6 +832,9 @@ func scanQueryAccessRequest(row queryAccessRequestScanner) (model.QueryAccessReq
 		&item.TargetDisplayName,
 		&item.TargetEngine,
 		&item.DatabaseName,
+		&item.SchemaName,
+		&item.ObjectName,
+		&item.ColumnName,
 		&item.RequesterUserID,
 		&item.RequesterEmail,
 		&actorMachineID,

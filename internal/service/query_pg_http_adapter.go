@@ -3,6 +3,7 @@ package service
 
 import (
 	"context"
+	"time"
 
 	"github.com/fan/controlhub/internal/model"
 )
@@ -157,12 +158,23 @@ func pgNavigationResponse(target model.QueryTarget, out PGClaimedNavigationOutco
 func pgPublicColumns(cols []PGDisclosedColumn) []model.QueryResultColumn {
 	out := make([]model.QueryResultColumn, len(cols))
 	for i, c := range cols {
+		var expCopy *time.Time
+		if c.RevealGrantExpiresAt != nil {
+			exp := c.RevealGrantExpiresAt.UTC()
+			expCopy = &exp
+		}
 		out[i] = model.QueryResultColumn{
-			Name:         c.Name,
-			DatabaseType: c.DatabaseType,
-			Nullable:     true,
-			DisplayMode:  c.DisplayMode,
-			CopyAllowed:  c.CopyAllowed,
+			Name:                 c.Name,
+			DatabaseType:         c.DatabaseType,
+			Nullable:             true,
+			DisplayMode:          c.DisplayMode,
+			CopyAllowed:          c.CopyAllowed,
+			SourceDatabase:       c.SourceDatabase,
+			SourceSchema:         c.SourceSchema,
+			SourceTable:          c.SourceTable,
+			SourceColumn:         c.SourceColumn,
+			RevealGrantID:        c.RevealGrantID,
+			RevealGrantExpiresAt: expCopy,
 		}
 	}
 	return out

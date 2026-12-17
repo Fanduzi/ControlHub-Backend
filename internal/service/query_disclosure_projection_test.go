@@ -79,18 +79,18 @@ func TestDisclosureProjectionResolveExecute(t *testing.T) {
 			name:      "star expansion",
 			statement: "SELECT * FROM customers",
 			want: []ColumnProvenance{
-				{OutputName: "id", SourceDatabase: "app", SourceObject: "customers", SourceColumn: "id"},
-				{OutputName: "email", SourceDatabase: "app", SourceObject: "customers", SourceColumn: "email"},
-				{OutputName: "name", SourceDatabase: "app", SourceObject: "customers", SourceColumn: "name"},
+				{OutputName: "id", SourceDatabase: "app", SourceObject: "customers", SourceColumn: "id", ExpandedFromWildcard: true},
+				{OutputName: "email", SourceDatabase: "app", SourceObject: "customers", SourceColumn: "email", ExpandedFromWildcard: true},
+				{OutputName: "name", SourceDatabase: "app", SourceObject: "customers", SourceColumn: "name", ExpandedFromWildcard: true},
 			},
 		},
 		{
 			name:      "qualified star expansion",
 			statement: "SELECT t.* FROM customers AS t",
 			want: []ColumnProvenance{
-				{OutputName: "id", SourceDatabase: "app", SourceObject: "customers", SourceColumn: "id"},
-				{OutputName: "email", SourceDatabase: "app", SourceObject: "customers", SourceColumn: "email"},
-				{OutputName: "name", SourceDatabase: "app", SourceObject: "customers", SourceColumn: "name"},
+				{OutputName: "id", SourceDatabase: "app", SourceObject: "customers", SourceColumn: "id", ExpandedFromWildcard: true},
+				{OutputName: "email", SourceDatabase: "app", SourceObject: "customers", SourceColumn: "email", ExpandedFromWildcard: true},
+				{OutputName: "name", SourceDatabase: "app", SourceObject: "customers", SourceColumn: "name", ExpandedFromWildcard: true},
 			},
 		},
 		{

@@ -34,6 +34,9 @@ var (
 		"kind":                     nil,
 		"targetResourceId":         nil,
 		"databaseName":             nil,
+		"schemaName":               nil,
+		"objectName":               nil,
+		"columnName":               nil,
 		"reason":                   nil,
 		"requestedDurationMinutes": nil,
 	}
@@ -78,6 +81,9 @@ func handleCreateQueryAccessRequest(svc queryAccessRequestAPI, budget ...service
 			nullScalarField{"kind", "string"},
 			nullScalarField{"targetResourceId", "integer"},
 			nullScalarField{"databaseName", "string"},
+			nullScalarField{"schemaName", "string"},
+			nullScalarField{"objectName", "string"},
+			nullScalarField{"columnName", "string"},
 			nullScalarField{"reason", "string"},
 			nullScalarField{"requestedDurationMinutes", "integer"},
 		); err != nil {
@@ -356,6 +362,10 @@ func writeQueryAccessRequestError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 	case errors.Is(err, service.ErrQueryAccessSelfApprovalForbidden):
 		writeJSONError(w, http.StatusForbidden, "self_approval_forbidden", err.Error())
+	case errors.Is(err, service.ErrMFAEnrollmentRequired):
+		writeJSONError(w, http.StatusForbidden, "mfa_enrollment_required", service.ErrMFAEnrollmentRequired.Error())
+	case errors.Is(err, service.ErrMachineScopeDenied):
+		writeJSONError(w, http.StatusForbidden, "machine_scope_denied", err.Error())
 	case errors.Is(err, service.ErrQueryAccessForbidden):
 		writeJSONError(w, http.StatusForbidden, "forbidden", err.Error())
 	case errors.Is(err, service.ErrQueryTargetNotFound):

@@ -192,7 +192,7 @@ func (r *QueryExecutionRepository) FinalizeClaimWithAudit(ctx context.Context, r
 		recordQueryEvidencePersistenceFailure()
 		return 0, errQueryEvidencePairFailed
 	}
-	if _, err := tx.ExecContext(ctx, insertExecutionAuditSQL, actorUserID, actorMachineID, rec.TargetResourceID, eventType, result); err != nil {
+	if err := insertExecutionAuditTx(ctx, tx, actorUserID, actorMachineID, rec.TargetResourceID, eventType, result, rec.RevealGrantIDs); err != nil {
 		recordQueryEvidencePersistenceFailure()
 		return 0, errQueryEvidencePairFailed
 	}

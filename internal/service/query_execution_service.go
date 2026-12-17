@@ -188,6 +188,7 @@ type QueryExecutionService struct {
 	// pgPolicies is the five-part disclosure reader for the keyed PG entry;
 	// wired via WithPGClaimOrchestration, nil until then.
 	pgPolicies     QueryDisclosureReader
+	revealGrants   ActiveRevealGrantReader
 	personalSchema PersonalSchemaRepository
 	// pgOutcomeFn runs one governed PG disclosure outcome for the keyed
 	// entry — production ExecutePGGovernedDisclosedOutcome by default. Tests
@@ -276,6 +277,13 @@ func (s *QueryExecutionService) WithWebhookEmitter(emitter GovernanceWebhookEmit
 // WithPGLockEvidence enables bounded observations and review in the non-production assembly.
 func (s *QueryExecutionService) WithPGLockEvidence() *QueryExecutionService {
 	s.pgLockEvidence = true
+	return s
+}
+
+// WithDisclosureRevealGrants attaches the live active reveal grant reader
+// consulted during interactive human-operator PostgreSQL disclosure preflight.
+func (s *QueryExecutionService) WithDisclosureRevealGrants(reader ActiveRevealGrantReader) *QueryExecutionService {
+	s.revealGrants = reader
 	return s
 }
 
@@ -475,7 +483,13 @@ func (s *QueryExecutionService) executeGuardedChain(
 	target := attempt.target
 	// Disclosure preflight: resolve column provenance and check policies.
 	// Blocks if any projected column lacks an exact disclosure policy.
-	plan, err := s.disclosure.Preflight(ctx, dsn, target.ResourceID, *guarded)
+	// Only verified human operator sessions (never machine/personal tokens)
+	// may apply active column-scoped disclosure_reveal grants.
+	preflightCtx := ctx
+	if attempt.identity.Kind == model.QueryExecutionActorUser && attempt.identity.PersonalOwnerID == 0 && !IsPersonalMachineContext(ctx) {
+		preflightCtx = withDisclosureRevealCaller(ctx, attempt.identity.ID)
+	}
+	plan, err := s.disclosure.Preflight(preflightCtx, dsn, target.ResourceID, *guarded)
 	if err != nil {
 		// Unknown columns discovered during schema-backed projection
 		// resolution are client SQL validation errors (400), not disclosure
@@ -545,6 +559,7 @@ func (s *QueryExecutionService) executeGuardedChain(
 	// the owned copy. Persistence failure wins over capability refusal and
 	// never yields a success response, so execID is non-zero from here on.
 	rec := attempt.buildAttemptRecord(guarded, model.QueryExecutionSuccess, 0, "", "")
+	rec.RevealGrantIDs = collectPlanRevealGrantIDs(plan)
 	owned, execID, ferr := attempt.finalizeSuccess(ctx, rec, result, capabilities)
 	if ferr != nil {
 		return model.QueryExecuteResponse{}, ferr

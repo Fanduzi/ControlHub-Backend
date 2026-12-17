@@ -388,6 +388,19 @@ func TestDecideCSVExport(t *testing.T) {
 			t.Fatalf("column-less page must deny: %v", err)
 		}
 	})
+	t.Run("temporary reveal grant denies local page export even when raw_copy_allowed and untruncated", func(t *testing.T) {
+		revealed := copyableColumn("email")
+		exp := time.Date(2026, 12, 17, 13, 0, 0, 0, time.UTC)
+		revealed.RevealGrantID = 88
+		revealed.RevealGrantExpiresAt = &exp
+
+		if err := DecideCSVExport([]model.QueryResultColumn{cols[0], revealed}, rows, [][]bool{{false, false}}); !errors.Is(err, ErrCSVExportNotPermitted) {
+			t.Fatalf("page with revealGrantId > 0 must deny export: %v", err)
+		}
+		if err := DecideCSVExport([]model.QueryResultColumn{revealed}, nil, nil); !errors.Is(err, ErrCSVExportNotPermitted) {
+			t.Fatalf("zero-row page with revealGrantId > 0 must deny export: %v", err)
+		}
+	})
 }
 
 // ---------------------------------------------------------------------------

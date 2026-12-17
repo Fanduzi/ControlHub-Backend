@@ -58,11 +58,12 @@ const (
 		             credential_ref = values(credential_ref),
 		             enabled = values(enabled),
 		             environment_policy = values(environment_policy)`
-	deleteCredentialMetadataSQL    = `delete from query_target_credentials where resource_id = ? and database_name = ?`
-	insertAuditEventSQL            = `insert into audit_events (actor_user_id, target_resource_id, event_type, result) values (?, ?, ?, ?)`
-	insertAuditEventWithChangesSQL = `insert into audit_events (actor_user_id, target_resource_id, event_type, result, changes) values (?, ?, ?, ?, ?)`
-	insertExecutionAuditSQL        = `insert into audit_events (actor_user_id, actor_machine_principal_id, target_resource_id, event_type, result) values (?, ?, ?, ?, ?)`
-	insertExecutionSQL             = `insert into query_executions
+	deleteCredentialMetadataSQL        = `delete from query_target_credentials where resource_id = ? and database_name = ?`
+	insertAuditEventSQL                = `insert into audit_events (actor_user_id, target_resource_id, event_type, result) values (?, ?, ?, ?)`
+	insertAuditEventWithChangesSQL     = `insert into audit_events (actor_user_id, target_resource_id, event_type, result, changes) values (?, ?, ?, ?, ?)`
+	insertExecutionAuditSQL            = `insert into audit_events (actor_user_id, actor_machine_principal_id, target_resource_id, event_type, result) values (?, ?, ?, ?, ?)`
+	insertExecutionAuditWithChangesSQL = `insert into audit_events (actor_user_id, actor_machine_principal_id, target_resource_id, event_type, result, changes) values (?, ?, ?, ?, ?, ?)`
+	insertExecutionSQL                 = `insert into query_executions
 	           (target_resource_id, actor_user_id, actor_machine_principal_id, engine, database_name, schema_name, statement_digest, statement_preview, full_statement, status, row_count, duration_ms, error_code, error_message, backend_pid, remote_state, client_execution_id, created_at)
 	           values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP(6)))`
 )
@@ -170,7 +171,7 @@ func (r *QueryExecutionRepository) InsertExecutionWithAudit(ctx context.Context,
 	if rec.ClientExecutionID != nil && *rec.ClientExecutionID != "" {
 		return 0, fmt.Errorf("%w: keyed executions must finalize through the claim link", ErrQueryExecutionClaimInvalid)
 	}
-	if r.groupCommitter != nil && rec.ReservationID == 0 {
+	if r.groupCommitter != nil && rec.ReservationID == 0 && len(rec.RevealGrantIDs) == 0 {
 		return r.groupCommitter.InsertExecutionWithAudit(ctx, rec, eventType, result)
 	}
 	args, err := executionRecordArgs(rec)
@@ -199,7 +200,7 @@ func (r *QueryExecutionRepository) InsertExecutionWithAudit(ctx context.Context,
 		recordQueryEvidencePersistenceFailure()
 		return 0, errQueryEvidencePairFailed
 	}
-	if _, err := tx.ExecContext(ctx, insertExecutionAuditSQL, actorUserID, actorMachinePrincipalID, rec.TargetResourceID, eventType, result); err != nil {
+	if err := insertExecutionAuditTx(ctx, tx, actorUserID, actorMachinePrincipalID, rec.TargetResourceID, eventType, result, rec.RevealGrantIDs); err != nil {
 		recordQueryEvidencePersistenceFailure()
 		return 0, errQueryEvidencePairFailed
 	}
@@ -571,6 +572,29 @@ func (r *QueryExecutionRepository) InsertMachineAuditEventWithChanges(ctx contex
 		return fmt.Errorf("insert machine audit event: %w", err)
 	}
 	return nil
+}
+
+func insertExecutionAuditTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	actorUserID, actorMachinePrincipalID any,
+	targetResourceID uint64,
+	eventType, result string,
+	revealGrantIDs []uint64,
+) error {
+	if len(revealGrantIDs) == 0 {
+		_, err := tx.ExecContext(ctx, insertExecutionAuditSQL, actorUserID, actorMachinePrincipalID, targetResourceID, eventType, result)
+		return err
+	}
+	changes := []model.AuditChange{
+		{Field: "revealGrantIds", Operation: model.AuditChangeAdd, After: revealGrantIDs},
+	}
+	encoded, err := json.Marshal(changes)
+	if err != nil {
+		return fmt.Errorf("marshal execution reveal audit changes: %w", err)
+	}
+	_, err = tx.ExecContext(ctx, insertExecutionAuditWithChangesSQL, actorUserID, actorMachinePrincipalID, targetResourceID, eventType, result, string(encoded))
+	return err
 }
 
 func insertAuditEventWithChanges(ctx context.Context, db sqlExecer, actorUserID uint64, targetResourceID uint64, eventType string, result string, changes []model.AuditChange) error {

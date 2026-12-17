@@ -4,6 +4,16 @@ All notable changes to ControlHub Backend are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.17.0] - 2026-12-17
+
+### Added
+- **Temporary Plaintext Reveal Requests (`kind = "disclosure_reveal"`) & Masked Column Provenance**:
+  - Added schema migration `migrations/00070_query_disclosure_reveal_grants.sql` (`69 -> 70`, DeltaScope MySQL 8.0.40 `safety` audit: 0 blockers / 0 warnings / 0 notices) extending `query_access_requests` with `utf8mb4_0900_bin` column-scope columns (`schema_name`, `object_name`, `column_name`), widening `chk_qar_kind` (`disclosure_reveal`) and duration `CHECK` constraints (`15`, `30` minutes), adding `idx_qar_reveal_active`, and protecting rollbacks via `guard_v117_down()`.
+  - Extended `/query-access-requests` (`POST`/`GET`, `/approve`, `/reject`, `/cancel`, `/revoke`) with strictly human-operator-session-only `disclosure_reveal` requests (`chmp_*` / machine tokens denied with `403 machine_scope_denied`), live `AccessScope` checks, bounded reveal durations (`15 | 30 | 60 | 240` min; `1440` rejected with `400 validation_failed`), fail-closed `masked_no_copy` disclosure policy verification (rejecting unconfigured/blocked and already-`raw_copy_allowed` columns), duplicate active pending request prevention (`409 resource_conflict`), and admin-only non-self approval enforcing production MFA (`403 mfa_enrollment_required`) and `approvedDurationMinutes <= requestedDurationMinutes`.
+  - Wired per-operator `ActiveRevealGrantReader` into both MySQL/TiDB (`QueryDisclosureService`) and PostgreSQL (`resolvePGDisclosurePlan`) runtime disclosure paths: elevates `masked_no_copy` projected columns to `raw_copy_allowed` ONLY for the granting human operator when every source column holds an active unexpired non-revoked reveal grant (never for unconfigured/blocked columns, other users, machine tokens, or data exports), immediately re-masking on expiry (`now >= expires_at`) or admin revocation, and recording `revealGrantIds` atomically in the `query.executed` / `related_record_navigation` audit `changes`.
+  - Added additive optional provenance and active grant metadata (`sourceSchema`, `sourceTable`, `sourceColumn`, `revealGrantId`, `revealGrantExpiresAt`) on `QueryResultColumn` across MySQL/TiDB and PostgreSQL so Workbench masked cells can prefill one-click temporary reveal requests and display active grant badges.
+  - **Release Packaging (`1.17.0`)**: Schema head advances `69 -> 70`; updated OpenAPI (`1.17.0`, zero new error codes; `214` total), Helm chart, Compose, systemd, `opscli`, `ddl-runner`, `webhook`/`scheduler`, `netprobe`, and `agentbridge` release pins to `1.17.0` with zero new `go.mod` dependencies.
+
 ## [1.16.1] - 2026-12-17
 
 ### Fixed
