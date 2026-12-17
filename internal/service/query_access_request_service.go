@@ -3,6 +3,7 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -70,10 +71,11 @@ type transactionalQueryAccessRequestStore interface {
 // admin approval/rejection/revocation, active-grant projection, and auditing
 // for controlled query access and export exception requests.
 type QueryAccessRequestService struct {
-	store    QueryAccessRequestStore
-	audit    QueryAccessAuditWriter
-	clock    Clock
-	webhooks GovernanceWebhookEmitter
+	store              QueryAccessRequestStore
+	audit              QueryAccessAuditWriter
+	clock              Clock
+	webhooks           GovernanceWebhookEmitter
+	disclosurePolicies QueryDisclosureReader
 }
 
 // NewQueryAccessRequestService constructs a QueryAccessRequestService.
@@ -83,6 +85,13 @@ func NewQueryAccessRequestService(store QueryAccessRequestStore, audit QueryAcce
 		audit: audit,
 		clock: clock,
 	}
+}
+
+// WithDisclosurePolicyReader attaches a live disclosure policy reader used to
+// verify that disclosure_reveal requests strictly target existing masked_no_copy columns.
+func (s *QueryAccessRequestService) WithDisclosurePolicyReader(reader QueryDisclosureReader) *QueryAccessRequestService {
+	s.disclosurePolicies = reader
+	return s
 }
 
 // WithWebhookEmitter attaches a non-blocking governance webhook dispatcher.
@@ -121,11 +130,28 @@ type queryTargetTierStore interface {
 	GetQueryTargetTier(ctx context.Context, targetResourceID uint64) (bool, *string, error)
 }
 
-// Submit validates and creates a new pending query access or export exception request.
+type queryTargetInfoStore interface {
+	GetQueryTargetInfo(ctx context.Context, targetResourceID uint64) (bool, string, *string, error)
+}
+
+type pgDefaultSchemaStore interface {
+	GetPGDefaultSchema(ctx context.Context, targetResourceID uint64, databaseName string) (string, error)
+}
+
+type disclosurePolicyModeLookupStore interface {
+	LookupDisclosurePolicyMode(ctx context.Context, targetResourceID uint64, database, schema, object, column string) (model.ResultDisclosureMode, bool, error)
+}
+
+type pendingDisclosureRevealStore interface {
+	HasPendingDisclosureReveal(ctx context.Context, requesterUserID, targetResourceID uint64, database, schema, object, column string) (bool, error)
+}
+
+// Submit validates and creates a new pending query access, export exception,
+// or temporary column-scoped disclosure reveal request.
 func (s *QueryAccessRequestService) Submit(ctx context.Context, caller AuthenticatedUser, input model.QueryAccessRequestCreateInput) (model.QueryAccessRequest, error) {
 	if pc, isPersonal := PersonalMachineCallerFromContext(ctx); isPersonal {
 		// Personal tokens are restricted to pending target_access requests owned by
-		// PersonalOwnerID; export_exception remains strictly human-session only.
+		// PersonalOwnerID; export_exception and disclosure_reveal remain strictly human-session only.
 		if input.Kind != model.QueryAccessRequestKindTargetAccess {
 			return model.QueryAccessRequest{}, ErrMachineScopeDenied
 		}
@@ -135,43 +161,119 @@ func (s *QueryAccessRequestService) Submit(ctx context.Context, caller Authentic
 		return model.QueryAccessRequest{}, fmt.Errorf("%w: invalid actor identity", ErrValidationFailed)
 	}
 	if !input.Kind.Valid() {
-		return model.QueryAccessRequest{}, fmt.Errorf("%w: kind must be target_access or export_exception", ErrValidationFailed)
+		return model.QueryAccessRequest{}, fmt.Errorf("%w: kind must be target_access, export_exception, or disclosure_reveal", ErrValidationFailed)
 	}
 	if input.TargetResourceID == 0 {
 		return model.QueryAccessRequest{}, fmt.Errorf("%w: targetResourceId must be a positive integer", ErrValidationFailed)
-	}
-	databaseName, err := validateQueryAccessText(input.DatabaseName, "databaseName", model.QueryAccessMaxDatabaseNameRunes, false)
-	if err != nil {
-		return model.QueryAccessRequest{}, err
 	}
 	reason, err := validateQueryAccessText(input.Reason, "reason", model.QueryAccessMaxReasonRunes, true)
 	if err != nil {
 		return model.QueryAccessRequest{}, err
 	}
-	if !model.IsAllowedQueryAccessDuration(input.RequestedDurationMinutes) {
-		return model.QueryAccessRequest{}, fmt.Errorf("%w: requestedDurationMinutes must be 60, 240, or 1440", ErrValidationFailed)
-	}
 
-	if tierStore, ok := s.store.(queryTargetTierStore); ok {
-		exists, envTier, err := tierStore.GetQueryTargetTier(ctx, input.TargetResourceID)
+	var (
+		databaseName string
+		schemaName   string
+		objectName   string
+		columnName   string
+	)
+	if input.Kind == model.QueryAccessRequestKindDisclosureReveal {
+		if !model.IsAllowedDisclosureRevealDuration(input.RequestedDurationMinutes) {
+			return model.QueryAccessRequest{}, fmt.Errorf("%w: requestedDurationMinutes for disclosure_reveal must be 15, 30, 60, or 240", ErrValidationFailed)
+		}
+		databaseName, err = validateDisclosureRevealIdentifier(input.DatabaseName, "databaseName", true)
+		if err != nil {
+			return model.QueryAccessRequest{}, err
+		}
+		schemaName, err = validateDisclosureRevealIdentifier(input.SchemaName, "schemaName", false)
+		if err != nil {
+			return model.QueryAccessRequest{}, err
+		}
+		objectName, err = validateDisclosureRevealIdentifier(input.ObjectName, "objectName", true)
+		if err != nil {
+			return model.QueryAccessRequest{}, err
+		}
+		columnName, err = validateDisclosureRevealIdentifier(input.ColumnName, "columnName", true)
+		if err != nil {
+			return model.QueryAccessRequest{}, err
+		}
+
+		exists, targetEngine, _, err := s.resolveQueryTargetInfo(ctx, input.TargetResourceID)
 		if err != nil {
 			return model.QueryAccessRequest{}, err
 		}
 		if !exists {
 			return model.QueryAccessRequest{}, ErrQueryTargetNotFound
 		}
-		if IsPersonalMachineContext(ctx) {
-			if err := RequireMFAForProductionTier(ctx, envTier); err != nil {
-				return model.QueryAccessRequest{}, err
+		eng := strings.ToLower(strings.TrimSpace(targetEngine))
+		if eng == "postgresql" {
+			if schemaName == "" {
+				if defStore, ok := s.store.(pgDefaultSchemaStore); ok {
+					defSchema, err := defStore.GetPGDefaultSchema(ctx, input.TargetResourceID, databaseName)
+					if err != nil {
+						return model.QueryAccessRequest{}, err
+					}
+					schemaName = defSchema
+				}
+				if schemaName == "" {
+					schemaName = "public"
+				}
 			}
+		} else if schemaName != "" {
+			return model.QueryAccessRequest{}, fmt.Errorf("%w: schemaName must be empty for non-postgresql disclosure_reveal requests", ErrValidationFailed)
+		}
+
+		mode, found, err := s.lookupDisclosurePolicyMode(ctx, input.TargetResourceID, databaseName, schemaName, objectName, columnName)
+		if err != nil {
+			return model.QueryAccessRequest{}, err
+		}
+		if !found {
+			return model.QueryAccessRequest{}, fmt.Errorf("%w: disclosure_reveal requires an existing masked_no_copy disclosure policy for this column", ErrValidationFailed)
+		}
+		if mode != model.ResultDisclosureMaskedNoCopy {
+			return model.QueryAccessRequest{}, fmt.Errorf("%w: disclosure_reveal is only allowed for masked_no_copy columns", ErrValidationFailed)
+		}
+
+		hasDup, err := s.hasPendingDisclosureReveal(ctx, caller.ID, input.TargetResourceID, databaseName, schemaName, objectName, columnName)
+		if err != nil {
+			return model.QueryAccessRequest{}, err
+		}
+		if hasDup {
+			return model.QueryAccessRequest{}, ErrQueryAccessRequestConflict
 		}
 	} else {
-		exists, err := s.store.HasQueryTarget(ctx, input.TargetResourceID)
+		if input.SchemaName != "" || input.ObjectName != "" || input.ColumnName != "" {
+			return model.QueryAccessRequest{}, fmt.Errorf("%w: schemaName, objectName, and columnName are only allowed for disclosure_reveal requests", ErrValidationFailed)
+		}
+		databaseName, err = validateQueryAccessText(input.DatabaseName, "databaseName", model.QueryAccessMaxDatabaseNameRunes, false)
 		if err != nil {
 			return model.QueryAccessRequest{}, err
 		}
-		if !exists {
-			return model.QueryAccessRequest{}, ErrQueryTargetNotFound
+		if !model.IsAllowedQueryAccessDuration(input.RequestedDurationMinutes) {
+			return model.QueryAccessRequest{}, fmt.Errorf("%w: requestedDurationMinutes must be 60, 240, or 1440", ErrValidationFailed)
+		}
+
+		if tierStore, ok := s.store.(queryTargetTierStore); ok {
+			exists, envTier, err := tierStore.GetQueryTargetTier(ctx, input.TargetResourceID)
+			if err != nil {
+				return model.QueryAccessRequest{}, err
+			}
+			if !exists {
+				return model.QueryAccessRequest{}, ErrQueryTargetNotFound
+			}
+			if IsPersonalMachineContext(ctx) {
+				if err := RequireMFAForProductionTier(ctx, envTier); err != nil {
+					return model.QueryAccessRequest{}, err
+				}
+			}
+		} else {
+			exists, err := s.store.HasQueryTarget(ctx, input.TargetResourceID)
+			if err != nil {
+				return model.QueryAccessRequest{}, err
+			}
+			if !exists {
+				return model.QueryAccessRequest{}, ErrQueryTargetNotFound
+			}
 		}
 	}
 
@@ -179,6 +281,9 @@ func (s *QueryAccessRequestService) Submit(ctx context.Context, caller Authentic
 		Kind:                     input.Kind,
 		TargetResourceID:         input.TargetResourceID,
 		DatabaseName:             databaseName,
+		SchemaName:               schemaName,
+		ObjectName:               objectName,
+		ColumnName:               columnName,
 		Reason:                   reason,
 		RequestedDurationMinutes: input.RequestedDurationMinutes,
 	}
@@ -188,9 +293,7 @@ func (s *QueryAccessRequestService) Submit(ctx context.Context, caller Authentic
 		{Field: "requestedDurationMinutes", Operation: model.AuditChangeAdd, After: normalized.RequestedDurationMinutes},
 		{Field: "status", Operation: model.AuditChangeAdd, After: string(model.QueryAccessRequestStatusPending)},
 	}
-	if normalized.DatabaseName != "" {
-		baseChanges = append(baseChanges, model.AuditChange{Field: "databaseName", Operation: model.AuditChangeAdd, After: normalized.DatabaseName})
-	}
+	baseChanges = appendQueryAccessScopeAuditChanges(baseChanges, normalized.DatabaseName, normalized.SchemaName, normalized.ObjectName, normalized.ColumnName)
 	if txStore, ok := s.store.(transactionalQueryAccessRequestStore); ok && s.audit != nil {
 		created, err := txStore.CreateWithAudit(ctx, caller.ID, normalized, now, auditEventQueryAccessSubmitted, "submitted", baseChanges)
 		if err != nil {
@@ -318,6 +421,9 @@ func (s *QueryAccessRequestService) Cancel(ctx context.Context, caller Authentic
 		{Field: "kind", Operation: model.AuditChangeAdd, After: string(existing.Kind)},
 		{Field: "status", Operation: model.AuditChangeUpdate, Before: string(model.QueryAccessRequestStatusPending), After: string(model.QueryAccessRequestStatusCanceled)},
 	}
+	if existing.Kind == model.QueryAccessRequestKindDisclosureReveal {
+		changes = appendQueryAccessScopeAuditChanges(changes, existing.DatabaseName, existing.SchemaName, existing.ObjectName, existing.ColumnName)
+	}
 	if txStore, ok := s.store.(transactionalQueryAccessRequestStore); ok && s.audit != nil {
 		updated, err := txStore.CancelWithAudit(ctx, id, caller.ID, existing.TargetResourceID, now, auditEventQueryAccessCanceled, "canceled", changes)
 		if err != nil {
@@ -352,8 +458,8 @@ func (s *QueryAccessRequestService) Approve(ctx context.Context, caller Authenti
 	if err != nil {
 		return model.QueryAccessRequest{}, err
 	}
-	if input.ApprovedDurationMinutes != nil && !model.IsAllowedQueryAccessDuration(*input.ApprovedDurationMinutes) {
-		return model.QueryAccessRequest{}, fmt.Errorf("%w: approvedDurationMinutes must be 60, 240, or 1440", ErrValidationFailed)
+	if input.ApprovedDurationMinutes != nil && !model.IsKnownQueryAccessDuration(*input.ApprovedDurationMinutes) {
+		return model.QueryAccessRequest{}, fmt.Errorf("%w: approvedDurationMinutes must be 15, 30, 60, 240, or 1440", ErrValidationFailed)
 	}
 
 	existing, err := s.store.GetByID(ctx, id)
@@ -363,6 +469,18 @@ func (s *QueryAccessRequestService) Approve(ctx context.Context, caller Authenti
 	if existing.RequesterUserID == caller.ID {
 		return model.QueryAccessRequest{}, ErrQueryAccessSelfApprovalForbidden
 	}
+	if tierStore, ok := s.store.(queryTargetTierStore); ok {
+		exists, envTier, err := tierStore.GetQueryTargetTier(ctx, existing.TargetResourceID)
+		if err != nil {
+			return model.QueryAccessRequest{}, err
+		}
+		if !exists {
+			return model.QueryAccessRequest{}, ErrQueryAccessRequestNotFound
+		}
+		if err := RequireMFAForProductionTier(ctx, envTier); err != nil {
+			return model.QueryAccessRequest{}, err
+		}
+	}
 	if existing.Status != model.QueryAccessRequestStatusPending {
 		return model.QueryAccessRequest{}, ErrQueryAccessRequestConflict
 	}
@@ -370,6 +488,16 @@ func (s *QueryAccessRequestService) Approve(ctx context.Context, caller Authenti
 	duration := existing.RequestedDurationMinutes
 	if input.ApprovedDurationMinutes != nil {
 		duration = *input.ApprovedDurationMinutes
+	}
+	if existing.Kind == model.QueryAccessRequestKindDisclosureReveal {
+		if !model.IsAllowedDisclosureRevealDuration(duration) {
+			return model.QueryAccessRequest{}, fmt.Errorf("%w: approvedDurationMinutes for disclosure_reveal must be 15, 30, 60, or 240", ErrValidationFailed)
+		}
+		if duration > existing.RequestedDurationMinutes {
+			return model.QueryAccessRequest{}, fmt.Errorf("%w: approvedDurationMinutes cannot exceed requestedDurationMinutes for disclosure_reveal", ErrValidationFailed)
+		}
+	} else if !model.IsAllowedQueryAccessDuration(duration) {
+		return model.QueryAccessRequest{}, fmt.Errorf("%w: approvedDurationMinutes must be 60, 240, or 1440", ErrValidationFailed)
 	}
 	approvedAt := s.now()
 	expiresAt := approvedAt.Add(time.Duration(duration) * time.Minute)
@@ -381,6 +509,9 @@ func (s *QueryAccessRequestService) Approve(ctx context.Context, caller Authenti
 		{Field: "status", Operation: model.AuditChangeUpdate, Before: string(model.QueryAccessRequestStatusPending), After: string(model.QueryAccessRequestStatusApproved)},
 		{Field: "approvedDurationMinutes", Operation: model.AuditChangeAdd, After: duration},
 		{Field: "expiresAt", Operation: model.AuditChangeAdd, After: expiresAt.UTC().Format(time.RFC3339)},
+	}
+	if existing.Kind == model.QueryAccessRequestKindDisclosureReveal {
+		changes = appendQueryAccessScopeAuditChanges(changes, existing.DatabaseName, existing.SchemaName, existing.ObjectName, existing.ColumnName)
 	}
 	if decisionNote != "" {
 		changes = append(changes, model.AuditChange{Field: "decisionNote", Operation: model.AuditChangeAdd, After: decisionNote})
@@ -441,6 +572,9 @@ func (s *QueryAccessRequestService) Reject(ctx context.Context, caller Authentic
 		{Field: "status", Operation: model.AuditChangeUpdate, Before: string(model.QueryAccessRequestStatusPending), After: string(model.QueryAccessRequestStatusRejected)},
 		{Field: "decisionNote", Operation: model.AuditChangeAdd, After: decisionNote},
 	}
+	if existing.Kind == model.QueryAccessRequestKindDisclosureReveal {
+		changes = appendQueryAccessScopeAuditChanges(changes, existing.DatabaseName, existing.SchemaName, existing.ObjectName, existing.ColumnName)
+	}
 	if txStore, ok := s.store.(transactionalQueryAccessRequestStore); ok && s.audit != nil {
 		updated, err := txStore.RejectWithAudit(ctx, id, caller.ID, existing.TargetResourceID, decisionNote, now, auditEventQueryAccessRejected, "rejected", changes)
 		if err != nil {
@@ -491,6 +625,9 @@ func (s *QueryAccessRequestService) Revoke(ctx context.Context, caller Authentic
 		{Field: "kind", Operation: model.AuditChangeAdd, After: string(existing.Kind)},
 		{Field: "requesterUserId", Operation: model.AuditChangeAdd, After: existing.RequesterUserID},
 		{Field: "status", Operation: model.AuditChangeUpdate, Before: string(model.QueryAccessRequestStatusApproved), After: string(model.QueryAccessRequestStatusRevoked)},
+	}
+	if existing.Kind == model.QueryAccessRequestKindDisclosureReveal {
+		changes = appendQueryAccessScopeAuditChanges(changes, existing.DatabaseName, existing.SchemaName, existing.ObjectName, existing.ColumnName)
 	}
 	if decisionNote != "" {
 		changes = append(changes, model.AuditChange{Field: "decisionNote", Operation: model.AuditChangeAdd, After: decisionNote})
@@ -584,6 +721,90 @@ func validateQueryAccessText(value, field string, maxRunes int, required bool) (
 		return "", fmt.Errorf("%w: %s must not exceed %d characters", ErrValidationFailed, field, maxRunes)
 	}
 	return trimmed, nil
+}
+
+func validateDisclosureRevealIdentifier(value, field string, required bool) (string, error) {
+	if !utf8.ValidString(value) {
+		return "", fmt.Errorf("%w: %s must be valid UTF-8", ErrValidationFailed, field)
+	}
+	if err := model.ValidateIdentifierShape(field, value, required); err != nil {
+		return "", fmt.Errorf("%w: %v", ErrValidationFailed, err)
+	}
+	if required && strings.TrimSpace(value) == "" {
+		return "", fmt.Errorf("%w: %s is required", ErrValidationFailed, field)
+	}
+	return value, nil
+}
+
+func appendQueryAccessScopeAuditChanges(changes []model.AuditChange, databaseName, schemaName, objectName, columnName string) []model.AuditChange {
+	if databaseName != "" {
+		changes = append(changes, model.AuditChange{Field: "databaseName", Operation: model.AuditChangeAdd, After: databaseName})
+	}
+	if schemaName != "" {
+		changes = append(changes, model.AuditChange{Field: "schemaName", Operation: model.AuditChangeAdd, After: schemaName})
+	}
+	if objectName != "" {
+		changes = append(changes, model.AuditChange{Field: "objectName", Operation: model.AuditChangeAdd, After: objectName})
+	}
+	if columnName != "" {
+		changes = append(changes, model.AuditChange{Field: "columnName", Operation: model.AuditChangeAdd, After: columnName})
+	}
+	return changes
+}
+
+func (s *QueryAccessRequestService) resolveQueryTargetInfo(ctx context.Context, targetResourceID uint64) (bool, string, *string, error) {
+	if infoStore, ok := s.store.(queryTargetInfoStore); ok {
+		return infoStore.GetQueryTargetInfo(ctx, targetResourceID)
+	}
+	if tierStore, ok := s.store.(queryTargetTierStore); ok {
+		exists, tier, err := tierStore.GetQueryTargetTier(ctx, targetResourceID)
+		return exists, "", tier, err
+	}
+	exists, err := s.store.HasQueryTarget(ctx, targetResourceID)
+	return exists, "", nil, err
+}
+
+func (s *QueryAccessRequestService) lookupDisclosurePolicyMode(ctx context.Context, targetResourceID uint64, database, schema, object, column string) (model.ResultDisclosureMode, bool, error) {
+	if s.disclosurePolicies != nil {
+		policy, err := s.disclosurePolicies.GetByScope(ctx, targetResourceID, database, schema, object, column)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return "", false, nil
+			}
+			return "", false, err
+		}
+		return policy.Mode, true, nil
+	}
+	if lookupStore, ok := s.store.(disclosurePolicyModeLookupStore); ok {
+		return lookupStore.LookupDisclosurePolicyMode(ctx, targetResourceID, database, schema, object, column)
+	}
+	return "", false, fmt.Errorf("%w: disclosure policy verification unavailable", ErrValidationFailed)
+}
+
+func (s *QueryAccessRequestService) hasPendingDisclosureReveal(ctx context.Context, requesterUserID, targetResourceID uint64, database, schema, object, column string) (bool, error) {
+	if pendingStore, ok := s.store.(pendingDisclosureRevealStore); ok {
+		return pendingStore.HasPendingDisclosureReveal(ctx, requesterUserID, targetResourceID, database, schema, object, column)
+	}
+	uid := requesterUserID
+	tid := targetResourceID
+	items, err := s.store.List(ctx, model.QueryAccessRequestListFilter{
+		RequesterUserID:  &uid,
+		Status:           string(model.QueryAccessRequestStatusPending),
+		Kind:             model.QueryAccessRequestKindDisclosureReveal,
+		TargetResourceID: &tid,
+	}, s.now())
+	if err != nil {
+		return false, err
+	}
+	for _, item := range items {
+		if item.DatabaseName == database &&
+			item.SchemaName == schema &&
+			item.ObjectName == object &&
+			item.ColumnName == column {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func isValidQueryAccessStatusFilter(status string) bool {

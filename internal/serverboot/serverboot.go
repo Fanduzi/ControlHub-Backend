@@ -164,7 +164,9 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		WithReadModel(cpStore).
 		WithAuditGroupCommitter(auditCommitter)
 	queryAccessRepo := mysql.NewQueryAccessRequestRepository(db)
-	queryAccessSvc := service.NewQueryAccessRequestService(queryAccessRepo, queryAccessRepo, RealClock{})
+	queryDisclosureRepo := mysql.NewQueryDisclosureRepository(db)
+	queryAccessSvc := service.NewQueryAccessRequestService(queryAccessRepo, queryAccessRepo, RealClock{}).
+		WithDisclosurePolicyReader(queryDisclosureRepo)
 	queryWorkspaceSvc := service.NewQueryWorkspaceService(mysql.NewQueryWorkspaceRepository(db))
 	// Bounded read-only target connection pool cache shared across MySQL/TiDB,
 	// PostgreSQL, ClickHouse, Redis, and MongoDB query, explain, and schema services.
@@ -203,13 +205,13 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	// indexed MySQL rows (batched via uq_disclosure_policy_scope) rather than
 	// cpStore so fail-closed tightening takes effect with 0 ms lag across
 	// replicas and emergency SQL updates.
-	queryDisclosureRepo := mysql.NewQueryDisclosureRepository(db)
 	queryDisclosureSvc := service.NewQueryDisclosureService(
 		queryDisclosureRepo,
 		queryDisclosureRepo,
 		mysqlSchemaInspector,
 		queryTargetRepo,
-	).WithSchemaCache(schemaCache)
+	).WithSchemaCache(schemaCache).
+		WithRevealGrants(queryAccessRepo, RealClock{})
 
 	queryGuard := service.NewQueryGuard(service.QueryGuardConfig{DefaultMaxRows: 100, HardMaxRows: 500})
 
@@ -231,6 +233,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		// disclosure policy store its provenance preflight consults. No HTTP
 		// route exposes it — PG POST execution stays closed.
 		WithPGClaimOrchestration(queryDisclosureRepo).
+		WithDisclosureRevealGrants(queryAccessRepo).
 		WithPersonalTableSchema(queryDisclosureRepo).
 		WithTargetPoolCache(targetPools)
 	replicaID := buildReplicaID()

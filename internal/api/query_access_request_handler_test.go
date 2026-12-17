@@ -3,6 +3,7 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -229,6 +230,7 @@ func TestQueryAccessRequestHandlers_AuthRBACAndLifecycle(t *testing.T) {
 		AuthService:               authSvc,
 		QueryExecutionAuth:        QueryExecutionAuthConfig{Clock: func() time.Time { return clock.now }},
 		MachineCredentialService:  machine,
+		PersonalQueryBudget:       &stubPersonalSREBudget{},
 		QueryAccessRequestService: accessSvc,
 		QueryTargetService:        service.NewQueryTargetService(fakeQueryTargetRepo{targets: queryTargetSeed()}),
 	})
@@ -446,4 +448,143 @@ func TestQueryAccessRequestHandlers_AuthRBACAndLifecycle(t *testing.T) {
 		t.Fatalf("revoke #1 = %d %s", rec.Code, rec.Body.String())
 	}
 	assertAPIError(t, doReq(http.MethodPost, "/query-access-requests/1/revoke", admin1Token, `{}`), http.StatusConflict, "resource_conflict")
+}
+
+type apiRevealTestStore struct {
+	*apiTestAccessStore
+	tiers map[uint64]*string
+}
+
+func (s *apiRevealTestStore) GetQueryTargetTier(_ context.Context, targetResourceID uint64) (bool, *string, error) {
+	if _, ok := s.targets[targetResourceID]; !ok {
+		return false, nil, nil
+	}
+	return true, s.tiers[targetResourceID], nil
+}
+
+func (s *apiRevealTestStore) GetQueryTargetInfo(_ context.Context, targetResourceID uint64) (bool, string, *string, error) {
+	t, ok := s.targets[targetResourceID]
+	if !ok {
+		return false, "", nil, nil
+	}
+	return true, t.engine, s.tiers[targetResourceID], nil
+}
+
+func (s *apiRevealTestStore) Create(_ context.Context, requesterUserID uint64, input model.QueryAccessRequestCreateInput, now time.Time) (model.QueryAccessRequest, error) {
+	id := s.nextID
+	s.nextID++
+	t := s.targets[input.TargetResourceID]
+	req := model.QueryAccessRequest{
+		ID:                       id,
+		Kind:                     input.Kind,
+		TargetResourceID:         input.TargetResourceID,
+		TargetDisplayName:        t.displayName,
+		TargetEngine:             t.engine,
+		DatabaseName:             input.DatabaseName,
+		SchemaName:               input.SchemaName,
+		ObjectName:               input.ObjectName,
+		ColumnName:               input.ColumnName,
+		RequesterUserID:          requesterUserID,
+		RequesterEmail:           s.users[requesterUserID],
+		Reason:                   input.Reason,
+		RequestedDurationMinutes: input.RequestedDurationMinutes,
+		Status:                   model.QueryAccessRequestStatusPending,
+		CreatedAt:                now,
+		UpdatedAt:                now,
+	}
+	s.requests[id] = req
+	return req, nil
+}
+
+type apiRevealPolicyLookup struct {
+	modes map[string]model.ResultDisclosureMode
+}
+
+func (p *apiRevealPolicyLookup) ListByTarget(_ context.Context, _ uint64) ([]model.ResultDisclosurePolicy, error) {
+	return nil, nil
+}
+
+func (p *apiRevealPolicyLookup) GetByScope(_ context.Context, targetID uint64, db, schema, obj, col string) (model.ResultDisclosurePolicy, error) {
+	mode, ok := p.modes[db+"."+schema+"."+obj+"."+col]
+	if !ok {
+		return model.ResultDisclosurePolicy{}, sql.ErrNoRows
+	}
+	return model.ResultDisclosurePolicy{TargetResourceID: targetID, DatabaseName: db, SchemaName: schema, ObjectName: obj, ColumnName: col, Mode: mode}, nil
+}
+
+func TestQueryAccessRequestHandlers_DisclosureRevealValidationConflictAndMFA(t *testing.T) {
+	clock := &apiTestAccessClock{now: qeTestNow}
+	prod := model.EnvironmentTierProduction
+	store := &apiRevealTestStore{
+		apiTestAccessStore: newAPITestAccessStore(),
+		tiers:              map[uint64]*string{23: &prod},
+	}
+	policies := &apiRevealPolicyLookup{
+		modes: map[string]model.ResultDisclosureMode{
+			"orders..customers.email": model.ResultDisclosureMaskedNoCopy,
+			"orders..customers.id":    model.ResultDisclosureRawCopyAllowed,
+		},
+	}
+	accessSvc := service.NewQueryAccessRequestService(store, nil, clock).WithDisclosurePolicyReader(policies)
+	machine := &scopeMatrixMachineService{granted: model.MachineScopeQueryAccessRequest, personalOwnerID: 7}
+	authSvc := service.NewAuthService(memoryuser.New(
+		model.UserCredential{ID: 1, Email: "admin@example.com", RoleName: "admin", IsActive: true, AuthorizationVersion: 1},
+		model.UserCredential{ID: 7, Email: "editor@example.com", RoleName: "editor", IsActive: true, AuthorizationVersion: 1},
+	), "access-secret")
+
+	router := NewRouter(Dependencies{
+		AuthService:               authSvc,
+		QueryExecutionAuth:        QueryExecutionAuthConfig{Clock: func() time.Time { return clock.now }},
+		MachineCredentialService:  machine,
+		PersonalQueryBudget:       &stubPersonalSREBudget{},
+		QueryAccessRequestService: accessSvc,
+		QueryTargetService:        service.NewQueryTargetService(fakeQueryTargetRepo{targets: queryTargetSeed()}),
+	})
+
+	adminToken := mintToken(t, "access-secret", 1, "admin", qeTestNow)
+	editorToken := mintToken(t, "access-secret", 7, "editor", qeTestNow)
+
+	doReq := func(method, path, token, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Null scalar on objectName rejected with 400 validation_failed.
+	assertAPIError(t, doReq(http.MethodPost, "/query-access-requests", editorToken, `{"kind":"disclosure_reveal","targetResourceId":23,"databaseName":"orders","objectName":null,"columnName":"email","reason":"test","requestedDurationMinutes":15}`), http.StatusBadRequest, "validation_failed")
+	// 1440m rejected on disclosure_reveal.
+	assertAPIError(t, doReq(http.MethodPost, "/query-access-requests", editorToken, `{"kind":"disclosure_reveal","targetResourceId":23,"databaseName":"orders","objectName":"customers","columnName":"email","reason":"test","requestedDurationMinutes":1440}`), http.StatusBadRequest, "validation_failed")
+	// Unconfigured/blocked and already-raw columns rejected with 400 validation_failed.
+	assertAPIError(t, doReq(http.MethodPost, "/query-access-requests", editorToken, `{"kind":"disclosure_reveal","targetResourceId":23,"databaseName":"orders","objectName":"customers","columnName":"secret_note","reason":"test","requestedDurationMinutes":15}`), http.StatusBadRequest, "validation_failed")
+	assertAPIError(t, doReq(http.MethodPost, "/query-access-requests", editorToken, `{"kind":"disclosure_reveal","targetResourceId":23,"databaseName":"orders","objectName":"customers","columnName":"id","reason":"test","requestedDurationMinutes":15}`), http.StatusBadRequest, "validation_failed")
+	// Personal machine token with query_access:request scope strictly rejected on disclosure_reveal.
+	assertAPIError(t, doReq(http.MethodPost, "/query-access-requests", "chmp_personal.secret", `{"kind":"disclosure_reveal","targetResourceId":23,"databaseName":"orders","objectName":"customers","columnName":"email","reason":"test","requestedDurationMinutes":15}`), http.StatusForbidden, "machine_scope_denied")
+	// Valid submit returns 201 with schemaName/objectName/columnName.
+	rec := doReq(http.MethodPost, "/query-access-requests", editorToken, `{"kind":"disclosure_reveal","targetResourceId":23,"databaseName":"orders","objectName":"customers","columnName":"email","reason":"Customer support escalation","requestedDurationMinutes":30}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("submit reveal = %d %s, want 201", rec.Code, rec.Body.String())
+	}
+	var created model.QueryAccessRequest
+	if err := json.NewDecoder(rec.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	if created.Kind != model.QueryAccessRequestKindDisclosureReveal || created.ObjectName != "customers" || created.ColumnName != "email" || created.SchemaName != "" {
+		t.Fatalf("created reveal = %+v", created)
+	}
+	// Duplicate pending request returns 409 resource_conflict.
+	assertAPIError(t, doReq(http.MethodPost, "/query-access-requests", editorToken, `{"kind":"disclosure_reveal","targetResourceId":23,"databaseName":"orders","objectName":"customers","columnName":"email","reason":"Duplicate","requestedDurationMinutes":15}`), http.StatusConflict, "resource_conflict")
+	// Approve exceeding requestedDurationMinutes returns 400 validation_failed.
+	assertAPIError(t, doReq(http.MethodPost, "/query-access-requests/1/approve", adminToken, `{"approvedDurationMinutes":60}`), http.StatusBadRequest, "validation_failed")
+	// Approve within requestedDurationMinutes succeeds with 200 OK.
+	rec = doReq(http.MethodPost, "/query-access-requests/1/approve", adminToken, `{"approvedDurationMinutes":15,"decisionNote":"Approved 15m"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("approve reveal = %d %s, want 200", rec.Code, rec.Body.String())
+	}
 }

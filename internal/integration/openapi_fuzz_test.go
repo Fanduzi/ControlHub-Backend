@@ -69,7 +69,9 @@ func TestOpenAPIFuzz(t *testing.T) {
 	queryTargetRepo := mysql.NewQueryTargetRepository(db)
 	queryExecutionRepo := mysql.NewQueryExecutionRepository(db)
 	queryAccessRepo := mysql.NewQueryAccessRequestRepository(db)
-	queryAccessSvc := service.NewQueryAccessRequestService(queryAccessRepo, queryAccessRepo, wallClock{})
+	queryDisclosureRepo := mysql.NewQueryDisclosureRepository(db)
+	queryAccessSvc := service.NewQueryAccessRequestService(queryAccessRepo, queryAccessRepo, wallClock{}).
+		WithDisclosurePolicyReader(queryDisclosureRepo)
 	queryWorkspaceSvc := service.NewQueryWorkspaceService(mysql.NewQueryWorkspaceRepository(db))
 	envResolver := service.NewEnvCredentialResolver()
 	credSecretRepo := mysql.NewQueryCredentialSecretRepository(db)
@@ -83,7 +85,6 @@ func TestOpenAPIFuzz(t *testing.T) {
 	queryCredentialSecretSvc := service.NewQueryCredentialSecretService(credSecretRepo, credKeyring, envResolver, targetPools, wallClock{})
 	workbookEngineRepo := mysql.NewWorkbookEngineConfigRepository(db)
 	workbookEngineConfigSvc := service.NewWorkbookEngineConfigService(workbookEngineRepo, resourceRepo, credentialResolver, targetPools)
-	queryDisclosureRepo := mysql.NewQueryDisclosureRepository(db)
 	queryExecutionSvc := service.NewQueryExecutionService(
 		queryTargetRepo,
 		queryExecutionRepo,
@@ -97,8 +98,8 @@ func TestOpenAPIFuzz(t *testing.T) {
 			queryDisclosureRepo,
 			service.NewMySQLSchemaInspector(),
 			queryTargetRepo,
-		),
-	)
+		).WithRevealGrants(queryAccessRepo, wallClock{}),
+	).WithDisclosureRevealGrants(queryAccessRepo)
 	chPreview := service.NewCHPreview("", queryExecutionSvc, queryDisclosureRepo).WithTargetPoolCache(targetPools).WithManagedConfigStore(workbookEngineRepo)
 	t.Cleanup(func() { _ = chPreview.Close() })
 	redisWorksheet := service.NewRedisWorksheet("", queryExecutionSvc).WithTargetPoolCache(targetPools).WithManagedConfigStore(workbookEngineRepo)

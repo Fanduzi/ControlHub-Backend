@@ -7,13 +7,16 @@ import "time"
 type QueryAccessRequestKind string
 
 const (
-	QueryAccessRequestKindTargetAccess    QueryAccessRequestKind = "target_access"
-	QueryAccessRequestKindExportException QueryAccessRequestKind = "export_exception"
+	QueryAccessRequestKindTargetAccess     QueryAccessRequestKind = "target_access"
+	QueryAccessRequestKindExportException  QueryAccessRequestKind = "export_exception"
+	QueryAccessRequestKindDisclosureReveal QueryAccessRequestKind = "disclosure_reveal"
 )
 
 // Valid reports whether k is a supported query access request kind.
 func (k QueryAccessRequestKind) Valid() bool {
-	return k == QueryAccessRequestKindTargetAccess || k == QueryAccessRequestKindExportException
+	return k == QueryAccessRequestKindTargetAccess ||
+		k == QueryAccessRequestKindExportException ||
+		k == QueryAccessRequestKindDisclosureReveal
 }
 
 // QueryAccessRequestStatus is the durable lifecycle status stored on a request.
@@ -55,6 +58,8 @@ const (
 )
 
 const (
+	QueryAccessDuration15Minutes   = 15
+	QueryAccessDuration30Minutes   = 30
 	QueryAccessDuration60Minutes   = 60
 	QueryAccessDuration240Minutes  = 240
 	QueryAccessDuration1440Minutes = 1440
@@ -62,15 +67,33 @@ const (
 	QueryAccessMaxReasonRunes       = 500
 	QueryAccessMaxDecisionNoteRunes = 500
 	QueryAccessMaxDatabaseNameRunes = 128
+	QueryAccessMaxIdentifierRunes   = 128
 	QueryAccessListLimit            = 200
 )
 
 // IsAllowedQueryAccessDuration reports whether minutes is one of the fixed
-// allowed time-bounded grant durations (60, 240, or 1440 minutes).
+// allowed time-bounded grant durations (60, 240, or 1440 minutes) for
+// target_access and export_exception requests.
 func IsAllowedQueryAccessDuration(minutes int) bool {
 	return minutes == QueryAccessDuration60Minutes ||
 		minutes == QueryAccessDuration240Minutes ||
 		minutes == QueryAccessDuration1440Minutes
+}
+
+// IsAllowedDisclosureRevealDuration reports whether minutes is one of the fixed
+// allowed time-bounded durations (15, 30, 60, or 240 minutes) for temporary
+// column-scoped disclosure_reveal grants.
+func IsAllowedDisclosureRevealDuration(minutes int) bool {
+	return minutes == QueryAccessDuration15Minutes ||
+		minutes == QueryAccessDuration30Minutes ||
+		minutes == QueryAccessDuration60Minutes ||
+		minutes == QueryAccessDuration240Minutes
+}
+
+// IsKnownQueryAccessDuration reports whether minutes is in the union of allowed
+// query access request durations across all request kinds.
+func IsKnownQueryAccessDuration(minutes int) bool {
+	return IsAllowedDisclosureRevealDuration(minutes) || IsAllowedQueryAccessDuration(minutes)
 }
 
 // ComputeQueryAccessEffectiveStatus derives the current effective status of a
@@ -93,6 +116,9 @@ type QueryAccessRequest struct {
 	TargetDisplayName        string                            `json:"targetDisplayName"`
 	TargetEngine             string                            `json:"targetEngine"`
 	DatabaseName             string                            `json:"databaseName"`
+	SchemaName               string                            `json:"schemaName"`
+	ObjectName               string                            `json:"objectName"`
+	ColumnName               string                            `json:"columnName"`
 	RequesterUserID          uint64                            `json:"requesterUserId"`
 	RequesterEmail           string                            `json:"requesterEmail"`
 	ActorMachinePrincipalID  *uint64                           `json:"actorMachinePrincipalId,omitempty"`
@@ -128,13 +154,29 @@ type QueryAccessGrantSummary struct {
 }
 
 // QueryAccessRequestCreateInput is the validated payload for submitting a
-// query access or export exception request.
+// query access, export exception, or temporary disclosure reveal request.
 type QueryAccessRequestCreateInput struct {
 	Kind                     QueryAccessRequestKind `json:"kind"`
 	TargetResourceID         uint64                 `json:"targetResourceId"`
 	DatabaseName             string                 `json:"databaseName"`
+	SchemaName               string                 `json:"schemaName"`
+	ObjectName               string                 `json:"objectName"`
+	ColumnName               string                 `json:"columnName"`
 	Reason                   string                 `json:"reason"`
 	RequestedDurationMinutes int                    `json:"requestedDurationMinutes"`
+}
+
+// QueryDisclosureRevealGrant represents one active, unexpired, non-revoked
+// temporary plaintext reveal grant for a single operator and exact five-part column scope.
+type QueryDisclosureRevealGrant struct {
+	RequestID        uint64
+	RequesterUserID  uint64
+	TargetResourceID uint64
+	DatabaseName     string
+	SchemaName       string
+	ObjectName       string
+	ColumnName       string
+	ExpiresAt        time.Time
 }
 
 // QueryAccessRequestApproveInput is the optional payload for approving a request.

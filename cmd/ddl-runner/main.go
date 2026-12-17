@@ -15,7 +15,7 @@ import (
 	"github.com/fan/controlhub/internal/ddlrunner"
 )
 
-var runnerVersion = "v1.16.1"
+var runnerVersion = "v1.17.0"
 
 func main() {
 	var (

@@ -6,6 +6,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
+	"time"
 
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/pgsql"
@@ -15,17 +17,26 @@ import (
 // policy reader is the T9-A canonical five-part lookup — preflight uses the
 // attempt's remaining budget through the shared attempt context.
 type PGDisclosureInput struct {
-	Execute          PGExecuteInput
-	TargetResourceID uint64
-	Policies         QueryDisclosureReader
+	Execute            PGExecuteInput
+	TargetResourceID   uint64
+	Policies           QueryDisclosureReader
+	RevealGrants       ActiveRevealGrantReader
+	RevealCallerUserID uint64
+	RevealClock        Clock
 }
 
 // PGDisclosedColumn is one delivered public column with the server-owned
 // disclosure decision applied.
 type PGDisclosedColumn struct {
 	PGResultColumn
-	DisplayMode model.ResultDisclosureMode
-	CopyAllowed bool
+	DisplayMode          model.ResultDisclosureMode
+	CopyAllowed          bool
+	SourceSchema         string
+	SourceTable          string
+	SourceColumn         string
+	RevealGrantID        uint64
+	RevealGrantExpiresAt *time.Time
+	RevealGrantIDs       []uint64
 }
 
 // PGDisclosedResult is the internal output after disclosure transformation.
@@ -61,9 +72,16 @@ type pgPolicyKey struct {
 // its governed sources' policies — raw only when every source allows raw,
 // masked when any source is masked_no_copy.
 type pgColumnDecision struct {
-	mode        model.ResultDisclosureMode
-	copyAllowed bool
-	keys        []pgPolicyKey // resolved scopes, for diagnostics/evidence only
+	mode                 model.ResultDisclosureMode
+	copyAllowed          bool
+	keys                 []pgPolicyKey // resolved scopes, for diagnostics/evidence only
+	maskedKeys           []pgPolicyKey // base masked_no_copy scopes needing active reveal grants to elevate
+	sourceSchema         string
+	sourceTable          string
+	sourceColumn         string
+	revealGrantID        uint64
+	revealGrantExpiresAt *time.Time
+	revealGrantIDs       []uint64
 }
 
 // pgDisclosurePlan is the per-attempt preflight output — aligned with the
@@ -76,9 +94,31 @@ type pgDisclosurePlan struct {
 // plan. It is created per call, lives inside the attempt, and is consumed by
 // the post-cleanup transform — no global or cross-attempt state.
 type pgDisclosureStage struct {
-	target uint64
-	reader QueryDisclosureReader
-	plan   *pgDisclosurePlan
+	target             uint64
+	reader             QueryDisclosureReader
+	revealGrants       ActiveRevealGrantReader
+	revealCallerUserID uint64
+	revealClock        Clock
+	plan               *pgDisclosurePlan
+}
+
+func collectPGRevealGrantIDs(res *PGDisclosedResult) []uint64 {
+	if res == nil {
+		return nil
+	}
+	var ids []uint64
+	for _, col := range res.Columns {
+		for _, id := range col.RevealGrantIDs {
+			if id != 0 && !slices.Contains(ids, id) {
+				ids = append(ids, id)
+			}
+		}
+		if col.RevealGrantID != 0 && !slices.Contains(ids, col.RevealGrantID) {
+			ids = append(ids, col.RevealGrantID)
+		}
+	}
+	slices.Sort(ids)
+	return ids
 }
 
 // ExecutePGGovernedDisclosed runs the full governed attempt with disclosure
@@ -103,7 +143,13 @@ func ExecutePGGovernedDisclosedOutcome(ctx context.Context, in PGDisclosureInput
 	if in.Policies == nil || in.TargetResourceID == 0 {
 		return nil, &PGAttemptEvidence{Stage: PGStageInput, Status: pgAttemptStatus(ErrQueryValidationFailed)}, ErrQueryValidationFailed
 	}
-	stage := &pgDisclosureStage{target: in.TargetResourceID, reader: in.Policies}
+	stage := &pgDisclosureStage{
+		target:             in.TargetResourceID,
+		reader:             in.Policies,
+		revealGrants:       in.RevealGrants,
+		revealCallerUserID: in.RevealCallerUserID,
+		revealClock:        in.RevealClock,
+	}
 	verified, ev, err := runPGGovernedAttempt(ctx, in.Execute, stage)
 	if err != nil {
 		return nil, ev, err
@@ -123,7 +169,7 @@ func ExecutePGGovernedDisclosedOutcome(ctx context.Context, in PGDisclosureInput
 // reads are this attempt's already-validated rewrite output and confirmed
 // bindings; it never re-parses the statement and never renames anything.
 func (a *pgExecAttempt) disclosurePreflight(stage *pgDisclosureStage, rw *pgsql.RewriteResult, bind *PGBindResult) error {
-	plan, err := resolvePGDisclosurePlan(a.ctx, stage.reader, stage.target, a.database, rw, bind)
+	plan, err := resolvePGDisclosurePlanWithGrants(a.ctx, stage.reader, stage.revealGrants, stage.revealCallerUserID, stage.revealClock, stage.target, a.database, rw, bind)
 	if err != nil {
 		return err
 	}
@@ -139,6 +185,20 @@ func (a *pgExecAttempt) disclosurePreflight(stage *pgDisclosureStage, rw *pgsql.
 // literal-only projection): raw_copy_allowed without a lookup. Missing or
 // contradictory internal records are evidence faults, never a guessed entity.
 func resolvePGDisclosurePlan(ctx context.Context, reader QueryDisclosureReader, target uint64, database string, rw *pgsql.RewriteResult, bind *PGBindResult) (*pgDisclosurePlan, error) {
+	return resolvePGDisclosurePlanWithGrants(ctx, reader, nil, 0, nil, target, database, rw, bind)
+}
+
+func resolvePGDisclosurePlanWithGrants(
+	ctx context.Context,
+	reader QueryDisclosureReader,
+	revealGrants ActiveRevealGrantReader,
+	revealCallerUserID uint64,
+	revealClock Clock,
+	target uint64,
+	database string,
+	rw *pgsql.RewriteResult,
+	bind *PGBindResult,
+) (*pgDisclosurePlan, error) {
 	if rw == nil || bind == nil {
 		return nil, fmt.Errorf("%w: disclosure preflight input missing", pgsql.ErrEvidenceUnavailable)
 	}
@@ -310,6 +370,9 @@ func resolvePGDisclosurePlan(ctx context.Context, reader QueryDisclosureReader, 
 			if !seen[key] {
 				seen[key] = true
 				dec.keys = append(dec.keys, key)
+				if outcome.mode == model.ResultDisclosureMaskedNoCopy {
+					dec.maskedKeys = append(dec.maskedKeys, key)
+				}
 			}
 			// Any masked source wins the column — no source is picked to
 			// cover the others.
@@ -318,12 +381,117 @@ func resolvePGDisclosurePlan(ctx context.Context, reader QueryDisclosureReader, 
 				dec.copyAllowed = false
 			}
 		}
+		if len(dec.keys) == 1 {
+			dec.sourceSchema = dec.keys[0].schema
+			dec.sourceTable = dec.keys[0].object
+			dec.sourceColumn = dec.keys[0].column
+		}
 		plan.columns = append(plan.columns, dec)
 	}
 	if len(blockedCols) > 0 {
 		return nil, NewDisclosureBlockedError(blockedCols)
 	}
+	if err := applyPGActiveRevealGrants(ctx, revealGrants, revealCallerUserID, revealClock, target, database, plan); err != nil {
+		return nil, err
+	}
 	return plan, nil
+}
+
+func applyPGActiveRevealGrants(
+	ctx context.Context,
+	revealGrants ActiveRevealGrantReader,
+	callerUserID uint64,
+	clock Clock,
+	target uint64,
+	database string,
+	plan *pgDisclosurePlan,
+) error {
+	if revealGrants == nil || callerUserID == 0 || target == 0 || database == "" || plan == nil || IsPersonalMachineContext(ctx) {
+		return nil
+	}
+	hasMasked := false
+	for _, col := range plan.columns {
+		if col.mode == model.ResultDisclosureMaskedNoCopy && len(col.maskedKeys) > 0 {
+			hasMasked = true
+			break
+		}
+	}
+	if !hasMasked {
+		return nil
+	}
+	now := time.Now().UTC()
+	if clock != nil {
+		now = clock.Now().UTC()
+	}
+	grants, err := revealGrants.ListActiveRevealGrants(ctx, callerUserID, target, database, now)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return context.Canceled
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return context.DeadlineExceeded
+		}
+		return ErrQueryDisclosureBackendFailure
+	}
+	activeByKey := make(map[pgPolicyKey]model.QueryDisclosureRevealGrant, len(grants))
+	for _, g := range grants {
+		if g.RequestID == 0 || g.RequesterUserID != callerUserID || g.TargetResourceID != target || g.DatabaseName != database {
+			continue
+		}
+		exp := g.ExpiresAt.UTC()
+		if !exp.After(now) {
+			continue
+		}
+		g.ExpiresAt = exp
+		key := pgPolicyKey{
+			database: g.DatabaseName,
+			schema:   g.SchemaName,
+			object:   g.ObjectName,
+			column:   g.ColumnName,
+		}
+		cur, exists := activeByKey[key]
+		if !exists || g.ExpiresAt.After(cur.ExpiresAt) || (g.ExpiresAt.Equal(cur.ExpiresAt) && g.RequestID > cur.RequestID) {
+			activeByKey[key] = g
+		}
+	}
+	if len(activeByKey) == 0 {
+		return nil
+	}
+
+	for i := range plan.columns {
+		dec := &plan.columns[i]
+		if dec.mode != model.ResultDisclosureMaskedNoCopy || len(dec.maskedKeys) == 0 {
+			continue
+		}
+		allMatched := true
+		matchedIDs := make([]uint64, 0, len(dec.maskedKeys))
+		var primaryGrant *model.QueryDisclosureRevealGrant
+		for _, mk := range dec.maskedKeys {
+			g, ok := activeByKey[mk]
+			if !ok {
+				allMatched = false
+				break
+			}
+			if !slices.Contains(matchedIDs, g.RequestID) {
+				matchedIDs = append(matchedIDs, g.RequestID)
+			}
+			if primaryGrant == nil || g.ExpiresAt.Before(primaryGrant.ExpiresAt) {
+				gCopy := g
+				primaryGrant = &gCopy
+			}
+		}
+		if !allMatched || primaryGrant == nil {
+			continue
+		}
+		slices.Sort(matchedIDs)
+		exp := primaryGrant.ExpiresAt.UTC()
+		dec.mode = model.ResultDisclosureRawCopyAllowed
+		dec.copyAllowed = true
+		dec.revealGrantID = primaryGrant.RequestID
+		dec.revealGrantExpiresAt = &exp
+		dec.revealGrantIDs = matchedIDs
+	}
+	return nil
 }
 
 // applyPGDisclosure transforms the verified result per the plan after the
@@ -371,10 +539,21 @@ func applyPGDisclosure(plan *pgDisclosurePlan, verified *PGVerifiedResult) (*PGD
 		BoundRefs:     clonePGBoundRefMap(verified.BoundRefs),
 	}
 	for i, dec := range plan.columns {
+		var expCopy *time.Time
+		if dec.revealGrantExpiresAt != nil {
+			exp := dec.revealGrantExpiresAt.UTC()
+			expCopy = &exp
+		}
 		out.Columns[i] = PGDisclosedColumn{
-			PGResultColumn: verified.Columns[i],
-			DisplayMode:    dec.mode,
-			CopyAllowed:    dec.copyAllowed,
+			PGResultColumn:       verified.Columns[i],
+			DisplayMode:          dec.mode,
+			CopyAllowed:          dec.copyAllowed,
+			SourceSchema:         dec.sourceSchema,
+			SourceTable:          dec.sourceTable,
+			SourceColumn:         dec.sourceColumn,
+			RevealGrantID:        dec.revealGrantID,
+			RevealGrantExpiresAt: expCopy,
+			RevealGrantIDs:       append([]uint64(nil), dec.revealGrantIDs...),
 		}
 	}
 	for r, row := range verified.Rows {

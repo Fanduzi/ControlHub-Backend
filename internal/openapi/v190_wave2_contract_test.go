@@ -15,8 +15,8 @@ func TestOpenAPIV190Wave2BatchedDMLAndNativeDDLContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load openapi.yaml: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.16.1" {
-		t.Fatalf("info.version = %v, want 1.16.1", doc.Info)
+	if doc.Info == nil || doc.Info.Version != "1.17.0" {
+		t.Fatalf("info.version = %v, want 1.17.0", doc.Info)
 	}
 
 	routes := []struct {

@@ -156,7 +156,11 @@ func (s *QueryExecutionService) NavigateRelatedRecords(ctx context.Context, acto
 	refSchema := matchedFK.Columns[0].ReferencedSchema
 	refTable := matchedFK.Columns[0].ReferencedTable
 
-	plan, err := s.disclosure.PreflightRelatedRecords(ctx, access.dsn, target.ResourceID, refSchema, refTable)
+	preflightCtx := ctx
+	if identity.Kind == model.QueryExecutionActorUser && identity.PersonalOwnerID == 0 && !IsPersonalMachineContext(ctx) {
+		preflightCtx = withDisclosureRevealCaller(ctx, identity.ID)
+	}
+	plan, err := s.disclosure.PreflightRelatedRecords(preflightCtx, access.dsn, target.ResourceID, refSchema, refTable)
 	if err != nil {
 		// A genuine public disclosure-policy rejection stays rejected. A
 		// canceled or deadline-expired disclosure read is NOT a policy
@@ -243,6 +247,7 @@ func (s *QueryExecutionService) NavigateRelatedRecords(ctx context.Context, acto
 	// snapshots the result, writes the success record exactly once, and runs
 	// the post-finalize capability gate against the owned copy.
 	rec := attempt.buildAttemptRecord(nil, model.QueryExecutionSuccess, 0, "", "")
+	rec.RevealGrantIDs = collectPlanRevealGrantIDs(plan)
 	owned, execID, ferr := attempt.finalizeSuccess(ctx, rec, result, req.Capabilities)
 	if ferr != nil {
 		return model.RelatedRecordNavigationResponse{}, ferr
