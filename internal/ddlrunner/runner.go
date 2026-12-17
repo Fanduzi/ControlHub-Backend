@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -14,7 +15,7 @@ import (
 )
 
 const (
-	defaultRunnerVersion      = "v1.18.0"
+	defaultRunnerVersion      = "v1.19.0"
 	defaultPollInterval       = 3 * time.Second
 	defaultHeartbeatInterval  = 25 * time.Second
 	defaultLeaseRenewInterval = 20 * time.Second
@@ -28,6 +29,7 @@ type RunnerConfig struct {
 	GhOstBinary           string
 	BinlogvizBinary       string
 	MySQLBinary           string
+	PGRepackBinary        string
 	WorkDir               string
 	SSLCAFile             string
 	PollInterval          time.Duration
@@ -37,6 +39,7 @@ type RunnerConfig struct {
 	SocketPollInterval    time.Duration
 	AllowInsecureLocalDev bool
 	GhostPrecheck         GhostPrecheckFunc
+	PGRepackPrecheck      PGRepackPrecheckFunc
 	Logger                *log.Logger
 }
 
@@ -62,6 +65,9 @@ func NewRunner(client ControlHubClient, cfg RunnerConfig) *Runner {
 	}
 	if strings.TrimSpace(cfg.MySQLBinary) == "" {
 		cfg.MySQLBinary = "mysql"
+	}
+	if strings.TrimSpace(cfg.PGRepackBinary) == "" {
+		cfg.PGRepackBinary = "pg_repack"
 	}
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = defaultPollInterval
@@ -92,6 +98,7 @@ func NewRunner(client ControlHubClient, cfg RunnerConfig) *Runner {
 		RunnerVersion:    sanitizeVersionToken(cfg.RunnerVersion),
 		GhOstVersion:     probeBinaryVersion(cfg.GhOstBinary, "--version"),
 		BinlogVizVersion: probeBinaryVersion(cfg.BinlogvizBinary, "--version"),
+		PgRepackVersion:  probeBinaryVersion(cfg.PGRepackBinary, "--version"),
 		ImageDigest:      strings.TrimSpace(cfg.ImageDigest),
 	}
 	return r
@@ -255,6 +262,48 @@ func (r *Runner) executeClaimedJob(ctx context.Context, job model.DDLRunnerClaim
 		})
 		completeReq.Outcome = res.Outcome
 		completeReq.RollbackTelemetry = res.Telemetry
+		completeReq.ErrorCode = res.ErrorCode
+		completeReq.ErrorSummary = res.ErrorSummary
+
+	case model.DDLRunnerJobKindPGRepack:
+		preLaunchRenew := func(checkCtx context.Context) error {
+			if checkCtx.Err() != nil {
+				return checkCtx.Err()
+			}
+			if leaseState.Snapshot().LeaseLost {
+				return fmt.Errorf("execution lease lost before pg_repack launch")
+			}
+			req := leaseState.BuildLeaseRequest(job.LeaseToken, job.AttemptEpoch)
+			cCtx, cancel := context.WithTimeout(checkCtx, 10*time.Second)
+			defer cancel()
+			resp, err := r.client.RenewLease(cCtx, job.ExecutionID, req)
+			if err != nil {
+				if IsLeaseLost(err) {
+					leaseState.MarkLeaseLost()
+				}
+				return err
+			}
+			if !resp.Renewed {
+				leaseState.MarkLeaseLost()
+				return fmt.Errorf("execution lease renewal denied before pg_repack launch")
+			}
+			leaseState.ApplyLeaseResponse(resp)
+			return nil
+		}
+		res := RunPGRepackJob(runCtx, job, PGRepackRunOptions{
+			PGRepackBinary:        r.cfg.PGRepackBinary,
+			WorkDir:               r.cfg.WorkDir,
+			SSLCAFile:             r.cfg.SSLCAFile,
+			SignalPollInterval:    r.cfg.SocketPollInterval,
+			AllowInsecureLocalDev: r.cfg.AllowInsecureLocalDev,
+			Precheck:              r.cfg.PGRepackPrecheck,
+			PreLaunchRenew:        preLaunchRenew,
+			LeaseState:            leaseState,
+		})
+		completeReq.Outcome = res.Outcome
+		completeReq.ProgressPercent = res.ProgressPercent
+		completeReq.ExternalJobRef = res.ExternalJobRef
+		completeReq.AckedSignalSeq = res.AckedSignalSeq
 		completeReq.ErrorCode = res.ErrorCode
 		completeReq.ErrorSummary = res.ErrorSummary
 
@@ -515,14 +564,28 @@ func (c *leaseCoordinator) Snapshot() leaseSnapshot {
 	}
 }
 
+func buildSanitizedProbeEnv() []string {
+	env := make([]string, 0, 4)
+	for _, key := range []string{"PATH", "HOME", "TMPDIR", "LANG"} {
+		if val := os.Getenv(key); val != "" {
+			env = append(env, key+"="+val)
+		}
+	}
+	if len(env) == 0 {
+		return []string{"PATH=/usr/local/bin:/usr/bin:/bin"}
+	}
+	return env
+}
+
 func probeBinaryVersion(binary, flag string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binary, flag)
+	cmd.Env = buildSanitizedProbeEnv()
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
-	if err := cmd.Run(); err != nil && out.Len() == 0 {
+	if err := cmd.Run(); err != nil {
 		return ""
 	}
 	line := strings.TrimSpace(out.String())

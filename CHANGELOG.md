@@ -4,6 +4,21 @@ All notable changes to ControlHub Backend are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.19.0] - 2026-12-17
+
+### Added
+- **PostgreSQL Deep Diagnostics: MultiXact Wraparound, Per-Table Freeze Age & `idle in transaction` Governance**:
+  - Extended `internal/dbdiag` PostgreSQL collectors (`pg_replication.go`, `pg_locks.go`, `pg_maintenance_advisor.go`, `status.go`) with strictly read-only catalog telemetry:
+    - Dual-denominator MultiXact wraparound (`pg_catalog.mxid_age(datminmxid)` vs `current_setting('autovacuum_multixact_freeze_max_age')` and `2147483648`): exposes `mxidAge`, `mxidWraparoundPct`, `mxidFreezeMaxAge`, and `pg_mxid_wraparound` health evaluation (warn >= 50%, critical >= 75%).
+    - Top-10 per-table freeze-age offenders (`topFreezeAgeTables` from `pg_class` + `pg_namespace`, `relkind IN ('r','m')`, excluding system schemas via `pg_catalog.starts_with`) with `schemaName`, `tableName`, `xidAge`, `mxidAge`, `tableSizeBytes`, and properly identifier-quoted `VACUUM (FREEZE, ANALYZE) "schema"."table";` suggestions.
+    - Dedicated `idle in transaction` & vacuum-blocker telemetry from `pg_stat_activity` (`idleInTxCount`, `maxIdleInTxSec`, `oldestXminAgeSec`, `pg_idle_in_tx` health evaluation: warn >= 300s or count >= 10; critical >= 1800s or `holdingBackendXmin && maxIdleInTxSec >= 600`) with top-15 `sessions` ordered by `idleDurationSec DESC`, exact `(pid, backendStart)` RFC3339 identity, literal-redacted bounded `queryPreview`, optional sealed `observationHandle` for authorized operators, and strict empty-array redaction when `detailRedactedByScope == true`.
+  - Enriched `GET /databases/{id}/pg-maintenance-advisor` with additive `hasPrimaryOrUniqueKey`, `repackEligible`, and quoted `repackTarget` on `PGTableMaintenanceItem` plus `xidHealth` and `idleInTxSummary` on `PGMaintenanceAdvisorResponse`.
+- **Controlled `pg_repack` Online Table/Index Reorg Pull-Runner (Mirroring MySQL `gh-ost`)**:
+  - Added schema migration `migrations/00072_pg_repack_runner_mode.sql` (`71 -> 72`, DeltaScope MySQL 8.0.40 `safety` audit: 0 blockers / 0 warnings / 0 notices) widening `execution_mode` `CHECK` constraints across `change_sql_execution_plans`, `change_sql_executions`, `sql_rollout_pipeline_stage_targets`, and `sql_rollout_run_targets` to admit `pg_repack`, with `guard_v119_down()` rollback protection.
+  - Added `SQLExecModePGRepack`, `DDLRunnerModePGRepack`, and `DDLRunnerJobKindPGRepack` (`"pg_repack"`) with closed-target plan compiler (`internal/sqlexec/compiler_ddl_pgrepack.go`), bounded `pgRepackOptions` (`waitTimeoutSec` 10..300 default 60, `jobs` 1..4 default 1, `onlyIndexes`, and `noKillBackend` ALWAYS server-forced `true`), and live primary + `pg_repack` extension + `PRIMARY KEY` / `NOT NULL UNIQUE` precheck (`InspectPGRepackSafety`).
+  - Extended `controlhub-ddl-runner` (`cmd/ddl-runner/main.go`, `internal/ddlrunner/pgrepack.go`) with `--pg-repack-binary`, `pgRepackVersion` heartbeat reporting, private `0600` ephemeral `PGPASSFILE` (properly escaping `:` and `\`, removed via `defer` on exit, zero credentials in argv/env dumps/logs), direct `exec.CommandContext` (no shell), target endpoint/primary anti-drift verification, structured `0..100` progress parsing into fenced lease updates, and `SIGTERM -> SIGKILL` process-group teardown on `cancel`, `freezeActive`, or `leaseDeadlineWatchdog`.
+- **Release Packaging (`1.19.0`)**: Schema head advances `71 -> 72`; updated OpenAPI (`1.19.0`, zero new error codes; `214` total), bounded Prometheus metrics cardinality, Helm chart, Compose, systemd, `opscli`, `ddl-runner`, `webhook`/`scheduler`, `netprobe`, and `agentbridge` release pins to `1.19.0` with zero new `go.mod` dependencies.
+
 ## [1.18.0] - 2026-12-17
 
 ### Added

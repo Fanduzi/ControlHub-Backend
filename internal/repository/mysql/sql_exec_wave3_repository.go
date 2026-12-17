@@ -159,6 +159,7 @@ func (r *SQLExecRepository) ApproveCutoverWithAudit(
 		return model.ChangeSQLExecution{}, err
 	}
 	updated.Steps = steps
+	populateSQLExecRunnerToolVersion(ctx, tx, &updated)
 
 	if err := tx.Commit(); err != nil {
 		return model.ChangeSQLExecution{}, err
@@ -508,6 +509,7 @@ func (r *SQLExecRepository) BeginMySQLFlashbackRollbackWithAudit(
 		return model.ChangeSQLExecution{}, err
 	}
 	updated.Steps = steps
+	populateSQLExecRunnerToolVersion(ctx, tx, &updated)
 
 	if err := tx.Commit(); err != nil {
 		return model.ChangeSQLExecution{}, err

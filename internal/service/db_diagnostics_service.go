@@ -621,6 +621,11 @@ func redactOverviewForScopedViewer(resp *model.DBDiagOverviewResponse) {
 	resp.Locks.Sessions = []model.DBDiagSessionItem{}
 	resp.Locks.BlockingWaits = []model.DBDiagLockWaitEdge{}
 	resp.Locks.MetadataLockWaits = []model.DBDiagMetadataLockItem{}
+	if resp.Locks.PGIdleInTx != nil {
+		cp := *resp.Locks.PGIdleInTx
+		cp.Sessions = []model.PGIdleInTxSessionItem{}
+		resp.Locks.PGIdleInTx = &cp
+	}
 	resp.SlowDigests.Items = []model.DBDiagSlowDigestItem{}
 	resp.Deadlocks.ObservedEvents = []model.DBDiagDeadlockEvent{}
 	resp.Replication.Channels = []model.DBDiagReplicaChannel{}
@@ -642,6 +647,7 @@ func redactOverviewForScopedViewer(resp *model.DBDiagOverviewResponse) {
 		cp := *resp.PGBloatAndXID
 		cp.TopDeadTupleTables = []model.DBDiagPGTableBloatItem{}
 		cp.Databases = []model.DBDiagPGDatabaseXIDItem{}
+		cp.TopFreezeAgeTables = []model.DBDiagPGFreezeAgeTableItem{}
 		resp.PGBloatAndXID = &cp
 	}
 	if resp.TiDBDDLJobs != nil {

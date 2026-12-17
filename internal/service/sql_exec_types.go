@@ -351,6 +351,7 @@ type DDLRunnerClaimedRow struct {
 	Engine                      string
 	ServerFlavor                string
 	DatabaseName                string
+	SchemaName                  string
 	TableName                   string
 	TargetHost                  string
 	TargetPort                  int

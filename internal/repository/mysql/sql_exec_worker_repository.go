@@ -876,6 +876,53 @@ func populateSQLExec(
 	e.Steps = []model.ChangeSQLExecutionStep{}
 }
 
+// populateSQLExecRunnerToolVersion resolves the assigned runner's live tool
+// version (pgRepackVersion for pg_repack, ghOstVersion for mysql_ghost, or
+// binlogvizVersion for flashback) from db_ddl_runners.tool_versions_json with
+// a fallback to step telemetry so non-admin operators see the real live runner
+// tool version in the Execution Console without requiring admin runner list access.
+func populateSQLExecRunnerToolVersion(ctx context.Context, q sqlQuerier, execItem *model.ChangeSQLExecution) {
+	if execItem == nil {
+		return
+	}
+	if execItem.RunnerID != nil && *execItem.RunnerID > 0 {
+		var raw []byte
+		if err := q.QueryRowContext(ctx, `select tool_versions_json from db_ddl_runners where id = ?`, *execItem.RunnerID).Scan(&raw); err == nil {
+			if ver := resolveRunnerToolVersionForMode(execItem.ExecutionMode, raw); ver != "" {
+				execItem.RunnerToolVersion = ver
+				return
+			}
+		}
+	}
+	for _, st := range execItem.Steps {
+		if st.Telemetry == nil {
+			continue
+		}
+		if rawVer, ok := st.Telemetry["runnerToolVersion"].(string); ok && strings.TrimSpace(rawVer) != "" {
+			execItem.RunnerToolVersion = strings.TrimSpace(rawVer)
+			return
+		}
+	}
+}
+
+func resolveRunnerToolVersionForMode(executionMode string, toolVersionsJSON []byte) string {
+	if len(toolVersionsJSON) == 0 || string(toolVersionsJSON) == "null" {
+		return ""
+	}
+	var tv model.DBDDLRunnerToolVersions
+	if err := json.Unmarshal(toolVersionsJSON, &tv); err != nil {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(executionMode)) {
+	case model.SQLExecModePGRepack:
+		return strings.TrimSpace(tv.PgRepackVersion)
+	case model.SQLExecModeMySQLGhost:
+		return strings.TrimSpace(tv.GhOstVersion)
+	default:
+		return strings.TrimSpace(tv.BinlogVizVersion)
+	}
+}
+
 func classifySQLExecInsertError(err error) error {
 	var me *mysqldriver.MySQLError
 	if !errors.As(err, &me) {

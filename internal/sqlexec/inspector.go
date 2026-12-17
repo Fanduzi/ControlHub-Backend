@@ -120,6 +120,27 @@ func InspectMySQLGhostSafety(
 	return meta, nil
 }
 
+// InspectPGRepackSafety performs a dedicated read-only PostgreSQL target
+// inspection for pg_repack pre-execution verification (identical checks to
+// compile-time gating: primary check, pg_repack extension, table PK/NOT NULL UNIQUE).
+func InspectPGRepackSafety(
+	ctx context.Context,
+	rawDSN, databaseName, schemaName, tableName string,
+	policy DSNPolicy,
+	pin TargetPin,
+) (TableSafetyMetadata, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, clampDuration(policy.ConnectTimeout, defaultDriverTimeout))
+	defer cancel()
+	meta, err := inspectPGTableSafety(probeCtx, rawDSN, databaseName, schemaName, tableName, policy, pin)
+	if err != nil {
+		return TableSafetyMetadata{}, err
+	}
+	if meta.PGRecoveryProbeError != "" {
+		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrPlanRejected, meta.PGRecoveryProbeError)
+	}
+	return meta, nil
+}
+
 func inspectMySQLTableSafety(
 	ctx context.Context,
 	engine, rawDSN, databaseName, tableName string,
@@ -486,7 +507,7 @@ func inspectPGTableSafety(
 	policy DSNPolicy,
 	pin TargetPin,
 ) (TableSafetyMetadata, error) {
-	if strings.TrimSpace(schemaName) == "" {
+	if schemaName == "" {
 		schemaName = "public"
 	}
 	conn, err := openDedicatedPGConn(ctx, rawDSN, databaseName, policy, &pin, defaultDriverTimeout)
@@ -503,7 +524,7 @@ func inspectPGTableSafetyOn(
 	q pgSafetyQuerier,
 	databaseName, schemaName, tableName string,
 ) (TableSafetyMetadata, error) {
-	if strings.TrimSpace(schemaName) == "" {
+	if schemaName == "" {
 		schemaName = "public"
 	}
 	meta := TableSafetyMetadata{
@@ -521,25 +542,38 @@ func inspectPGTableSafetyOn(
 	}
 	meta.EngineVersion = sanitizeBoundedText(ver, 128)
 
+	var inRecovery bool
+	if err := q.QueryRow(ctx, `SELECT pg_catalog.pg_is_in_recovery()`).Scan(&inRecovery); err != nil {
+		meta.PGRecoveryProbeError = "failed to verify PostgreSQL primary posture (pg_is_in_recovery)"
+	} else {
+		meta.IsReplica = inRecovery
+	}
+
+	var extVer string
+	if err := q.QueryRow(ctx, `SELECT COALESCE(extversion, '') FROM pg_catalog.pg_extension WHERE extname = 'pg_repack'`).Scan(&extVer); err == nil {
+		meta.PGRepackExtVersion = sanitizeBoundedText(extVer, 64)
+	}
+
 	// When tableName is empty (e.g. DROP INDEX CONCURRENTLY without explicit table),
 	// return server version metadata cleanly without querying pg_class.
-	if strings.TrimSpace(tableName) == "" {
+	if tableName == "" {
 		return meta, nil
 	}
 
 	// 1. Relation OID, relkind, relpersistence.
 	var (
-		relOID     uint32
-		relKind    string
-		relPersist string
-		exactRel   string
+		relOID      uint32
+		exactSchema string
+		relKind     string
+		relPersist  string
+		exactRel    string
 	)
 	err := q.QueryRow(ctx, `
-		SELECT c.oid, c.relname, c.relkind::text, c.relpersistence::text
+		SELECT c.oid, n.nspname, c.relname, c.relkind::text, c.relpersistence::text
 		FROM pg_catalog.pg_class c
 		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname = $1 AND c.relname = $2
-	`, schemaName, tableName).Scan(&relOID, &exactRel, &relKind, &relPersist)
+	`, schemaName, tableName).Scan(&relOID, &exactSchema, &exactRel, &relKind, &relPersist)
 	if err != nil {
 		if strings.Contains(err.Error(), "no rows in result set") {
 			return meta, nil
@@ -547,6 +581,7 @@ func inspectPGTableSafetyOn(
 		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
 	}
 	meta.Exists = true
+	meta.SchemaName = exactSchema
 	meta.TableName = exactRel
 	meta.IsBaseTable = relKind == "r"
 	if relPersist == "p" {
@@ -646,7 +681,70 @@ func inspectPGTableSafetyOn(
 		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
 	}
 
+	// 7. Verified PRIMARY KEY or non-partial NOT NULL UNIQUE indexes (required by pg_repack).
+	meta.NonNullUniqueKeys = inspectPGNonNullUniqueKeys(ctx, q, relOID)
+
 	return meta, nil
+}
+
+func inspectPGNonNullUniqueKeys(ctx context.Context, q pgSafetyQuerier, relOID uint32) []UniqueKeyMeta {
+	rows, err := q.Query(ctx, `
+		SELECT c.relname, a.attname
+		FROM pg_catalog.pg_index i
+		JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+		JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) ON k.ord <= i.indnkeyatts
+		JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+		WHERE i.indrelid = $1
+		  AND i.indisvalid
+		  AND i.indisready
+		  AND i.indpred IS NULL
+		  AND (
+		      i.indisprimary
+		      OR (
+		          i.indisunique
+		          AND i.indnatts > 0
+		          AND NOT EXISTS (
+		              SELECT 1
+		              FROM unnest(i.indkey) WITH ORDINALITY AS k2(attnum, ord)
+		              LEFT JOIN pg_catalog.pg_attribute a2
+		                ON a2.attrelid = i.indrelid AND a2.attnum = k2.attnum
+		              WHERE k2.ord <= i.indnkeyatts
+		                AND (k2.attnum <= 0 OR a2.attnum IS NULL OR NOT a2.attnotnull OR a2.attisdropped)
+		          )
+		      )
+		  )
+		ORDER BY i.indisprimary DESC, c.relname ASC, k.ord ASC
+	`, relOID)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	var order []string
+	byName := make(map[string][]string)
+	for rows.Next() {
+		var idxName, colName string
+		if sErr := rows.Scan(&idxName, &colName); sErr != nil {
+			return nil
+		}
+		if _, exists := byName[idxName]; !exists {
+			order = append(order, idxName)
+		}
+		byName[idxName] = append(byName[idxName], colName)
+	}
+	if rows.Err() != nil {
+		return nil
+	}
+	out := make([]UniqueKeyMeta, 0, len(order))
+	for _, idxName := range order {
+		if cols := byName[idxName]; len(cols) > 0 {
+			out = append(out, UniqueKeyMeta{
+				Name:    idxName,
+				Columns: cols,
+			})
+		}
+	}
+	return out
 }
 
 // verifyPreMutationTableDrift re-validates live physical table safety metadata

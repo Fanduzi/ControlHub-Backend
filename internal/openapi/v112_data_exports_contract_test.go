@@ -13,8 +13,8 @@ func TestV112DataExportsOpenAPIContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse openapi.yaml: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.18.0" {
-		t.Fatalf("info.version = %v, want 1.18.0", doc.Info)
+	if doc.Info == nil || doc.Info.Version != "1.19.0" {
+		t.Fatalf("info.version = %v, want 1.19.0", doc.Info)
 	}
 
 	requiredPaths := map[string][]string{

@@ -490,6 +490,7 @@ func (r *SQLExecRepository) FinalizeRollbackWithAudit(
 		return model.ChangeSQLExecution{}, err
 	}
 	updated.Steps = steps
+	populateSQLExecRunnerToolVersion(ctx, tx, &updated)
 
 	if err := tx.Commit(); err != nil {
 		return model.ChangeSQLExecution{}, fmt.Errorf("commit finalize rollback tx: %w", err)

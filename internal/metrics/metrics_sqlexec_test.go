@@ -55,18 +55,18 @@ func TestSQLExecMetrics_PreSeeded_ZeroDBScrape_ClosedCardinality_And_Histogram(t
 		}
 	}
 
-	// 2. Verify exact closed label sets and bounded series cardinality on every v1.9.0 family.
+	// 2. Verify exact closed label sets and bounded series cardinality on every SQL execution family.
 	expectedSeriesCounts := map[string]int{
-		"controlhub_sql_exec_admitted_total":          44,  // 11 valid (engine,mode) * 4 tiers
-		"controlhub_sql_exec_completed_total":         55,  // 11 valid (engine,mode) * 5 outcomes
-		"controlhub_sql_exec_duration_seconds_bucket": 605, // 55 * (10 finite + 1 +Inf)
-		"controlhub_sql_exec_duration_seconds_sum":    55,
-		"controlhub_sql_exec_duration_seconds_count":  55,
+		"controlhub_sql_exec_admitted_total":          48,  // 12 valid (engine,mode) * 4 tiers
+		"controlhub_sql_exec_completed_total":         60,  // 12 valid (engine,mode) * 5 outcomes
+		"controlhub_sql_exec_duration_seconds_bucket": 660, // 60 * (10 finite + 1 +Inf)
+		"controlhub_sql_exec_duration_seconds_sum":    60,
+		"controlhub_sql_exec_duration_seconds_count":  60,
 		"controlhub_sql_exec_cutover_total":           2,
 		"controlhub_sql_exec_rollback_total":          12, // 3 engines * 4 outcomes
 		"controlhub_sql_exec_reconcile_total":         3,
 		"controlhub_ddl_runner_heartbeats_total":      3,  // error, ok, rejected
-		"controlhub_ddl_runner_claims_total":          12, // 4 job_kinds * 3 outcomes
+		"controlhub_ddl_runner_claims_total":          15, // 5 job_kinds * 3 outcomes
 	}
 	lineRe := regexp.MustCompile(`^(controlhub_(?:sql_exec|ddl_runner)_[a-z0-9_]+)\{([^}]*)\}\s+`)
 	labelKeyRe := regexp.MustCompile(`([a-z_]+)="`)
@@ -133,6 +133,7 @@ func TestSQLExecMetrics_PreSeeded_ZeroDBScrape_ClosedCardinality_And_Histogram(t
 	reg.RecordDDLRunnerHeartbeat("runner_key_secret")
 
 	reg.RecordDDLRunnerClaim("mysql_ghost", "claimed")
+	reg.RecordDDLRunnerClaim("pg_repack", "claimed")
 	reg.RecordDDLRunnerClaim("binlogviz_flashback_plan", "claimed")
 	reg.RecordDDLRunnerClaim("binlogviz_flashback_apply", "claimed")
 	reg.RecordDDLRunnerClaim("", "empty")

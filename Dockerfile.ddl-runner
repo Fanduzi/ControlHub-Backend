@@ -81,9 +81,18 @@ COPY --from=tools /usr/local/bin/binlogviz /usr/local/bin/binlogviz
 USER 65532:65532
 WORKDIR /var/lib/controlhub-ddl-runner
 
+# Note: This default runner image bundles MySQL/TiDB tools (gh-ost, binlogviz,
+# default-mysql-client). Because pg_repack client binaries must match the target
+# PostgreSQL major version and extension release, PostgreSQL pg_repack runners
+# should derive from this image (or deploy on a PG-capable host) with the
+# matching postgresql-<major>-repack package installed and
+# CONTROLHUB_PG_REPACK_BINARY configured (verified via `pg_repack --version`).
+# ControlHub will only assign pg_repack jobs to runners whose heartbeat reports
+# a confirmed non-empty pgRepackVersion.
 ENV CONTROLHUB_DDL_RUNNER_WORK_DIR=/var/lib/controlhub-ddl-runner/work \
     CONTROLHUB_GHOST_BINARY=/usr/local/bin/gh-ost \
     CONTROLHUB_BINLOGVIZ_BINARY=/usr/local/bin/binlogviz \
-    CONTROLHUB_MYSQL_BINARY=/usr/bin/mysql
+    CONTROLHUB_MYSQL_BINARY=/usr/bin/mysql \
+    CONTROLHUB_PG_REPACK_BINARY=pg_repack
 
 ENTRYPOINT ["/usr/local/bin/controlhub-ddl-runner"]

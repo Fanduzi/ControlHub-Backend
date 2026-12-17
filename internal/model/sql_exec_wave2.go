@@ -52,7 +52,7 @@ func IsSQLExecDMLMode(mode string) bool {
 // IsSQLExecDDLMode reports whether mode is an online DDL execution mode.
 func IsSQLExecDDLMode(mode string) bool {
 	switch mode {
-	case SQLExecModeMySQLInstant, SQLExecModeMySQLInplace, SQLExecModeMySQLGhost, SQLExecModeTiDBNative, SQLExecModePGSafeDDL:
+	case SQLExecModeMySQLInstant, SQLExecModeMySQLInplace, SQLExecModeMySQLGhost, SQLExecModeTiDBNative, SQLExecModePGSafeDDL, SQLExecModePGRepack:
 		return true
 	default:
 		return false

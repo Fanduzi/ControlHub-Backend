@@ -41,6 +41,28 @@ func (r *DBDDLRunnerRepository) ClaimNextRunnerJob(
 		return nil, nil
 	}
 
+	// Build mode-eligible SQL predicates BEFORE LIMIT 32 so older jobs for modes
+	// this runner does not serve (e.g. 32 mysql_ghost jobs) can never starve an
+	// eligible pg_repack or flashback runner. For pg_repack, also require a
+	// confirmed non-empty pgRepackVersion reported via runner heartbeat.
+	hasPGRepackTool := runnerHasConfirmedPGRepackTool(liveRunner.DBDDLRunner)
+	modePredicates := make([]string, 0, 4)
+	if slices.Contains(liveRunner.AllowedModes, model.DDLRunnerModeMySQLGhost) {
+		modePredicates = append(modePredicates, `(e.status = 'queued' and e.execution_mode = 'mysql_ghost')`)
+	}
+	if slices.Contains(liveRunner.AllowedModes, model.DDLRunnerModePGRepack) && hasPGRepackTool {
+		modePredicates = append(modePredicates, `(e.status = 'queued' and e.execution_mode = 'pg_repack')`)
+	}
+	if slices.Contains(liveRunner.AllowedModes, model.DDLRunnerModeBinlogVizFlashback) {
+		modePredicates = append(modePredicates,
+			`(e.status = 'queued' and json_unquote(json_extract(coalesce(e.control_params_json, json_object()), '$.runnerJob.jobKind')) = 'binlogviz_flashback_apply')`,
+			`(e.status in ('succeeded','cancelled','failed') and json_unquote(json_extract(coalesce(e.control_params_json, json_object()), '$.runnerJob.jobKind')) = 'binlogviz_flashback_plan' and json_unquote(json_extract(coalesce(e.control_params_json, json_object()), '$.runnerJob.status')) = 'queued')`,
+		)
+	}
+	if len(modePredicates) == 0 {
+		return nil, nil
+	}
+
 	// Phase 1 (P1 #12): Select candidate (execution_id, change_request_id) pairs
 	// read-only so we NEVER lock change_sql_executions before change_requests.
 	placeholders := make([]string, len(liveRunner.AllowedResourceIDs))
@@ -53,20 +75,10 @@ func (r *DBDDLRunnerRepository) ClaimNextRunnerJob(
 		select e.id, e.change_request_id
 		from change_sql_executions e
 		where e.target_resource_id in (%s)
-		  and (
-		      (e.status = 'queued' and (
-		          e.execution_mode = 'mysql_ghost'
-		          or json_unquote(json_extract(coalesce(e.control_params_json, json_object()), '$.runnerJob.jobKind')) = 'binlogviz_flashback_apply'
-		      ))
-		      or (
-		          e.status in ('succeeded','cancelled','failed')
-		          and json_unquote(json_extract(coalesce(e.control_params_json, json_object()), '$.runnerJob.jobKind')) = 'binlogviz_flashback_plan'
-		          and json_unquote(json_extract(coalesce(e.control_params_json, json_object()), '$.runnerJob.status')) = 'queued'
-		      )
-		  )
+		  and (%s)
 		order by case when e.status = 'queued' then 0 else 1 end asc, e.created_at asc, e.id asc
 		limit 32
-	`, strings.Join(placeholders, ","))
+	`, strings.Join(placeholders, ","), strings.Join(modePredicates, " or "))
 
 	rows, err := r.db.QueryContext(ctx, candQuery, args...)
 	if err != nil {
@@ -189,11 +201,17 @@ func (r *DBDDLRunnerRepository) tryClaimRunnerCandidateTx(
 	case mode == model.SQLExecModeMySQLGhost && status == model.SQLExecStatusQueued:
 		jobKind = model.DDLRunnerJobKindMySQLGhost
 		requiredMode = model.DDLRunnerModeMySQLGhost
+	case mode == model.SQLExecModePGRepack && status == model.SQLExecStatusQueued:
+		jobKind = model.DDLRunnerJobKindPGRepack
+		requiredMode = model.DDLRunnerModePGRepack
 	default:
 		return nil, nil
 	}
 
 	if !slices.Contains(liveRunner.AllowedResourceIDs, targetResID) || !slices.Contains(liveRunner.AllowedModes, requiredMode) {
+		return nil, nil
+	}
+	if requiredMode == model.DDLRunnerModePGRepack && !runnerHasConfirmedPGRepackTool(liveRunner.DBDDLRunner) {
 		return nil, nil
 	}
 
@@ -226,7 +244,7 @@ func (r *DBDDLRunnerRepository) tryClaimRunnerCandidateTx(
 		return nil, nil
 	}
 
-	if jobKind == model.DDLRunnerJobKindMySQLGhost {
+	if jobKind == model.DDLRunnerJobKindMySQLGhost || jobKind == model.DDLRunnerJobKindPGRepack {
 		if changeItem.Status != model.ChangeStatusExecuting || !verifyChangeSpecHash(changeItem, storedHash) {
 			return nil, nil
 		}
@@ -371,6 +389,11 @@ func (r *DBDDLRunnerRepository) tryClaimRunnerCandidateTx(
 		return nil, fmt.Errorf("commit runner claim tx: %w", err)
 	}
 
+	stepSchemaName := plan.RenderedSteps[0].SchemaName
+	if stepSchemaName == "" {
+		stepSchemaName = plan.SchemaName
+	}
+
 	return &service.DDLRunnerClaimedRow{
 		JobKind:                     jobKind,
 		ExecutionID:                 execID,
@@ -384,6 +407,7 @@ func (r *DBDDLRunnerRepository) tryClaimRunnerCandidateTx(
 		Engine:                      engine,
 		ServerFlavor:                plan.ServerFlavor,
 		DatabaseName:                plan.DatabaseName,
+		SchemaName:                  stepSchemaName,
 		TableName:                   plan.RenderedSteps[0].TableName,
 		TargetHost:                  cred.BoundHost,
 		TargetPort:                  cred.BoundPort,
@@ -544,9 +568,9 @@ func (r *DBDDLRunnerRepository) RenewRunnerLeaseAndPoll(
 	}
 
 	// P1 #4 & #6: Fail closed on governance_windows, change_requests, or target
-	// resource read errors. For mysql_ghost cut-over and flashback_apply, require
-	// ZERO active freezes without exempting an earlier admission override!
-	strictZeroFreeze := isFlashbackApply || execMode == model.SQLExecModeMySQLGhost
+	// resource read errors. For mysql_ghost cut-over, pg_repack, and flashback_apply,
+	// require ZERO active freezes without exempting an earlier admission override!
+	strictZeroFreeze := isFlashbackApply || execMode == model.SQLExecModeMySQLGhost || execMode == model.SQLExecModePGRepack
 	freezeActive, err := computeLiveFreezeActiveTx(ctx, tx, dbNow, changeID, targetResID, isFlashbackPlan, strictZeroFreeze)
 	if err != nil {
 		return model.DDLRunnerLeaseResponse{}, err
@@ -626,4 +650,8 @@ func computeLiveFreezeActiveTx(ctx context.Context, q *sql.Tx, dbNow time.Time, 
 		}
 	}
 	return false, nil
+}
+
+func runnerHasConfirmedPGRepackTool(runner model.DBDDLRunner) bool {
+	return runner.ToolVersions != nil && strings.TrimSpace(runner.ToolVersions.PgRepackVersion) != ""
 }

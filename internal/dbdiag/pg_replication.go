@@ -417,14 +417,16 @@ func CollectPGDeadlocks(ctx context.Context, conn *pgx.Conn) (model.DBDiagDeadlo
 }
 
 // CollectPGBloatAndXID collects top-10 estimated dead-tuple tables from
-// pg_stat_user_tables and dual-denominator XID headroom (against both
-// autovacuum_freeze_max_age and 2^31) from pg_database.
+// pg_stat_user_tables, dual-denominator XID & MultiXact headroom (against both
+// autovacuum freeze limits and 2^31) from pg_database, and top-10 per-table
+// freeze-age offenders from pg_class/pg_namespace.
 func CollectPGBloatAndXID(ctx context.Context, conn *pgx.Conn) (*model.DBDiagPGBloatXIDSummary, error) {
 	out := &model.DBDiagPGBloatXIDSummary{
 		Status:              model.DBDiagCapUnknown,
 		DeadTuplesEstimated: true,
 		TopDeadTupleTables:  []model.DBDiagPGTableBloatItem{},
 		Databases:           []model.DBDiagPGDatabaseXIDItem{},
+		TopFreezeAgeTables:  []model.DBDiagPGFreezeAgeTableItem{},
 	}
 
 	// 1. Top 10 estimated dead tuples.
@@ -485,17 +487,10 @@ func CollectPGBloatAndXID(ctx context.Context, conn *pgx.Conn) (*model.DBDiagPGB
 		return out, err
 	}
 
-	// 2. Dual-denominator XID age per database.
-	dRows, dErr := conn.Query(ctx, `
-		SELECT datname,
-		       age(datfrozenxid)::bigint,
-		       current_setting('autovacuum_freeze_max_age')::bigint
-		FROM pg_catalog.pg_database
-		WHERE datallowconn
-		ORDER BY age(datfrozenxid) DESC, datname ASC
-		LIMIT 50
-	`)
-	if dErr != nil {
+	// 2. Dual-denominator XID & MultiXact age per database with cluster-wide
+	// maxima computed BEFORE LIMIT 50 so an XID or MXID leader outside the top
+	// 50 rows can never be missed.
+	if dErr := collectPGDatabaseXIDAndMXID(ctx, conn, out); dErr != nil {
 		if ctx.Err() != nil || isPGTransportOrTimeoutError(dErr) {
 			return out, dErr
 		}
@@ -505,15 +500,95 @@ func CollectPGBloatAndXID(ctx context.Context, conn *pgx.Conn) (*model.DBDiagPGB
 		}
 		return out, nil
 	}
+	out.MXIDStatus = EvaluatePGMXIDStatus(out.MXIDWraparoundPct)
+
+	// 3. Top 10 per-table freeze-age offenders (relkind IN ('r','m'), user schemas only).
+	freezeTables, fErr := collectPGTopFreezeAgeTables(ctx, conn)
+	if fErr != nil {
+		if ctx.Err() != nil || isPGTransportOrTimeoutError(fErr) {
+			return out, fErr
+		}
+	} else {
+		out.TopFreezeAgeTables = freezeTables
+	}
+
+	out.Status = model.DBDiagCapAvailable
+	return out, nil
+}
+
+const (
+	pgDatabaseXIDMXIDQuery = `
+		WITH db_ages AS (
+			SELECT datname,
+			       CASE WHEN datfrozenxid::text <> '0' THEN GREATEST(pg_catalog.age(datfrozenxid)::bigint, 0) ELSE 0 END AS xid_age,
+			       CASE WHEN datminmxid::text <> '0' THEN GREATEST(pg_catalog.mxid_age(datminmxid)::bigint, 0) ELSE 0 END AS mxid_age
+			FROM pg_catalog.pg_database
+			WHERE datallowconn
+		),
+		cluster_max AS (
+			SELECT COALESCE(MAX(xid_age), 0)::bigint AS max_xid_age,
+			       COALESCE(MAX(mxid_age), 0)::bigint AS max_mxid_age
+			FROM db_ages
+		)
+		SELECT d.datname,
+		       d.xid_age,
+		       pg_catalog.current_setting('autovacuum_freeze_max_age')::bigint,
+		       d.mxid_age,
+		       pg_catalog.current_setting('autovacuum_multixact_freeze_max_age')::bigint,
+		       c.max_xid_age,
+		       c.max_mxid_age
+		FROM db_ages d
+		CROSS JOIN cluster_max c
+		ORDER BY GREATEST(d.xid_age, d.mxid_age) DESC,
+		         d.datname ASC
+		LIMIT 50
+	`
+
+	pgTopFreezeAgeTablesQuery = `
+		SELECT COALESCE(n.nspname::text, ''),
+		       COALESCE(c.relname::text, ''),
+		       CASE WHEN c.relfrozenxid::text <> '0' THEN GREATEST(pg_catalog.age(c.relfrozenxid)::bigint, 0) ELSE 0 END,
+		       CASE WHEN c.relminmxid::text <> '0' THEN GREATEST(pg_catalog.mxid_age(c.relminmxid)::bigint, 0) ELSE 0 END,
+		       GREATEST(COALESCE(pg_catalog.pg_total_relation_size(c.oid), 0), 0)::bigint
+		FROM pg_catalog.pg_class c
+		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.relkind IN ('r', 'm')
+		  AND COALESCE(n.nspname::text, '') NOT IN ('pg_catalog', 'information_schema')
+		  AND NOT pg_catalog.starts_with(COALESCE(n.nspname::text, ''), 'pg_toast')
+		  AND NOT pg_catalog.starts_with(COALESCE(n.nspname::text, ''), 'pg_temp')
+		ORDER BY GREATEST(
+		             CASE WHEN c.relfrozenxid::text <> '0' THEN GREATEST(pg_catalog.age(c.relfrozenxid)::bigint, 0) ELSE 0 END,
+		             CASE WHEN c.relminmxid::text <> '0' THEN GREATEST(pg_catalog.mxid_age(c.relminmxid)::bigint, 0) ELSE 0 END
+		         ) DESC,
+		         GREATEST(COALESCE(pg_catalog.pg_total_relation_size(c.oid), 0), 0) DESC,
+		         COALESCE(n.nspname::text, '') COLLATE "C" ASC,
+		         COALESCE(c.relname::text, '') COLLATE "C" ASC
+		LIMIT $1
+	`
+)
+
+type pgQueryRunner interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+func collectPGDatabaseXIDAndMXID(ctx context.Context, q pgQueryRunner, out *model.DBDiagPGBloatXIDSummary) error {
+	dRows, err := q.Query(ctx, pgDatabaseXIDMXIDQuery)
+	if err != nil {
+		return err
+	}
 	defer dRows.Close()
 
 	for dRows.Next() {
 		var (
-			datname           string
-			xidAge, freezeMax int64
+			datname                                   string
+			xidAge, freezeMax, mxidAge, mxidFreezeMax int64
+			clusterMaxXIDAge, clusterMaxMXIDAge       int64
 		)
-		if scanErr := dRows.Scan(&datname, &xidAge, &freezeMax); scanErr != nil {
-			return out, scanErr
+		if scanErr := dRows.Scan(
+			&datname, &xidAge, &freezeMax, &mxidAge, &mxidFreezeMax,
+			&clusterMaxXIDAge, &clusterMaxMXIDAge,
+		); scanErr != nil {
+			return scanErr
 		}
 		if xidAge < 0 {
 			xidAge = 0
@@ -521,29 +596,103 @@ func CollectPGBloatAndXID(ctx context.Context, conn *pgx.Conn) (*model.DBDiagPGB
 		if freezeMax <= 0 {
 			freezeMax = 200000000
 		}
+		if mxidAge < 0 {
+			mxidAge = 0
+		}
+		if mxidFreezeMax <= 0 {
+			mxidFreezeMax = 400000000
+		}
+		if clusterMaxXIDAge < xidAge {
+			clusterMaxXIDAge = xidAge
+		}
+		if clusterMaxMXIDAge < mxidAge {
+			clusterMaxMXIDAge = mxidAge
+		}
+
 		freezePct := roundPct(float64(xidAge) / float64(freezeMax) * 100.0)
 		wrapPct := roundPct(float64(xidAge) / pgMaxXIDWraparound * 100.0)
+		mxidFreezePct := roundPct(float64(mxidAge) / float64(mxidFreezeMax) * 100.0)
+		mxidWrapPct := roundPct(float64(mxidAge) / pgMaxXIDWraparound * 100.0)
+
+		clusterFreezePct := roundPct(float64(clusterMaxXIDAge) / float64(freezeMax) * 100.0)
+		clusterWrapPct := roundPct(float64(clusterMaxXIDAge) / pgMaxXIDWraparound * 100.0)
+		clusterMXIDWrapPct := roundPct(float64(clusterMaxMXIDAge) / pgMaxXIDWraparound * 100.0)
+
 		item := model.DBDiagPGDatabaseXIDItem{
 			Datname:                sanitizeBoundedText(datname, maxSanitizedFieldLength),
 			XIDAge:                 uint64(xidAge),
 			AutovacuumFreezeMaxAge: uint64(freezeMax),
 			XIDFreezeRatioPct:      freezePct,
 			XIDWraparoundPct:       wrapPct,
+			MXIDAge:                uint64(mxidAge),
+			MXIDFreezeMaxAge:       uint64(mxidFreezeMax),
+			MXIDFreezeRatioPct:     mxidFreezePct,
+			MXIDWraparoundPct:      mxidWrapPct,
 		}
-		if out.MaxXIDFreezeRatioPct == nil || freezePct > *out.MaxXIDFreezeRatioPct {
-			v := freezePct
+		if out.MaxXIDFreezeRatioPct == nil || clusterFreezePct > *out.MaxXIDFreezeRatioPct {
+			v := clusterFreezePct
 			out.MaxXIDFreezeRatioPct = &v
 		}
-		if out.MaxXIDWraparoundPct == nil || wrapPct > *out.MaxXIDWraparoundPct {
-			v := wrapPct
+		if out.MaxXIDWraparoundPct == nil || clusterWrapPct > *out.MaxXIDWraparoundPct {
+			v := clusterWrapPct
 			out.MaxXIDWraparoundPct = &v
+		}
+		if out.MXIDAge == nil || uint64(clusterMaxMXIDAge) > *out.MXIDAge {
+			v := uint64(clusterMaxMXIDAge)
+			out.MXIDAge = &v
+		}
+		if out.MXIDWraparoundPct == nil || clusterMXIDWrapPct > *out.MXIDWraparoundPct {
+			v := clusterMXIDWrapPct
+			out.MXIDWraparoundPct = &v
+		}
+		if out.MXIDFreezeMaxAge == nil {
+			v := uint64(mxidFreezeMax)
+			out.MXIDFreezeMaxAge = &v
 		}
 		out.Databases = append(out.Databases, item)
 	}
-	if err := dRows.Err(); err != nil {
-		return out, err
+	return dRows.Err()
+}
+
+func collectPGTopFreezeAgeTables(ctx context.Context, q pgQueryRunner) ([]model.DBDiagPGFreezeAgeTableItem, error) {
+	rows, err := q.Query(ctx, pgTopFreezeAgeTablesQuery, model.PGAdvisorMaxFreezeAgeTables)
+	if err != nil {
+		if ctx.Err() != nil || isPGTransportOrTimeoutError(err) {
+			return nil, err
+		}
+		if isPGPermissionDenied(err) {
+			return []model.DBDiagPGFreezeAgeTableItem{}, nil
+		}
+		return []model.DBDiagPGFreezeAgeTableItem{}, nil
 	}
-	out.Status = model.DBDiagCapAvailable
+	defer rows.Close()
+
+	out := make([]model.DBDiagPGFreezeAgeTableItem, 0, model.PGAdvisorMaxFreezeAgeTables)
+	for rows.Next() {
+		var (
+			schemaName, tableName      string
+			xidAge, mxidAge, sizeBytes int64
+		)
+		if scanErr := rows.Scan(&schemaName, &tableName, &xidAge, &mxidAge, &sizeBytes); scanErr != nil {
+			return nil, scanErr
+		}
+		schemaName = clampPGIdentLen(schemaName)
+		tableName = clampPGIdentLen(tableName)
+		if isPGSystemSchemaName(schemaName) {
+			continue
+		}
+		out = append(out, model.DBDiagPGFreezeAgeTableItem{
+			SchemaName:     schemaName,
+			TableName:      tableName,
+			XIDAge:         nonNegUint64(xidAge),
+			MXIDAge:        nonNegUint64(mxidAge),
+			TableSizeBytes: nonNegUint64(sizeBytes),
+			SuggestedSQL:   model.FormatPGVacuumFreezeAnalyzeSQL(schemaName, tableName),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 

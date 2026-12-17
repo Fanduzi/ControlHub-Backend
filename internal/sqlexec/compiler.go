@@ -139,6 +139,8 @@ func ParseDDLTarget(engine, mode, databaseName, schemaName, rawSQL string) (Pars
 		return parseTiDBDDLTarget(databaseName, cleanSQL)
 	case model.SQLExecModePGSafeDDL:
 		return parsePGDDLTarget(databaseName, schemaName, cleanSQL)
+	case model.SQLExecModePGRepack:
+		return ParsePGRepackTarget(databaseName, schemaName, rawSQL, "")
 	default:
 		return ParsedDDLTarget{}, fmt.Errorf("%w: unsupported DDL execution mode %q", ErrPlanRejected, mode)
 	}
@@ -159,6 +161,8 @@ func CompilePlan(mode string, in CompileInput) ([]model.SQLExecPlanStep, error) 
 		return CompileTiDBDDL(in)
 	case model.SQLExecModePGSafeDDL:
 		return CompilePGDDL(in)
+	case model.SQLExecModePGRepack:
+		return CompilePGRepackPlan(in)
 	default:
 		return nil, fmt.Errorf("%w: unsupported execution mode %q", ErrPlanRejected, mode)
 	}

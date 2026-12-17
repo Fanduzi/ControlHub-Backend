@@ -109,15 +109,18 @@ func (r *DBDDLRunnerRepository) CompleteRunnerJobWithAudit(
 	}
 
 	jobKind := model.DDLRunnerJobKindMySQLGhost
+	if curExecMode == model.SQLExecModePGRepack {
+		jobKind = model.DDLRunnerJobKindPGRepack
+	}
 	if ctrlParams.RunnerJob != nil && ctrlParams.RunnerJob.JobKind != "" {
 		jobKind = ctrlParams.RunnerJob.JobKind
 	}
 
-	ghostDur := time.Duration(-1)
+	runnerDur := time.Duration(-1)
 	if curStartedRaw.Valid {
 		if st, pErr := parseMySQLUTCString(curStartedRaw.String); pErr == nil {
 			if d := dbNow.Sub(st); d >= 0 {
-				ghostDur = d
+				runnerDur = d
 			}
 		}
 	}
@@ -130,8 +133,8 @@ func (r *DBDDLRunnerRepository) CompleteRunnerJobWithAudit(
 	case model.DDLRunnerJobKindFlashbackApply:
 		resp, err = completeFlashbackApplyTx(ctx, tx, dbNow, dbNowStr, rolloutRunID, curChange, execID, execKey, curStatus, initiatedBy, targetResID, runnerID, &ctrlParams, req, r.notifyRolloutOutcome)
 	default:
-		resp, err = completeMySQLGhostTx(ctx, tx, dbNow, dbNowStr, rolloutRunID, curChange, execID, execKey, curStatus, initiatedBy, targetResID, runnerID, existingCoords, hasExistingCoords, req, r.notifyRolloutOutcome)
-		resp.Duration = ghostDur
+		resp, err = completeExternalDDLRunnerTx(ctx, tx, dbNow, dbNowStr, rolloutRunID, curChange, execID, execKey, curStatus, curEngine, curExecMode, initiatedBy, targetResID, runnerID, existingCoords, hasExistingCoords, req, r.notifyRolloutOutcome)
+		resp.Duration = runnerDur
 	}
 	if err != nil {
 		return model.DDLRunnerCompleteResponse{}, err
@@ -471,7 +474,7 @@ func completeFlashbackApplyTx(
 	return model.DDLRunnerCompleteResponse{ExecutionID: execID, Status: nextExecStatus, Duration: applyDur}, nil
 }
 
-func completeMySQLGhostTx(
+func completeExternalDDLRunnerTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	dbNow time.Time,
@@ -479,7 +482,7 @@ func completeMySQLGhostTx(
 	rolloutRunID uint64,
 	curChange model.ChangeRequest,
 	execID uint64,
-	execKey, curStatus string,
+	execKey, curStatus, curEngine, curExecMode string,
 	initiatedBy, targetResID, runnerID uint64,
 	existingCoords model.SQLExecRecoveryCoords,
 	hasExistingCoords bool,
@@ -492,15 +495,25 @@ func completeMySQLGhostTx(
 
 	outcome := req.Outcome
 	if outcome == model.SQLExecStatusRolledBack {
-		// P1 #7: rolled_back is strictly forbidden for non-flashback mysql_ghost runs.
+		// P1 #7: rolled_back is strictly forbidden for non-flashback runner DDL/reorg runs.
 		return model.DDLRunnerCompleteResponse{}, service.ErrSQLExecInvalidState
+	}
+	if curExecMode == "" {
+		curExecMode = model.SQLExecModeMySQLGhost
+	}
+	if curEngine == "" {
+		if curExecMode == model.SQLExecModePGRepack {
+			curEngine = model.DBExecEnginePostgreSQL
+		} else {
+			curEngine = model.DBExecEngineMySQL
+		}
 	}
 
 	var coordsArg, throttleArg, extRefArg, errCodeArg, errSumArg, finAtArg any
 	if req.RecoveryCoords != nil || req.OrphanGuidance != nil {
 		coords := existingCoords
 		if !hasExistingCoords {
-			coords = model.SQLExecRecoveryCoords{Engine: model.DBExecEngineMySQL}
+			coords = model.SQLExecRecoveryCoords{Engine: curEngine}
 		}
 		if req.RecoveryCoords != nil {
 			if req.RecoveryCoords.ServerFlavor != "" {
@@ -512,6 +525,12 @@ func completeMySQLGhostTx(
 			if req.RecoveryCoords.BinlogFile != "" {
 				coords.BinlogFile = req.RecoveryCoords.BinlogFile
 				coords.BinlogPos = req.RecoveryCoords.BinlogPos
+			}
+			if req.RecoveryCoords.PrePGWALLSN != "" {
+				coords.PrePGWALLSN = req.RecoveryCoords.PrePGWALLSN
+			}
+			if req.RecoveryCoords.PGWALLSN != "" {
+				coords.PGWALLSN = req.RecoveryCoords.PGWALLSN
 			}
 			if req.RecoveryCoords.CapturedAtUTC != "" {
 				coords.CapturedAtUTC = req.RecoveryCoords.CapturedAtUTC
@@ -581,7 +600,13 @@ func completeMySQLGhostTx(
 	if req.ErrorSummary != "" {
 		stepErrSum = truncateUTF8Runes(req.ErrorSummary, 500)
 	}
-	telMap := map[string]any{"runnerId": runnerID, "executionMode": model.SQLExecModeMySQLGhost}
+	telMap := map[string]any{"runnerId": runnerID, "executionMode": curExecMode}
+	var runnerToolsRaw []byte
+	if err := tx.QueryRowContext(ctx, `select tool_versions_json from db_ddl_runners where id = ?`, runnerID).Scan(&runnerToolsRaw); err == nil {
+		if ver := resolveRunnerToolVersionForMode(curExecMode, runnerToolsRaw); ver != "" {
+			telMap["runnerToolVersion"] = ver
+		}
+	}
 	if req.OrphanGuidance != nil {
 		telMap["orphanGuidance"] = req.OrphanGuidance
 	}
@@ -620,13 +645,19 @@ func completeMySQLGhostTx(
 	}
 
 	parentOutcome := model.ChangeStatusCompleted
-	outcomeSummary := fmt.Sprintf("Managed gh-ost online DDL execution %s succeeded", execKey)
+	toolLabel := "gh-ost online DDL"
+	toolShort := "gh-ost"
+	if curExecMode == model.SQLExecModePGRepack {
+		toolLabel = "pg_repack online reorganization"
+		toolShort = "pg_repack"
+	}
+	outcomeSummary := fmt.Sprintf("Managed %s execution %s succeeded", toolLabel, execKey)
 	if outcome == model.SQLExecStatusFailed {
 		parentOutcome = model.ChangeStatusFailed
-		outcomeSummary = truncateUTF8Runes(fmt.Sprintf("Managed gh-ost execution %s failed (%s): %s", execKey, req.ErrorCode, req.ErrorSummary), model.MaxChangeOutcomeSummaryRunes)
+		outcomeSummary = truncateUTF8Runes(fmt.Sprintf("Managed %s execution %s failed (%s): %s", toolShort, execKey, req.ErrorCode, req.ErrorSummary), model.MaxChangeOutcomeSummaryRunes)
 	} else if outcome == model.SQLExecStatusCancelled {
 		parentOutcome = model.ChangeStatusFailed
-		outcomeSummary = truncateUTF8Runes(fmt.Sprintf("Managed gh-ost execution %s cancelled: %s", execKey, req.ErrorSummary), model.MaxChangeOutcomeSummaryRunes)
+		outcomeSummary = truncateUTF8Runes(fmt.Sprintf("Managed %s execution %s cancelled: %s", toolShort, execKey, req.ErrorSummary), model.MaxChangeOutcomeSummaryRunes)
 	}
 	nextChangeVer := curChange.Version + 1
 	if _, err := tx.ExecContext(ctx, `

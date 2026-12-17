@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/fan/controlhub/internal/dbdiag"
@@ -130,13 +131,74 @@ func (s *DBDiagnosticsService) GetPGMaintenanceAdvisor(
 	resp := dbdiag.EvaluatePGMaintenanceAdvisor(state.Target.ResourceID, state.Live.ResourceName, raw)
 
 	// Whole-instance catalog detail protection matching GetOverview / GetSlowQueriesTop:
-	// scoped non-admin operators receive summary counts while instance-wide table
-	// and index names are redacted.
+	// scoped non-admin operators receive summary counts while instance-wide table,
+	// index, freeze-age table, and idle-in-transaction session details are redacted.
 	if !canViewWholeInstanceSessionDetail(actor) {
 		resp.DetailRedactedByScope = true
 		resp.Tables = []model.PGTableMaintenanceItem{}
 		resp.UnusedIndexes = []model.PGUnusedIndexItem{}
 		resp.SeqScanHotspots = []model.PGSeqScanHotspotItem{}
+		if resp.XIDHealth != nil {
+			cp := *resp.XIDHealth
+			cp.TopFreezeAgeTables = []model.DBDiagPGFreezeAgeTableItem{}
+			resp.XIDHealth = &cp
+		}
+		if resp.IdleInTxSummary != nil {
+			cp := *resp.IdleInTxSummary
+			cp.Sessions = []model.PGIdleInTxSessionItem{}
+			resp.IdleInTxSummary = &cp
+		}
+		return resp, nil
+	}
+
+	// Optionally attach fresh observationHandle on actionable idle-in-transaction
+	// sessions so operators permitted to run controlled pg_terminate_backend can
+	// hand off directly into the existing remediation modal with exact identity.
+	if resp.IdleInTxSummary != nil &&
+		len(resp.IdleInTxSummary.Sessions) > 0 &&
+		state.Target.RemediationCredentialID != nil &&
+		canExecuteSoftRemediation(actor) &&
+		canExecuteHardRemediation(actor) &&
+		s.cfg.AllowHardTerminate {
+		now := s.clock.Now().UTC()
+		sessions := make([]model.PGIdleInTxSessionItem, len(resp.IdleInTxSummary.Sessions))
+		copy(sessions, resp.IdleInTxSummary.Sessions)
+		for i := range sessions {
+			if sessions[i].PID <= 0 {
+				continue
+			}
+			if strings.TrimSpace(sessions[i].BackendStart) == "" ||
+				sessions[i].BackendStartTime == nil ||
+				sessions[i].BackendStartTime.IsZero() {
+				continue
+			}
+			bt := strings.TrimSpace(sessions[i].BackendType)
+			if bt != "" && !strings.EqualFold(bt, "client backend") {
+				continue
+			}
+			if bt == "" {
+				bt = "client backend"
+			}
+			dbSess := model.DBDiagSessionItem{
+				SessionID:    strconv.FormatInt(int64(sessions[i].PID), 10),
+				DBUser:       sessions[i].Usename,
+				State:        sessions[i].State,
+				Actionable:   true,
+				DatID:        sessions[i].DatID,
+				UseSysID:     sessions[i].UseSysID,
+				BackendType:  &bt,
+				BackendStart: sessions[i].BackendStartTime,
+				XactStart:    sessions[i].XactStart,
+				QueryStart:   sessions[i].QueryStart,
+			}
+			if handle, hErr := sealObservationHandle(ctx, s.keyring, actor.ID, state.Target, model.DBDiagFlavorPostgreSQL, dbSess, now); hErr == nil && handle != "" {
+				hCopy := handle
+				sessions[i].ObservationHandle = &hCopy
+			}
+		}
+		cp := *resp.IdleInTxSummary
+		cp.Sessions = sessions
+		resp.IdleInTxSummary = &cp
 	}
 	return resp, nil
 }

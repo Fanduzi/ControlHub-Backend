@@ -18,9 +18,12 @@ const (
 	PGAdvisorActionVacuumAnalyze = "vacuum_analyze"
 	PGAdvisorActionReviewIndex   = "review_index"
 
-	PGAdvisorMaxTables          = 30
-	PGAdvisorMaxUnusedIndexes   = 30
-	PGAdvisorMaxSeqScanHotspots = 20
+	PGAdvisorMaxTables           = 30
+	PGAdvisorMaxUnusedIndexes    = 30
+	PGAdvisorMaxSeqScanHotspots  = 20
+	PGAdvisorMaxFreezeAgeTables  = 10
+	PGAdvisorMaxIdleInTxSessions = 15
+	PGAdvisorRepackMinTableBytes = 64 * 1024 * 1024
 )
 
 // PGMaintenanceAdvisorSummary aggregates high-level counts and reclaimable
@@ -34,23 +37,73 @@ type PGMaintenanceAdvisorSummary struct {
 	SeqScanHotspotCount         int    `json:"seqScanHotspotCount"`
 }
 
-// PGTableMaintenanceItem describes bloat, autovacuum, and scan health for one
-// PostgreSQL user table from pg_stat_user_tables.
+// PGTableMaintenanceItem describes bloat, autovacuum, scan health, and
+// pg_repack eligibility for one PostgreSQL user table from pg_stat_user_tables.
 type PGTableMaintenanceItem struct {
-	SchemaName        string     `json:"schemaName"`
-	TableName         string     `json:"tableName"`
-	LiveTuples        uint64     `json:"liveTuples"`
-	DeadTuples        uint64     `json:"deadTuples"`
-	DeadTupleRatioPct float64    `json:"deadTupleRatioPct"`
-	TableSizeBytes    uint64     `json:"tableSizeBytes"`
-	SeqScan           uint64     `json:"seqScan"`
-	IdxScan           uint64     `json:"idxScan"`
-	LastVacuumAt      *time.Time `json:"lastVacuumAt"`
-	LastAutovacuumAt  *time.Time `json:"lastAutovacuumAt"`
-	LastAnalyzeAt     *time.Time `json:"lastAnalyzeAt"`
-	Severity          string     `json:"severity"`
-	RecommendedAction string     `json:"recommendedAction"`
-	SuggestedSQL      string     `json:"suggestedSql"`
+	SchemaName            string     `json:"schemaName"`
+	TableName             string     `json:"tableName"`
+	LiveTuples            uint64     `json:"liveTuples"`
+	DeadTuples            uint64     `json:"deadTuples"`
+	DeadTupleRatioPct     float64    `json:"deadTupleRatioPct"`
+	TableSizeBytes        uint64     `json:"tableSizeBytes"`
+	SeqScan               uint64     `json:"seqScan"`
+	IdxScan               uint64     `json:"idxScan"`
+	LastVacuumAt          *time.Time `json:"lastVacuumAt"`
+	LastAutovacuumAt      *time.Time `json:"lastAutovacuumAt"`
+	LastAnalyzeAt         *time.Time `json:"lastAnalyzeAt"`
+	Severity              string     `json:"severity"`
+	RecommendedAction     string     `json:"recommendedAction"`
+	SuggestedSQL          string     `json:"suggestedSql"`
+	HasPrimaryOrUniqueKey bool       `json:"hasPrimaryOrUniqueKey"`
+	RepackEligible        bool       `json:"repackEligible"`
+	RepackTarget          string     `json:"repackTarget,omitempty"`
+}
+
+// PGXIDHealthSummary summarizes cluster-wide PostgreSQL XID & MultiXact
+// wraparound headroom and top per-table freeze-age offenders.
+type PGXIDHealthSummary struct {
+	XIDAge             uint64                       `json:"xidAge"`
+	XIDWraparoundPct   float64                      `json:"xidWraparoundPct"`
+	XIDFreezeMaxAge    uint64                       `json:"xidFreezeMaxAge"`
+	MXIDAge            uint64                       `json:"mxidAge"`
+	MXIDWraparoundPct  float64                      `json:"mxidWraparoundPct"`
+	MXIDFreezeMaxAge   uint64                       `json:"mxidFreezeMaxAge"`
+	Status             string                       `json:"status"`
+	TopFreezeAgeTables []DBDiagPGFreezeAgeTableItem `json:"topFreezeAgeTables"`
+}
+
+// PGIdleInTxSessionItem reports one sanitized PostgreSQL idle-in-transaction
+// session with exact (pid, backendStart) identity for safe remediation handoff.
+type PGIdleInTxSessionItem struct {
+	PID                int32      `json:"pid"`
+	BackendStart       string     `json:"backendStart"`
+	DBName             string     `json:"dbName,omitempty"`
+	Usename            string     `json:"usename"`
+	ApplicationName    string     `json:"applicationName"`
+	State              string     `json:"state"`
+	XactDurationSec    uint64     `json:"xactDurationSec"`
+	IdleDurationSec    uint64     `json:"idleDurationSec"`
+	HoldingBackendXmin bool       `json:"holdingBackendXmin"`
+	QueryPreview       string     `json:"queryPreview"`
+	ObservationHandle  *string    `json:"observationHandle,omitempty"`
+	DatID              *uint32    `json:"-"`
+	UseSysID           *uint32    `json:"-"`
+	BackendType        string     `json:"-"`
+	BackendStartTime   *time.Time `json:"-"`
+	XactStart          *time.Time `json:"-"`
+	QueryStart         *time.Time `json:"-"`
+}
+
+// PGIdleInTxSummary summarizes PostgreSQL idle-in-transaction sessions and
+// vacuum-horizon blockers from pg_stat_activity.
+type PGIdleInTxSummary struct {
+	IdleInTxCount         uint64                  `json:"idleInTxCount"`
+	MaxIdleInTxSec        uint64                  `json:"maxIdleInTxSec"`
+	OldestXminAgeSec      uint64                  `json:"oldestXminAgeSec"`
+	Status                string                  `json:"status"`
+	Sessions              []PGIdleInTxSessionItem `json:"sessions"`
+	HasHoldingBackendXmin bool                    `json:"-"`
+	MaxIdleHoldingXminSec uint64                  `json:"-"`
 }
 
 // PGUnusedIndexItem describes a non-primary, non-unique, non-constraint
@@ -84,6 +137,7 @@ type PGSeqScanHotspotItem struct {
 type PGMaintenanceAdvisorResponse struct {
 	DatabaseID            uint64                      `json:"databaseId"`
 	DatabaseName          string                      `json:"databaseName"`
+	CatalogDatabase       string                      `json:"catalogDatabase,omitempty"`
 	Engine                string                      `json:"engine"`
 	CollectedAt           time.Time                   `json:"collectedAt"`
 	DetailRedactedByScope bool                        `json:"detailRedactedByScope"`
@@ -91,6 +145,8 @@ type PGMaintenanceAdvisorResponse struct {
 	Tables                []PGTableMaintenanceItem    `json:"tables"`
 	UnusedIndexes         []PGUnusedIndexItem         `json:"unusedIndexes"`
 	SeqScanHotspots       []PGSeqScanHotspotItem      `json:"seqScanHotspots"`
+	XIDHealth             *PGXIDHealthSummary         `json:"xidHealth,omitempty"`
+	IdleInTxSummary       *PGIdleInTxSummary          `json:"idleInTxSummary,omitempty"`
 }
 
 // QuotePGIdentifier safely double-quotes a PostgreSQL identifier, escaping
@@ -117,6 +173,38 @@ func FormatPGVacuumAnalyzeSQL(schemaName, tableName string) string {
 		return ""
 	}
 	return fmt.Sprintf("VACUUM (ANALYZE) %s.%s;", qSchema, qTable)
+}
+
+// FormatPGVacuumFreezeAnalyzeSQL builds a quoted VACUUM (FREEZE, ANALYZE)
+// statement for schema.table, returning empty string if either identifier is unsafe.
+func FormatPGVacuumFreezeAnalyzeSQL(schemaName, tableName string) string {
+	qSchema, ok1 := QuotePGIdentifier(schemaName)
+	qTable, ok2 := QuotePGIdentifier(tableName)
+	if !ok1 || !ok2 {
+		return ""
+	}
+	return fmt.Sprintf("VACUUM (FREEZE, ANALYZE) %s.%s;", qSchema, qTable)
+}
+
+// FormatPGRepackTarget builds a strictly double-quoted "schema"."table" target
+// string for controlled pg_repack execution.
+func FormatPGRepackTarget(schemaName, tableName string) (string, bool) {
+	qSchema, ok1 := QuotePGIdentifier(schemaName)
+	qTable, ok2 := QuotePGIdentifier(tableName)
+	if !ok1 || !ok2 {
+		return "", false
+	}
+	return fmt.Sprintf("%s.%s", qSchema, qTable), true
+}
+
+// IsPGRepackEligible reports whether a bloated PostgreSQL table qualifies for
+// controlled online pg_repack reorganization.
+func IsPGRepackEligible(hasPrimaryOrUniqueKey bool, deadTuples uint64, deadTupleRatioPct float64, tableSizeBytes uint64) bool {
+	if !hasPrimaryOrUniqueKey {
+		return false
+	}
+	return (deadTupleRatioPct >= 30.0 && tableSizeBytes >= PGAdvisorRepackMinTableBytes) ||
+		(deadTuples >= 100000 && deadTupleRatioPct >= 25.0)
 }
 
 // FormatPGDropIndexConcurrentlySQL builds a quoted DROP INDEX CONCURRENTLY IF
