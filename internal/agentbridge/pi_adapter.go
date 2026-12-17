@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,6 +45,7 @@ type PiRPCAdapter struct {
 	probeTimeout     time.Duration
 	turnStartTimeout time.Duration
 	versionCache     versionProbeCache
+	symlinkFn        func(oldname, newname string) error
 }
 
 func NewPiRuntime(cfg PiRuntimeConfig) *PiRPCAdapter {
@@ -93,10 +95,190 @@ func (a *PiRPCAdapter) Rescan(ctx context.Context) {
 	a.versionCache.GetOrProbe(ctx, resolvedBin, a.extraArgs, a.extraEnv, a.probeTimeout, true)
 }
 
-func (a *PiRPCAdapter) buildSpawnArgs(ephemeralWorkspace bool, model, effort string) []string {
-	args := make([]string, 0, len(a.extraArgs)+8)
+const (
+	piAuthUserConfigFile  = "auth.json"
+	maxPiProfileFileBytes = 16 << 20 // 16 MiB
+)
+
+// piCopiedUserConfigFiles are always materialized as private 0600 copies inside
+// the ephemeral Pi --agent-dir rather than symlinked, so Pi startup migrations
+// (such as migrating legacy settings.json apiKeys into auth.json) never mutate
+// or strip the operator's real profile files.
+var piCopiedUserConfigFiles = []string{
+	"settings.json",
+	"models.json",
+	"keybindings.json",
+}
+
+func copyPrivateRegularFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return fmt.Errorf("open pi profile file %s: %w", filepath.Base(src), err)
+	}
+	defer func() { _ = in.Close() }()
+
+	info, err := in.Stat()
+	if err != nil {
+		return fmt.Errorf("stat pi profile file %s: %w", filepath.Base(src), err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("pi profile file %s must be a regular file", filepath.Base(src))
+	}
+
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("create staged pi profile file %s: %w", filepath.Base(dst), err)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(dst)
+		}
+	}()
+	if err := out.Chmod(0o600); err != nil {
+		_ = out.Close()
+		return fmt.Errorf("chmod staged pi profile file %s: %w", filepath.Base(dst), err)
+	}
+
+	n, err := io.Copy(out, io.LimitReader(in, maxPiProfileFileBytes+1))
+	if err != nil {
+		_ = out.Close()
+		return fmt.Errorf("copy pi profile file %s: %w", filepath.Base(src), err)
+	}
+	if n > maxPiProfileFileBytes {
+		_ = out.Close()
+		return fmt.Errorf("pi profile file %s exceeds maximum allowed size", filepath.Base(src))
+	}
+	if err := out.Close(); err != nil {
+		return fmt.Errorf("close staged pi profile file %s: %w", filepath.Base(dst), err)
+	}
+	cleanup = false
+	return nil
+}
+
+func stagePiUserConfigFile(baseDir, dstDir, name string, preferSymlink bool, symlinkFn func(oldname, newname string) error) error {
+	src := filepath.Join(baseDir, name)
+	info, err := os.Stat(src)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("stat pi profile file %s: %w", name, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("pi profile file %s must be a regular file", name)
+	}
+
+	dst := filepath.Join(dstDir, name)
+	if preferSymlink {
+		absSrc, err := filepath.Abs(src)
+		if err != nil {
+			return fmt.Errorf("resolve pi profile file %s: %w", name, err)
+		}
+		if symlinkFn == nil {
+			symlinkFn = os.Symlink
+		}
+		if symErr := symlinkFn(absSrc, dst); symErr == nil {
+			return nil
+		}
+		_ = os.Remove(dst)
+		return copyPrivateRegularFile(absSrc, dst)
+	}
+
+	return copyPrivateRegularFile(src, dst)
+}
+
+func resolvePiBaseAgentDir(extraEnv []string) string {
+	var override string
+	for _, entry := range extraEnv {
+		if k, v, ok := strings.Cut(entry, "="); ok && k == "PI_CODING_AGENT_DIR" {
+			override = strings.TrimSpace(v)
+		}
+	}
+	if override != "" {
+		return filepath.Clean(override)
+	}
+	if envDir := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR")); envDir != "" {
+		return filepath.Clean(envDir)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Clean(home), ".pi", "agent")
+}
+
+func preparePiEphemeralAgentDir(baseDir string, mcpCfg MCPConfig, iso mcpIsolation) (string, error) {
+	return preparePiEphemeralAgentDirWith(baseDir, mcpCfg, iso, os.Symlink)
+}
+
+func preparePiEphemeralAgentDirWith(baseDir string, mcpCfg MCPConfig, iso mcpIsolation, symlinkFn func(oldname, newname string) error) (string, error) {
+	dir, err := os.MkdirTemp("", "controlhub-pi-agent-*")
+	if err != nil {
+		return "", fmt.Errorf("create ephemeral pi agent dir: %w", err)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.RemoveAll(dir)
+		}
+	}()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return "", fmt.Errorf("chmod ephemeral pi agent dir: %w", err)
+	}
+
+	if baseDir != "" {
+		if err := stagePiUserConfigFile(baseDir, dir, piAuthUserConfigFile, true, symlinkFn); err != nil {
+			return "", err
+		}
+		for _, name := range piCopiedUserConfigFiles {
+			if err := stagePiUserConfigFile(baseDir, dir, name, false, symlinkFn); err != nil {
+				return "", err
+			}
+		}
+	}
+
+	mcpArgs := append(effectiveMCPArgs(mcpCfg), "--token-env="+iso.TokenEnv, "--url-env="+iso.URLEnv)
+	if mcpCfg.AllowInsecureLoopback {
+		mcpArgs = append(mcpArgs, "--allow-insecure-loopback")
+	}
+	mcpDoc := map[string]any{
+		"mcpServers": map[string]any{
+			iso.ServerName: map[string]any{
+				"command": mcpCfg.Command,
+				"args":    mcpArgs,
+				"env": map[string]string{
+					iso.TokenEnv: "${" + iso.TokenEnv + "}",
+					iso.URLEnv:   "${" + iso.URLEnv + "}",
+				},
+				"exposure": "direct",
+			},
+		},
+	}
+	raw, err := json.MarshalIndent(mcpDoc, "", "  ")
+	if err != nil {
+		return "", fmt.Errorf("marshal pi mcp.json: %w", err)
+	}
+	raw = append(raw, '\n')
+	mcpPath := filepath.Join(dir, "mcp.json")
+	if err := os.WriteFile(mcpPath, raw, 0o600); err != nil {
+		return "", fmt.Errorf("write pi mcp.json: %w", err)
+	}
+	if err := os.Chmod(mcpPath, 0o600); err != nil {
+		return "", fmt.Errorf("chmod pi mcp.json: %w", err)
+	}
+
+	cleanup = false
+	return dir, nil
+}
+
+func (a *PiRPCAdapter) buildSpawnArgs(ephemeralWorkspace bool, agentDir, model, effort string) []string {
+	args := make([]string, 0, len(a.extraArgs)+10)
 	args = append(args, a.extraArgs...)
 	args = append(args, "--mode", "rpc", "--no-session")
+	if agentDir != "" {
+		args = append(args, "--agent-dir", agentDir)
+	}
 	if ephemeralWorkspace {
 		args = append(args, "--no-builtin-tools")
 	}
@@ -130,35 +312,65 @@ func (a *PiRPCAdapter) StartSession(ctx context.Context, req SessionStartRequest
 		return nil, errors.New("authorized workspace directory is invalid or inaccessible")
 	}
 
+	var iso mcpIsolation
+	var ephemeralAgentDir string
+	if req.MCPConfig.Configured() {
+		if iso, err = newMCPIsolation(); err != nil {
+			return nil, errors.New("failed to initialize isolated pi mcp configuration")
+		}
+		if ephemeralAgentDir, err = preparePiEphemeralAgentDirWith(resolvePiBaseAgentDir(a.extraEnv), req.MCPConfig, iso, a.symlinkFn); err != nil {
+			return nil, errors.New("failed to prepare ephemeral pi agent directory")
+		}
+	}
+	cleanupAgentDir := func() {
+		if ephemeralAgentDir != "" {
+			_ = os.RemoveAll(ephemeralAgentDir)
+		}
+	}
+
 	redactor := newSecretRedactor(req.MCPConfig.PersonalToken, req.MCPConfig.URL)
-	cmd := exec.Command(resolvedBin, a.buildSpawnArgs(req.EphemeralWorkspace, model, effort)...)
+	cmd := exec.Command(resolvedBin, a.buildSpawnArgs(req.EphemeralWorkspace, ephemeralAgentDir, model, effort)...)
 	cmd.Dir = workspaceDir
-	cmd.Env = buildChildEnv(os.Environ(), a.extraEnv)
+	env := buildChildEnv(os.Environ(), a.extraEnv)
+	if req.MCPConfig.Configured() {
+		env = append(env, iso.URLEnv+"="+req.MCPConfig.URL, iso.TokenEnv+"="+req.MCPConfig.PersonalToken)
+	}
+	cmd.Env = env
 	configureChildProcessGroup(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
+		cleanupAgentDir()
 		return nil, errors.New("failed to open pi stdin pipe")
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		_ = stdin.Close()
+		cleanupAgentDir()
 		return nil, errors.New("failed to open pi stdout pipe")
 	}
 	stderrPipe, err := cmd.StderrPipe()
 	if err != nil {
 		_ = stdin.Close()
 		_ = stdout.Close()
+		cleanupAgentDir()
 		return nil, errors.New("failed to open pi stderr pipe")
 	}
 	if err := cmd.Start(); err != nil {
+		cleanupAgentDir()
 		return nil, errors.New("failed to launch pi rpc subprocess")
 	}
 	if err := attachChildProcessGroup(cmd); err != nil {
 		_ = stdin.Close()
 		killChildProcessGroup(cmd)
 		_ = cmd.Wait()
+		cleanupAgentDir()
 		return nil, errors.New("failed to attach pi subprocess group")
+	}
+
+	devInstr := req.DeveloperInstructions
+	if req.MCPConfig.Configured() {
+		devInstr = BuildActionDeveloperInstructions(req.Action, iso.ServerName)
 	}
 
 	uiCtx, uiCancel := context.WithCancel(context.Background())
@@ -173,8 +385,9 @@ func (a *PiRPCAdapter) StartSession(ctx context.Context, req SessionStartRequest
 		callbacks:             callbacks,
 		sessionID:             req.SessionID,
 		action:                req.Action,
-		developerInstructions: req.DeveloperInstructions,
+		developerInstructions: devInstr,
 		initialContext:        append(json.RawMessage(nil), req.Context...),
+		ephemeralAgentDir:     ephemeralAgentDir,
 		pending:               make(map[string]chan piCallResult),
 		toolNames:             make(map[string]string),
 		uiSem:                 make(chan struct{}, maxPiConcurrentUIResponses),
@@ -253,6 +466,7 @@ type piSessionHandle struct {
 	action                Action
 	developerInstructions string
 	initialContext        json.RawMessage
+	ephemeralAgentDir     string
 
 	turnSeq  atomic.Int64
 	abortSeq atomic.Int64
@@ -568,6 +782,10 @@ func (h *piSessionHandle) teardown(ctx context.Context, explicitClose bool, caus
 		<-h.readDone
 		<-h.stderrDone
 		h.uiWG.Wait()
+
+		if h.ephemeralAgentDir != "" {
+			_ = os.RemoveAll(h.ephemeralAgentDir)
+		}
 
 		close(h.doneCh)
 		if explicitClose || userClosed {
@@ -1030,7 +1248,7 @@ func classifyPiToolKind(name string) string {
 		return "read"
 	case lower == "edit", lower == "write":
 		return "file_change"
-	case strings.HasPrefix(lower, "mcp__"):
+	case strings.HasPrefix(lower, "mcp__") || strings.HasPrefix(lower, "controlhub_bridge_"):
 		return "mcp"
 	default:
 		return "tool"

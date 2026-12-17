@@ -88,18 +88,18 @@ func (a *CodexAppServerAdapter) Rescan(ctx context.Context) {
 	a.versionCache.GetOrProbe(ctx, resolvedBin, a.extraArgs, a.extraEnv, a.probeTimeout, true)
 }
 
-type codexMCPIsolation struct{ ServerName, TokenEnv, URLEnv string }
+type mcpIsolation struct{ ServerName, TokenEnv, URLEnv string }
 
-func newCodexMCPIsolation() (codexMCPIsolation, error) {
+func newMCPIsolation() (mcpIsolation, error) {
 	var raw [12]byte
 	if _, err := rand.Read(raw[:]); err != nil {
-		return codexMCPIsolation{}, err
+		return mcpIsolation{}, err
 	}
 	s := hex.EncodeToString(raw[:])
-	return codexMCPIsolation{"controlhub_bridge_" + s, "CONTROLHUB_BRIDGE_TOKEN_" + s, "CONTROLHUB_BRIDGE_SECRET_URL_" + s}, nil
+	return mcpIsolation{"controlhub_bridge_" + s, "CONTROLHUB_BRIDGE_TOKEN_" + s, "CONTROLHUB_BRIDGE_SECRET_URL_" + s}, nil
 }
 
-func (a *CodexAppServerAdapter) buildSpawnArgs(mcpCfg MCPConfig, iso codexMCPIsolation) []string {
+func (a *CodexAppServerAdapter) buildSpawnArgs(mcpCfg MCPConfig, iso mcpIsolation) []string {
 	args := append(append([]string(nil), a.extraArgs...), "app-server", "--stdio", "-c", "features.hooks=false", "-c", "notify=[]")
 	if mcpCfg.Configured() {
 		mcpArgs := append(effectiveMCPArgs(mcpCfg), "--token-env="+iso.TokenEnv, "--url-env="+iso.URLEnv)
@@ -143,9 +143,9 @@ func (a *CodexAppServerAdapter) StartSession(ctx context.Context, req SessionSta
 		return nil, errors.New("authorized workspace directory is invalid or inaccessible")
 	}
 
-	var iso codexMCPIsolation
+	var iso mcpIsolation
 	if req.MCPConfig.Configured() {
-		if iso, err = newCodexMCPIsolation(); err != nil {
+		if iso, err = newMCPIsolation(); err != nil {
 			return nil, errors.New("failed to initialize isolated codex mcp configuration")
 		}
 	}

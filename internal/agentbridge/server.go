@@ -15,28 +15,32 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
 
 type Config struct {
-	AllowedOrigins     []string
-	Workspaces         []string
-	Runtimes           []Runtime
-	MCPConfig          MCPConfig
-	PairingCode        string
-	PairingTTL         time.Duration
-	MaxPairingFailures int
-	SessionTTL         time.Duration
-	SessionIdleTTL     time.Duration
-	PersistentPairing  bool
-	StateDir           string
-	PersistentIdleTTL  time.Duration
-	MaxSessionsPerAuth int
-	EventBufferSize    int
-	KeepaliveInterval  time.Duration
-	ApprovalTimeout    time.Duration
-	Now                func() time.Time
+	AllowedOrigins       []string
+	Workspaces           []string
+	Runtimes             []Runtime
+	MCPConfig            MCPConfig
+	MCPBin               string
+	MCPEnvFile           string
+	MCPUnavailableReason string
+	PairingCode          string
+	PairingTTL           time.Duration
+	MaxPairingFailures   int
+	SessionTTL           time.Duration
+	SessionIdleTTL       time.Duration
+	PersistentPairing    bool
+	StateDir             string
+	PersistentIdleTTL    time.Duration
+	MaxSessionsPerAuth   int
+	EventBufferSize      int
+	KeepaliveInterval    time.Duration
+	ApprovalTimeout      time.Duration
+	Now                  func() time.Time
 }
 
 type Server struct {
@@ -45,12 +49,21 @@ type Server struct {
 	workspaces         *WorkspaceRegistry
 	auth               *AuthManager
 	sessions           *SessionManager
-	mcpConfigured      bool
-	redactor           secretRedactor
-	keepaliveInterval  time.Duration
-	sseWriteDeadline   time.Duration
-	handler            http.Handler
-	shuttingDown       atomic.Bool
+	mcpBin             string
+	mcpEnvFile         string
+
+	mcpMu                sync.RWMutex
+	mcpConfig            MCPConfig
+	mcpUnavailableReason string
+	redactor             secretRedactor
+	redactedSecrets      []string
+	saveMCPEnvHook       func() error
+	removeMCPEnvHook     func() error
+
+	keepaliveInterval time.Duration
+	sseWriteDeadline  time.Duration
+	handler           http.Handler
+	shuttingDown      atomic.Bool
 }
 
 func NewServer(cfg Config) (*Server, error) {
@@ -76,10 +89,34 @@ func NewServer(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	mcpEnvFile, err := ResolveMCPEnvFilePath(cfg.MCPEnvFile, cfg.PersistentPairing, auth.stateDir)
+	if err != nil {
+		auth.close()
+		return nil, err
+	}
+	mcpBin := strings.TrimSpace(cfg.MCPBin)
+	mcpCfg := cfg.MCPConfig
+	mcpUnavailableReason := strings.TrimSpace(cfg.MCPUnavailableReason)
+	if !mcpCfg.Configured() && mcpUnavailableReason == "" && mcpEnvFile != "" {
+		envVals, loadErr := LoadMCPEnvFile(mcpEnvFile)
+		if loadErr != nil {
+			auth.close()
+			return nil, loadErr
+		}
+		if envVals.URL != "" || envVals.PersonalToken != "" {
+			if resolved, ok, resolveReason := ResolveMCPConfigWithEnv(mcpBin, envVals.URL, envVals.PersonalToken, envVals.AllowInsecureLoopback); ok {
+				mcpCfg = resolved
+			} else {
+				_, binOK := CheckMCPBinaryAvailable(mcpBin)
+				mcpUnavailableReason = ClassifyMCPUnavailableReason(envVals.URL, envVals.PersonalToken, binOK, resolveReason)
+			}
+		}
+	}
+
 	sessions, err := NewSessionManager(SessionManagerConfig{
 		Runtimes:           cfg.Runtimes,
 		Workspaces:         workspaces,
-		MCPConfig:          cfg.MCPConfig,
+		MCPConfig:          mcpCfg,
 		MaxSessionsPerAuth: cfg.MaxSessionsPerAuth,
 		EventBufferSize:    cfg.EventBufferSize,
 		ApprovalTimeout:    cfg.ApprovalTimeout,
@@ -87,6 +124,7 @@ func NewServer(cfg Config) (*Server, error) {
 		isAuthValid:        auth.IsValid,
 	})
 	if err != nil {
+		auth.close()
 		return nil, err
 	}
 	auth.onInvalidate = func(authID, reason string) {
@@ -95,16 +133,21 @@ func NewServer(cfg Config) (*Server, error) {
 		sessions.CloseByAuthSession(closeCtx, authID, reason)
 	}
 
+	initialSecrets := appendUniqueSecrets(nil, mcpCfg.PersonalToken, mcpCfg.URL)
 	s := &Server{
-		allowedOrigins:     originSet,
-		allowedOriginsList: originList,
-		workspaces:         workspaces,
-		auth:               auth,
-		sessions:           sessions,
-		mcpConfigured:      cfg.MCPConfig.Configured(),
-		redactor:           newSecretRedactor(cfg.MCPConfig.PersonalToken, cfg.MCPConfig.URL),
-		keepaliveInterval:  cmp.Or(cfg.KeepaliveInterval, DefaultKeepaliveInterval),
-		sseWriteDeadline:   15 * time.Second,
+		allowedOrigins:       originSet,
+		allowedOriginsList:   originList,
+		workspaces:           workspaces,
+		auth:                 auth,
+		sessions:             sessions,
+		mcpBin:               mcpBin,
+		mcpEnvFile:           mcpEnvFile,
+		mcpConfig:            mcpCfg,
+		mcpUnavailableReason: mcpUnavailableReason,
+		redactor:             newSecretRedactor(initialSecrets...),
+		redactedSecrets:      initialSecrets,
+		keepaliveInterval:    cmp.Or(cfg.KeepaliveInterval, DefaultKeepaliveInterval),
+		sseWriteDeadline:     15 * time.Second,
 	}
 
 	mux := http.NewServeMux()
@@ -113,6 +156,8 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("DELETE /v1/auth/session", s.handleDeleteAuthSession)
 	mux.HandleFunc("GET /v1/capabilities", s.requireAuth(s.handleCapabilities))
 	mux.HandleFunc("POST /v1/rescan", s.requireAuth(s.handleRescan))
+	mux.HandleFunc("POST /v1/mcp/configure", s.requireAuth(s.handleConfigureMCP))
+	mux.HandleFunc("DELETE /v1/mcp/configure", s.requireAuth(s.handleDeleteMCP))
 	mux.HandleFunc("POST /v1/sessions", s.requireAuth(s.handleCreateSession))
 	mux.HandleFunc("POST /v1/sessions/{sessionId}/turns", s.requireAuth(s.handleStartTurn))
 	mux.HandleFunc("GET /v1/sessions/{sessionId}/events", s.requireAuth(s.handleSessionEvents))
@@ -127,27 +172,81 @@ func NewServer(cfg Config) (*Server, error) {
 	return s, nil
 }
 
+func (s *Server) currentRedactor() secretRedactor {
+	s.mcpMu.RLock()
+	red := s.redactor
+	s.mcpMu.RUnlock()
+	return red
+}
+
+func (s *Server) resolveEffectiveMCPCommand(cfg MCPConfig) (string, bool) {
+	if s.mcpBin != "" {
+		return CheckMCPBinaryAvailable(s.mcpBin)
+	}
+	if cfg.Command != "" {
+		if resolved, ok := CheckMCPBinaryAvailable(cfg.Command); ok {
+			return resolved, true
+		}
+	}
+	return CheckMCPBinaryAvailable("")
+}
+
+func (s *Server) syncEffectiveMCPState() (configured bool, toolCount int, binAvailable bool, unavailableReason string) {
+	s.mcpMu.Lock()
+	defer s.mcpMu.Unlock()
+
+	if s.mcpConfig.URL != "" && s.mcpConfig.PersonalToken != "" {
+		if resolvedBin, binOK := s.resolveEffectiveMCPCommand(s.mcpConfig); binOK {
+			if s.mcpConfig.Command != resolvedBin {
+				s.mcpConfig.Command = resolvedBin
+			}
+			s.sessions.SetMCPConfig(s.mcpConfig)
+			return true, ControlHubMCPToolCount, true, ""
+		}
+		s.sessions.SetMCPConfig(MCPConfig{})
+		return false, 0, false, "mcp_binary_not_found"
+	}
+
+	_, binOK := CheckMCPBinaryAvailable(s.mcpBin)
+	if !binOK {
+		return false, 0, false, "mcp_binary_not_found"
+	}
+	if s.mcpUnavailableReason != "" && s.mcpUnavailableReason != "mcp_binary_not_found" {
+		return false, 0, true, s.mcpUnavailableReason
+	}
+	return false, 0, true, "missing_token"
+}
+
 func (s *Server) Handler() http.Handler       { return s.handler }
 func (s *Server) PairingCode() string         { return s.auth.PairingCode() }
 func (s *Server) Workspaces() []WorkspaceInfo { return s.workspaces.List() }
 func (s *Server) AllowedOrigins() []string    { return append([]string(nil), s.allowedOriginsList...) }
 func (s *Server) Capabilities() BridgeCapabilities {
+	mcpConfigured, mcpToolCount, mcpBinAvail, mcpReason := s.syncEffectiveMCPState()
 	return BridgeCapabilities{
-		ProtocolVersion: ProtocolVersion,
-		BridgeVersion:   BridgeVersion,
-		MCPConfigured:   s.mcpConfigured,
-		Adapters:        s.sessions.Adapters(),
-		Workspaces:      s.workspaces.List(),
+		ProtocolVersion:      ProtocolVersion,
+		BridgeVersion:        BridgeVersion,
+		MCPConfigured:        mcpConfigured,
+		MCPToolCount:         mcpToolCount,
+		MCPBinaryAvailable:   mcpBinAvail,
+		MCPUnavailableReason: mcpReason,
+		Adapters:             s.sessions.Adapters(),
+		Workspaces:           s.workspaces.List(),
 	}
 }
 
 func (s *Server) Rescan(ctx context.Context) BridgeCapabilities {
+	adapters := s.sessions.RescanAdapters(ctx)
+	mcpConfigured, mcpToolCount, mcpBinAvail, mcpReason := s.syncEffectiveMCPState()
 	return BridgeCapabilities{
-		ProtocolVersion: ProtocolVersion,
-		BridgeVersion:   BridgeVersion,
-		MCPConfigured:   s.mcpConfigured,
-		Adapters:        s.sessions.RescanAdapters(ctx),
-		Workspaces:      s.workspaces.List(),
+		ProtocolVersion:      ProtocolVersion,
+		BridgeVersion:        BridgeVersion,
+		MCPConfigured:        mcpConfigured,
+		MCPToolCount:         mcpToolCount,
+		MCPBinaryAvailable:   mcpBinAvail,
+		MCPUnavailableReason: mcpReason,
+		Adapters:             adapters,
+		Workspaces:           s.workspaces.List(),
 	}
 }
 
@@ -368,6 +467,80 @@ func (s *Server) handleRescan(w http.ResponseWriter, r *http.Request, _ string) 
 	s.writeJSON(w, http.StatusOK, s.Rescan(r.Context()))
 }
 
+func (s *Server) handleConfigureMCP(w http.ResponseWriter, r *http.Request, _ string) {
+	var req struct {
+		MCPURL                string `json:"mcpUrl"`
+		PersonalToken         string `json:"personalToken"`
+		AllowInsecureLoopback bool   `json:"allowInsecureLoopback"`
+	}
+	if status, code, msg := decodeJSONBody(w, r, MaxPairBodyBytes, &req); status != 0 {
+		s.writeError(w, status, code, msg)
+		return
+	}
+	reqRedactor := newSecretRedactor(req.PersonalToken, req.MCPURL)
+	resolved, ok, reason := ResolveMCPConfigWithEnv(s.mcpBin, req.MCPURL, req.PersonalToken, req.AllowInsecureLoopback)
+	if !ok {
+		s.writeError(w, http.StatusBadRequest, "bad_request", reqRedactor.scrubString(reason))
+		return
+	}
+
+	s.mcpMu.Lock()
+	if s.saveMCPEnvHook != nil {
+		if err := s.saveMCPEnvHook(); err != nil {
+			s.mcpMu.Unlock()
+			s.writeError(w, http.StatusInternalServerError, "internal_error", "failed to persist MCP configuration")
+			return
+		}
+	}
+	if s.mcpEnvFile != "" {
+		if err := SaveMCPEnvFile(s.mcpEnvFile, resolved); err != nil {
+			s.mcpMu.Unlock()
+			s.writeError(w, http.StatusInternalServerError, "internal_error", "failed to persist MCP configuration")
+			return
+		}
+	}
+	s.mcpConfig = resolved
+	s.mcpUnavailableReason = ""
+	s.redactedSecrets = appendUniqueSecrets(s.redactedSecrets, resolved.PersonalToken, resolved.URL)
+	s.redactor = newSecretRedactor(s.redactedSecrets...)
+	s.sessions.SetMCPConfig(resolved)
+	s.mcpMu.Unlock()
+
+	s.writeJSON(w, http.StatusOK, s.Capabilities())
+}
+
+func (s *Server) handleDeleteMCP(w http.ResponseWriter, r *http.Request, _ string) {
+	if r.Body != nil && r.Body != http.NoBody {
+		if _, err := io.Copy(io.Discard, http.MaxBytesReader(w, r.Body, MaxPairBodyBytes)); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				s.writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds maximum allowed size")
+				return
+			}
+			s.writeError(w, http.StatusBadRequest, "bad_request", "failed to read request body")
+			return
+		}
+	}
+
+	s.mcpMu.Lock()
+	s.mcpConfig = MCPConfig{}
+	s.mcpUnavailableReason = ""
+	s.sessions.SetMCPConfig(MCPConfig{})
+	var removeErr error
+	if s.removeMCPEnvHook != nil {
+		removeErr = s.removeMCPEnvHook()
+	} else if s.mcpEnvFile != "" {
+		removeErr = RemoveMCPEnvFile(s.mcpEnvFile)
+	}
+	s.mcpMu.Unlock()
+
+	if removeErr != nil {
+		s.writeError(w, http.StatusInternalServerError, "internal_error", "cleared MCP configuration in memory, but failed to remove persisted mcp.env; retry DELETE /v1/mcp/configure")
+		return
+	}
+	s.writeJSON(w, http.StatusOK, s.Capabilities())
+}
+
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request, authSessionID string) {
 	var req struct {
 		Adapter     string          `json:"adapter"`
@@ -386,6 +559,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request, aut
 		s.writeError(w, http.StatusBadRequest, "bad_request", "adapter is required")
 		return
 	}
+	s.syncEffectiveMCPState()
 	info, err := s.sessions.CreateSession(r.Context(), CreateSessionParams{
 		AuthSessionID: authSessionID,
 		AuthCtx:       s.auth.sessionContext(authSessionID),
@@ -632,7 +806,7 @@ func (s *Server) writeJSON(w http.ResponseWriter, status int, body any) {
 }
 
 func (s *Server) writeError(w http.ResponseWriter, status int, code, msg string) {
-	s.writeJSON(w, status, ErrorResponse{Error: code, Message: s.redactor.scrubString(msg)})
+	s.writeJSON(w, status, ErrorResponse{Error: code, Message: s.currentRedactor().scrubString(msg)})
 }
 
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64, target any) (int, string, string) {

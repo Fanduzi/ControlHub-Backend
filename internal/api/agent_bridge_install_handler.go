@@ -19,12 +19,13 @@ import (
 )
 
 const (
-	defaultAgentBridgeVersion       = "v1.13.0"
-	defaultAgentBridgeListenAddr    = "127.0.0.1:4318"
-	defaultAgentBridgeReleaseBase   = "https://github.com/Fanduzi/ControlHub-Backend/releases/download"
-	agentBridgeInstallScriptPath    = "/agent-bridge/install.sh"
-	agentBridgeInstallPs1Path       = "/agent-bridge/install.ps1"
-	agentBridgeBinaryFileNamePrefix = "controlhub-agent-bridge"
+	defaultAgentBridgeVersion          = "v1.13.1"
+	defaultAgentBridgeListenAddr       = "127.0.0.1:4318"
+	defaultAgentBridgeReleaseBase      = "https://github.com/Fanduzi/ControlHub-Backend/releases/download"
+	agentBridgeInstallScriptPath       = "/agent-bridge/install.sh"
+	agentBridgeInstallPs1Path          = "/agent-bridge/install.ps1"
+	agentBridgeBinaryFileNamePrefix    = "controlhub-agent-bridge"
+	agentBridgeMCPBinaryFileNamePrefix = "controlhub-mcp"
 )
 
 // AgentBridgeInstallConfig configures Agent Bridge release metadata and optional
@@ -153,8 +154,13 @@ func handleDownloadAgentBridgeBinary(rawCfg AgentBridgeInstallConfig) http.Handl
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", "arch must be amd64 or arm64")
 			return
 		}
+		componentPrefix, err := resolveAgentBridgeBinaryComponent(r)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+			return
+		}
 
-		targetPath, ok := resolveHostedAgentBridgeBinary(cfg.BinDir, osName, arch)
+		targetPath, ok := resolveHostedAgentBridgeComponentBinary(cfg.BinDir, componentPrefix, osName, arch)
 		if !ok {
 			writeJSONError(w, http.StatusNotFound, "not_found", "agent bridge binary not hosted on this server")
 			return
@@ -171,13 +177,38 @@ func handleDownloadAgentBridgeBinary(rawCfg AgentBridgeInstallConfig) http.Handl
 			return
 		}
 
-		downloadName := agentBridgeBinaryFileNamePrefix
+		downloadName := componentPrefix
 		if osName == "windows" {
 			downloadName += ".exe"
 		}
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, downloadName))
 		http.ServeContent(w, r, downloadName, info.ModTime(), f)
+	}
+}
+
+func resolveAgentBridgeBinaryComponent(r *http.Request) (string, error) {
+	if r.URL.RawQuery == "" {
+		return agentBridgeBinaryFileNamePrefix, nil
+	}
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return "", errors.New("invalid query string")
+	}
+	rawVals, exists := q["component"]
+	if !exists {
+		return agentBridgeBinaryFileNamePrefix, nil
+	}
+	if len(rawVals) != 1 {
+		return "", errors.New("component must be bridge or mcp")
+	}
+	switch rawVals[0] {
+	case "bridge":
+		return agentBridgeBinaryFileNamePrefix, nil
+	case "mcp":
+		return agentBridgeMCPBinaryFileNamePrefix, nil
+	default:
+		return "", errors.New("component must be bridge or mcp")
 	}
 }
 
@@ -196,7 +227,14 @@ func scanHostedAgentBridgePlatforms(binDir string) []string {
 }
 
 func resolveHostedAgentBridgeBinary(binDir, osName, arch string) (string, bool) {
+	return resolveHostedAgentBridgeComponentBinary(binDir, agentBridgeBinaryFileNamePrefix, osName, arch)
+}
+
+func resolveHostedAgentBridgeComponentBinary(binDir, componentPrefix, osName, arch string) (string, bool) {
 	if strings.TrimSpace(binDir) == "" {
+		return "", false
+	}
+	if componentPrefix != agentBridgeBinaryFileNamePrefix && componentPrefix != agentBridgeMCPBinaryFileNamePrefix {
 		return "", false
 	}
 	if _, ok := agentBridgeAllowedOS[osName]; !ok {
@@ -213,7 +251,7 @@ func resolveHostedAgentBridgeBinary(binDir, osName, arch string) (string, bool) 
 	if err != nil || !baseInfo.IsDir() {
 		return "", false
 	}
-	fileName := fmt.Sprintf("%s-%s-%s", agentBridgeBinaryFileNamePrefix, osName, arch)
+	fileName := fmt.Sprintf("%s-%s-%s", componentPrefix, osName, arch)
 	if osName == "windows" {
 		fileName += ".exe"
 	}
@@ -413,33 +451,87 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 DIRECT_URL="${ORIGIN}/agent-bridge/binary/${OS}/${ARCH}"
+MCP_DIRECT_URL="${ORIGIN}/agent-bridge/binary/${OS}/${ARCH}?component=mcp"
 ARCHIVE_URL="${GITHUB_RELEASE_BASE_URL}/${VERSION}/controlhub_${VERSION}_${OS}_${ARCH}.tar.gz"
+ARCHIVE_DIR="${TMP_DIR}/archive"
+STAGED_BIN="${TMP_DIR}/controlhub-agent-bridge"
+STAGED_MCP="${TMP_DIR}/controlhub-mcp"
+PART_BIN="${TMP_DIR}/controlhub-agent-bridge.part"
+PART_MCP="${TMP_DIR}/controlhub-mcp.part"
+PART_ARCHIVE="${TMP_DIR}/bundle.tar.gz.part"
+STAGED_ARCHIVE="${TMP_DIR}/bundle.tar.gz"
 
-echo "Installing controlhub-agent-bridge (${VERSION}, ${OS}/${ARCH}) for ${ORIGIN}..."
-if curl -fsSL "${DIRECT_URL}" -o "${TMP_DIR}/controlhub-agent-bridge" 2>/dev/null && [ -s "${TMP_DIR}/controlhub-agent-bridge" ]; then
-  echo "Downloaded binary from ControlHub server (${DIRECT_URL})."
+download_to_staged() {
+  dl_url="$1"
+  dl_part="$2"
+  dl_dst="$3"
+  rm -f "${dl_part}" "${dl_dst}"
+  if curl -fsSL "${dl_url}" -o "${dl_part}" 2>/dev/null && [ -f "${dl_part}" ] && [ -s "${dl_part}" ]; then
+    mv "${dl_part}" "${dl_dst}"
+    return 0
+  fi
+  rm -f "${dl_part}" "${dl_dst}"
+  return 1
+}
+
+echo "Installing controlhub-agent-bridge and controlhub-mcp (${VERSION}, ${OS}/${ARCH}) for ${ORIGIN}..."
+if download_to_staged "${DIRECT_URL}" "${PART_BIN}" "${STAGED_BIN}"; then
+  echo "Downloaded controlhub-agent-bridge from ControlHub server (${DIRECT_URL})."
+  if download_to_staged "${MCP_DIRECT_URL}" "${PART_MCP}" "${STAGED_MCP}"; then
+    echo "Downloaded controlhub-mcp from ControlHub server (${MCP_DIRECT_URL})."
+  else
+    echo "Server MCP binary not hosted; trying release archive ${ARCHIVE_URL} for controlhub-mcp..."
+    mkdir -p "${ARCHIVE_DIR}"
+    if ! download_to_staged "${ARCHIVE_URL}" "${PART_ARCHIVE}" "${STAGED_ARCHIVE}"; then
+      echo "error: failed to download controlhub-mcp from server (${MCP_DIRECT_URL}) or release archive (${ARCHIVE_URL})" >&2
+      exit 1
+    fi
+    if ! tar -xzf "${STAGED_ARCHIVE}" -C "${ARCHIVE_DIR}"; then
+      echo "error: failed to extract controlhub-mcp from release archive (${ARCHIVE_URL})" >&2
+      exit 1
+    fi
+    if [ ! -f "${ARCHIVE_DIR}/controlhub-mcp" ] || [ ! -s "${ARCHIVE_DIR}/controlhub-mcp" ]; then
+      echo "error: controlhub-mcp not found or empty inside release archive" >&2
+      exit 1
+    fi
+    mv "${ARCHIVE_DIR}/controlhub-mcp" "${STAGED_MCP}"
+  fi
 else
   echo "Server binary not hosted; downloading release archive from ${ARCHIVE_URL}..."
-  curl -fsSL "${ARCHIVE_URL}" -o "${TMP_DIR}/bundle.tar.gz"
-  tar -xzf "${TMP_DIR}/bundle.tar.gz" -C "${TMP_DIR}"
-  if [ ! -f "${TMP_DIR}/controlhub-agent-bridge" ]; then
-    echo "error: controlhub-agent-bridge not found inside release archive" >&2
+  mkdir -p "${ARCHIVE_DIR}"
+  if ! download_to_staged "${ARCHIVE_URL}" "${PART_ARCHIVE}" "${STAGED_ARCHIVE}"; then
+    echo "error: failed to download release archive from ${ARCHIVE_URL}" >&2
     exit 1
   fi
+  if ! tar -xzf "${STAGED_ARCHIVE}" -C "${ARCHIVE_DIR}"; then
+    echo "error: failed to extract release archive from ${ARCHIVE_URL}" >&2
+    exit 1
+  fi
+  if [ ! -f "${ARCHIVE_DIR}/controlhub-agent-bridge" ] || [ ! -s "${ARCHIVE_DIR}/controlhub-agent-bridge" ]; then
+    echo "error: controlhub-agent-bridge not found or empty inside release archive" >&2
+    exit 1
+  fi
+  if [ ! -f "${ARCHIVE_DIR}/controlhub-mcp" ] || [ ! -s "${ARCHIVE_DIR}/controlhub-mcp" ]; then
+    echo "error: controlhub-mcp not found or empty inside release archive" >&2
+    exit 1
+  fi
+  mv "${ARCHIVE_DIR}/controlhub-agent-bridge" "${STAGED_BIN}"
+  mv "${ARCHIVE_DIR}/controlhub-mcp" "${STAGED_MCP}"
 fi
 
-mv "${TMP_DIR}/controlhub-agent-bridge" "${BIN_PATH}"
-chmod 755 "${BIN_PATH}"
-if [ -f "${TMP_DIR}/controlhub-mcp" ]; then
-  mv "${TMP_DIR}/controlhub-mcp" "${MCP_PATH}"
-  chmod 755 "${MCP_PATH}"
+if [ ! -f "${STAGED_BIN}" ] || [ ! -s "${STAGED_BIN}" ] || [ ! -f "${STAGED_MCP}" ] || [ ! -s "${STAGED_MCP}" ]; then
+  echo "error: both controlhub-agent-bridge and controlhub-mcp executables must be present and non-empty before installation" >&2
+  exit 1
 fi
+
+chmod 755 "${STAGED_BIN}" "${STAGED_MCP}"
+mv -f "${STAGED_BIN}" "${BIN_PATH}"
+mv -f "${STAGED_MCP}" "${MCP_PATH}"
+chmod 755 "${BIN_PATH}" "${MCP_PATH}"
 
 if [ "${OS}" = "darwin" ] && command -v xattr >/dev/null 2>&1; then
   xattr -d com.apple.quarantine "${BIN_PATH}" 2>/dev/null || true
-  if [ -f "${MCP_PATH}" ]; then
-    xattr -d com.apple.quarantine "${MCP_PATH}" 2>/dev/null || true
-  fi
+  xattr -d com.apple.quarantine "${MCP_PATH}" 2>/dev/null || true
 fi
 
 PAIR_FILE=""
@@ -553,6 +645,12 @@ if [ "${OS}" = "darwin" ]; then
     <string>${ORIGIN}</string>
     <string>--persistent-pairing</string>
 EOF
+    if [ -x "${MCP_PATH}" ]; then
+      cat <<EOF
+    <string>--mcp-bin</string>
+    <string>${MCP_PATH}</string>
+EOF
+    fi
     if [ -n "${PAIR_FILE}" ]; then
       cat <<EOF
     <string>--bootstrap-pairing-code-file</string>
@@ -587,6 +685,9 @@ else
     SYSTEMD_SERVICE_PATH="$(systemd_escape "${SERVICE_PATH}")"
     mkdir -p "${SYSTEMD_DIR}"
     EXEC_ARGS="--listen ${LISTEN_ADDR} --allow-origin ${ORIGIN} --persistent-pairing"
+    if [ -x "${MCP_PATH}" ]; then
+      EXEC_ARGS="${EXEC_ARGS} --mcp-bin ${MCP_PATH}"
+    fi
     if [ -n "${PAIR_FILE}" ]; then
       EXEC_ARGS="${EXEC_ARGS} --bootstrap-pairing-code-file ${PAIR_FILE}"
     fi
@@ -616,11 +717,14 @@ EOF
         kill "${OLD_PID}" 2>/dev/null || true
       fi
     fi
-    if [ -n "${PAIR_FILE}" ]; then
-      PATH="${SERVICE_PATH}" nohup "${BIN_PATH}" --listen "${LISTEN_ADDR}" --allow-origin "${ORIGIN}" --persistent-pairing --bootstrap-pairing-code-file "${PAIR_FILE}" >"${STATE_DIR}/bridge.log" 2>&1 </dev/null &
-    else
-      PATH="${SERVICE_PATH}" nohup "${BIN_PATH}" --listen "${LISTEN_ADDR}" --allow-origin "${ORIGIN}" --persistent-pairing >"${STATE_DIR}/bridge.log" 2>&1 </dev/null &
+    set -- --listen "${LISTEN_ADDR}" --allow-origin "${ORIGIN}" --persistent-pairing
+    if [ -x "${MCP_PATH}" ]; then
+      set -- "$@" --mcp-bin "${MCP_PATH}"
     fi
+    if [ -n "${PAIR_FILE}" ]; then
+      set -- "$@" --bootstrap-pairing-code-file "${PAIR_FILE}"
+    fi
+    PATH="${SERVICE_PATH}" nohup "${BIN_PATH}" "$@" >"${STATE_DIR}/bridge.log" 2>&1 </dev/null &
     echo "$!" > "${PID_FILE}"
   fi
 fi
@@ -641,6 +745,9 @@ done
 if [ "${READY}" -eq 1 ]; then
   echo "ControlHub Agent Bridge is running and healthy at ${HEALTH_URL} (origin: ${ORIGIN})."
   echo "Binary installed at ${BIN_PATH}"
+  if [ -x "${MCP_PATH}" ]; then
+    echo "MCP binary installed at ${MCP_PATH}"
+  fi
   print_adapter_status "${HEALTH_JSON}"
 else
   echo "warning: bridge daemon started but ${HEALTH_URL} did not respond within 8s; check logs." >&2
@@ -671,6 +778,7 @@ if ($ArchRaw -eq "ARM64") {
 $InstallDir = Join-Path $env:LOCALAPPDATA "ControlHub\bin"
 $StateDir = Join-Path $env:LOCALAPPDATA "ControlHub\agent-bridge"
 $BinPath = Join-Path $InstallDir "controlhub-agent-bridge.exe"
+$McpPath = Join-Path $InstallDir "controlhub-mcp.exe"
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
@@ -678,47 +786,99 @@ New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("controlhub-bridge-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
 
-try {
-  $DirectUrl = "$Origin/agent-bridge/binary/windows/$Arch"
-  $ArchiveUrl = "$GitHubReleaseBaseUrl/$Version/controlhub-agent-bridge_${Version}_windows_${Arch}.zip"
-  $TmpBin = Join-Path $TmpDir "controlhub-agent-bridge.exe"
-
-  Write-Host "Installing controlhub-agent-bridge ($Version, windows/$Arch) for $Origin..."
-  $Downloaded = $false
+function Invoke-DownloadToStaged {
+  param(
+    [string]$Uri,
+    [string]$PartPath,
+    [string]$DestPath
+  )
+  Remove-Item -Force -Path $PartPath, $DestPath -ErrorAction SilentlyContinue
   try {
-    Invoke-WebRequest -UseBasicParsing -Uri $DirectUrl -OutFile $TmpBin
-    if ((Test-Path $TmpBin) -and ((Get-Item $TmpBin).Length -gt 0)) {
-      $Downloaded = $true
-      Write-Host "Downloaded binary from ControlHub server ($DirectUrl)."
+    Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $PartPath
+    if ((Test-Path -Path $PartPath -PathType Leaf) -and ((Get-Item -Path $PartPath).Length -gt 0)) {
+      Move-Item -Force -Path $PartPath -Destination $DestPath
+      return $true
     }
   } catch {
-    $Downloaded = $false
+    # Caller handles fallback or fatal error.
+  }
+  Remove-Item -Force -Path $PartPath, $DestPath -ErrorAction SilentlyContinue
+  return $false
+}
+
+function Quote-WinArg {
+  param([string]$Value)
+  return '"' + ($Value -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
+}
+
+try {
+  $DirectUrl = "$Origin/agent-bridge/binary/windows/$Arch"
+  $McpDirectUrl = "$Origin/agent-bridge/binary/windows/${Arch}?component=mcp"
+  $ArchiveUrl = "$GitHubReleaseBaseUrl/$Version/controlhub-agent-bridge_${Version}_windows_${Arch}.zip"
+  $TmpBin = Join-Path $TmpDir "controlhub-agent-bridge.exe"
+  $TmpMcp = Join-Path $TmpDir "controlhub-mcp.exe"
+  $PartBin = Join-Path $TmpDir "controlhub-agent-bridge.exe.part"
+  $PartMcp = Join-Path $TmpDir "controlhub-mcp.exe.part"
+  $PartArchive = Join-Path $TmpDir "bundle.zip.part"
+  $ArchivePath = Join-Path $TmpDir "bundle.zip"
+  $ArchiveDir = Join-Path $TmpDir "archive"
+
+  Write-Host "Installing controlhub-agent-bridge and controlhub-mcp ($Version, windows/$Arch) for $Origin..."
+  if (Invoke-DownloadToStaged -Uri $DirectUrl -PartPath $PartBin -DestPath $TmpBin) {
+    Write-Host "Downloaded controlhub-agent-bridge from ControlHub server ($DirectUrl)."
+    if (Invoke-DownloadToStaged -Uri $McpDirectUrl -PartPath $PartMcp -DestPath $TmpMcp) {
+      Write-Host "Downloaded controlhub-mcp from ControlHub server ($McpDirectUrl)."
+    } else {
+      Write-Host "Server MCP binary not hosted; trying release archive $ArchiveUrl for controlhub-mcp..."
+      if (-not (Invoke-DownloadToStaged -Uri $ArchiveUrl -PartPath $PartArchive -DestPath $ArchivePath)) {
+        throw "Failed to download controlhub-mcp.exe from server ($McpDirectUrl) or release archive ($ArchiveUrl)."
+      }
+      New-Item -ItemType Directory -Force -Path $ArchiveDir | Out-Null
+      Expand-Archive -Path $ArchivePath -DestinationPath $ArchiveDir -Force
+      $ExtractedMcp = Join-Path $ArchiveDir "controlhub-mcp.exe"
+      if (-not ((Test-Path -Path $ExtractedMcp -PathType Leaf) -and ((Get-Item -Path $ExtractedMcp).Length -gt 0))) {
+        throw "controlhub-mcp.exe not found or empty inside release archive"
+      }
+      Move-Item -Force -Path $ExtractedMcp -Destination $TmpMcp
+    }
+  } else {
+    Write-Host "Server binary not hosted; downloading release archive from $ArchiveUrl..."
+    if (-not (Invoke-DownloadToStaged -Uri $ArchiveUrl -PartPath $PartArchive -DestPath $ArchivePath)) {
+      throw "Failed to download release archive from $ArchiveUrl."
+    }
+    New-Item -ItemType Directory -Force -Path $ArchiveDir | Out-Null
+    Expand-Archive -Path $ArchivePath -DestinationPath $ArchiveDir -Force
+    $ExtractedBin = Join-Path $ArchiveDir "controlhub-agent-bridge.exe"
+    $ExtractedMcp = Join-Path $ArchiveDir "controlhub-mcp.exe"
+    if (-not ((Test-Path -Path $ExtractedBin -PathType Leaf) -and ((Get-Item -Path $ExtractedBin).Length -gt 0))) {
+      throw "controlhub-agent-bridge.exe not found or empty inside release archive"
+    }
+    if (-not ((Test-Path -Path $ExtractedMcp -PathType Leaf) -and ((Get-Item -Path $ExtractedMcp).Length -gt 0))) {
+      throw "controlhub-mcp.exe not found or empty inside release archive"
+    }
+    Move-Item -Force -Path $ExtractedBin -Destination $TmpBin
+    Move-Item -Force -Path $ExtractedMcp -Destination $TmpMcp
   }
 
-  if (-not $Downloaded) {
-    $ArchivePath = Join-Path $TmpDir "bundle.zip"
-    Write-Host "Server binary not hosted; downloading release archive from $ArchiveUrl..."
-    Invoke-WebRequest -UseBasicParsing -Uri $ArchiveUrl -OutFile $ArchivePath
-    Expand-Archive -Path $ArchivePath -DestinationPath $TmpDir -Force
-    if (-not (Test-Path $TmpBin)) {
-      throw "controlhub-agent-bridge.exe not found inside release archive"
-    }
+  if (-not ((Test-Path -Path $TmpBin -PathType Leaf) -and ((Get-Item -Path $TmpBin).Length -gt 0) -and (Test-Path -Path $TmpMcp -PathType Leaf) -and ((Get-Item -Path $TmpMcp).Length -gt 0))) {
+    throw "Both controlhub-agent-bridge.exe and controlhub-mcp.exe must be downloaded and non-empty before installation."
   }
 
   Get-Process -Name "controlhub-agent-bridge" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-  Move-Item -Force $TmpBin $BinPath
+  Move-Item -Force -Path $TmpBin -Destination $BinPath
+  Move-Item -Force -Path $TmpMcp -Destination $McpPath
 
-  $ArgsList = @("--listen", $ListenAddr, "--allow-origin", $Origin, "--persistent-pairing")
+  $TaskArgs = "--listen $ListenAddr --allow-origin $Origin --persistent-pairing --mcp-bin " + (Quote-WinArg $McpPath)
+  $LaunchArgs = $TaskArgs
   if ($PairCode -and $PairCode.Trim().Length -gt 0) {
     $PairFile = Join-Path $StateDir "bootstrap-pairing-code"
     Set-Content -Path $PairFile -Value $PairCode.Trim() -Encoding ascii -NoNewline
-    $ArgsList += @("--bootstrap-pairing-code-file", $PairFile)
+    $LaunchArgs = $TaskArgs + " --bootstrap-pairing-code-file " + (Quote-WinArg $PairFile)
   }
 
-  Start-Process -FilePath $BinPath -ArgumentList $ArgsList -WindowStyle Hidden
+  Start-Process -FilePath $BinPath -ArgumentList $LaunchArgs -WindowStyle Hidden
 
   try {
-    $TaskArgs = "--listen $ListenAddr --allow-origin $Origin --persistent-pairing"
     $Action = New-ScheduledTaskAction -Execute $BinPath -Argument $TaskArgs
     $Trigger = New-ScheduledTaskTrigger -AtLogOn
     Register-ScheduledTask -TaskName "ControlHubAgentBridge" -Action $Action -Trigger $Trigger -Force | Out-Null
@@ -743,6 +903,7 @@ try {
   if ($Ready) {
     Write-Host "ControlHub Agent Bridge is running and healthy at $HealthUrl (origin: $Origin)."
     Write-Host "Binary installed at $BinPath"
+    Write-Host "MCP binary installed at $McpPath"
   } else {
     throw "Bridge started but $HealthUrl did not respond within 8s."
   }

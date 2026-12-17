@@ -50,6 +50,7 @@ type cliOptions struct {
 	allowedOrigins           []string
 	workspaces               []string
 	mcpBin                   string
+	mcpEnvFile               string
 	codexBin                 string
 	piBin                    string
 	acpCmd                   string
@@ -76,6 +77,7 @@ func parseFlags(args []string, stderr io.Writer) (cliOptions, error) {
 	fs.Var(&origins, "allow-origin", "Allowlisted browser origin (repeatable or comma-separated; default http://localhost:3000,http://localhost:3100)")
 	fs.Var(&workspaces, "workspace", "Authorized local workspace directory (repeatable)")
 	fs.StringVar(&opts.mcpBin, "mcp-bin", "", "Optional path to controlhub-mcp binary")
+	fs.StringVar(&opts.mcpEnvFile, "mcp-env-file", "", "Optional 0600 env file for ControlHub MCP settings (defaults to <state-dir>/mcp.env when --persistent-pairing is enabled)")
 	fs.StringVar(&opts.codexBin, "codex-bin", "codex", "Path or binary name for Codex CLI")
 	fs.StringVar(&opts.piBin, "pi-bin", "pi", "Path or binary name for Pi Coding Agent CLI")
 	fs.StringVar(&opts.acpCmd, "acp-cmd", "", "Optional ACP v1 agent command")
@@ -196,26 +198,55 @@ func run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		return err
 	}
 
+	mcpEnvFile, err := agentbridge.ResolveMCPEnvFilePath(opts.mcpEnvFile, opts.persistentPairing, opts.stateDir)
+	if err != nil {
+		return err
+	}
+	fileMCPEnv, err := agentbridge.LoadMCPEnvFile(mcpEnvFile)
+	if err != nil {
+		return err
+	}
+	mcpURL := getenv("CONTROLHUB_MCP_URL")
+	if strings.TrimSpace(mcpURL) == "" {
+		mcpURL = fileMCPEnv.URL
+	}
+	personalToken := getenv("CONTROLHUB_PERSONAL_TOKEN")
+	if personalToken == "" {
+		personalToken = fileMCPEnv.PersonalToken
+	}
+	allowInsecure := fileMCPEnv.AllowInsecureLoopback
+	if rawAllow := getenv("CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK"); strings.TrimSpace(rawAllow) != "" {
+		allowInsecure = rawAllow == "1"
+	}
+
 	mcpCfg, mcpConfigured, mcpReason := agentbridge.ResolveMCPConfigWithEnv(
 		opts.mcpBin,
-		getenv("CONTROLHUB_MCP_URL"),
-		getenv("CONTROLHUB_PERSONAL_TOKEN"),
-		getenv("CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK") == "1",
+		mcpURL,
+		personalToken,
+		allowInsecure,
 	)
+	var mcpUnavailableReason string
+	if !mcpConfigured && (strings.TrimSpace(mcpURL) != "" || personalToken != "") {
+		_, binOK := agentbridge.CheckMCPBinaryAvailable(opts.mcpBin)
+		mcpUnavailableReason = agentbridge.ClassifyMCPUnavailableReason(mcpURL, personalToken, binOK, mcpReason)
+	}
 
 	if runtimes == nil {
 		runtimes = buildDefaultRuntimes(opts)
 	}
 
 	srv, err := agentbridge.NewServer(agentbridge.Config{
-		AllowedOrigins:    opts.allowedOrigins,
-		Workspaces:        opts.workspaces,
-		Runtimes:          runtimes,
-		MCPConfig:         mcpCfg,
-		PairingCode:       bootstrapCode,
-		PairingTTL:        opts.pairingTTL,
-		PersistentPairing: opts.persistentPairing,
-		StateDir:          opts.stateDir,
+		AllowedOrigins:       opts.allowedOrigins,
+		Workspaces:           opts.workspaces,
+		Runtimes:             runtimes,
+		MCPConfig:            mcpCfg,
+		MCPBin:               opts.mcpBin,
+		MCPEnvFile:           mcpEnvFile,
+		MCPUnavailableReason: mcpUnavailableReason,
+		PairingCode:          bootstrapCode,
+		PairingTTL:           opts.pairingTTL,
+		PersistentPairing:    opts.persistentPairing,
+		StateDir:             opts.stateDir,
 	})
 	if err != nil {
 		return err

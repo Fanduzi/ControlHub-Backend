@@ -2,6 +2,7 @@ package agentbridge
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -34,11 +36,98 @@ func TestHelperFakePiRPC(t *testing.T) {
 		}
 	}
 
+	var agentDir string
+	for i := 0; i < len(os.Args)-1; i++ {
+		if os.Args[i] == "--agent-dir" {
+			agentDir = os.Args[i+1]
+			break
+		}
+	}
+
+	var migratedInEphemeral bool
+	if os.Getenv("FAKE_PI_MIGRATE_LEGACY_SETTINGS") == "1" && agentDir != "" {
+		settingsPath := filepath.Join(agentDir, "settings.json")
+		if rawSettings, err := os.ReadFile(settingsPath); err == nil {
+			var doc map[string]any
+			if json.Unmarshal(rawSettings, &doc) == nil {
+				if apiKeys, ok := doc["apiKeys"]; ok {
+					delete(doc, "apiKeys")
+					if rewritten, err := json.MarshalIndent(doc, "", "  "); err == nil {
+						_ = os.WriteFile(settingsPath, rewritten, 0o600)
+					}
+					if authRaw, err := json.Marshal(map[string]any{"migratedApiKeys": apiKeys}); err == nil {
+						_ = os.WriteFile(filepath.Join(agentDir, "auth.json"), authRaw, 0o600)
+					}
+					migratedInEphemeral = true
+				}
+			}
+		}
+	}
+
 	if dumpPath := os.Getenv("FAKE_PI_DUMP"); dumpPath != "" {
+		type stagedFileDump struct {
+			Content   string `json:"content"`
+			Perm      uint32 `json:"perm"`
+			IsRegular bool   `json:"isRegular"`
+		}
+		var mcpJSON string
+		var agentDirPerm uint32
+		var mcpJSONPerm uint32
+		symlinks := map[string]string{}
+		copiedFiles := map[string]stagedFileDump{}
+		if agentDir != "" {
+			if info, err := os.Stat(agentDir); err == nil {
+				agentDirPerm = uint32(info.Mode().Perm())
+			}
+			mcpFile := filepath.Join(agentDir, "mcp.json")
+			if raw, err := os.ReadFile(mcpFile); err == nil {
+				mcpJSON = string(raw)
+			}
+			if info, err := os.Stat(mcpFile); err == nil {
+				mcpJSONPerm = uint32(info.Mode().Perm())
+			}
+			allProfileFiles := append([]string{piAuthUserConfigFile}, piCopiedUserConfigFiles...)
+			for _, name := range allProfileFiles {
+				p := filepath.Join(agentDir, name)
+				linfo, lerr := os.Lstat(p)
+				if lerr != nil {
+					continue
+				}
+				if linfo.Mode()&os.ModeSymlink != 0 {
+					if target, err := os.Readlink(p); err == nil {
+						symlinks[name] = target
+					}
+					continue
+				}
+				raw, _ := os.ReadFile(p)
+				copiedFiles[name] = stagedFileDump{
+					Content:   string(raw),
+					Perm:      uint32(linfo.Mode().Perm()),
+					IsRegular: linfo.Mode().IsRegular(),
+				}
+			}
+		}
 		payload, _ := json.Marshal(struct {
-			Args []string `json:"args"`
-			Env  []string `json:"env"`
-		}{Args: os.Args[1:], Env: os.Environ()})
+			Args                []string                  `json:"args"`
+			Env                 []string                  `json:"env"`
+			AgentDir            string                    `json:"agentDir,omitempty"`
+			AgentDirPerm        uint32                    `json:"agentDirPerm,omitempty"`
+			MCPJSON             string                    `json:"mcpJson,omitempty"`
+			MCPJSONPerm         uint32                    `json:"mcpJsonPerm,omitempty"`
+			Symlinks            map[string]string         `json:"symlinks,omitempty"`
+			CopiedFiles         map[string]stagedFileDump `json:"copiedFiles,omitempty"`
+			MigratedInEphemeral bool                      `json:"migratedInEphemeral,omitempty"`
+		}{
+			Args:                os.Args[1:],
+			Env:                 os.Environ(),
+			AgentDir:            agentDir,
+			AgentDirPerm:        agentDirPerm,
+			MCPJSON:             mcpJSON,
+			MCPJSONPerm:         mcpJSONPerm,
+			Symlinks:            symlinks,
+			CopiedFiles:         copiedFiles,
+			MigratedInEphemeral: migratedInEphemeral,
+		})
 		_ = os.WriteFile(dumpPath, payload, 0o600)
 	}
 
@@ -788,6 +877,479 @@ func TestPiAdapterDispositionHandledAndFallbacksAndAbortAndExtensionUI(t *testin
 		case <-closedCh:
 		case <-time.After(5 * time.Second):
 			t.Fatal("expected OnTransportClosed on unexpected Pi crash")
+		}
+	})
+}
+
+func TestPiAdapterNativeMCPIsolatedAgentDirAndCleanup(t *testing.T) {
+	wsDir := canonicalTempDir(t)
+	baseAgentDir := t.TempDir()
+	for name, content := range map[string]string{
+		"auth.json":        `{"provider":"openai"}`,
+		"settings.json":    `{"theme":"dark"}`,
+		"models.json":      `{"default":"gpt-5.4"}`,
+		"keybindings.json": `{}`,
+		"mcp.json":         `{"mcpServers":{"user_existing":{"command":"echo"}}}`,
+	} {
+		if err := os.WriteFile(filepath.Join(baseAgentDir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	dumpPath := filepath.Join(t.TempDir(), "pi-mcp-spawn.json")
+	promptsPath := filepath.Join(t.TempDir(), "pi-mcp-prompts.txt")
+	const secretTok = "chmp_pi_native_mcp_secret_987654321"
+	const mcpURL = "http://127.0.0.1:18780"
+
+	t.Setenv("PI_CODING_AGENT_DIR", baseAgentDir)
+	t.Setenv("CONTROLHUB_PERSONAL_TOKEN", secretTok)
+
+	rt := newFakePiRuntime(t, "handled",
+		"FAKE_PI_DUMP="+dumpPath,
+		"FAKE_PI_PROMPTS="+promptsPath,
+	)
+
+	handle, err := rt.StartSession(context.Background(), SessionStartRequest{
+		SessionID:          "sess_pi_mcp_1",
+		WorkspaceDir:       wsDir,
+		EphemeralWorkspace: true,
+		Action:             ActionConsoleAssistant,
+		Context:            json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"page_assistant","subject":{"pageTitle":"Query Workbench"}}`),
+		MCPConfig: MCPConfig{
+			Command:               "/usr/local/bin/controlhub-mcp",
+			URL:                   mcpURL,
+			PersonalToken:         secretTok,
+			AllowInsecureLoopback: true,
+		}.WithAllowedTools(MCPToolsForAction(ActionConsoleAssistant)),
+	}, CallbackFuncs{})
+	if err != nil {
+		t.Fatalf("StartSession with MCP: %v", err)
+	}
+
+	// Execute one turn so we can also assert the isolated MCP server name in developer instructions.
+	if _, err := handle.StartTurn(context.Background(), TurnStartRequest{TurnID: "t1", Prompt: "inspect tables"}); err != nil {
+		_ = handle.Close(context.Background())
+		t.Fatalf("StartTurn: %v", err)
+	}
+
+	rawDump, err := os.ReadFile(dumpPath)
+	if err != nil {
+		_ = handle.Close(context.Background())
+		t.Fatalf("read spawn dump: %v", err)
+	}
+	var dump struct {
+		Args         []string          `json:"args"`
+		Env          []string          `json:"env"`
+		AgentDir     string            `json:"agentDir"`
+		AgentDirPerm uint32            `json:"agentDirPerm"`
+		MCPJSON      string            `json:"mcpJson"`
+		MCPJSONPerm  uint32            `json:"mcpJsonPerm"`
+		Symlinks     map[string]string `json:"symlinks"`
+		CopiedFiles  map[string]struct {
+			Content   string `json:"content"`
+			Perm      uint32 `json:"perm"`
+			IsRegular bool   `json:"isRegular"`
+		} `json:"copiedFiles"`
+	}
+	if err := json.Unmarshal(rawDump, &dump); err != nil {
+		_ = handle.Close(context.Background())
+		t.Fatal(err)
+	}
+
+	if dump.AgentDir == "" || dump.AgentDir == baseAgentDir || !strings.Contains(filepath.Base(dump.AgentDir), "controlhub-pi-agent-") {
+		_ = handle.Close(context.Background())
+		t.Fatalf("expected ephemeral controlhub-pi-agent-* --agent-dir, got %q", dump.AgentDir)
+	}
+	if !slices.Contains(dump.Args, "--no-builtin-tools") {
+		_ = handle.Close(context.Background())
+		t.Fatalf("ephemeral workspace with MCP must keep --no-builtin-tools: %v", dump.Args)
+	}
+	if runtime.GOOS != "windows" && dump.AgentDirPerm != 0o700 {
+		_ = handle.Close(context.Background())
+		t.Fatalf("ephemeral --agent-dir perm = %o, want 0700", dump.AgentDirPerm)
+	}
+	if runtime.GOOS != "windows" && dump.MCPJSONPerm != 0o600 {
+		_ = handle.Close(context.Background())
+		t.Fatalf("ephemeral mcp.json perm = %o, want 0600", dump.MCPJSONPerm)
+	}
+
+	// Verify auth.json is symlinked (preserving OAuth token refreshes), while
+	// settings.json, models.json, and keybindings.json are private 0600 regular copies.
+	wantAuthTarget, _ := filepath.Abs(filepath.Join(baseAgentDir, piAuthUserConfigFile))
+	if dump.Symlinks[piAuthUserConfigFile] != wantAuthTarget {
+		_ = handle.Close(context.Background())
+		t.Fatalf("symlink %s = %q, want %q", piAuthUserConfigFile, dump.Symlinks[piAuthUserConfigFile], wantAuthTarget)
+	}
+	wantCopies := map[string]string{
+		"settings.json":    `{"theme":"dark"}`,
+		"models.json":      `{"default":"gpt-5.4"}`,
+		"keybindings.json": `{}`,
+	}
+	for name, wantContent := range wantCopies {
+		if _, isSym := dump.Symlinks[name]; isSym {
+			_ = handle.Close(context.Background())
+			t.Fatalf("%s must be copied, not symlinked", name)
+		}
+		got, ok := dump.CopiedFiles[name]
+		if !ok || !got.IsRegular || got.Content != wantContent {
+			_ = handle.Close(context.Background())
+			t.Fatalf("copied %s = %+v (ok=%v), want regular copy %q", name, got, ok, wantContent)
+		}
+		if runtime.GOOS != "windows" && got.Perm != 0o600 {
+			_ = handle.Close(context.Background())
+			t.Fatalf("copied %s perm = %o, want 0600", name, got.Perm)
+		}
+	}
+
+	// ZERO raw secrets or URLs written to mcp.json!
+	if strings.Contains(dump.MCPJSON, secretTok) || strings.Contains(dump.MCPJSON, mcpURL) {
+		_ = handle.Close(context.Background())
+		t.Fatalf("mcp.json leaked raw token or URL:\n%s", dump.MCPJSON)
+	}
+	var parsedMCP struct {
+		MCPServers map[string]struct {
+			Command  string            `json:"command"`
+			Args     []string          `json:"args"`
+			Env      map[string]string `json:"env"`
+			Exposure string            `json:"exposure"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal([]byte(dump.MCPJSON), &parsedMCP); err != nil {
+		_ = handle.Close(context.Background())
+		t.Fatalf("parse mcp.json: %v\n%s", err, dump.MCPJSON)
+	}
+	if len(parsedMCP.MCPServers) != 1 {
+		_ = handle.Close(context.Background())
+		t.Fatalf("expected exactly 1 MCP server entry, got %+v", parsedMCP.MCPServers)
+	}
+	var serverName, tokenEnvName, urlEnvName string
+	for name, srv := range parsedMCP.MCPServers {
+		serverName = name
+		if !strings.HasPrefix(name, "controlhub_bridge_") {
+			t.Fatalf("unexpected MCP server name %q", name)
+		}
+		if srv.Command != "/usr/local/bin/controlhub-mcp" || srv.Exposure != "direct" {
+			t.Fatalf("unexpected MCP server config: %+v", srv)
+		}
+		if !slices.Contains(srv.Args, "--allow-insecure-loopback") {
+			t.Fatalf("expected --allow-insecure-loopback in args: %v", srv.Args)
+		}
+		for _, a := range srv.Args {
+			if strings.HasPrefix(a, "--allowed-tools") {
+				t.Fatalf("console_assistant must not restrict --allowed-tools: %v", srv.Args)
+			}
+			if strings.HasPrefix(a, "--token-env=") {
+				tokenEnvName = strings.TrimPrefix(a, "--token-env=")
+			}
+			if strings.HasPrefix(a, "--url-env=") {
+				urlEnvName = strings.TrimPrefix(a, "--url-env=")
+			}
+		}
+		if tokenEnvName == "" || urlEnvName == "" {
+			t.Fatalf("missing --token-env/--url-env in args: %v", srv.Args)
+		}
+		if srv.Env[tokenEnvName] != "${"+tokenEnvName+"}" || srv.Env[urlEnvName] != "${"+urlEnvName+"}" {
+			t.Fatalf("expected ${ENV} interpolation in mcp.json env, got %+v", srv.Env)
+		}
+	}
+
+	// Real secret values passed ONLY through isolated child env vars.
+	var sawTokenEnv, sawURLEnv bool
+	for _, e := range dump.Env {
+		if strings.HasPrefix(e, "CONTROLHUB_PERSONAL_TOKEN=") {
+			t.Fatalf("raw CONTROLHUB_PERSONAL_TOKEN leaked into Pi env: %s", e)
+		}
+		if e == tokenEnvName+"="+secretTok {
+			sawTokenEnv = true
+		}
+		if e == urlEnvName+"="+mcpURL {
+			sawURLEnv = true
+		}
+	}
+	if !sawTokenEnv || !sawURLEnv {
+		t.Fatalf("missing isolated env vars in child env: token=%v url=%v", sawTokenEnv, sawURLEnv)
+	}
+
+	// Developer instructions on first turn reference the exact isolated server name.
+	rawPrompts, err := os.ReadFile(promptsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawPrompts), serverName) || !strings.Contains(string(rawPrompts), "console_assistant") {
+		t.Fatalf("expected developer instructions with %q and console_assistant, got:\n%s", serverName, string(rawPrompts))
+	}
+
+	// Close() must clean up the ephemeral --agent-dir while leaving baseAgentDir untouched.
+	if err := handle.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := os.Stat(dump.AgentDir); !os.IsNotExist(err) {
+		t.Fatalf("ephemeral --agent-dir %q was not cleaned up on Close(), stat err=%v", dump.AgentDir, err)
+	}
+	origMCP, err := os.ReadFile(filepath.Join(baseAgentDir, "mcp.json"))
+	if err != nil || !strings.Contains(string(origMCP), "user_existing") {
+		t.Fatalf("base Pi agent dir mcp.json was mutated or removed: err=%v content=%q", err, string(origMCP))
+	}
+	if _, err := os.Stat(filepath.Join(baseAgentDir, "auth.json")); err != nil {
+		t.Fatalf("base Pi agent dir auth.json missing after cleanup: %v", err)
+	}
+}
+
+func TestPiAdapterLegacySettingsMigrationPreservesBaseSettingsByteForByte(t *testing.T) {
+	wsDir := canonicalTempDir(t)
+	baseAgentDir := t.TempDir()
+	origSettings := []byte("{\n  \"theme\": \"dark\",\n  \"apiKeys\": {\n    \"openai\": \"sk-legacy-synthetic-test-key\"\n  }\n}\n")
+	settingsPath := filepath.Join(baseAgentDir, "settings.json")
+	if err := os.WriteFile(settingsPath, origSettings, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dumpPath := filepath.Join(t.TempDir(), "pi-legacy-dump.json")
+	t.Setenv("PI_CODING_AGENT_DIR", baseAgentDir)
+
+	rt := newFakePiRuntime(t, "handled",
+		"FAKE_PI_DUMP="+dumpPath,
+		"FAKE_PI_MIGRATE_LEGACY_SETTINGS=1",
+	)
+
+	handle, err := rt.StartSession(context.Background(), SessionStartRequest{
+		SessionID:          "sess_pi_legacy_1",
+		WorkspaceDir:       wsDir,
+		EphemeralWorkspace: true,
+		Action:             ActionConsoleAssistant,
+		Context:            json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"page_assistant"}`),
+		MCPConfig: MCPConfig{
+			Command:               "/usr/local/bin/controlhub-mcp",
+			URL:                   "http://127.0.0.1:18780",
+			PersonalToken:         "chmp_pi_legacy_migration_test",
+			AllowInsecureLoopback: true,
+		},
+	}, CallbackFuncs{})
+	if err != nil {
+		t.Fatalf("StartSession with legacy settings: %v", err)
+	}
+
+	rawDump, err := os.ReadFile(dumpPath)
+	if err != nil {
+		_ = handle.Close(context.Background())
+		t.Fatalf("read dump: %v", err)
+	}
+	var dump struct {
+		AgentDir            string            `json:"agentDir"`
+		Symlinks            map[string]string `json:"symlinks"`
+		MigratedInEphemeral bool              `json:"migratedInEphemeral"`
+	}
+	if err := json.Unmarshal(rawDump, &dump); err != nil {
+		_ = handle.Close(context.Background())
+		t.Fatal(err)
+	}
+	if !dump.MigratedInEphemeral {
+		_ = handle.Close(context.Background())
+		t.Fatal("expected fake Pi startup migration to execute against ephemeral settings.json")
+	}
+	if _, isSym := dump.Symlinks["settings.json"]; isSym {
+		_ = handle.Close(context.Background())
+		t.Fatal("settings.json must never be symlinked into ephemeral agent dir")
+	}
+
+	// Base settings.json must remain byte-for-byte untouched while running AND after Close().
+	afterStart, err := os.ReadFile(settingsPath)
+	if err != nil {
+		_ = handle.Close(context.Background())
+		t.Fatalf("read base settings.json after start: %v", err)
+	}
+	if !bytes.Equal(afterStart, origSettings) {
+		_ = handle.Close(context.Background())
+		t.Fatalf("base settings.json mutated on start:\ngot:  %q\nwant: %q", string(afterStart), string(origSettings))
+	}
+
+	if err := handle.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := os.Stat(dump.AgentDir); !os.IsNotExist(err) {
+		t.Fatalf("ephemeral agent dir %q was not removed on Close(): err=%v", dump.AgentDir, err)
+	}
+	afterClose, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatalf("read base settings.json after close: %v", err)
+	}
+	if !bytes.Equal(afterClose, origSettings) {
+		t.Fatalf("base settings.json mutated after close:\ngot:  %q\nwant: %q", string(afterClose), string(origSettings))
+	}
+	if _, err := os.Stat(filepath.Join(baseAgentDir, "auth.json")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected auth.json created in base agent dir: err=%v", err)
+	}
+}
+
+func TestPiAdapterEphemeralAgentDirSymlinkFallbackAndErrorCleanup(t *testing.T) {
+	iso, err := newMCPIsolation()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mcpCfg := MCPConfig{
+		Command:               "/usr/local/bin/controlhub-mcp",
+		URL:                   "http://127.0.0.1:18780",
+		PersonalToken:         "chmp_pi_fallback_test_token",
+		AllowInsecureLoopback: true,
+	}
+
+	t.Run("symlink_failure_falls_back_to_private_0600_copy", func(t *testing.T) {
+		baseDir := t.TempDir()
+		authBytes := []byte(`{"oauth":{"refresh_token":"tok_123"}}`)
+		settingsBytes := []byte(`{"theme":"light"}`)
+		if err := os.WriteFile(filepath.Join(baseDir, "auth.json"), authBytes, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(baseDir, "settings.json"), settingsBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		failSymlink := func(string, string) error {
+			return os.ErrPermission
+		}
+		dir, err := preparePiEphemeralAgentDirWith(baseDir, mcpCfg, iso, failSymlink)
+		if err != nil {
+			t.Fatalf("preparePiEphemeralAgentDirWith fallback failed: %v", err)
+		}
+		defer func() { _ = os.RemoveAll(dir) }()
+
+		for name, want := range map[string][]byte{
+			"auth.json":     authBytes,
+			"settings.json": settingsBytes,
+		} {
+			p := filepath.Join(dir, name)
+			info, err := os.Lstat(p)
+			if err != nil {
+				t.Fatalf("lstat %s: %v", name, err)
+			}
+			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				t.Fatalf("%s must be a regular copied file on symlink failure, mode=%v", name, info.Mode())
+			}
+			if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+				t.Fatalf("%s perm = %o, want 0600", name, info.Mode().Perm())
+			}
+			got, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatalf("read %s: %v", name, err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("%s content = %q, want %q", name, string(got), string(want))
+			}
+		}
+
+		// End-to-end StartSession with symlink fallback enabled also succeeds and cleans up.
+		wsDir := canonicalTempDir(t)
+		dumpPath := filepath.Join(t.TempDir(), "pi-fallback-dump.json")
+		t.Setenv("PI_CODING_AGENT_DIR", baseDir)
+		rt := newFakePiRuntime(t, "handled", "FAKE_PI_DUMP="+dumpPath)
+		rt.symlinkFn = failSymlink
+
+		handle, err := rt.StartSession(context.Background(), SessionStartRequest{
+			SessionID:          "sess_pi_fallback",
+			WorkspaceDir:       wsDir,
+			EphemeralWorkspace: true,
+			Action:             ActionConsoleAssistant,
+			Context:            json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"page_assistant"}`),
+			MCPConfig:          mcpCfg,
+		}, CallbackFuncs{})
+		if err != nil {
+			t.Fatalf("StartSession with symlink fallback: %v", err)
+		}
+		rawDump, err := os.ReadFile(dumpPath)
+		if err != nil {
+			_ = handle.Close(context.Background())
+			t.Fatal(err)
+		}
+		var dump struct {
+			AgentDir    string            `json:"agentDir"`
+			Symlinks    map[string]string `json:"symlinks"`
+			CopiedFiles map[string]struct {
+				Content   string `json:"content"`
+				Perm      uint32 `json:"perm"`
+				IsRegular bool   `json:"isRegular"`
+			} `json:"copiedFiles"`
+		}
+		if err := json.Unmarshal(rawDump, &dump); err != nil {
+			_ = handle.Close(context.Background())
+			t.Fatal(err)
+		}
+		if len(dump.Symlinks) != 0 {
+			_ = handle.Close(context.Background())
+			t.Fatalf("expected zero symlinks on fallback, got %+v", dump.Symlinks)
+		}
+		if got := dump.CopiedFiles["auth.json"]; !got.IsRegular || got.Content != string(authBytes) {
+			_ = handle.Close(context.Background())
+			t.Fatalf("expected fallback copied auth.json, got %+v", got)
+		}
+		if err := handle.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(dump.AgentDir); !os.IsNotExist(err) {
+			t.Fatalf("ephemeral agent dir not removed after fallback Close(): err=%v", err)
+		}
+	})
+
+	t.Run("non_regular_profile_entry_errors_and_cleans_up_temp_dir", func(t *testing.T) {
+		for _, badName := range []string{"auth.json", "settings.json"} {
+			t.Run(badName, func(t *testing.T) {
+				isolatedTmp := t.TempDir()
+				t.Setenv("TMPDIR", isolatedTmp)
+				baseDir := t.TempDir()
+				if err := os.Mkdir(filepath.Join(baseDir, badName), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if dir, err := preparePiEphemeralAgentDirWith(baseDir, mcpCfg, iso, os.Symlink); err == nil {
+					_ = os.RemoveAll(dir)
+					t.Fatalf("expected error when %s is a directory", badName)
+				}
+				entries, err := os.ReadDir(isolatedTmp)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(entries) != 0 {
+					t.Fatalf("temp dir leaked after error for %s: %v", badName, entries)
+				}
+			})
+		}
+	})
+
+	t.Run("unreadable_profile_file_errors_and_cleans_up_temp_dir", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("POSIX chmod 0000 read-error check requires non-root Unix")
+		}
+		for _, tc := range []struct {
+			name      string
+			file      string
+			symlinkFn func(string, string) error
+		}{
+			{"unreadable_settings", "settings.json", os.Symlink},
+			{"unreadable_auth_on_symlink_fallback", "auth.json", func(string, string) error { return os.ErrPermission }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				isolatedTmp := t.TempDir()
+				t.Setenv("TMPDIR", isolatedTmp)
+				baseDir := t.TempDir()
+				p := filepath.Join(baseDir, tc.file)
+				if err := os.WriteFile(p, []byte(`{}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(p, 0o000); err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = os.Chmod(p, 0o600) }()
+
+				if dir, err := preparePiEphemeralAgentDirWith(baseDir, mcpCfg, iso, tc.symlinkFn); err == nil {
+					_ = os.RemoveAll(dir)
+					t.Fatalf("expected real I/O error reading %s", tc.file)
+				}
+				entries, err := os.ReadDir(isolatedTmp)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(entries) != 0 {
+					t.Fatalf("temp dir leaked after I/O error: %v", entries)
+				}
+			})
 		}
 	})
 }

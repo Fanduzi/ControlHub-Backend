@@ -174,14 +174,17 @@ jobs:
           )
           for goarch in "${windows_arches[@]}"; do
             stage="$(mktemp -d)"
-            echo "Building controlhub-agent-bridge for windows/${goarch}..."
+            echo "Building controlhub-agent-bridge and controlhub-mcp for windows/${goarch}..."
             CGO_ENABLED=0 GOOS=windows GOARCH="${goarch}" \
               go build -trimpath -ldflags="-s -w" \
               -o "${stage}/controlhub-agent-bridge.exe" ./cmd/controlhub-agent-bridge
+            CGO_ENABLED=0 GOOS=windows GOARCH="${goarch}" \
+              go build -trimpath -ldflags="-s -w" \
+              -o "${stage}/controlhub-mcp.exe" ./cmd/controlhub-mcp
             cp LICENSE README.md "${stage}/"
             archive="dist-release/controlhub-agent-bridge_${tag}_windows_${goarch}.zip"
             archive_abs="$(pwd)/${archive}"
-            (cd "${stage}" && zip -q "${archive_abs}" controlhub-agent-bridge.exe LICENSE README.md)
+            (cd "${stage}" && zip -q "${archive_abs}" controlhub-agent-bridge.exe controlhub-mcp.exe LICENSE README.md)
             rm -rf "${stage}"
             ls -lh "${archive}"
           done

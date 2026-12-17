@@ -48,7 +48,11 @@ func TestV1130AvatarCookieSyncAndPublicBridgeInstallRoutes(t *testing.T) {
 			_, _ = w.Write([]byte("Write-Host ok\n"))
 		case r.Method == http.MethodGet && r.URL.Path == "/agent-bridge/binary/darwin/arm64":
 			w.Header().Set("Content-Type", "application/octet-stream")
-			_, _ = w.Write([]byte("BINARYDATA"))
+			if r.URL.Query().Get("component") == "mcp" {
+				_, _ = w.Write([]byte("MCPBINARYDATA"))
+			} else {
+				_, _ = w.Write([]byte("BINARYDATA"))
+			}
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -142,6 +146,7 @@ func TestV1130AvatarCookieSyncAndPublicBridgeInstallRoutes(t *testing.T) {
 		{"/agent-bridge/install.sh", "#!/bin/sh"},
 		{"/agent-bridge/install.ps1", "Write-Host"},
 		{"/agent-bridge/binary/darwin/arm64", "BINARYDATA"},
+		{"/agent-bridge/binary/darwin/arm64?component=mcp", "MCPBINARYDATA"},
 	} {
 		req := httptest.NewRequest(http.MethodGet, testLocalOrigin+tc.path, nil)
 		req.Header.Set("Accept", "text/html, */*")

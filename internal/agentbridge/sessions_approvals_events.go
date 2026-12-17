@@ -123,13 +123,14 @@ func (s *managedSession) emitInternal(ev BridgeEvent) {
 	if ev.Timestamp.IsZero() {
 		ev.Timestamp = s.manager.now().UTC()
 	}
+	redactor := s.manager.currentRedactor()
 	ev.SessionID = s.id
-	ev.TurnID = s.manager.redactor.scrubString(ev.TurnID)
+	ev.TurnID = redactor.scrubString(ev.TurnID)
 	ev.StreamSource = ""
 	if len(ev.Payload) == 0 {
 		ev.Payload = json.RawMessage(`{}`)
 	} else {
-		ev.Payload = s.manager.redactor.scrubJSON(ev.Payload)
+		ev.Payload = redactor.scrubJSON(ev.Payload)
 	}
 	s.hub.Publish(ev)
 }
@@ -222,11 +223,12 @@ func (s *managedSession) requestApproval(ctx context.Context, req ApprovalReques
 		return ApprovalDecision{Decision: ApprovalCancel}, ErrApprovalCanceled
 	}
 	turnID := s.activeTurnID
+	redactor := s.manager.currentRedactor()
 	opts := make([]ApprovalOption, len(req.Options))
 	rawOptionIDs := make(map[string]string, len(req.Options))
 	for i, opt := range req.Options {
 		publicOptID := fmt.Sprintf("opt-%d", i+1)
-		opts[i] = ApprovalOption{OptionID: publicOptID, Name: s.manager.redactor.scrubString(opt.Name), Kind: opt.Kind}
+		opts[i] = ApprovalOption{OptionID: publicOptID, Name: redactor.scrubString(opt.Name), Kind: opt.Kind}
 		rawOptionIDs[publicOptID] = opt.OptionID
 	}
 

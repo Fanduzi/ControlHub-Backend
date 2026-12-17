@@ -12,9 +12,10 @@ import (
 )
 
 const (
-	ProtocolVersion = "controlhub.agent-bridge/v1"
-	BridgeVersion   = "v1.13.0"
-	ContextSchemaV1 = "controlhub.agent-context/v1"
+	ProtocolVersion        = "controlhub.agent-bridge/v1"
+	BridgeVersion          = "v1.13.1"
+	ContextSchemaV1        = "controlhub.agent-context/v1"
+	ControlHubMCPToolCount = 36
 
 	DefaultListenAddr         = "127.0.0.1:4318"
 	DefaultPairingTTL         = 10 * time.Minute
@@ -43,6 +44,7 @@ const (
 	ActionInvestigationDraft Action = "investigation_draft"
 	ActionTopologyQA         Action = "topology_qa"
 	ActionIncidentTriage     Action = "incident_triage"
+	ActionConsoleAssistant   Action = "console_assistant"
 )
 
 type ContextKind string
@@ -55,6 +57,7 @@ const (
 	ContextKindSavedInvestigation   ContextKind = "saved_investigation"
 	ContextKindTopology             ContextKind = "topology"
 	ContextKindIncident             ContextKind = "incident"
+	ContextKindPageAssistant        ContextKind = "page_assistant"
 )
 
 type EventType string
@@ -122,7 +125,9 @@ type BridgeEvent struct {
 }
 
 // MCPConfig holds validated local controlhub-mcp launch parameters.
-// PersonalToken stays strictly inside process memory and is never serialized.
+// PersonalToken is omitted from JSON serialization and HTTP/SSE responses; when
+// persistent MCP configuration is enabled, SaveMCPEnvFile writes it only to the
+// local owner-only (0600) mcp.env file.
 type MCPConfig struct {
 	Command               string   `json:"-"`
 	Args                  []string `json:"-"`
@@ -158,6 +163,10 @@ func MCPToolsForAction(action Action) []string {
 			"list_investigations", "get_investigation",
 			"get_postmortem_draft", "save_postmortem_draft",
 		}
+	case ActionConsoleAssistant:
+		// nil leaves --allowed-tools unset so controlhub-mcp exposes all 36 governed
+		// read-only and draft tools (strictly enforced server-side by personal token scopes).
+		return nil
 	default:
 		return nil
 	}
@@ -305,11 +314,14 @@ type WorkspaceInfo struct {
 }
 
 type BridgeCapabilities struct {
-	ProtocolVersion string          `json:"protocolVersion"`
-	BridgeVersion   string          `json:"bridgeVersion"`
-	MCPConfigured   bool            `json:"mcpConfigured"`
-	Adapters        []AdapterInfo   `json:"adapters"`
-	Workspaces      []WorkspaceInfo `json:"workspaces"`
+	ProtocolVersion      string          `json:"protocolVersion"`
+	BridgeVersion        string          `json:"bridgeVersion"`
+	MCPConfigured        bool            `json:"mcpConfigured"`
+	MCPToolCount         int             `json:"mcpToolCount,omitempty"`
+	MCPBinaryAvailable   bool            `json:"mcpBinaryAvailable"`
+	MCPUnavailableReason string          `json:"mcpUnavailableReason,omitempty"`
+	Adapters             []AdapterInfo   `json:"adapters"`
+	Workspaces           []WorkspaceInfo `json:"workspaces"`
 }
 
 type ErrorResponse struct {

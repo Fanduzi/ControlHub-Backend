@@ -223,7 +223,7 @@ func (e *SchedulerExecutors) runActiveHealthProbe(ctx context.Context, job model
 		Now:       func() time.Time { return e.clock.Now().UTC() },
 		RootCAs:   e.tlsRootCAs,
 		Limiter:   e.hostLimiter,
-		UserAgent: "ControlHub-Builtin-Scheduler/1.13.0",
+		UserAgent: "ControlHub-Builtin-Scheduler/1.13.1",
 	}
 
 	workers := e.concurrency
