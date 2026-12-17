@@ -11,11 +11,31 @@ import (
 	"github.com/fan/controlhub/internal/pgsql"
 )
 
+// PGRepackDirectiveOptions captures explicitly specified flags parsed from a
+// controlled `pg_repack` CLI directive (e.g. `pg_repack --table public.orders
+// --only-indexes --wait-timeout 10 --jobs 3 --no-kill-backend`).
+type PGRepackDirectiveOptions struct {
+	IsCLIDirective bool
+	OnlyIndexes    *bool
+	WaitTimeoutSec *uint32
+	Jobs           *uint32
+	NoKillBackend  *bool
+}
+
 // ParsePGRepackTarget extracts and strictly validates the single PostgreSQL
 // target ("schema"."table") from an explicit pgRepackOptions.targetTable and/or
 // controlled SQL / pg_repack directive text before live metadata inspection.
 func ParsePGRepackTarget(databaseName, defaultSchema, rawSQL, explicitTarget string) (ParsedDDLTarget, error) {
-	normDefaultSchema := strings.TrimSpace(defaultSchema)
+	target, _, err := ParsePGRepackInput(databaseName, defaultSchema, rawSQL, explicitTarget)
+	return target, err
+}
+
+// ParsePGRepackInput extracts and strictly validates the single PostgreSQL
+// target ("schema"."table") together with any supported CLI directive options
+// (`--only-indexes`, `--wait-timeout`, `--jobs`, `--no-kill-backend`). Unknown
+// or unconsumed directive tokens are rejected fail-closed.
+func ParsePGRepackInput(databaseName, defaultSchema, rawSQL, explicitTarget string) (ParsedDDLTarget, *PGRepackDirectiveOptions, error) {
+	normDefaultSchema := defaultSchema
 	if normDefaultSchema == "" {
 		normDefaultSchema = "public"
 	}
@@ -28,7 +48,7 @@ func ParsePGRepackTarget(databaseName, defaultSchema, rawSQL, explicitTarget str
 	if strings.TrimSpace(explicitTarget) != "" {
 		s, t, err := parsePGQualifiedRelation(explicitTarget, normDefaultSchema)
 		if err != nil {
-			return ParsedDDLTarget{}, err
+			return ParsedDDLTarget{}, nil, err
 		}
 		hasExplicit = true
 		expSchema = s
@@ -39,26 +59,28 @@ func ParsePGRepackTarget(databaseName, defaultSchema, rawSQL, explicitTarget str
 		hasSQL   bool
 		sqlSch   string
 		sqlTable string
+		dirOpts  *PGRepackDirectiveOptions
 	)
 	if strings.TrimSpace(rawSQL) != "" {
-		s, t, err := parsePGRepackTargetFromSQL(rawSQL, normDefaultSchema)
+		s, t, opts, err := parsePGRepackTargetAndOptionsFromSQL(rawSQL, normDefaultSchema)
 		if err != nil {
-			return ParsedDDLTarget{}, err
+			return ParsedDDLTarget{}, nil, err
 		}
 		hasSQL = true
 		sqlSch = s
 		sqlTable = t
+		dirOpts = opts
 	}
 
 	if !hasExplicit && !hasSQL {
-		return ParsedDDLTarget{}, fmt.Errorf("%w: pg_repack requires a single target PostgreSQL table", ErrPlanRejected)
+		return ParsedDDLTarget{}, nil, fmt.Errorf("%w: pg_repack requires a single target PostgreSQL table", ErrPlanRejected)
 	}
 
 	finalSchema := expSchema
 	finalTable := expTable
 	if hasExplicit && hasSQL {
 		if expSchema != sqlSch || expTable != sqlTable {
-			return ParsedDDLTarget{}, fmt.Errorf("%w: pgRepackOptions.targetTable %q.%q does not match SQL target %q.%q", ErrPlanRejected, expSchema, expTable, sqlSch, sqlTable)
+			return ParsedDDLTarget{}, nil, fmt.Errorf("%w: pgRepackOptions.targetTable %q.%q does not match SQL target %q.%q", ErrPlanRejected, expSchema, expTable, sqlSch, sqlTable)
 		}
 	} else if hasSQL {
 		finalSchema = sqlSch
@@ -66,11 +88,11 @@ func ParsePGRepackTarget(databaseName, defaultSchema, rawSQL, explicitTarget str
 	}
 
 	if isForbiddenPGSystemSchema(finalSchema) {
-		return ParsedDDLTarget{}, fmt.Errorf("%w: system schema %q is forbidden for pg_repack", ErrPlanRejected, finalSchema)
+		return ParsedDDLTarget{}, nil, fmt.Errorf("%w: system schema %q is forbidden for pg_repack", ErrPlanRejected, finalSchema)
 	}
 	quotedTarget, ok := model.FormatPGRepackTarget(finalSchema, finalTable)
 	if !ok {
-		return ParsedDDLTarget{}, fmt.Errorf("%w: invalid PostgreSQL target table identifier", ErrPlanRejected)
+		return ParsedDDLTarget{}, nil, fmt.Errorf("%w: invalid PostgreSQL target table identifier", ErrPlanRejected)
 	}
 
 	return ParsedDDLTarget{
@@ -79,7 +101,7 @@ func ParsePGRepackTarget(databaseName, defaultSchema, rawSQL, explicitTarget str
 		TableName:    finalTable,
 		ObjectName:   quotedTarget,
 		DDLSubKind:   model.SQLExecModePGRepack,
-	}, nil
+	}, dirOpts, nil
 }
 
 // IsPGRepackDirectiveText reports whether rawSQL is a non-SQL pg_repack
@@ -91,12 +113,12 @@ func IsPGRepackDirectiveText(rawSQL string) bool {
 		return false
 	}
 	lower := strings.ToLower(trimmed)
-	if strings.HasPrefix(lower, "pg_repack ") ||
-		strings.HasPrefix(lower, "repack table ") ||
-		strings.HasPrefix(lower, "-- pg_repack") {
+	if hasDirectivePrefix(lower, "pg_repack") ||
+		hasDirectivePrefix(lower, "repack table") ||
+		hasDirectivePrefix(lower, "-- pg_repack") {
 		return true
 	}
-	if _, _, err := parsePGQualifiedRelation(strings.TrimSuffix(trimmed, ";"), "public"); err == nil {
+	if _, _, err := parsePGQualifiedRelation(stripSingleTrailingUnquotedSemicolon(trimmed), "public"); err == nil {
 		return true
 	}
 	return false
@@ -131,9 +153,9 @@ func CompilePGRepackPlan(in CompileInput) ([]model.SQLExecPlanStep, error) {
 		return nil, err
 	}
 
-	schemaName := strings.TrimSpace(in.TableMeta.SchemaName)
+	schemaName := in.TableMeta.SchemaName
 	if schemaName == "" {
-		schemaName = strings.TrimSpace(in.SchemaName)
+		schemaName = in.SchemaName
 	}
 	if schemaName == "" {
 		schemaName = "public"
@@ -216,136 +238,319 @@ func VerifyPGRepackLiveSafety(meta TableSafetyMetadata, bounds model.SQLExecPlan
 	return nil
 }
 
-func parsePGRepackTargetFromSQL(rawSQL, defaultSchema string) (string, string, error) {
+func parsePGRepackTargetAndOptionsFromSQL(rawSQL, defaultSchema string) (string, string, *PGRepackDirectiveOptions, error) {
 	if len(rawSQL) > maxExecSQLBytes {
-		return "", "", fmt.Errorf("%w: SQL exceeds maximum size", ErrPlanRejected)
+		return "", "", nil, fmt.Errorf("%w: SQL exceeds maximum size", ErrPlanRejected)
 	}
 	for i := 0; i < len(rawSQL); i++ {
 		b := rawSQL[i]
 		if b == 0 || (b < 0x20 && b != '\t' && b != '\n' && b != '\r') || b == 0x7f {
-			return "", "", fmt.Errorf("%w: SQL contains forbidden control bytes", ErrPlanRejected)
+			return "", "", nil, fmt.Errorf("%w: SQL contains forbidden control bytes", ErrPlanRejected)
 		}
 	}
 	trimmed := strings.TrimSpace(rawSQL)
 	if trimmed == "" {
-		return "", "", fmt.Errorf("%w: empty pg_repack target", ErrPlanRejected)
+		return "", "", nil, fmt.Errorf("%w: empty pg_repack target", ErrPlanRejected)
 	}
 	lower := strings.ToLower(trimmed)
 
-	// 1. Controlled pg_repack CLI/directive forms (no multi-statement, no shell metachars).
-	if strings.HasPrefix(lower, "-- pg_repack") {
+	// 1. Controlled pg_repack CLI/directive forms (no multi-statement, no shell metachars,
+	// strict option parsing with zero silently discarded trailing tokens).
+	if hasDirectivePrefix(lower, "-- pg_repack") {
 		rest := strings.TrimSpace(trimmed[len("-- pg_repack"):])
-		rest = strings.TrimSpace(strings.TrimSuffix(rest, ";"))
-		if strings.HasPrefix(strings.ToLower(rest), "--table=") {
-			rest = strings.TrimSpace(rest[len("--table="):])
-		} else if strings.HasPrefix(strings.ToLower(rest), "--table ") {
-			rest = strings.TrimSpace(rest[len("--table "):])
-		}
-		if idx := findPGTargetTokenEnd(rest); idx > 0 {
-			rest = strings.TrimSpace(rest[:idx])
-		}
-		return parsePGQualifiedRelation(rest, defaultSchema)
+		return parsePGRepackCLIDirective(rest, defaultSchema, true)
 	}
-	if strings.HasPrefix(lower, "pg_repack ") {
-		rest := strings.TrimSpace(trimmed[len("pg_repack "):])
-		rest = strings.TrimSpace(strings.TrimSuffix(rest, ";"))
-		lowerRest := strings.ToLower(rest)
-		switch {
-		case strings.HasPrefix(lowerRest, "--table="):
-			rest = strings.TrimSpace(rest[len("--table="):])
-		case strings.HasPrefix(lowerRest, "--table "):
-			rest = strings.TrimSpace(rest[len("--table "):])
-		case strings.HasPrefix(lowerRest, "-t "):
-			rest = strings.TrimSpace(rest[len("-t "):])
-		default:
-			return "", "", fmt.Errorf("%w: pg_repack directive must specify --table \"schema\".\"table\"", ErrPlanRejected)
-		}
-		if idx := findPGTargetTokenEnd(rest); idx > 0 {
-			rest = strings.TrimSpace(rest[:idx])
-		}
-		return parsePGQualifiedRelation(rest, defaultSchema)
+	if hasDirectivePrefix(lower, "pg_repack") {
+		rest := strings.TrimSpace(trimmed[len("pg_repack"):])
+		return parsePGRepackCLIDirective(rest, defaultSchema, false)
 	}
-	if strings.HasPrefix(lower, "repack table ") {
-		rest := strings.TrimSpace(trimmed[len("repack table "):])
-		rest = strings.TrimSpace(strings.TrimSuffix(rest, ";"))
-		return parsePGQualifiedRelation(rest, defaultSchema)
+	if hasDirectivePrefix(lower, "repack table") {
+		rest := strings.TrimSpace(trimmed[len("repack table"):])
+		rest = stripSingleTrailingUnquotedSemicolon(rest)
+		s, t, err := parsePGQualifiedRelation(rest, defaultSchema)
+		return s, t, nil, err
 	}
 
-	// 2. Bare qualified/unqualified single relation identifier.
-	if !strings.ContainsAny(trimmed, " \t\n\r") {
-		if s, t, err := parsePGQualifiedRelation(strings.TrimSuffix(trimmed, ";"), defaultSchema); err == nil {
-			return s, t, nil
-		}
+	// 2. Bare qualified/unqualified single relation identifier (including quoted names containing spaces).
+	if s, t, err := parsePGQualifiedRelation(stripSingleTrailingUnquotedSemicolon(trimmed), defaultSchema); err == nil {
+		return s, t, nil, nil
 	}
 
 	// 3. Standard single-table PostgreSQL maintenance statement parsed via pg_query.
 	cleanSQL, err := preValidateSQLText(model.DBExecEnginePostgreSQL, rawSQL)
 	if err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
 	if err := pgsql.EnsureInitialized(); err != nil {
-		return "", "", fmt.Errorf("%w: postgresql parser initialization failed", ErrPlanRejected)
+		return "", "", nil, fmt.Errorf("%w: postgresql parser initialization failed", ErrPlanRejected)
 	}
 	tree, err := pgquery.Parse(cleanSQL)
 	if err != nil || tree == nil || len(tree.Stmts) != 1 || tree.Stmts[0].GetStmt() == nil {
-		return "", "", fmt.Errorf("%w: invalid PostgreSQL target specification for pg_repack", ErrPlanRejected)
+		return "", "", nil, fmt.Errorf("%w: invalid PostgreSQL target specification for pg_repack", ErrPlanRejected)
 	}
 	root := tree.Stmts[0].GetStmt()
 	switch n := root.Node.(type) {
 	case *pg.Node_VacuumStmt:
 		rels := n.VacuumStmt.GetRels()
 		if len(rels) != 1 || rels[0].GetVacuumRelation() == nil || rels[0].GetVacuumRelation().GetRelation() == nil {
-			return "", "", fmt.Errorf("%w: pg_repack requires exactly one target table", ErrPlanRejected)
+			return "", "", nil, fmt.Errorf("%w: pg_repack requires exactly one target table", ErrPlanRejected)
 		}
 		rv := rels[0].GetVacuumRelation().GetRelation()
-		return extractPGRepackRangeVar(rv, defaultSchema)
+		s, t, rErr := extractPGRepackRangeVar(rv, defaultSchema)
+		return s, t, nil, rErr
 	case *pg.Node_ReindexStmt:
 		if n.ReindexStmt.GetKind() != pg.ReindexObjectType_REINDEX_OBJECT_TABLE || n.ReindexStmt.GetRelation() == nil {
-			return "", "", fmt.Errorf("%w: pg_repack REINDEX syntax requires REINDEX TABLE on a single table", ErrPlanRejected)
+			return "", "", nil, fmt.Errorf("%w: pg_repack REINDEX syntax requires REINDEX TABLE on a single table", ErrPlanRejected)
 		}
-		return extractPGRepackRangeVar(n.ReindexStmt.GetRelation(), defaultSchema)
+		s, t, rErr := extractPGRepackRangeVar(n.ReindexStmt.GetRelation(), defaultSchema)
+		return s, t, nil, rErr
 	case *pg.Node_ClusterStmt:
 		if n.ClusterStmt.GetRelation() == nil {
-			return "", "", fmt.Errorf("%w: pg_repack CLUSTER syntax requires a single target table", ErrPlanRejected)
+			return "", "", nil, fmt.Errorf("%w: pg_repack CLUSTER syntax requires a single target table", ErrPlanRejected)
 		}
-		return extractPGRepackRangeVar(n.ClusterStmt.GetRelation(), defaultSchema)
+		s, t, rErr := extractPGRepackRangeVar(n.ClusterStmt.GetRelation(), defaultSchema)
+		return s, t, nil, rErr
 	default:
-		return "", "", fmt.Errorf("%w: pg_repack accepts only a single target PostgreSQL table (e.g. pgRepackOptions.targetTable, VACUUM, REINDEX TABLE, or pg_repack --table)", ErrPlanRejected)
+		return "", "", nil, fmt.Errorf("%w: pg_repack accepts only a single target PostgreSQL table (e.g. pgRepackOptions.targetTable, VACUUM, REINDEX TABLE, or pg_repack --table)", ErrPlanRejected)
 	}
 }
 
-func extractPGRepackRangeVar(rv *pg.RangeVar, defaultSchema string) (string, string, error) {
-	if rv == nil || strings.TrimSpace(rv.GetRelname()) == "" {
-		return "", "", fmt.Errorf("%w: target table name is required", ErrPlanRejected)
+func parsePGRepackCLIDirective(rest, defaultSchema string, allowBareLeadingTarget bool) (string, string, *PGRepackDirectiveOptions, error) {
+	cleaned := stripSingleTrailingUnquotedSemicolon(strings.TrimSpace(rest))
+	tokens, err := tokenizePGRepackDirective(cleaned)
+	if err != nil {
+		return "", "", nil, err
 	}
-	if strings.TrimSpace(rv.GetCatalogname()) != "" {
-		return "", "", fmt.Errorf("%w: cross-database catalog qualifiers are forbidden", ErrPlanRejected)
+	if len(tokens) == 0 {
+		return "", "", nil, fmt.Errorf("%w: pg_repack directive must specify --table \"schema\".\"table\"", ErrPlanRejected)
 	}
-	schema := strings.TrimSpace(rv.GetSchemaname())
-	if schema == "" {
-		schema = defaultSchema
+
+	opts := &PGRepackDirectiveOptions{IsCLIDirective: true}
+	var (
+		hasTarget bool
+		targetRaw string
+		startIdx  int
+	)
+
+	if allowBareLeadingTarget && !strings.HasPrefix(tokens[0], "-") {
+		hasTarget = true
+		targetRaw = tokens[0]
+		startIdx = 1
 	}
-	return schema, rv.GetRelname(), nil
+
+	for i := startIdx; i < len(tokens); i++ {
+		tok := tokens[i]
+		lowerTok := strings.ToLower(tok)
+		switch {
+		case lowerTok == "--table" || lowerTok == "-t":
+			if hasTarget {
+				return "", "", nil, fmt.Errorf("%w: duplicate --table option in pg_repack directive", ErrPlanRejected)
+			}
+			if i+1 >= len(tokens) {
+				return "", "", nil, fmt.Errorf("%w: %s requires a target relation argument", ErrPlanRejected, tok)
+			}
+			i++
+			hasTarget = true
+			targetRaw = tokens[i]
+
+		case strings.HasPrefix(lowerTok, "--table="):
+			if hasTarget {
+				return "", "", nil, fmt.Errorf("%w: duplicate --table option in pg_repack directive", ErrPlanRejected)
+			}
+			val := tok[len("--table="):]
+			if val == "" {
+				return "", "", nil, fmt.Errorf("%w: --table= requires a target relation argument", ErrPlanRejected)
+			}
+			hasTarget = true
+			targetRaw = val
+
+		case strings.HasPrefix(lowerTok, "-t="):
+			if hasTarget {
+				return "", "", nil, fmt.Errorf("%w: duplicate --table option in pg_repack directive", ErrPlanRejected)
+			}
+			val := tok[len("-t="):]
+			if val == "" {
+				return "", "", nil, fmt.Errorf("%w: -t= requires a target relation argument", ErrPlanRejected)
+			}
+			hasTarget = true
+			targetRaw = val
+
+		case lowerTok == "--only-indexes":
+			if opts.OnlyIndexes != nil {
+				return "", "", nil, fmt.Errorf("%w: duplicate --only-indexes option in pg_repack directive", ErrPlanRejected)
+			}
+			v := true
+			opts.OnlyIndexes = &v
+
+		case lowerTok == "--no-kill-backend":
+			if opts.NoKillBackend != nil {
+				return "", "", nil, fmt.Errorf("%w: duplicate --no-kill-backend option in pg_repack directive", ErrPlanRejected)
+			}
+			v := true
+			opts.NoKillBackend = &v
+
+		case lowerTok == "--wait-timeout" || strings.HasPrefix(lowerTok, "--wait-timeout="):
+			if opts.WaitTimeoutSec != nil {
+				return "", "", nil, fmt.Errorf("%w: duplicate --wait-timeout option in pg_repack directive", ErrPlanRejected)
+			}
+			var valStr string
+			if lowerTok == "--wait-timeout" {
+				if i+1 >= len(tokens) {
+					return "", "", nil, fmt.Errorf("%w: --wait-timeout requires an integer value between %d and %d", ErrPlanRejected, model.MinPGRepackWaitTimeoutSec, model.MaxPGRepackWaitTimeoutSec)
+				}
+				i++
+				valStr = tokens[i]
+			} else {
+				valStr = tok[len("--wait-timeout="):]
+			}
+			val, pErr := parseBoundedPGRepackUint32(valStr, model.MinPGRepackWaitTimeoutSec, model.MaxPGRepackWaitTimeoutSec, "--wait-timeout")
+			if pErr != nil {
+				return "", "", nil, pErr
+			}
+			opts.WaitTimeoutSec = &val
+
+		case lowerTok == "--jobs" || strings.HasPrefix(lowerTok, "--jobs="):
+			if opts.Jobs != nil {
+				return "", "", nil, fmt.Errorf("%w: duplicate --jobs option in pg_repack directive", ErrPlanRejected)
+			}
+			var valStr string
+			if lowerTok == "--jobs" {
+				if i+1 >= len(tokens) {
+					return "", "", nil, fmt.Errorf("%w: --jobs requires an integer value between %d and %d", ErrPlanRejected, model.MinPGRepackJobs, model.MaxPGRepackJobs)
+				}
+				i++
+				valStr = tokens[i]
+			} else {
+				valStr = tok[len("--jobs="):]
+			}
+			val, pErr := parseBoundedPGRepackUint32(valStr, model.MinPGRepackJobs, model.MaxPGRepackJobs, "--jobs")
+			if pErr != nil {
+				return "", "", nil, pErr
+			}
+			opts.Jobs = &val
+
+		default:
+			return "", "", nil, fmt.Errorf("%w: unsupported pg_repack directive token %q", ErrPlanRejected, tok)
+		}
+	}
+
+	if !hasTarget {
+		return "", "", nil, fmt.Errorf("%w: pg_repack directive must specify --table \"schema\".\"table\"", ErrPlanRejected)
+	}
+	s, t, rErr := parsePGQualifiedRelation(targetRaw, defaultSchema)
+	if rErr != nil {
+		return "", "", nil, rErr
+	}
+	return s, t, opts, nil
 }
 
-// findPGTargetTokenEnd locates the first unquoted whitespace (e.g. before
-// `--wait-timeout`) in a pg_repack --table <target> [flags...] directive.
-func findPGTargetTokenEnd(s string) int {
+func parseBoundedPGRepackUint32(raw string, minVal, maxVal uint32, flagName string) (uint32, error) {
+	if raw == "" {
+		return 0, fmt.Errorf("%w: %s value must be between %d and %d", ErrPlanRejected, flagName, minVal, maxVal)
+	}
+	var acc uint64
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, fmt.Errorf("%w: %s requires a positive integer between %d and %d", ErrPlanRejected, flagName, minVal, maxVal)
+		}
+		acc = acc*10 + uint64(raw[i]-'0')
+		if acc > uint64(maxVal) {
+			return 0, fmt.Errorf("%w: %s must be between %d and %d", ErrPlanRejected, flagName, minVal, maxVal)
+		}
+	}
+	if acc < uint64(minVal) || acc > uint64(maxVal) {
+		return 0, fmt.Errorf("%w: %s must be between %d and %d", ErrPlanRejected, flagName, minVal, maxVal)
+	}
+	return uint32(acc), nil
+}
+
+func hasDirectivePrefix(lower, prefix string) bool {
+	if !strings.HasPrefix(lower, prefix) {
+		return false
+	}
+	if len(lower) == len(prefix) {
+		return true
+	}
+	next := lower[len(prefix)]
+	return next == ' ' || next == '\t' || next == '\r' || next == '\n'
+}
+
+func stripSingleTrailingUnquotedSemicolon(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) == 0 || trimmed[len(trimmed)-1] != ';' {
+		return trimmed
+	}
 	inQuote := false
-	for i := 0; i < len(s); i++ {
-		if s[i] == '"' {
-			if inQuote && i+1 < len(s) && s[i+1] == '"' {
+	for i := 0; i < len(trimmed)-1; i++ {
+		if trimmed[i] == '"' {
+			if inQuote && i+1 < len(trimmed)-1 && trimmed[i+1] == '"' {
 				i++
 				continue
 			}
 			inQuote = !inQuote
-			continue
-		}
-		if !inQuote && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
-			return i
 		}
 	}
-	return len(s)
+	if inQuote {
+		return trimmed
+	}
+	return strings.TrimSpace(trimmed[:len(trimmed)-1])
+}
+
+// tokenizePGRepackDirective splits a pg_repack directive into whitespace-separated
+// tokens while preserving exact bytes inside double-quoted PostgreSQL identifiers
+// (including spaces and escaped "" double quotes).
+func tokenizePGRepackDirective(s string) ([]string, error) {
+	var tokens []string
+	n := len(s)
+	i := 0
+	for i < n {
+		for i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		inQuote := false
+		for i < n {
+			ch := s[i]
+			if ch == '"' {
+				if inQuote && i+1 < n && s[i+1] == '"' {
+					i += 2
+					continue
+				}
+				inQuote = !inQuote
+				i++
+				continue
+			}
+			if !inQuote && (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+				break
+			}
+			if !inQuote && (ch == ';' || ch == '\'' || ch == '\\' || ch == '|' || ch == '&' || ch == '`' || ch == '$') {
+				return nil, fmt.Errorf("%w: pg_repack directive contains forbidden character %q", ErrPlanRejected, ch)
+			}
+			i++
+		}
+		if inQuote {
+			return nil, fmt.Errorf("%w: unterminated quoted PostgreSQL identifier in pg_repack directive", ErrPlanRejected)
+		}
+		tokens = append(tokens, s[start:i])
+	}
+	return tokens, nil
+}
+
+func extractPGRepackRangeVar(rv *pg.RangeVar, defaultSchema string) (string, string, error) {
+	if rv == nil || rv.GetRelname() == "" {
+		return "", "", fmt.Errorf("%w: target table name is required", ErrPlanRejected)
+	}
+	if rv.GetCatalogname() != "" {
+		return "", "", fmt.Errorf("%w: cross-database catalog qualifiers are forbidden", ErrPlanRejected)
+	}
+	schema := rv.GetSchemaname()
+	if schema == "" {
+		schema = defaultSchema
+	}
+	return schema, rv.GetRelname(), nil
 }
 
 // parsePGQualifiedRelation strictly parses a single PostgreSQL relation

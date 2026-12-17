@@ -507,7 +507,7 @@ func inspectPGTableSafety(
 	policy DSNPolicy,
 	pin TargetPin,
 ) (TableSafetyMetadata, error) {
-	if strings.TrimSpace(schemaName) == "" {
+	if schemaName == "" {
 		schemaName = "public"
 	}
 	conn, err := openDedicatedPGConn(ctx, rawDSN, databaseName, policy, &pin, defaultDriverTimeout)
@@ -524,7 +524,7 @@ func inspectPGTableSafetyOn(
 	q pgSafetyQuerier,
 	databaseName, schemaName, tableName string,
 ) (TableSafetyMetadata, error) {
-	if strings.TrimSpace(schemaName) == "" {
+	if schemaName == "" {
 		schemaName = "public"
 	}
 	meta := TableSafetyMetadata{
@@ -556,23 +556,24 @@ func inspectPGTableSafetyOn(
 
 	// When tableName is empty (e.g. DROP INDEX CONCURRENTLY without explicit table),
 	// return server version metadata cleanly without querying pg_class.
-	if strings.TrimSpace(tableName) == "" {
+	if tableName == "" {
 		return meta, nil
 	}
 
 	// 1. Relation OID, relkind, relpersistence.
 	var (
-		relOID     uint32
-		relKind    string
-		relPersist string
-		exactRel   string
+		relOID      uint32
+		exactSchema string
+		relKind     string
+		relPersist  string
+		exactRel    string
 	)
 	err := q.QueryRow(ctx, `
-		SELECT c.oid, c.relname, c.relkind::text, c.relpersistence::text
+		SELECT c.oid, n.nspname, c.relname, c.relkind::text, c.relpersistence::text
 		FROM pg_catalog.pg_class c
 		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname = $1 AND c.relname = $2
-	`, schemaName, tableName).Scan(&relOID, &exactRel, &relKind, &relPersist)
+	`, schemaName, tableName).Scan(&relOID, &exactSchema, &exactRel, &relKind, &relPersist)
 	if err != nil {
 		if strings.Contains(err.Error(), "no rows in result set") {
 			return meta, nil
@@ -580,6 +581,7 @@ func inspectPGTableSafetyOn(
 		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
 	}
 	meta.Exists = true
+	meta.SchemaName = exactSchema
 	meta.TableName = exactRel
 	meta.IsBaseTable = relKind == "r"
 	if relPersist == "p" {

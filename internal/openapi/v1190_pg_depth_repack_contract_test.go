@@ -99,6 +99,9 @@ func TestOpenAPIV1190PGDepthAndRepackContract(t *testing.T) {
 	if idleSess.Properties["observationHandle"] == nil {
 		t.Fatal("PGIdleInTxSessionItem.observationHandle optional property missing")
 	}
+	if idleSess.Properties["dbName"] == nil {
+		t.Fatal("PGIdleInTxSessionItem.dbName optional property missing")
+	}
 
 	idleSummary := doc.Components.Schemas["PGIdleInTxSummary"].Value
 	for _, field := range []string{"idleInTxCount", "maxIdleInTxSec", "oldestXminAgeSec", "status", "sessions"} {
@@ -110,6 +113,14 @@ func TestOpenAPIV1190PGDepthAndRepackContract(t *testing.T) {
 	advisorResp := doc.Components.Schemas["PGMaintenanceAdvisorResponse"].Value
 	if advisorResp.Properties["xidHealth"] == nil || advisorResp.Properties["idleInTxSummary"] == nil {
 		t.Fatal("PGMaintenanceAdvisorResponse must declare additive xidHealth and idleInTxSummary properties")
+	}
+	if advisorResp.Properties["catalogDatabase"] == nil {
+		t.Fatal("PGMaintenanceAdvisorResponse.catalogDatabase optional property missing")
+	}
+
+	execSchema := doc.Components.Schemas["ChangeSQLExecution"].Value
+	if execSchema.Properties["runnerToolVersion"] == nil {
+		t.Fatal("ChangeSQLExecution.runnerToolVersion optional property missing")
 	}
 
 	// 2. Controlled pg_repack plan, bounds, runner capabilities, and enums.

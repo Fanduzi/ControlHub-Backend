@@ -179,7 +179,7 @@ func terminateProcessGroup(cmd *exec.Cmd, grace time.Duration) {
 		if syscall.Kill(-pgid, 0) != nil {
 			return
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(25 * time.Millisecond)
 	}
 	_ = syscall.Kill(-pgid, syscall.SIGKILL)
 }

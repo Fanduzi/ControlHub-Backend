@@ -276,9 +276,12 @@ func (s *SQLExecPlanService) CompileAndAttach(
 			if parent.Precheck.TargetResourceID != nil && *parent.Precheck.TargetResourceID != cred.ResourceID {
 				return model.ChangeSQLExecutionPlan{}, ErrSQLExecPlanMismatch
 			}
-			parsed, pErr := sqlexec.ParsePGRepackTarget(dbName, schemaName, parent.Precheck.SQLText, explicitTarget)
+			parsed, dirOpts, pErr := sqlexec.ParsePGRepackInput(dbName, schemaName, parent.Precheck.SQLText, explicitTarget)
 			if pErr != nil {
 				return model.ChangeSQLExecutionPlan{}, mapSQLExecCompileError(pErr)
+			}
+			if mErr := mergePGRepackDirectiveBounds(bounds.PGRepackOptions, req.PGRepackOptions, dirOpts); mErr != nil {
+				return model.ChangeSQLExecutionPlan{}, mErr
 			}
 			schemaName = parsed.SchemaName
 			targetTable = parsed.TableName
@@ -286,9 +289,12 @@ func (s *SQLExecPlanService) CompileAndAttach(
 			originalSQLSHA = parent.Precheck.SQLSHA256
 			precheckID = parent.Precheck.ID
 		} else {
-			parsed, pErr := sqlexec.ParsePGRepackTarget(dbName, schemaName, req.SQL, explicitTarget)
+			parsed, dirOpts, pErr := sqlexec.ParsePGRepackInput(dbName, schemaName, req.SQL, explicitTarget)
 			if pErr != nil {
 				return model.ChangeSQLExecutionPlan{}, mapSQLExecCompileError(pErr)
+			}
+			if mErr := mergePGRepackDirectiveBounds(bounds.PGRepackOptions, req.PGRepackOptions, dirOpts); mErr != nil {
+				return model.ChangeSQLExecutionPlan{}, mErr
 			}
 			schemaName = parsed.SchemaName
 			targetTable = parsed.TableName
@@ -797,6 +803,38 @@ func resolveSQLExecPlanBounds(
 	default:
 		return model.SQLExecPlanBounds{}, fmt.Errorf("%w: unsupported execution mode %q", ErrSQLExecPlanRejected, mode)
 	}
+}
+
+func mergePGRepackDirectiveBounds(
+	bounds *model.SQLExecPGRepackBounds,
+	reqOpts *model.SQLExecPGRepackOptions,
+	dirOpts *sqlexec.PGRepackDirectiveOptions,
+) error {
+	if bounds == nil || dirOpts == nil {
+		return nil
+	}
+	if dirOpts.OnlyIndexes != nil && *dirOpts.OnlyIndexes {
+		if reqOpts != nil && !reqOpts.OnlyIndexes {
+			return fmt.Errorf("%w: pg_repack directive --only-indexes conflicts with pgRepackOptions.onlyIndexes=false", ErrSQLExecPlanRejected)
+		}
+		bounds.OnlyIndexes = true
+	} else if dirOpts.IsCLIDirective && reqOpts != nil && reqOpts.OnlyIndexes {
+		return fmt.Errorf("%w: pg_repack directive omits --only-indexes, conflicting with pgRepackOptions.onlyIndexes=true", ErrSQLExecPlanRejected)
+	}
+	if dirOpts.WaitTimeoutSec != nil {
+		if reqOpts != nil && reqOpts.WaitTimeoutSec != nil && *reqOpts.WaitTimeoutSec != *dirOpts.WaitTimeoutSec {
+			return fmt.Errorf("%w: pg_repack directive --wait-timeout (%d) conflicts with pgRepackOptions.waitTimeoutSec (%d)", ErrSQLExecPlanRejected, *dirOpts.WaitTimeoutSec, *reqOpts.WaitTimeoutSec)
+		}
+		bounds.WaitTimeoutSec = *dirOpts.WaitTimeoutSec
+	}
+	if dirOpts.Jobs != nil {
+		if reqOpts != nil && reqOpts.Jobs != nil && *reqOpts.Jobs != *dirOpts.Jobs {
+			return fmt.Errorf("%w: pg_repack directive --jobs (%d) conflicts with pgRepackOptions.jobs (%d)", ErrSQLExecPlanRejected, *dirOpts.Jobs, *reqOpts.Jobs)
+		}
+		bounds.Jobs = *dirOpts.Jobs
+	}
+	bounds.NoKillBackend = true
+	return nil
 }
 
 func mapSQLExecInspectError(err error) error {

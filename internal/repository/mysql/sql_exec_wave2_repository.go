@@ -399,6 +399,7 @@ func (r *SQLExecRepository) ControlExecutionWithAudit(
 		return model.ChangeSQLExecution{}, err
 	}
 	updated.Steps = steps
+	populateSQLExecRunnerToolVersion(ctx, tx, &updated)
 
 	if err := tx.Commit(); err != nil {
 		return model.ChangeSQLExecution{}, fmt.Errorf("commit control sql execution tx: %w", err)

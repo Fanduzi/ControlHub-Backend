@@ -487,9 +487,10 @@ func CollectPGBloatAndXID(ctx context.Context, conn *pgx.Conn) (*model.DBDiagPGB
 		return out, err
 	}
 
-	// 2. Dual-denominator XID & MultiXact age per database.
-	dRows, dErr := conn.Query(ctx, pgDatabaseXIDMXIDQuery)
-	if dErr != nil {
+	// 2. Dual-denominator XID & MultiXact age per database with cluster-wide
+	// maxima computed BEFORE LIMIT 50 so an XID or MXID leader outside the top
+	// 50 rows can never be missed.
+	if dErr := collectPGDatabaseXIDAndMXID(ctx, conn, out); dErr != nil {
 		if ctx.Err() != nil || isPGTransportOrTimeoutError(dErr) {
 			return out, dErr
 		}
@@ -498,68 +499,6 @@ func CollectPGBloatAndXID(ctx context.Context, conn *pgx.Conn) (*model.DBDiagPGB
 			return out, nil
 		}
 		return out, nil
-	}
-	defer dRows.Close()
-
-	for dRows.Next() {
-		var (
-			datname                                   string
-			xidAge, freezeMax, mxidAge, mxidFreezeMax int64
-		)
-		if scanErr := dRows.Scan(&datname, &xidAge, &freezeMax, &mxidAge, &mxidFreezeMax); scanErr != nil {
-			return out, scanErr
-		}
-		if xidAge < 0 {
-			xidAge = 0
-		}
-		if freezeMax <= 0 {
-			freezeMax = 200000000
-		}
-		if mxidAge < 0 {
-			mxidAge = 0
-		}
-		if mxidFreezeMax <= 0 {
-			mxidFreezeMax = 400000000
-		}
-		freezePct := roundPct(float64(xidAge) / float64(freezeMax) * 100.0)
-		wrapPct := roundPct(float64(xidAge) / pgMaxXIDWraparound * 100.0)
-		mxidFreezePct := roundPct(float64(mxidAge) / float64(mxidFreezeMax) * 100.0)
-		mxidWrapPct := roundPct(float64(mxidAge) / pgMaxXIDWraparound * 100.0)
-		item := model.DBDiagPGDatabaseXIDItem{
-			Datname:                sanitizeBoundedText(datname, maxSanitizedFieldLength),
-			XIDAge:                 uint64(xidAge),
-			AutovacuumFreezeMaxAge: uint64(freezeMax),
-			XIDFreezeRatioPct:      freezePct,
-			XIDWraparoundPct:       wrapPct,
-			MXIDAge:                uint64(mxidAge),
-			MXIDFreezeMaxAge:       uint64(mxidFreezeMax),
-			MXIDFreezeRatioPct:     mxidFreezePct,
-			MXIDWraparoundPct:      mxidWrapPct,
-		}
-		if out.MaxXIDFreezeRatioPct == nil || freezePct > *out.MaxXIDFreezeRatioPct {
-			v := freezePct
-			out.MaxXIDFreezeRatioPct = &v
-		}
-		if out.MaxXIDWraparoundPct == nil || wrapPct > *out.MaxXIDWraparoundPct {
-			v := wrapPct
-			out.MaxXIDWraparoundPct = &v
-		}
-		if out.MXIDAge == nil || uint64(mxidAge) > *out.MXIDAge {
-			v := uint64(mxidAge)
-			out.MXIDAge = &v
-		}
-		if out.MXIDWraparoundPct == nil || mxidWrapPct > *out.MXIDWraparoundPct {
-			v := mxidWrapPct
-			out.MXIDWraparoundPct = &v
-		}
-		if out.MXIDFreezeMaxAge == nil {
-			v := uint64(mxidFreezeMax)
-			out.MXIDFreezeMaxAge = &v
-		}
-		out.Databases = append(out.Databases, item)
-	}
-	if err := dRows.Err(); err != nil {
-		return out, err
 	}
 	out.MXIDStatus = EvaluatePGMXIDStatus(out.MXIDWraparoundPct)
 
@@ -579,18 +518,29 @@ func CollectPGBloatAndXID(ctx context.Context, conn *pgx.Conn) (*model.DBDiagPGB
 
 const (
 	pgDatabaseXIDMXIDQuery = `
-		SELECT datname,
-		       CASE WHEN datfrozenxid::text <> '0' THEN GREATEST(pg_catalog.age(datfrozenxid)::bigint, 0) ELSE 0 END,
+		WITH db_ages AS (
+			SELECT datname,
+			       CASE WHEN datfrozenxid::text <> '0' THEN GREATEST(pg_catalog.age(datfrozenxid)::bigint, 0) ELSE 0 END AS xid_age,
+			       CASE WHEN datminmxid::text <> '0' THEN GREATEST(pg_catalog.mxid_age(datminmxid)::bigint, 0) ELSE 0 END AS mxid_age
+			FROM pg_catalog.pg_database
+			WHERE datallowconn
+		),
+		cluster_max AS (
+			SELECT COALESCE(MAX(xid_age), 0)::bigint AS max_xid_age,
+			       COALESCE(MAX(mxid_age), 0)::bigint AS max_mxid_age
+			FROM db_ages
+		)
+		SELECT d.datname,
+		       d.xid_age,
 		       pg_catalog.current_setting('autovacuum_freeze_max_age')::bigint,
-		       CASE WHEN datminmxid::text <> '0' THEN GREATEST(pg_catalog.mxid_age(datminmxid)::bigint, 0) ELSE 0 END,
-		       pg_catalog.current_setting('autovacuum_multixact_freeze_max_age')::bigint
-		FROM pg_catalog.pg_database
-		WHERE datallowconn
-		ORDER BY GREATEST(
-		             CASE WHEN datfrozenxid::text <> '0' THEN GREATEST(pg_catalog.age(datfrozenxid)::bigint, 0) ELSE 0 END,
-		             CASE WHEN datminmxid::text <> '0' THEN GREATEST(pg_catalog.mxid_age(datminmxid)::bigint, 0) ELSE 0 END
-		         ) DESC,
-		         datname ASC
+		       d.mxid_age,
+		       pg_catalog.current_setting('autovacuum_multixact_freeze_max_age')::bigint,
+		       c.max_xid_age,
+		       c.max_mxid_age
+		FROM db_ages d
+		CROSS JOIN cluster_max c
+		ORDER BY GREATEST(d.xid_age, d.mxid_age) DESC,
+		         d.datname ASC
 		LIMIT 50
 	`
 
@@ -619,6 +569,89 @@ const (
 
 type pgQueryRunner interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+func collectPGDatabaseXIDAndMXID(ctx context.Context, q pgQueryRunner, out *model.DBDiagPGBloatXIDSummary) error {
+	dRows, err := q.Query(ctx, pgDatabaseXIDMXIDQuery)
+	if err != nil {
+		return err
+	}
+	defer dRows.Close()
+
+	for dRows.Next() {
+		var (
+			datname                                   string
+			xidAge, freezeMax, mxidAge, mxidFreezeMax int64
+			clusterMaxXIDAge, clusterMaxMXIDAge       int64
+		)
+		if scanErr := dRows.Scan(
+			&datname, &xidAge, &freezeMax, &mxidAge, &mxidFreezeMax,
+			&clusterMaxXIDAge, &clusterMaxMXIDAge,
+		); scanErr != nil {
+			return scanErr
+		}
+		if xidAge < 0 {
+			xidAge = 0
+		}
+		if freezeMax <= 0 {
+			freezeMax = 200000000
+		}
+		if mxidAge < 0 {
+			mxidAge = 0
+		}
+		if mxidFreezeMax <= 0 {
+			mxidFreezeMax = 400000000
+		}
+		if clusterMaxXIDAge < xidAge {
+			clusterMaxXIDAge = xidAge
+		}
+		if clusterMaxMXIDAge < mxidAge {
+			clusterMaxMXIDAge = mxidAge
+		}
+
+		freezePct := roundPct(float64(xidAge) / float64(freezeMax) * 100.0)
+		wrapPct := roundPct(float64(xidAge) / pgMaxXIDWraparound * 100.0)
+		mxidFreezePct := roundPct(float64(mxidAge) / float64(mxidFreezeMax) * 100.0)
+		mxidWrapPct := roundPct(float64(mxidAge) / pgMaxXIDWraparound * 100.0)
+
+		clusterFreezePct := roundPct(float64(clusterMaxXIDAge) / float64(freezeMax) * 100.0)
+		clusterWrapPct := roundPct(float64(clusterMaxXIDAge) / pgMaxXIDWraparound * 100.0)
+		clusterMXIDWrapPct := roundPct(float64(clusterMaxMXIDAge) / pgMaxXIDWraparound * 100.0)
+
+		item := model.DBDiagPGDatabaseXIDItem{
+			Datname:                sanitizeBoundedText(datname, maxSanitizedFieldLength),
+			XIDAge:                 uint64(xidAge),
+			AutovacuumFreezeMaxAge: uint64(freezeMax),
+			XIDFreezeRatioPct:      freezePct,
+			XIDWraparoundPct:       wrapPct,
+			MXIDAge:                uint64(mxidAge),
+			MXIDFreezeMaxAge:       uint64(mxidFreezeMax),
+			MXIDFreezeRatioPct:     mxidFreezePct,
+			MXIDWraparoundPct:      mxidWrapPct,
+		}
+		if out.MaxXIDFreezeRatioPct == nil || clusterFreezePct > *out.MaxXIDFreezeRatioPct {
+			v := clusterFreezePct
+			out.MaxXIDFreezeRatioPct = &v
+		}
+		if out.MaxXIDWraparoundPct == nil || clusterWrapPct > *out.MaxXIDWraparoundPct {
+			v := clusterWrapPct
+			out.MaxXIDWraparoundPct = &v
+		}
+		if out.MXIDAge == nil || uint64(clusterMaxMXIDAge) > *out.MXIDAge {
+			v := uint64(clusterMaxMXIDAge)
+			out.MXIDAge = &v
+		}
+		if out.MXIDWraparoundPct == nil || clusterMXIDWrapPct > *out.MXIDWraparoundPct {
+			v := clusterMXIDWrapPct
+			out.MXIDWraparoundPct = &v
+		}
+		if out.MXIDFreezeMaxAge == nil {
+			v := uint64(mxidFreezeMax)
+			out.MXIDFreezeMaxAge = &v
+		}
+		out.Databases = append(out.Databases, item)
+	}
+	return dRows.Err()
 }
 
 func collectPGTopFreezeAgeTables(ctx context.Context, q pgQueryRunner) ([]model.DBDiagPGFreezeAgeTableItem, error) {

@@ -601,6 +601,12 @@ func completeExternalDDLRunnerTx(
 		stepErrSum = truncateUTF8Runes(req.ErrorSummary, 500)
 	}
 	telMap := map[string]any{"runnerId": runnerID, "executionMode": curExecMode}
+	var runnerToolsRaw []byte
+	if err := tx.QueryRowContext(ctx, `select tool_versions_json from db_ddl_runners where id = ?`, runnerID).Scan(&runnerToolsRaw); err == nil {
+		if ver := resolveRunnerToolVersionForMode(curExecMode, runnerToolsRaw); ver != "" {
+			telMap["runnerToolVersion"] = ver
+		}
+	}
 	if req.OrphanGuidance != nil {
 		telMap["orphanGuidance"] = req.OrphanGuidance
 	}

@@ -79,6 +79,134 @@ func TestParsePGRepackTarget(t *testing.T) {
 		}
 	})
 
+	t.Run("preserves exact quoted schema and table bytes including trailing spaces", func(t *testing.T) {
+		inputs := []struct {
+			name       string
+			sql        string
+			explicit   string
+			wantSchema string
+			wantTable  string
+			wantObject string
+		}{
+			{
+				name:       "explicit trailing-space table",
+				explicit:   `"public"."orders "`,
+				wantSchema: "public",
+				wantTable:  "orders ",
+				wantObject: `"public"."orders "`,
+			},
+			{
+				name:       "cli directive trailing-space table and schema",
+				sql:        `pg_repack --table "my schema "."orders " --only-indexes --wait-timeout 10 --jobs 3 --no-kill-backend`,
+				wantSchema: "my schema ",
+				wantTable:  "orders ",
+				wantObject: `"my schema "."orders "`,
+			},
+			{
+				name:       "bare quoted trailing-space target",
+				sql:        `"public"."orders ";`,
+				wantSchema: "public",
+				wantTable:  "orders ",
+				wantObject: `"public"."orders "`,
+			},
+			{
+				name:       "VACUUM quoted trailing-space target",
+				sql:        `VACUUM (ANALYZE) "my schema "."orders ";`,
+				wantSchema: "my schema ",
+				wantTable:  "orders ",
+				wantObject: `"my schema "."orders "`,
+			},
+		}
+		for _, tc := range inputs {
+			t.Run(tc.name, func(t *testing.T) {
+				target, _, err := ParsePGRepackInput("orders_pg", "public", tc.sql, tc.explicit)
+				if err != nil {
+					t.Fatalf("ParsePGRepackInput(%q, %q) failed: %v", tc.sql, tc.explicit, err)
+				}
+				if target.SchemaName != tc.wantSchema || target.TableName != tc.wantTable || target.ObjectName != tc.wantObject {
+					t.Fatalf("got (%q, %q, %q), want (%q, %q, %q)", target.SchemaName, target.TableName, target.ObjectName, tc.wantSchema, tc.wantTable, tc.wantObject)
+				}
+			})
+		}
+
+		// "orders" and "orders " must be treated as distinct relations (never silently normalized together).
+		if _, err := ParsePGRepackTarget("orders_pg", "public", `pg_repack --table "public"."orders"`, `"public"."orders "`); !errors.Is(err, ErrPlanRejected) {
+			t.Fatalf("expected mismatch between orders and 'orders ', got: %v", err)
+		}
+
+		// CompilePGRepackPlan must also preserve schema/table trailing spaces verbatim.
+		meta := basePGRepackTableMeta()
+		meta.SchemaName = "my schema "
+		meta.TableName = "orders "
+		steps, err := CompilePlan(model.SQLExecModePGRepack, CompileInput{
+			Engine:       model.DBExecEnginePostgreSQL,
+			DatabaseName: "orders_pg",
+			SchemaName:   "my schema ",
+			Bounds: model.SQLExecPlanBounds{
+				PGRepackOptions: &model.SQLExecPGRepackBounds{
+					WaitTimeoutSec: 60,
+					Jobs:           1,
+					NoKillBackend:  true,
+				},
+			},
+			TableMeta: meta,
+		})
+		if err != nil {
+			t.Fatalf("CompilePlan with trailing-space schema/table failed: %v", err)
+		}
+		if steps[0].SchemaName != "my schema " || steps[0].TableName != "orders " || steps[0].ObjectName != `"my schema "."orders "` {
+			t.Fatalf("compiled step mutated quoted identifiers: %+v", steps[0])
+		}
+		if !strings.Contains(steps[0].RenderedSQL, `--table "my schema "."orders " `) {
+			t.Fatalf("rendered SQL mutated quoted identifiers: %q", steps[0].RenderedSQL)
+		}
+	})
+
+	t.Run("strict CLI directive flag parsing and unknown token rejection", func(t *testing.T) {
+		target, opts, err := ParsePGRepackInput("orders_pg", "public", `pg_repack --table public.orders --only-indexes --wait-timeout 10 --jobs 3 --no-kill-backend`, "")
+		if err != nil {
+			t.Fatalf("ParsePGRepackInput failed: %v", err)
+		}
+		if target.ObjectName != `"public"."orders"` {
+			t.Fatalf("unexpected target: %+v", target)
+		}
+		if opts == nil || !opts.IsCLIDirective || opts.OnlyIndexes == nil || !*opts.OnlyIndexes ||
+			opts.WaitTimeoutSec == nil || *opts.WaitTimeoutSec != 10 ||
+			opts.Jobs == nil || *opts.Jobs != 3 ||
+			opts.NoKillBackend == nil || !*opts.NoKillBackend {
+			t.Fatalf("unexpected parsed directive opts: %+v", opts)
+		}
+
+		// Also accept --flag=value and reordered flags.
+		_, optsEq, err := ParsePGRepackInput("orders_pg", "public", `pg_repack --only-indexes --wait-timeout=45 --jobs=2 --table="public"."orders"`, "")
+		if err != nil {
+			t.Fatalf("ParsePGRepackInput(=form) failed: %v", err)
+		}
+		if optsEq == nil || optsEq.OnlyIndexes == nil || !*optsEq.OnlyIndexes || *optsEq.WaitTimeoutSec != 45 || *optsEq.Jobs != 2 {
+			t.Fatalf("unexpected =form directive opts: %+v", optsEq)
+		}
+
+		badDirectives := []string{
+			`pg_repack --table public.orders --kill-backend`,
+			`pg_repack --table public.orders --unknown-flag`,
+			`pg_repack --table public.orders --all`,
+			`pg_repack --table public.orders extra_token`,
+			`pg_repack --table public.orders --wait-timeout 5`,
+			`pg_repack --table public.orders --wait-timeout 999`,
+			`pg_repack --table public.orders --jobs 0`,
+			`pg_repack --table public.orders --jobs 9`,
+			`pg_repack --table public.orders --wait-timeout`,
+			`pg_repack --table public.orders --jobs`,
+			`pg_repack --table public.orders --only-indexes --only-indexes`,
+			`-- pg_repack --table public.orders --bogus`,
+		}
+		for _, raw := range badDirectives {
+			if _, _, err := ParsePGRepackInput("orders_pg", "public", raw, ""); !errors.Is(err, ErrPlanRejected) {
+				t.Fatalf("directive %q expected ErrPlanRejected, got: %v", raw, err)
+			}
+		}
+	})
+
 	t.Run("rejections", func(t *testing.T) {
 		badCases := []struct {
 			name     string

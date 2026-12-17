@@ -77,6 +77,7 @@ type PGXIDHealthSummary struct {
 type PGIdleInTxSessionItem struct {
 	PID                int32      `json:"pid"`
 	BackendStart       string     `json:"backendStart"`
+	DBName             string     `json:"dbName,omitempty"`
 	Usename            string     `json:"usename"`
 	ApplicationName    string     `json:"applicationName"`
 	State              string     `json:"state"`
@@ -136,6 +137,7 @@ type PGSeqScanHotspotItem struct {
 type PGMaintenanceAdvisorResponse struct {
 	DatabaseID            uint64                      `json:"databaseId"`
 	DatabaseName          string                      `json:"databaseName"`
+	CatalogDatabase       string                      `json:"catalogDatabase,omitempty"`
 	Engine                string                      `json:"engine"`
 	CollectedAt           time.Time                   `json:"collectedAt"`
 	DetailRedactedByScope bool                        `json:"detailRedactedByScope"`

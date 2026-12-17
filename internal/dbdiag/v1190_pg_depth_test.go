@@ -1,12 +1,17 @@
 package dbdiag
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/fan/controlhub/internal/model"
 )
@@ -187,6 +192,41 @@ func TestRedactPGQueryPreview(t *testing.T) {
 			forbidSub: []string{"super secret", "another secret", "999"},
 		},
 		{
+			name:      "PG escape string backslash quote and block comment redacted completely",
+			in:        `SELECT E'prefix\'suffix' /* demo */`,
+			wantExact: `SELECT '?'`,
+		},
+		{
+			name:      "escape string with doubled quotes, backslashes, line and nested block comments",
+			in:        "SELECT e'a\\\\''b\\'c', $1 -- sensitive line note\n/* outer /* nested */ secret */ FROM public.orders_v2 WHERE id = 42",
+			wantExact: "SELECT '?', $1 FROM public.orders_v2 WHERE id = ?",
+		},
+		{
+			name:      "truncated single-quoted literal fails closed to empty",
+			in:        "SELECT * FROM users WHERE ssn = '123-45-6789",
+			wantExact: "",
+		},
+		{
+			name:      "truncated escape string literal fails closed to empty",
+			in:        `SELECT E'prefix\'unterminated`,
+			wantExact: "",
+		},
+		{
+			name:      "truncated escape string ending on backslash fails closed to empty",
+			in:        `SELECT E'trailing\`,
+			wantExact: "",
+		},
+		{
+			name:      "truncated dollar-quoted literal fails closed to empty",
+			in:        "SELECT $tag$unterminated secret payload",
+			wantExact: "",
+		},
+		{
+			name:      "truncated nested block comment fails closed to empty",
+			in:        "SELECT 1 /* outer /* inner */ still open secret",
+			wantExact: "",
+		},
+		{
 			name:      "whitespace collapsed and capped at 160 runes",
 			in:        "SELECT   " + strings.Repeat("col_a, ", 40) + "id FROM public.orders WHERE secret = 'leak_me'",
 			forbidSub: []string{"leak_me"},
@@ -196,9 +236,13 @@ func TestRedactPGQueryPreview(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := RedactPGQueryPreview(tc.in)
-			if tc.wantExact != "" || tc.in == "<insufficient privilege>" {
+			if tc.wantExact != "" || (len(tc.wantSub) == 0 && len(tc.forbidSub) == 0) {
 				if got != tc.wantExact {
 					t.Fatalf("RedactPGQueryPreview(%q) = %q, want %q", tc.in, got, tc.wantExact)
+				}
+				// Verify second pass is idempotent and never re-introduces fragments.
+				if second := RedactPGQueryPreview(got); second != got {
+					t.Fatalf("RedactPGQueryPreview not idempotent: first=%q second=%q", got, second)
 				}
 				return
 			}
@@ -363,5 +407,127 @@ func TestEvaluatePGMaintenanceAdvisor_V1190RepackEligibilityXIDAndIdleInTx(t *te
 		if item.RepackEligible || item.RepackTarget != "" {
 			t.Fatalf("TrackCountsDisabled must suppress repack recommendation: %+v", item)
 		}
+	}
+	if suppressed.IdleInTxSummary != nil {
+		t.Fatalf("expected IdleInTxSummary nil when unavailable, got %+v", suppressed.IdleInTxSummary)
+	}
+	rawJSON, err := json.Marshal(suppressed)
+	if err != nil {
+		t.Fatalf("marshal suppressed advisor: %v", err)
+	}
+	if strings.Contains(string(rawJSON), `"idleInTxSummary"`) {
+		t.Fatalf("expected idleInTxSummary omitted from JSON when unavailable, got %s", string(rawJSON))
+	}
+}
+
+type fakePGXIDRows struct {
+	pgx.Rows
+	rows [][]any
+	idx  int
+}
+
+func (f *fakePGXIDRows) Close()                                       {}
+func (f *fakePGXIDRows) Err() error                                   { return nil }
+func (f *fakePGXIDRows) CommandTag() pgconn.CommandTag                { return pgconn.CommandTag{} }
+func (f *fakePGXIDRows) FieldDescriptions() []pgconn.FieldDescription { return nil }
+func (f *fakePGXIDRows) Next() bool {
+	if f.idx >= len(f.rows) {
+		return false
+	}
+	f.idx++
+	return true
+}
+func (f *fakePGXIDRows) Scan(dest ...any) error {
+	row := f.rows[f.idx-1]
+	for i := range dest {
+		switch d := dest[i].(type) {
+		case *string:
+			*d = row[i].(string)
+		case *int64:
+			*d = row[i].(int64)
+		default:
+			return fmt.Errorf("unexpected scan type %T", dest[i])
+		}
+	}
+	return nil
+}
+func (f *fakePGXIDRows) Values() ([]any, error) { return nil, nil }
+func (f *fakePGXIDRows) RawValues() [][]byte    { return nil }
+func (f *fakePGXIDRows) Conn() *pgx.Conn        { return nil }
+
+type fakePGQueryRunner struct {
+	rows pgx.Rows
+}
+
+func (f fakePGQueryRunner) Query(context.Context, string, ...any) (pgx.Rows, error) {
+	return f.rows, nil
+}
+
+func TestCollectPGDatabaseXIDAndMXID_PreservesClusterMaxOutsideTop50(t *testing.T) {
+	// Simulate 50 databases returned by LIMIT 50 where each has XID=10M and MXID=200M,
+	// while a 51st database outside LIMIT 50 has XID=195M (97.5% of 200M freeze max) and MXID=100k.
+	rows50 := make([][]any, 0, 50)
+	for i := 1; i <= 50; i++ {
+		rows50 = append(rows50, []any{
+			fmt.Sprintf("db_%02d", i),
+			int64(10_000_000),
+			int64(200_000_000),
+			int64(200_000_000),
+			int64(400_000_000),
+			int64(195_000_000), // cluster_max.max_xid_age computed BEFORE LIMIT 50
+			int64(200_000_000), // cluster_max.max_mxid_age computed BEFORE LIMIT 50
+		})
+	}
+	out := &model.DBDiagPGBloatXIDSummary{Status: model.DBDiagCapAvailable}
+	if err := collectPGDatabaseXIDAndMXID(context.Background(), fakePGQueryRunner{rows: &fakePGXIDRows{rows: rows50}}, out); err != nil {
+		t.Fatalf("collectPGDatabaseXIDAndMXID(xid leader outside 50): %v", err)
+	}
+	if out.MaxXIDFreezeRatioPct == nil || *out.MaxXIDFreezeRatioPct != 97.5 {
+		t.Fatalf("MaxXIDFreezeRatioPct = %v, want 97.5", out.MaxXIDFreezeRatioPct)
+	}
+	st, breaches := EvaluateOverviewStatusAndBreaches(
+		model.DBDiagLockSummary{},
+		model.DBDiagReplicationSummary{},
+		model.DBDiagDeadlocksSummary{},
+		out,
+		nil,
+		model.DefaultDBDiagThresholds(),
+	)
+	if st != model.DBDiagStatusCritical || len(breaches) == 0 {
+		t.Fatalf("expected critical XID freeze breach from 51st DB leader, got status=%q breaches=%+v", st, breaches)
+	}
+
+	// Symmetric case: MXID leader (1.7B -> ~79% wraparound) outside LIMIT 50 while top 50 have high XID=1.8B, low MXID=10M.
+	rowsMXID := make([][]any, 0, 50)
+	for i := 1; i <= 50; i++ {
+		rowsMXID = append(rowsMXID, []any{
+			fmt.Sprintf("xid_db_%02d", i),
+			int64(1_800_000_000),
+			int64(200_000_000),
+			int64(10_000_000),
+			int64(400_000_000),
+			int64(1_800_000_000),
+			int64(1_700_000_000), // 51st DB MXID leader outside LIMIT 50
+		})
+	}
+	out2 := &model.DBDiagPGBloatXIDSummary{Status: model.DBDiagCapAvailable}
+	if err := collectPGDatabaseXIDAndMXID(context.Background(), fakePGQueryRunner{rows: &fakePGXIDRows{rows: rowsMXID}}, out2); err != nil {
+		t.Fatalf("collectPGDatabaseXIDAndMXID(mxid leader outside 50): %v", err)
+	}
+	if out2.MXIDAge == nil || *out2.MXIDAge != 1_700_000_000 {
+		t.Fatalf("MXIDAge = %v, want 1700000000", out2.MXIDAge)
+	}
+	if got := EvaluatePGMXIDStatus(out2.MXIDWraparoundPct); got != model.DBDiagStatusCritical {
+		t.Fatalf("EvaluatePGMXIDStatus(%v) = %q, want critical", out2.MXIDWraparoundPct, got)
+	}
+}
+
+func TestCollectPGIdleInTx_OmitsSummaryWithoutStatsVisibility(t *testing.T) {
+	summary, err := CollectPGIdleInTx(context.Background(), nil, false)
+	if err != nil {
+		t.Fatalf("CollectPGIdleInTx(hasStatsRole=false) err = %v, want nil", err)
+	}
+	if summary != nil {
+		t.Fatalf("CollectPGIdleInTx(hasStatsRole=false) = %+v, want nil", summary)
 	}
 }

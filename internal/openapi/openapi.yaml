@@ -35272,6 +35272,8 @@ components:
         backendStart:
           type: string
           format: date-time
+        dbName:
+          type: string
         usename:
           type: string
         applicationName:
@@ -35411,6 +35413,8 @@ components:
           format: int64
           minimum: 1
         databaseName:
+          type: string
+        catalogDatabase:
           type: string
         engine:
           type: string
@@ -36612,6 +36616,8 @@ components:
               format: int64
               minimum: 1
             - $ref: "#/components/schemas/QueryAccessNullableValue"
+        runnerToolVersion:
+          type: string
         attemptEpoch:
           type: integer
           format: int64

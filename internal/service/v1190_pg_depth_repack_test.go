@@ -28,7 +28,8 @@ func TestV1190GetPGMaintenanceAdvisor_XIDIdleInTxRedactionAndObservationHandle(t
 	datID := uint32(16384)
 	useSysID := uint32(16385)
 	col.res = dbdiag.PGMaintenanceAdvisorResult{
-		CollectedAt: now,
+		CollectedAt:     now,
+		CatalogDatabase: "ledger",
 		Tables: []dbdiag.RawPGTableMaintenance{
 			{
 				SchemaName:            "public",
@@ -67,6 +68,7 @@ func TestV1190GetPGMaintenanceAdvisor_XIDIdleInTxRedactionAndObservationHandle(t
 				{
 					PID:                4102,
 					BackendStart:       now.Add(-time.Hour).Format(time.RFC3339Nano),
+					DBName:             "ledger",
 					Usename:            "app_rw",
 					ApplicationName:    "checkout",
 					State:              "idle in transaction",
@@ -82,11 +84,22 @@ func TestV1190GetPGMaintenanceAdvisor_XIDIdleInTxRedactionAndObservationHandle(t
 				{
 					PID:              4103,
 					BackendStart:     now.Add(-time.Hour).Format(time.RFC3339Nano),
+					DBName:           "ledger",
 					Usename:          "postgres",
 					State:            "idle in transaction",
 					IdleDurationSec:  120,
 					BackendType:      "background worker",
 					BackendStartTime: &ts,
+				},
+				{
+					PID:              4104,
+					BackendStart:     "",
+					DBName:           "ledger",
+					Usename:          "app_rw",
+					State:            "idle in transaction",
+					IdleDurationSec:  110,
+					BackendType:      "client backend",
+					BackendStartTime: nil,
 				},
 			},
 		},
@@ -106,14 +119,23 @@ func TestV1190GetPGMaintenanceAdvisor_XIDIdleInTxRedactionAndObservationHandle(t
 	if adminResp.XIDHealth == nil || len(adminResp.XIDHealth.TopFreezeAgeTables) != 1 {
 		t.Fatalf("expected XIDHealth with 1 freeze-age table, got %+v", adminResp.XIDHealth)
 	}
-	if adminResp.IdleInTxSummary == nil || len(adminResp.IdleInTxSummary.Sessions) != 2 {
-		t.Fatalf("expected IdleInTxSummary with 2 sessions, got %+v", adminResp.IdleInTxSummary)
+	if adminResp.CatalogDatabase != "ledger" {
+		t.Fatalf("CatalogDatabase = %q, want ledger", adminResp.CatalogDatabase)
+	}
+	if adminResp.IdleInTxSummary == nil || len(adminResp.IdleInTxSummary.Sessions) != 3 {
+		t.Fatalf("expected IdleInTxSummary with 3 sessions, got %+v", adminResp.IdleInTxSummary)
+	}
+	if adminResp.IdleInTxSummary.Sessions[0].DBName != "ledger" {
+		t.Fatalf("expected session[0].DBName = ledger, got %+v", adminResp.IdleInTxSummary.Sessions[0])
 	}
 	if adminResp.IdleInTxSummary.Sessions[0].ObservationHandle == nil || *adminResp.IdleInTxSummary.Sessions[0].ObservationHandle == "" {
 		t.Fatalf("expected observationHandle sealed on actionable client backend session, got %+v", adminResp.IdleInTxSummary.Sessions[0])
 	}
 	if adminResp.IdleInTxSummary.Sessions[1].ObservationHandle != nil {
 		t.Fatalf("background worker session must NOT receive observationHandle, got %+v", adminResp.IdleInTxSummary.Sessions[1])
+	}
+	if adminResp.IdleInTxSummary.Sessions[2].ObservationHandle != nil {
+		t.Fatalf("session with empty/nil backendStart must NOT receive observationHandle, got %+v", adminResp.IdleInTxSummary.Sessions[2])
 	}
 
 	// Scoped non-admin receives aggregate counts/metrics with detail slices emptied.
@@ -327,6 +349,138 @@ func TestV1190SQLExecPlanService_CompilePGRepack(t *testing.T) {
 			PGRepackOptions:  &model.SQLExecPGRepackOptions{TargetTable: `"public"."orders"`, Jobs: &badJobs},
 		}); !errors.Is(err, ErrValidationFailed) {
 			t.Fatalf("err = %v, want ErrValidationFailed", err)
+		}
+	})
+
+	t.Run("strict pg_repack CLI directive options compile cleanly and reject mismatches or unknown flags", func(t *testing.T) {
+		svc, repo := newTestPGRepackPlanService(t, validMeta, nil)
+		plan, err := svc.CompileAndAttach(context.Background(), actor, 88, model.ChangeSQLExecutionPlanCreateRequest{
+			ExecCredentialID: 1,
+			DatabaseName:     "orders_pg",
+			ExecutionMode:    model.SQLExecModePGRepack,
+			SQL:              "pg_repack --table public.orders --only-indexes --wait-timeout 10 --jobs 3",
+		})
+		if err != nil {
+			t.Fatalf("CompileAndAttach(directive) failed: %v", err)
+		}
+		if plan.Bounds.PGRepackOptions == nil ||
+			!plan.Bounds.PGRepackOptions.OnlyIndexes ||
+			plan.Bounds.PGRepackOptions.WaitTimeoutSec != 10 ||
+			plan.Bounds.PGRepackOptions.Jobs != 3 ||
+			!plan.Bounds.PGRepackOptions.NoKillBackend {
+			t.Fatalf("directive flags were not honored in bounds: %+v", plan.Bounds.PGRepackOptions)
+		}
+		wantRendered := `pg_repack --table "public"."orders" --wait-timeout 10 --jobs 3 --no-kill-backend --only-indexes`
+		if len(plan.RenderedSteps) != 1 || plan.RenderedSteps[0].DDLSubKind != "pg_repack_indexes" || plan.RenderedSteps[0].RenderedSQL != wantRendered {
+			t.Fatalf("rendered step = %+v, want SQL %q", plan.RenderedSteps, wantRendered)
+		}
+		if repo.savedIn == nil || repo.savedIn.AutoPrecheck == nil || !strings.Contains(repo.savedIn.AutoPrecheck.SQLText, "--only-indexes") {
+			t.Fatalf("expected precheck and rendered command to agree on --only-indexes, got %+v", repo.savedIn)
+		}
+
+		// Explicit matching structured pgRepackOptions + directive flags succeed cleanly.
+		wait10 := uint32(10)
+		jobs3 := uint32(3)
+		if _, err := svc.CompileAndAttach(context.Background(), actor, 88, model.ChangeSQLExecutionPlanCreateRequest{
+			ExecCredentialID: 1,
+			DatabaseName:     "orders_pg",
+			ExecutionMode:    model.SQLExecModePGRepack,
+			SQL:              "pg_repack --table public.orders --only-indexes --wait-timeout 10 --jobs 3 --no-kill-backend",
+			PGRepackOptions: &model.SQLExecPGRepackOptions{
+				TargetTable:    "public.orders",
+				OnlyIndexes:    true,
+				WaitTimeoutSec: &wait10,
+				Jobs:           &jobs3,
+			},
+		}); err != nil {
+			t.Fatalf("matching directive + structured options failed: %v", err)
+		}
+
+		// Conflicts and unknown trailing tokens MUST be rejected with ErrSQLExecPlanRejected.
+		wait60 := uint32(60)
+		jobs1 := uint32(1)
+		conflictCases := []struct {
+			name string
+			req  model.ChangeSQLExecutionPlanCreateRequest
+		}{
+			{
+				name: "unknown trailing directive flag",
+				req: model.ChangeSQLExecutionPlanCreateRequest{
+					ExecCredentialID: 1,
+					DatabaseName:     "orders_pg",
+					ExecutionMode:    model.SQLExecModePGRepack,
+					SQL:              "pg_repack --table public.orders --kill-backend",
+				},
+			},
+			{
+				name: "directive --only-indexes vs structured onlyIndexes=false",
+				req: model.ChangeSQLExecutionPlanCreateRequest{
+					ExecCredentialID: 1,
+					DatabaseName:     "orders_pg",
+					ExecutionMode:    model.SQLExecModePGRepack,
+					SQL:              "pg_repack --table public.orders --only-indexes",
+					PGRepackOptions:  &model.SQLExecPGRepackOptions{TargetTable: "public.orders", OnlyIndexes: false},
+				},
+			},
+			{
+				name: "directive omits --only-indexes vs structured onlyIndexes=true",
+				req: model.ChangeSQLExecutionPlanCreateRequest{
+					ExecCredentialID: 1,
+					DatabaseName:     "orders_pg",
+					ExecutionMode:    model.SQLExecModePGRepack,
+					SQL:              "pg_repack --table public.orders",
+					PGRepackOptions:  &model.SQLExecPGRepackOptions{TargetTable: "public.orders", OnlyIndexes: true},
+				},
+			},
+			{
+				name: "directive --wait-timeout conflicts with structured waitTimeoutSec",
+				req: model.ChangeSQLExecutionPlanCreateRequest{
+					ExecCredentialID: 1,
+					DatabaseName:     "orders_pg",
+					ExecutionMode:    model.SQLExecModePGRepack,
+					SQL:              "pg_repack --table public.orders --wait-timeout 10",
+					PGRepackOptions:  &model.SQLExecPGRepackOptions{TargetTable: "public.orders", WaitTimeoutSec: &wait60},
+				},
+			},
+			{
+				name: "directive --jobs conflicts with structured jobs",
+				req: model.ChangeSQLExecutionPlanCreateRequest{
+					ExecCredentialID: 1,
+					DatabaseName:     "orders_pg",
+					ExecutionMode:    model.SQLExecModePGRepack,
+					SQL:              "pg_repack --table public.orders --jobs 3",
+					PGRepackOptions:  &model.SQLExecPGRepackOptions{TargetTable: "public.orders", Jobs: &jobs1},
+				},
+			},
+		}
+		for _, tc := range conflictCases {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := svc.CompileAndAttach(context.Background(), actor, 88, tc.req); !errors.Is(err, ErrSQLExecPlanRejected) {
+					t.Fatalf("%s: err = %v, want ErrSQLExecPlanRejected", tc.name, err)
+				}
+			})
+		}
+
+		// Stored precheck directive options must also be honored when compiling via precheckId.
+		preID := uint64(501)
+		repo.parent.Precheck = &model.ChangeSQLPrecheck{
+			ID:               preID,
+			ChangeSpecSHA256: repo.parent.ChangeSpecSHA256,
+			Engine:           "postgresql",
+			SQLText:          "pg_repack --table public.orders --only-indexes --wait-timeout 20 --jobs 2",
+			SQLSHA256:        strings.Repeat("d", 64),
+		}
+		prePlan, err := svc.CompileAndAttach(context.Background(), actor, 88, model.ChangeSQLExecutionPlanCreateRequest{
+			ExecCredentialID: 1,
+			DatabaseName:     "orders_pg",
+			ExecutionMode:    model.SQLExecModePGRepack,
+			PrecheckID:       &preID,
+		})
+		if err != nil {
+			t.Fatalf("CompileAndAttach(precheckId) failed: %v", err)
+		}
+		if prePlan.Bounds.PGRepackOptions == nil || !prePlan.Bounds.PGRepackOptions.OnlyIndexes || prePlan.Bounds.PGRepackOptions.WaitTimeoutSec != 20 || prePlan.Bounds.PGRepackOptions.Jobs != 2 {
+			t.Fatalf("stored precheck directive flags not honored: %+v", prePlan.Bounds.PGRepackOptions)
 		}
 	})
 

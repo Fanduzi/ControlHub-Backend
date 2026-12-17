@@ -153,6 +153,7 @@ func (r *SQLExecRepository) GetExecutionByChangeID(ctx context.Context, changeID
 		return model.ChangeSQLExecution{}, nil, "", err
 	}
 	execItem.Steps = steps
+	populateSQLExecRunnerToolVersion(ctx, r.db, &execItem)
 	return execItem, parentTier, targetTier, nil
 }
 
@@ -709,6 +710,7 @@ func (r *SQLExecRepository) ReconcileUnknownExecutionWithAudit(
 		return model.ChangeSQLExecution{}, err
 	}
 	updated.Steps = steps
+	populateSQLExecRunnerToolVersion(ctx, tx, &updated)
 
 	if err := tx.Commit(); err != nil {
 		return model.ChangeSQLExecution{}, fmt.Errorf("commit reconcile sql execution tx: %w", err)

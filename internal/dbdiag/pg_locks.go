@@ -686,6 +686,7 @@ const (
 	pgIdleInTxSessionsQuery = `
 		SELECT a.pid,
 		       a.backend_start,
+		       COALESCE(a.datname, ''),
 		       COALESCE(a.usename, ''),
 		       COALESCE(a.application_name, ''),
 		       COALESCE(a.state, ''),
@@ -716,14 +717,17 @@ type pgIdleQuerier interface {
 
 // CollectPGIdleInTx gathers aggregate idle-in-transaction counts, oldest xmin
 // horizon age, and up to 15 longest-idle sessions with literal-redacted query
-// previews and exact (pid, backendStart) identity.
+// previews and exact (pid, backendStart) identity. Returns nil when cluster-wide
+// pg_stat_activity visibility (pg_monitor / pg_read_all_stats / superuser) is
+// unavailable so missing privileges are never misreported as healthy zeroes.
 func CollectPGIdleInTx(ctx context.Context, q pgIdleQuerier, hasStatsRole bool) (*model.PGIdleInTxSummary, error) {
+	if !hasStatsRole {
+		return nil, nil
+	}
+
 	out := &model.PGIdleInTxSummary{
 		Status:   model.DBDiagStatusHealthy,
 		Sessions: []model.PGIdleInTxSessionItem{},
-	}
-	if !hasStatsRole {
-		return out, nil
 	}
 
 	var (
@@ -737,9 +741,9 @@ func CollectPGIdleInTx(ctx context.Context, q pgIdleQuerier, hasStatsRole bool) 
 			return nil, err
 		}
 		if isPGPermissionDenied(err) {
-			return out, nil
+			return nil, nil
 		}
-		return out, nil
+		return nil, nil
 	}
 
 	out.IdleInTxCount = nonNegUint64(countVal)
@@ -760,18 +764,18 @@ func CollectPGIdleInTx(ctx context.Context, q pgIdleQuerier, hasStatsRole bool) 
 
 	for rows.Next() {
 		var (
-			pid                     int32
-			backendStart            sql.NullTime
-			usename, appName, state string
-			xactDur, idleDur        int64
-			holdingXmin             bool
-			rawQuery                string
-			datID64, useSysID64     int64
-			backendType             string
-			xactStart, queryStart   sql.NullTime
+			pid                              int32
+			backendStart                     sql.NullTime
+			datname, usename, appName, state string
+			xactDur, idleDur                 int64
+			holdingXmin                      bool
+			rawQuery                         string
+			datID64, useSysID64              int64
+			backendType                      string
+			xactStart, queryStart            sql.NullTime
 		)
 		if scanErr := rows.Scan(
-			&pid, &backendStart, &usename, &appName, &state,
+			&pid, &backendStart, &datname, &usename, &appName, &state,
 			&xactDur, &idleDur, &holdingXmin, &rawQuery,
 			&datID64, &useSysID64, &backendType, &xactStart, &queryStart,
 		); scanErr != nil {
@@ -779,6 +783,7 @@ func CollectPGIdleInTx(ctx context.Context, q pgIdleQuerier, hasStatsRole bool) 
 		}
 		item := model.PGIdleInTxSessionItem{
 			PID:                pid,
+			DBName:             sanitizeBoundedText(datname, maxSanitizedFieldLength),
 			Usename:            sanitizeBoundedText(usename, maxSanitizedFieldLength),
 			ApplicationName:    sanitizeBoundedText(appName, maxSanitizedFieldLength),
 			State:              sanitizeBoundedText(state, 64),
@@ -818,10 +823,13 @@ func CollectPGIdleInTx(ctx context.Context, q pgIdleQuerier, hasStatsRole bool) 
 	return out, nil
 }
 
-// RedactPGQueryPreview strips string, dollar-quoted, and numeric literals from
-// a pg_stat_activity.query preview, drops PostgreSQL privilege placeholders,
-// collapses whitespace, and enforces a strict rune cap so no raw PII/literals
-// leave the diagnostic boundary.
+// RedactPGQueryPreview performs PostgreSQL-aware redaction of string literals
+// (including E'...' backslash escapes), dollar-quoted strings ($$...$$ and
+// $tag$...$tag$), numeric literals, and SQL comments (-- line comments and
+// nested /* ... */ block comments). It fails closed (returning "") whenever
+// input ends inside an unterminated string literal, dollar-quoted literal,
+// double-quoted identifier, or block comment so truncated previews never leak
+// literal fragments.
 func RedactPGQueryPreview(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || strings.HasPrefix(strings.ToLower(trimmed), "<insufficient privilege>") {
@@ -837,6 +845,9 @@ func RedactPGQueryPreview(raw string) string {
 			lastSpace = true
 		}
 	}
+	isPGIdentByte := func(c byte) bool {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c >= 0x80
+	}
 	for i := 0; i < n; {
 		ch := trimmed[i]
 		// Collapse whitespace & control characters.
@@ -845,49 +856,157 @@ func RedactPGQueryPreview(raw string) string {
 			i++
 			continue
 		}
-		// Single-quoted string literal -> '?'
+		// Strip SQL line comments (-- ... until newline or EOF).
+		if ch == '-' && i+1 < n && trimmed[i+1] == '-' {
+			i += 2
+			for i < n && trimmed[i] != '\n' && trimmed[i] != '\r' {
+				i++
+			}
+			writeSpace()
+			continue
+		}
+		// Strip nested PostgreSQL block comments (/* ... /* ... */ ... */).
+		// Fail closed on unterminated block comment.
+		if ch == '/' && i+1 < n && trimmed[i+1] == '*' {
+			depth := 1
+			i += 2
+			for i < n && depth > 0 {
+				if i+1 < n && trimmed[i] == '/' && trimmed[i+1] == '*' {
+					depth++
+					i += 2
+					continue
+				}
+				if i+1 < n && trimmed[i] == '*' && trimmed[i+1] == '/' {
+					depth--
+					i += 2
+					continue
+				}
+				i++
+			}
+			if depth != 0 {
+				return ""
+			}
+			writeSpace()
+			continue
+		}
+		// PostgreSQL escape string literal E'...' / e'...' supporting both
+		// backslash escapes (\', \\, etc.) and doubled single quotes ('').
+		// Fail closed on unterminated escape string.
+		if (ch == 'E' || ch == 'e') && i+1 < n && trimmed[i+1] == '\'' && (i == 0 || !isPGIdentByte(trimmed[i-1])) {
+			i += 2
+			closed := false
+			for i < n {
+				if trimmed[i] == '\\' {
+					if i+1 >= n {
+						return ""
+					}
+					i += 2
+					continue
+				}
+				if trimmed[i] == '\'' {
+					if i+1 < n && trimmed[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					closed = true
+					i++
+					break
+				}
+				i++
+			}
+			if !closed {
+				return ""
+			}
+			b.WriteString("'?'")
+			lastSpace = false
+			continue
+		}
+		// Standard single-quoted string literal -> '?' (fail closed if unterminated).
 		if ch == '\'' {
 			i++
+			closed := false
 			for i < n {
 				if trimmed[i] == '\'' {
 					if i+1 < n && trimmed[i+1] == '\'' {
 						i += 2
 						continue
 					}
+					closed = true
 					i++
 					break
 				}
 				i++
 			}
+			if !closed {
+				return ""
+			}
 			b.WriteString("'?'")
 			lastSpace = false
 			continue
 		}
-		// Dollar-quoted literal $tag$...$tag$ -> '?'
+		// Double-quoted identifier "..." preserved verbatim so embedded quotes,
+		// digits, or comment delimiters inside identifiers are not misparsed;
+		// fail closed if unterminated.
+		if ch == '"' {
+			start := i
+			i++
+			closed := false
+			for i < n {
+				if trimmed[i] == '"' {
+					if i+1 < n && trimmed[i+1] == '"' {
+						i += 2
+						continue
+					}
+					closed = true
+					i++
+					break
+				}
+				i++
+			}
+			if !closed {
+				return ""
+			}
+			b.WriteString(trimmed[start:i])
+			lastSpace = false
+			continue
+		}
+		// Dollar-quoted literal $$...$$ or $tag$...$tag$ -> '?' (valid PG tag
+		// cannot start with a digit so $1 positional params stay intact; fail
+		// closed if unterminated).
 		if ch == '$' {
 			j := i + 1
-			for j < n && ((trimmed[j] >= 'a' && trimmed[j] <= 'z') || (trimmed[j] >= 'A' && trimmed[j] <= 'Z') || (trimmed[j] >= '0' && trimmed[j] <= '9') || trimmed[j] == '_') {
-				j++
-			}
 			if j < n && trimmed[j] == '$' {
-				tag := trimmed[i : j+1]
-				if endIdx := strings.Index(trimmed[j+1:], tag); endIdx >= 0 {
-					i = j + 1 + endIdx + len(tag)
-				} else {
-					i = n
+				// Empty tag $$
+				endIdx := strings.Index(trimmed[j+1:], "$$")
+				if endIdx < 0 {
+					return ""
 				}
+				i = j + 1 + endIdx + 2
 				b.WriteString("'?'")
 				lastSpace = false
 				continue
 			}
-		}
-		// Standalone numeric literal -> ? (preserve identifiers like tbl_2 or v1).
-		if ch >= '0' && ch <= '9' {
-			prevIsIdent := false
-			if i > 0 {
-				p := trimmed[i-1]
-				prevIsIdent = (p >= 'a' && p <= 'z') || (p >= 'A' && p <= 'Z') || p == '_' || p == '$'
+			if j < n && ((trimmed[j] >= 'a' && trimmed[j] <= 'z') || (trimmed[j] >= 'A' && trimmed[j] <= 'Z') || trimmed[j] == '_' || trimmed[j] >= 0x80) {
+				j++
+				for j < n && ((trimmed[j] >= 'a' && trimmed[j] <= 'z') || (trimmed[j] >= 'A' && trimmed[j] <= 'Z') || (trimmed[j] >= '0' && trimmed[j] <= '9') || trimmed[j] == '_' || trimmed[j] >= 0x80) {
+					j++
+				}
+				if j < n && trimmed[j] == '$' {
+					tag := trimmed[i : j+1]
+					endIdx := strings.Index(trimmed[j+1:], tag)
+					if endIdx < 0 {
+						return ""
+					}
+					i = j + 1 + endIdx + len(tag)
+					b.WriteString("'?'")
+					lastSpace = false
+					continue
+				}
 			}
+		}
+		// Standalone numeric literal -> ? (preserve identifiers like tbl_2 or $1).
+		if (ch >= '0' && ch <= '9') || (ch == '.' && i+1 < n && trimmed[i+1] >= '0' && trimmed[i+1] <= '9') {
+			prevIsIdent := i > 0 && isPGIdentByte(trimmed[i-1])
 			if !prevIsIdent {
 				j := i + 1
 				if ch == '0' && j < n && (trimmed[j] == 'x' || trimmed[j] == 'X') {
@@ -898,6 +1017,18 @@ func RedactPGQueryPreview(raw string) string {
 				} else {
 					for j < n && ((trimmed[j] >= '0' && trimmed[j] <= '9') || trimmed[j] == '.') {
 						j++
+					}
+					if j < n && (trimmed[j] == 'e' || trimmed[j] == 'E') {
+						k := j + 1
+						if k < n && (trimmed[k] == '+' || trimmed[k] == '-') {
+							k++
+						}
+						if k < n && trimmed[k] >= '0' && trimmed[k] <= '9' {
+							j = k + 1
+							for j < n && trimmed[j] >= '0' && trimmed[j] <= '9' {
+								j++
+							}
+						}
 					}
 				}
 				b.WriteByte('?')

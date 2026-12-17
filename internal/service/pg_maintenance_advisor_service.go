@@ -167,6 +167,11 @@ func (s *DBDiagnosticsService) GetPGMaintenanceAdvisor(
 			if sessions[i].PID <= 0 {
 				continue
 			}
+			if strings.TrimSpace(sessions[i].BackendStart) == "" ||
+				sessions[i].BackendStartTime == nil ||
+				sessions[i].BackendStartTime.IsZero() {
+				continue
+			}
 			bt := strings.TrimSpace(sessions[i].BackendType)
 			if bt != "" && !strings.EqualFold(bt, "client backend") {
 				continue

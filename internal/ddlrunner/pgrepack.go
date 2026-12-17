@@ -3,6 +3,7 @@ package ddlrunner
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -23,6 +24,7 @@ import (
 
 const (
 	defaultPGRepackSignalPollInterval = 500 * time.Millisecond
+	maxPGRepackInspectLineBytes       = 16 * 1024
 )
 
 // PGTargetConfig holds parsed PostgreSQL connection parameters extracted from
@@ -212,7 +214,7 @@ func BuildPGRepackArgs(in PGRepackArgvInput) ([]string, error) {
 	if user == "" || strings.ContainsAny(user, "\r\n\x00") {
 		return nil, fmt.Errorf("invalid pg_repack username")
 	}
-	schema := strings.TrimSpace(in.SchemaName)
+	schema := in.SchemaName
 	if schema == "" {
 		schema = "public"
 	}
@@ -258,34 +260,58 @@ func BuildPGRepackArgs(in PGRepackArgvInput) ([]string, error) {
 // verification before spawning pg_repack.
 type PGRepackPrecheckFunc func(ctx context.Context, job model.DDLRunnerClaimedJob) error
 
-// DefaultPGRepackPrecheck verifies target PostgreSQL endpoint identity, primary
-// status (NOT pg_is_in_recovery()), pg_repack extension presence, and target
-// table PRIMARY KEY / NOT NULL UNIQUE index right before launching pg_repack.
-func DefaultPGRepackPrecheck(ctx context.Context, job model.DDLRunnerClaimedJob, allowLoopback bool) error {
+// resolvePGRepackTarget extracts the exact PostgreSQL (database, schema, table)
+// identity from a claimed pg_repack job without trimming quoted identifier bytes
+// and verifies agreement with the approved compiled step.
+func resolvePGRepackTarget(job model.DDLRunnerClaimedJob) (dbName, schemaName, tableName, quotedTarget string, err error) {
 	if job.Step == nil {
-		return fmt.Errorf("pg_repack job is missing compiled execution step")
+		return "", "", "", "", fmt.Errorf("pg_repack job is missing compiled execution step")
 	}
-	bounds := model.SQLExecPlanBounds{}
-	if job.Bounds != nil {
-		bounds = *job.Bounds
-	}
-	dbName := strings.TrimSpace(job.DatabaseName)
+	dbName = strings.TrimSpace(job.DatabaseName)
 	if dbName == "" {
 		dbName = strings.TrimSpace(job.Step.DatabaseName)
 	}
-	schemaName := strings.TrimSpace(job.SchemaName)
+	schemaName = job.Step.SchemaName
 	if schemaName == "" {
-		schemaName = strings.TrimSpace(job.Step.SchemaName)
+		schemaName = job.SchemaName
 	}
 	if schemaName == "" {
 		schemaName = "public"
 	}
-	tableName := strings.TrimSpace(job.TableName)
+	if job.Step.SchemaName != "" && job.SchemaName != "" && job.Step.SchemaName != job.SchemaName {
+		return "", "", "", "", fmt.Errorf("pg_repack schema %q does not match approved step schema %q", job.SchemaName, job.Step.SchemaName)
+	}
+	tableName = job.Step.TableName
 	if tableName == "" {
-		tableName = strings.TrimSpace(job.Step.TableName)
+		tableName = job.TableName
+	}
+	if job.Step.TableName != "" && job.TableName != "" && job.Step.TableName != job.TableName {
+		return "", "", "", "", fmt.Errorf("pg_repack table %q does not match approved step table %q", job.TableName, job.Step.TableName)
 	}
 	if dbName == "" || tableName == "" {
-		return fmt.Errorf("pg_repack job is missing target database or table")
+		return "", "", "", "", fmt.Errorf("pg_repack job is missing target database or table")
+	}
+	quotedTarget, ok := model.FormatPGRepackTarget(schemaName, tableName)
+	if !ok {
+		return "", "", "", "", fmt.Errorf("invalid pg_repack target relation identifier")
+	}
+	if job.Step.ObjectName != "" && job.Step.ObjectName != quotedTarget {
+		return "", "", "", "", fmt.Errorf("pg_repack target %s does not match approved step object %s", quotedTarget, job.Step.ObjectName)
+	}
+	return dbName, schemaName, tableName, quotedTarget, nil
+}
+
+// DefaultPGRepackPrecheck verifies target PostgreSQL endpoint identity, primary
+// status (NOT pg_is_in_recovery()), pg_repack extension presence, and target
+// table PRIMARY KEY / NOT NULL UNIQUE index right before launching pg_repack.
+func DefaultPGRepackPrecheck(ctx context.Context, job model.DDLRunnerClaimedJob, allowLoopback bool) error {
+	dbName, schemaName, tableName, _, err := resolvePGRepackTarget(job)
+	if err != nil {
+		return err
+	}
+	bounds := model.SQLExecPlanBounds{}
+	if job.Bounds != nil {
+		bounds = *job.Bounds
 	}
 	isProd := strings.EqualFold(strings.TrimSpace(job.TargetEnvironmentTier), "production")
 
@@ -314,6 +340,9 @@ func DefaultPGRepackPrecheck(ctx context.Context, job model.DDLRunnerClaimedJob,
 	if err != nil {
 		return fmt.Errorf("live pg_repack precheck failed: %w", err)
 	}
+	if meta.SchemaName != schemaName || meta.TableName != tableName {
+		return fmt.Errorf("inspected relation %q.%q does not match approved target %q.%q", meta.SchemaName, meta.TableName, schemaName, tableName)
+	}
 	return sqlexec.VerifyPGRepackLiveSafety(meta, bounds)
 }
 
@@ -326,7 +355,11 @@ type PGRepackRunOptions struct {
 	KillGrace             time.Duration
 	AllowInsecureLocalDev bool
 	Precheck              PGRepackPrecheckFunc
-	LeaseState            *leaseCoordinator
+	// PreLaunchRenew forces an immediate fenced lease renewal right after live
+	// precheck and before starting the pg_repack subprocess so denied leases,
+	// pending operator cancel signals, and active freezes prevent launch.
+	PreLaunchRenew func(ctx context.Context) error
+	LeaseState     *leaseCoordinator
 }
 
 // PGRepackRunResult captures the sanitized outcome of a single pg_repack run.
@@ -365,9 +398,11 @@ func RunPGRepackJob(ctx context.Context, job model.DDLRunnerClaimedJob, opts PGR
 	}
 
 	isProd := strings.EqualFold(strings.TrimSpace(job.TargetEnvironmentTier), "production")
-	dbName := strings.TrimSpace(job.DatabaseName)
-	if dbName == "" {
-		dbName = strings.TrimSpace(job.Step.DatabaseName)
+	dbName, schemaName, tableName, _, err := resolvePGRepackTarget(job)
+	if err != nil {
+		res.ErrorCode = "validation_failed"
+		res.ErrorSummary = scrubPGRepackText(err.Error(), job.TargetDSN)
+		return res
 	}
 	targetCfg, err := ParsePGTargetDSN(job.TargetDSN, job.TargetHost, job.TargetPort, dbName, isProd, opts.AllowInsecureLocalDev)
 	if err != nil {
@@ -393,18 +428,6 @@ func RunPGRepackJob(ctx context.Context, job model.DDLRunnerClaimedJob, opts PGR
 		repackBounds.NoKillBackend = true // always server-forced true
 	}
 
-	schemaName := strings.TrimSpace(job.SchemaName)
-	if schemaName == "" {
-		schemaName = strings.TrimSpace(job.Step.SchemaName)
-	}
-	if schemaName == "" {
-		schemaName = "public"
-	}
-	tableName := strings.TrimSpace(job.TableName)
-	if tableName == "" {
-		tableName = strings.TrimSpace(job.Step.TableName)
-	}
-
 	args, err := BuildPGRepackArgs(PGRepackArgvInput{
 		Host:           targetCfg.Host,
 		Port:           targetCfg.Port,
@@ -420,6 +443,59 @@ func RunPGRepackJob(ctx context.Context, job model.DDLRunnerClaimedJob, opts PGR
 		res.ErrorCode = "validation_failed"
 		res.ErrorSummary = scrubPGRepackText(err.Error(), secrets...)
 		return res
+	}
+
+	// Pre-launch fenced lease gate: force an immediate lease renewal and evaluate
+	// cancellation, active freeze, and lease validity right after live precheck
+	// and strictly BEFORE spawning pg_repack so zero target work starts if blocked.
+	if ctx.Err() != nil {
+		if opts.LeaseState != nil && opts.LeaseState.Snapshot().LeaseLost {
+			res.Outcome = model.SQLExecStatusUnknown
+			res.ErrorCode = "sql_exec_lease_lost"
+			res.ErrorSummary = "execution lease expired or lost before pg_repack launch"
+			return res
+		}
+		res.Outcome = model.SQLExecStatusFailed
+		res.ErrorCode = "sql_exec_lease_lost"
+		res.ErrorSummary = "runner context cancelled before pg_repack launch"
+		return res
+	}
+	if opts.PreLaunchRenew != nil {
+		if rErr := opts.PreLaunchRenew(ctx); rErr != nil {
+			if (opts.LeaseState != nil && opts.LeaseState.Snapshot().LeaseLost) || IsLeaseLost(rErr) {
+				res.Outcome = model.SQLExecStatusUnknown
+				res.ErrorCode = "sql_exec_lease_lost"
+				res.ErrorSummary = "execution lease denied or lost before pg_repack launch"
+				return res
+			}
+			res.Outcome = model.SQLExecStatusFailed
+			res.ErrorCode = "sql_exec_lease_lost"
+			res.ErrorSummary = "execution lease renewal failed before pg_repack launch"
+			return res
+		}
+	}
+	if opts.LeaseState != nil {
+		snap := opts.LeaseState.Snapshot()
+		if snap.LeaseLost || !snap.HasValidLease(time.Now().UTC()) {
+			res.Outcome = model.SQLExecStatusUnknown
+			res.ErrorCode = "sql_exec_lease_lost"
+			res.ErrorSummary = "execution lease expired or lost before pg_repack launch"
+			return res
+		}
+		if strings.EqualFold(strings.TrimSpace(snap.ControlSignal), model.SQLExecSignalCancel) {
+			opts.LeaseState.SetAckedSignalSeq(snap.SignalSeq)
+			res.AckedSignalSeq = snap.SignalSeq
+			res.Outcome = model.SQLExecStatusCancelled
+			res.ErrorCode = "sql_exec_cancelled"
+			res.ErrorSummary = "pg_repack execution cancelled before launch by operator signal"
+			return res
+		}
+		if snap.FreezeActive {
+			res.Outcome = model.SQLExecStatusFailed
+			res.ErrorCode = model.SQLExecErrFreezeActive
+			res.ErrorSummary = "pg_repack execution blocked before launch by an active change freeze window"
+			return res
+		}
 	}
 
 	runDir, err := createJobRunDir(opts.WorkDir, job.ExecutionKey)
@@ -443,12 +519,36 @@ func RunPGRepackJob(ctx context.Context, job model.DDLRunnerClaimedJob, opts PGR
 		binary = "pg_repack"
 	}
 
+	pollInterval := opts.SignalPollInterval
+	if pollInterval <= 0 {
+		pollInterval = defaultPGRepackSignalPollInterval
+	}
+	killGrace := opts.KillGrace
+	if killGrace <= 0 {
+		killGrace = defaultProcessKillGrace
+	}
+
 	procCtx, cancelProc := context.WithCancel(ctx)
 	defer cancelProc()
 
 	cmd := exec.CommandContext(procCtx, binary, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Env = buildPGRepackEnv(pgpassPath, targetCfg, opts.SSLCAFile)
+
+	// Give a single coordinated process-group SIGTERM -> KillGrace -> SIGKILL
+	// handler exclusive ownership of shutdown so Go's default Process.Kill never
+	// races SIGTERM or strands descendant processes on context expiry.
+	var stopGroupOnce sync.Once
+	stopGroup := func() {
+		stopGroupOnce.Do(func() {
+			terminateProcessGroup(cmd, killGrace)
+		})
+	}
+	cmd.Cancel = func() error {
+		stopGroup()
+		return nil
+	}
+	cmd.WaitDelay = killGrace + 2*time.Second
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
@@ -476,18 +576,21 @@ func RunPGRepackJob(ctx context.Context, job model.DDLRunnerClaimedJob, opts PGR
 	}
 
 	var (
-		progMu   sync.Mutex
-		lastPct  *float64
-		tailBuf  = cappedTailBuffer{limit: maxProcessLogTailBytes}
-		readerWG sync.WaitGroup
+		progMu        sync.Mutex
+		lastPct       *float64
+		tracker       pgRepackOutputTracker
+		streamReadErr error
+		tailBuf       = cappedTailBuffer{limit: maxProcessLogTailBytes}
+		readerWG      sync.WaitGroup
 	)
 	recordLine := func(line string) {
 		scrubbed := scrubPGRepackText(line, secrets...)
 		if scrubbed != "" {
 			_, _ = tailBuf.Write([]byte(scrubbed + "\n"))
 		}
+		progMu.Lock()
+		tracker.Observe(line)
 		if pct, ok := parsePGRepackProgressLine(line); ok {
-			progMu.Lock()
 			if lastPct == nil || pct > *lastPct {
 				v := pct
 				lastPct = &v
@@ -495,20 +598,60 @@ func RunPGRepackJob(ctx context.Context, job model.DDLRunnerClaimedJob, opts PGR
 					opts.LeaseState.SetTelemetry(&v, nil)
 				}
 			}
-			progMu.Unlock()
 		}
+		progMu.Unlock()
 	}
-	scanStream := func(r io.Reader) {
+	drainStream := func(r io.Reader) {
 		defer readerWG.Done()
-		sc := bufio.NewScanner(r)
-		sc.Buffer(make([]byte, 0, 8192), 64*1024)
-		for sc.Scan() {
-			recordLine(sc.Text())
+		br := bufio.NewReaderSize(r, 32*1024)
+		var lineBuf []byte
+		truncated := false
+		flushLine := func() {
+			if len(lineBuf) == 0 && !truncated {
+				return
+			}
+			line := string(lineBuf)
+			lineBuf = lineBuf[:0]
+			truncated = false
+			recordLine(line)
+		}
+		for {
+			chunk, isPrefix, readErr := br.ReadLine()
+			if len(chunk) > 0 {
+				if len(lineBuf) < maxPGRepackInspectLineBytes {
+					rem := maxPGRepackInspectLineBytes - len(lineBuf)
+					if len(chunk) <= rem {
+						lineBuf = append(lineBuf, chunk...)
+					} else {
+						lineBuf = append(lineBuf, chunk[:rem]...)
+						truncated = true
+					}
+				} else {
+					truncated = true
+				}
+			}
+			if !isPrefix && (len(lineBuf) > 0 || truncated) {
+				flushLine()
+			}
+			if readErr != nil {
+				if len(lineBuf) > 0 || truncated {
+					flushLine()
+				}
+				if !errors.Is(readErr, io.EOF) {
+					progMu.Lock()
+					if streamReadErr == nil {
+						streamReadErr = readErr
+					}
+					progMu.Unlock()
+					_, _ = io.Copy(io.Discard, br)
+				}
+				return
+			}
 		}
 	}
 	readerWG.Add(2)
-	go scanStream(stdoutPipe)
-	go scanStream(stderrPipe)
+	go drainStream(stdoutPipe)
+	go drainStream(stderrPipe)
 
 	waitCh := make(chan error, 1)
 	go func() {
@@ -516,19 +659,12 @@ func RunPGRepackJob(ctx context.Context, job model.DDLRunnerClaimedJob, opts PGR
 		waitCh <- cmd.Wait()
 	}()
 
-	pollInterval := opts.SignalPollInterval
-	if pollInterval <= 0 {
-		pollInterval = defaultPGRepackSignalPollInterval
-	}
-	killGrace := opts.KillGrace
-	if killGrace <= 0 {
-		killGrace = defaultProcessKillGrace
-	}
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
 	var (
 		waitErr             error
+		reaped              bool
 		lastHandledSeq      uint64
 		cancelIssued        bool
 		freezeAborted       bool
@@ -536,17 +672,19 @@ func RunPGRepackJob(ctx context.Context, job model.DDLRunnerClaimedJob, opts PGR
 	)
 
 	stopSubprocess := func() {
-		terminateProcessGroup(cmd, killGrace)
 		cancelProc()
+		stopGroup()
 		select {
 		case waitErr = <-waitCh:
-		case <-time.After(killGrace + time.Second):
+			reaped = true
+		case <-time.After(killGrace + 2*time.Second):
 		}
 	}
 
 	for {
 		select {
 		case waitErr = <-waitCh:
+			reaped = true
 			goto done
 		case <-ctx.Done():
 			terminatedByContext = true
@@ -580,20 +718,27 @@ func RunPGRepackJob(ctx context.Context, job model.DDLRunnerClaimedJob, opts PGR
 done:
 	progMu.Lock()
 	res.ProgressPercent = lastPct
+	snapTracker := tracker
+	readErr := streamReadErr
 	progMu.Unlock()
 	res.AckedSignalSeq = lastHandledSeq
-	res.LogTail = scrubPGRepackText(tailBuf.String(), secrets...)
+	res.LogTail = scrubPGRepackLogTail(tailBuf.String(), secrets...)
 
+	// Once pg_repack has launched, upstream pg_repack commits the table swap
+	// before cleanup and ANALYZE (often silently at default INFO verbosity).
+	// Any in-flight interruption (cancel, freeze, lease loss, context expiry) or
+	// unreaped shutdown therefore settles to unknown so the DB lock is NOT
+	// prematurely released without operator reconciliation.
 	if cancelIssued {
-		res.Outcome = model.SQLExecStatusCancelled
+		res.Outcome = model.SQLExecStatusUnknown
 		res.ErrorCode = "sql_exec_cancelled"
-		res.ErrorSummary = "pg_repack execution cancelled by operator signal"
+		res.ErrorSummary = "pg_repack execution interrupted in flight by operator cancel signal; inspect table and repack schema state before reconciling"
 		return res
 	}
 	if freezeAborted {
-		res.Outcome = model.SQLExecStatusFailed
+		res.Outcome = model.SQLExecStatusUnknown
 		res.ErrorCode = model.SQLExecErrFreezeActive
-		res.ErrorSummary = "pg_repack execution aborted because an active change freeze window took effect"
+		res.ErrorSummary = "pg_repack execution interrupted in flight by active change freeze window; inspect table and repack schema state before reconciling"
 		return res
 	}
 
@@ -609,10 +754,48 @@ done:
 		return res
 	}
 
+	if !reaped {
+		res.Outcome = model.SQLExecStatusUnknown
+		res.ErrorCode = "sql_exec_failed"
+		res.ErrorSummary = "pg_repack subprocess did not exit cleanly before shutdown timeout; inspect table and repack schema state before reconciling"
+		return res
+	}
+
 	if waitErr == nil {
+		if snapTracker.failureAfterSwap {
+			res.Outcome = model.SQLExecStatusUnknown
+			res.ErrorCode = "sql_exec_failed"
+			res.ErrorSummary = snapTracker.diagnosticSummary
+			return res
+		}
+		if snapTracker.skipDetected || snapTracker.failureDetected {
+			res.Outcome = model.SQLExecStatusFailed
+			res.ErrorCode = "sql_exec_failed"
+			res.ErrorSummary = snapTracker.diagnosticSummary
+			return res
+		}
+		if readErr != nil {
+			res.Outcome = model.SQLExecStatusUnknown
+			res.ErrorCode = "sql_exec_failed"
+			res.ErrorSummary = "pg_repack exited 0 but output stream read failed; inspect table and repack schema state before reconciling"
+			return res
+		}
+		if !snapTracker.sawWorkStart {
+			res.Outcome = model.SQLExecStatusUnknown
+			res.ErrorCode = "sql_exec_failed"
+			res.ErrorSummary = "pg_repack exited 0 without confirming table or index repack execution; inspect table state before reconciling"
+			return res
+		}
 		pct100 := 100.0
 		res.Outcome = model.SQLExecStatusSucceeded
 		res.ProgressPercent = &pct100
+		return res
+	}
+
+	if snapTracker.enteredSwapOrCleanup {
+		res.Outcome = model.SQLExecStatusUnknown
+		res.ErrorCode = "sql_exec_failed"
+		res.ErrorSummary = "pg_repack exited with error after entering swap or cleanup phase; inspect table and repack schema state before reconciling"
 		return res
 	}
 
@@ -620,6 +803,103 @@ done:
 	res.ErrorCode = "sql_exec_failed"
 	res.ErrorSummary = formatControlledExitError("pg_repack", "online table reorganization", waitErr)
 	return res
+}
+
+type pgRepackOutputTracker struct {
+	sawWorkStart         bool
+	enteredSwapOrCleanup bool
+	skipDetected         bool
+	failureDetected      bool
+	failureAfterSwap     bool
+	diagnosticSummary    string
+}
+
+func (t *pgRepackOutputTracker) Observe(line string) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return
+	}
+	lower := strings.ToLower(trimmed)
+
+	// 1. Timeout / lock-contention skip diagnostics (real pg_repack 1.5.x with
+	// --no-kill-backend exits 0 after skipping a locked relation).
+	if strings.Contains(lower, "timed out, do not cancel conflicting backends") ||
+		(strings.Contains(lower, "skipping repack") && strings.Contains(lower, "timeout")) ||
+		strings.Contains(lower, "canceling statement due to lock timeout") {
+		t.skipDetected = true
+		if t.diagnosticSummary == "" {
+			t.diagnosticSummary = "pg_repack skipped target due to lock wait timeout (--no-kill-backend)"
+		}
+		return
+	}
+	if strings.Contains(lower, "skipping repack") ||
+		strings.Contains(lower, "skipping index") ||
+		(strings.HasPrefix(lower, "warning:") && strings.Contains(lower, "skipping")) {
+		t.skipDetected = true
+		if t.diagnosticSummary == "" {
+			t.diagnosticSummary = "pg_repack skipped requested table or index repack"
+		}
+		return
+	}
+
+	// 2. Failure diagnostics that pg_repack can emit while still exiting 0 (e.g.
+	// index creation failures in --only-indexes mode, missing key warnings, or
+	// post-swap cleanup errors).
+	if strings.Contains(lower, "error with create index") ||
+		strings.Contains(lower, "cannot repack") ||
+		strings.Contains(lower, "can not repack") ||
+		strings.Contains(lower, "must have a primary key") ||
+		strings.Contains(lower, "no indexes to repack") ||
+		strings.Contains(lower, "repack failed") ||
+		strings.Contains(lower, "failed to repack") ||
+		strings.HasPrefix(lower, "error:") ||
+		strings.HasPrefix(lower, "fatal:") ||
+		strings.HasPrefix(lower, "panic:") ||
+		strings.Contains(lower, "pg_repack: error:") ||
+		(strings.HasPrefix(lower, "warning:") && (strings.Contains(lower, "error") || strings.Contains(lower, "failed") || strings.Contains(lower, "unable to") || strings.Contains(lower, "cannot ") || strings.Contains(lower, "timed out"))) {
+		t.failureDetected = true
+		if t.enteredSwapOrCleanup {
+			t.failureAfterSwap = true
+		}
+		if t.diagnosticSummary == "" {
+			if t.enteredSwapOrCleanup {
+				t.diagnosticSummary = "pg_repack reported an error after swap or cleanup phase; inspect table and repack schema state before reconciling"
+			} else if strings.Contains(lower, "index") {
+				t.diagnosticSummary = "pg_repack reported an index repack failure"
+			} else {
+				t.diagnosticSummary = "pg_repack reported an error during execution"
+			}
+		}
+		return
+	}
+
+	// 3. Positive execution / swap-phase tracking.
+	if strings.Contains(lower, "swapping") ||
+		strings.Contains(lower, "repack_swap") ||
+		strings.Contains(lower, "repack_drop") ||
+		strings.Contains(lower, "dropping") ||
+		strings.Contains(lower, "cleaning up") ||
+		strings.Contains(lower, "cleanup") ||
+		strings.Contains(lower, "analyzing") ||
+		strings.Contains(lower, "analyze ") {
+		t.enteredSwapOrCleanup = true
+		t.sawWorkStart = true
+		return
+	}
+	if strings.Contains(lower, "repacking table") ||
+		strings.Contains(lower, "repacking index") ||
+		strings.Contains(lower, "repacking indexes") ||
+		strings.Contains(lower, "copying data") ||
+		strings.Contains(lower, "initial copy") ||
+		strings.Contains(lower, "copying table") ||
+		strings.Contains(lower, "creating log table") ||
+		strings.Contains(lower, "creating index") ||
+		strings.Contains(lower, "rebuilding index") ||
+		strings.Contains(lower, "building index") ||
+		strings.Contains(lower, "applying log") ||
+		strings.Contains(lower, "replaying log") {
+		t.sawWorkStart = true
+	}
 }
 
 func buildPGRepackEnv(pgpassPath string, cfg PGTargetConfig, sslCAFile string) []string {
@@ -696,6 +976,31 @@ func parsePGRepackProgressLine(line string) (float64, bool) {
 }
 
 func scrubPGRepackText(raw string, secrets ...string) string {
+	s := redactPGRepackSecrets(raw, secrets...)
+	return sanitizeRunnerError(s)
+}
+
+func scrubPGRepackLogTail(raw string, secrets ...string) string {
+	s := redactPGRepackSecrets(raw, secrets...)
+	clean := strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\t' {
+			return ' '
+		}
+		if r == '\n' {
+			return '\n'
+		}
+		if r < 32 || r == 127 {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(s))
+	if len(clean) > maxProcessLogTailBytes {
+		clean = clean[len(clean)-maxProcessLogTailBytes:]
+	}
+	return strings.TrimSpace(clean)
+}
+
+func redactPGRepackSecrets(raw string, secrets ...string) string {
 	s := raw
 	for _, secret := range secrets {
 		if secret != "" {
@@ -705,5 +1010,5 @@ func scrubPGRepackText(raw string, secrets ...string) string {
 	s = pgURIAuthRE.ReplaceAllString(s, "postgresql://[REDACTED]")
 	s = pgPasswordKVRE.ReplaceAllString(s, "password=[REDACTED]")
 	s = pgPassFileLineMask.ReplaceAllString(s, "[REDACTED_PGPASS]")
-	return sanitizeRunnerError(s)
+	return s
 }

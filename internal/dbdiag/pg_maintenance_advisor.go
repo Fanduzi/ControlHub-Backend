@@ -66,6 +66,7 @@ type RawPGSeqScanHotspot struct {
 // a live PostgreSQL diagnostic target.
 type PGMaintenanceAdvisorResult struct {
 	CollectedAt         time.Time
+	CatalogDatabase     string
 	TrackCountsDisabled bool
 	Tables              []RawPGTableMaintenance
 	UnusedIndexes       []RawPGUnusedIndex
@@ -215,16 +216,17 @@ func (c *PGCollector) CollectPGMaintenanceAdvisor(
 	}
 	defer func() { _ = conn.Close(context.Background()) }()
 
+	privs, pErr := InspectPGPrivileges(ctx, conn)
+	if pErr != nil || ctx.Err() != nil {
+		return PGMaintenanceAdvisorResult{}, ErrTargetUnreachable
+	}
 	if policy.IsProduction {
-		privs, pErr := InspectPGPrivileges(ctx, conn)
-		if pErr != nil || ctx.Err() != nil {
-			return PGMaintenanceAdvisorResult{}, ErrTargetUnreachable
-		}
 		assessment := EvaluatePGPrivilegeAssessment(privs, model.DBDiagCredKindDiagnosticRO)
 		if assessment.Overprivileged || assessment.Indeterminate {
 			return PGMaintenanceAdvisorResult{}, ErrCredentialOverprivileged
 		}
 	}
+	hasStatsRole := privs.HasReadAllStats || privs.HasMonitor || privs.RolSuper
 
 	tx, err := conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil || ctx.Err() != nil {
@@ -233,6 +235,11 @@ func (c *PGCollector) CollectPGMaintenanceAdvisor(
 	defer func() { _ = tx.Rollback(context.Background()) }()
 
 	if _, err := tx.Exec(ctx, `SET LOCAL default_transaction_read_only = on`); err != nil || ctx.Err() != nil {
+		return PGMaintenanceAdvisorResult{}, ErrTargetUnreachable
+	}
+
+	catalogDatabase, err := collectPGCurrentDatabaseTx(ctx, tx)
+	if err != nil || ctx.Err() != nil {
 		return PGMaintenanceAdvisorResult{}, ErrTargetUnreachable
 	}
 
@@ -264,13 +271,14 @@ func (c *PGCollector) CollectPGMaintenanceAdvisor(
 		return PGMaintenanceAdvisorResult{}, ErrTargetUnreachable
 	}
 
-	idleInTx, err := collectPGIdleInTxTx(ctx, tx)
+	idleInTx, err := collectPGIdleInTxTx(ctx, tx, hasStatsRole)
 	if err != nil || ctx.Err() != nil {
 		return PGMaintenanceAdvisorResult{}, ErrTargetUnreachable
 	}
 
 	return PGMaintenanceAdvisorResult{
 		CollectedAt:         now,
+		CatalogDatabase:     catalogDatabase,
 		TrackCountsDisabled: !trackCountsOn,
 		Tables:              tables,
 		UnusedIndexes:       unusedIndexes,
@@ -278,6 +286,26 @@ func (c *PGCollector) CollectPGMaintenanceAdvisor(
 		XIDHealth:           xidHealth,
 		IdleInTx:            idleInTx,
 	}, nil
+}
+
+func collectPGCurrentDatabaseTx(ctx context.Context, tx pgx.Tx) (string, error) {
+	sub, err := tx.Begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = sub.Rollback(context.Background()) }()
+
+	var dbName string
+	if err := sub.QueryRow(ctx, `SELECT pg_catalog.current_database()`).Scan(&dbName); err != nil {
+		if ctx.Err() != nil || isPGTransportOrTimeoutError(err) {
+			return "", err
+		}
+		return "", nil
+	}
+	if err := sub.Commit(ctx); err != nil {
+		return "", err
+	}
+	return sanitizeBoundedText(dbName, maxSanitizedFieldLength), nil
 }
 
 func collectPGTrackCountsEnabledTx(ctx context.Context, tx pgx.Tx) (bool, error) {
@@ -526,22 +554,22 @@ func collectPGXIDHealthTx(ctx context.Context, tx pgx.Tx) (*RawPGXIDHealth, erro
 	return out, nil
 }
 
-func collectPGIdleInTxTx(ctx context.Context, tx pgx.Tx) (*model.PGIdleInTxSummary, error) {
+func collectPGIdleInTxTx(ctx context.Context, tx pgx.Tx, hasStatsRole bool) (*model.PGIdleInTxSummary, error) {
+	if !hasStatsRole {
+		return nil, nil
+	}
 	sub, err := tx.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = sub.Rollback(context.Background()) }()
 
-	summary, qErr := CollectPGIdleInTx(ctx, sub, true)
+	summary, qErr := CollectPGIdleInTx(ctx, sub, hasStatsRole)
 	if qErr != nil {
 		if ctx.Err() != nil || isPGTransportOrTimeoutError(qErr) {
 			return nil, qErr
 		}
-		return &model.PGIdleInTxSummary{
-			Status:   model.DBDiagStatusHealthy,
-			Sessions: []model.PGIdleInTxSessionItem{},
-		}, nil
+		return nil, nil
 	}
 	if err := sub.Commit(ctx); err != nil {
 		return nil, err
@@ -748,6 +776,7 @@ func EvaluatePGMaintenanceAdvisor(
 	return model.PGMaintenanceAdvisorResponse{
 		DatabaseID:      databaseID,
 		DatabaseName:    databaseName,
+		CatalogDatabase: sanitizeBoundedText(res.CatalogDatabase, maxSanitizedFieldLength),
 		Engine:          model.DBDiagEnginePostgreSQL,
 		CollectedAt:     res.CollectedAt.UTC(),
 		Summary:         summary,
@@ -822,12 +851,12 @@ func evaluatePGXIDHealth(raw *RawPGXIDHealth) *model.PGXIDHealthSummary {
 }
 
 func evaluatePGIdleInTxSummary(raw *model.PGIdleInTxSummary) *model.PGIdleInTxSummary {
+	if raw == nil {
+		return nil
+	}
 	out := &model.PGIdleInTxSummary{
 		Status:   model.DBDiagStatusHealthy,
 		Sessions: []model.PGIdleInTxSessionItem{},
-	}
-	if raw == nil {
-		return out
 	}
 	out.IdleInTxCount = raw.IdleInTxCount
 	out.MaxIdleInTxSec = raw.MaxIdleInTxSec

@@ -536,6 +536,7 @@ type ChangeSQLExecution struct {
 	InitiatedByUserID           uint64                   `json:"initiatedByUserId"`
 	WorkerID                    *string                  `json:"workerId,omitempty"`
 	RunnerID                    *uint64                  `json:"runnerId,omitempty"`
+	RunnerToolVersion           string                   `json:"runnerToolVersion,omitempty"`
 	AttemptEpoch                uint64                   `json:"attemptEpoch"`
 	ProgressPercent             float64                  `json:"progressPercent"`
 	RowsMatched                 uint64                   `json:"rowsMatched"`

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -265,6 +266,30 @@ func (r *Runner) executeClaimedJob(ctx context.Context, job model.DDLRunnerClaim
 		completeReq.ErrorSummary = res.ErrorSummary
 
 	case model.DDLRunnerJobKindPGRepack:
+		preLaunchRenew := func(checkCtx context.Context) error {
+			if checkCtx.Err() != nil {
+				return checkCtx.Err()
+			}
+			if leaseState.Snapshot().LeaseLost {
+				return fmt.Errorf("execution lease lost before pg_repack launch")
+			}
+			req := leaseState.BuildLeaseRequest(job.LeaseToken, job.AttemptEpoch)
+			cCtx, cancel := context.WithTimeout(checkCtx, 10*time.Second)
+			defer cancel()
+			resp, err := r.client.RenewLease(cCtx, job.ExecutionID, req)
+			if err != nil {
+				if IsLeaseLost(err) {
+					leaseState.MarkLeaseLost()
+				}
+				return err
+			}
+			if !resp.Renewed {
+				leaseState.MarkLeaseLost()
+				return fmt.Errorf("execution lease renewal denied before pg_repack launch")
+			}
+			leaseState.ApplyLeaseResponse(resp)
+			return nil
+		}
 		res := RunPGRepackJob(runCtx, job, PGRepackRunOptions{
 			PGRepackBinary:        r.cfg.PGRepackBinary,
 			WorkDir:               r.cfg.WorkDir,
@@ -272,6 +297,7 @@ func (r *Runner) executeClaimedJob(ctx context.Context, job model.DDLRunnerClaim
 			SignalPollInterval:    r.cfg.SocketPollInterval,
 			AllowInsecureLocalDev: r.cfg.AllowInsecureLocalDev,
 			Precheck:              r.cfg.PGRepackPrecheck,
+			PreLaunchRenew:        preLaunchRenew,
 			LeaseState:            leaseState,
 		})
 		completeReq.Outcome = res.Outcome
@@ -538,14 +564,28 @@ func (c *leaseCoordinator) Snapshot() leaseSnapshot {
 	}
 }
 
+func buildSanitizedProbeEnv() []string {
+	env := make([]string, 0, 4)
+	for _, key := range []string{"PATH", "HOME", "TMPDIR", "LANG"} {
+		if val := os.Getenv(key); val != "" {
+			env = append(env, key+"="+val)
+		}
+	}
+	if len(env) == 0 {
+		return []string{"PATH=/usr/local/bin:/usr/bin:/bin"}
+	}
+	return env
+}
+
 func probeBinaryVersion(binary, flag string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binary, flag)
+	cmd.Env = buildSanitizedProbeEnv()
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
-	if err := cmd.Run(); err != nil && out.Len() == 0 {
+	if err := cmd.Run(); err != nil {
 		return ""
 	}
 	line := strings.TrimSpace(out.String())

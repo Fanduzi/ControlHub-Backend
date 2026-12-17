@@ -316,6 +316,7 @@ func TestV1190_PostgreSQL16_DepthDiagnosticsAdvisorAndRepackPrecheck(t *testing.
 	setupSQL := []string{
 		`CREATE ROLE diag_ro LOGIN PASSWORD 'diag_ro_v1190_pw' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`,
 		`GRANT pg_read_all_stats TO diag_ro`,
+		`CREATE ROLE diag_no_stats LOGIN PASSWORD 'diag_no_stats_v1190_pw' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`,
 		`CREATE TABLE public.orders_pk (
 			id BIGINT PRIMARY KEY,
 			payload TEXT NOT NULL
@@ -343,6 +344,13 @@ func TestV1190_PostgreSQL16_DepthDiagnosticsAdvisorAndRepackPrecheck(t *testing.
 		 SELECT 'h-' || g FROM generate_series(1, 500) AS g`,
 		`ANALYZE public.orders_heap`,
 		`REVOKE ALL ON public.orders_heap FROM PUBLIC`,
+
+		`CREATE TABLE public."orders" (
+			id BIGINT PRIMARY KEY
+		)`,
+		`CREATE TABLE public."orders " (
+			note TEXT
+		)`,
 	}
 	for _, stmt := range setupSQL {
 		if _, err := adminConn.Exec(ctx, stmt); err != nil {
@@ -512,6 +520,9 @@ func TestV1190_PostgreSQL16_DepthDiagnosticsAdvisorAndRepackPrecheck(t *testing.
 	if advResp.DetailRedactedByScope {
 		t.Fatal("admin advisor response must not be scope-redacted")
 	}
+	if advResp.DatabaseName != "live-pg16-depth" || advResp.CatalogDatabase != "depthpg" {
+		t.Fatalf("expected DatabaseName=live-pg16-depth and CatalogDatabase=depthpg, got (%q, %q)", advResp.DatabaseName, advResp.CatalogDatabase)
+	}
 	keyFlags := map[string]bool{}
 	for _, tbl := range advResp.Tables {
 		keyFlags[tbl.TableName] = tbl.HasPrimaryOrUniqueKey
@@ -524,6 +535,37 @@ func TestV1190_PostgreSQL16_DepthDiagnosticsAdvisorAndRepackPrecheck(t *testing.
 	}
 	if advResp.IdleInTxSummary == nil || advResp.IdleInTxSummary.IdleInTxCount < 1 || len(advResp.IdleInTxSummary.Sessions) == 0 {
 		t.Fatalf("expected live IdleInTxSummary with sessions, got %+v", advResp.IdleInTxSummary)
+	}
+	var foundAdvisorBlockerDB bool
+	for _, s := range advResp.IdleInTxSummary.Sessions {
+		if s.ApplicationName == "v1190-idle-blocker" && s.DBName == "depthpg" {
+			foundAdvisorBlockerDB = true
+		}
+	}
+	if !foundAdvisorBlockerDB {
+		t.Fatalf("expected v1190-idle-blocker with DBName=depthpg in advisor sessions, got %+v", advResp.IdleInTxSummary.Sessions)
+	}
+
+	// Restricted role without pg_read_all_stats / pg_monitor MUST omit idle-in-tx
+	// summary (nil) instead of reporting healthy zeroes while a real idle blocker runs!
+	noStatsDSN := fmt.Sprintf("postgres://diag_no_stats:diag_no_stats_v1190_pw@%s:%d/depthpg?sslmode=disable", pgHost, pgPort)
+	noStatsAdv, err := collector.CollectPGMaintenanceAdvisor(ctx, noStatsDSN, policy, pin)
+	if err != nil {
+		t.Fatalf("CollectPGMaintenanceAdvisor(diag_no_stats) failed: %v", err)
+	}
+	if noStatsAdv.IdleInTx != nil {
+		t.Fatalf("restricted role without stats visibility MUST omit IdleInTx, got %+v", noStatsAdv.IdleInTx)
+	}
+	evalNoStats := dbdiag.EvaluatePGMaintenanceAdvisor(pgRes.ID, pgRes.Name, noStatsAdv)
+	if evalNoStats.IdleInTxSummary != nil {
+		t.Fatalf("EvaluatePGMaintenanceAdvisor(noStats) MUST return nil IdleInTxSummary, got %+v", evalNoStats.IdleInTxSummary)
+	}
+	noStatsOv, err := collector.CollectOverview(ctx, noStatsDSN, policy, pin, model.DefaultDBDiagThresholds())
+	if err != nil {
+		t.Fatalf("CollectOverview(diag_no_stats) failed: %v", err)
+	}
+	if noStatsOv.Locks.PGIdleInTx != nil {
+		t.Fatalf("CollectOverview(diag_no_stats) MUST omit Locks.PGIdleInTx, got %+v", noStatsOv.Locks.PGIdleInTx)
 	}
 
 	// Scoped non-admin caller must receive redacted detail arrays while preserving aggregates.
@@ -590,6 +632,21 @@ func TestV1190_PostgreSQL16_DepthDiagnosticsAdvisorAndRepackPrecheck(t *testing.
 	if err := sqlexec.VerifyPGRepackLiveSafety(heapMeta, repackBounds); err == nil || !strings.Contains(err.Error(), "PRIMARY KEY or NOT NULL UNIQUE") {
 		t.Fatalf("expected orders_heap to fail PK/NOT NULL UNIQUE check, got: %v", err)
 	}
+
+	// Live quoted trailing-space relation check: "orders" (has PK) vs "orders " (heap-only)
+	// MUST inspect their distinct physical relations without silently trimming "orders " to "orders"!
+	ordersExactMeta, err := sqlexec.InspectPGRepackSafety(ctx, adminDSN, "depthpg", "public", "orders", execPolicy, execPin)
+	if err != nil || !ordersExactMeta.Exists || ordersExactMeta.TableName != "orders" || len(ordersExactMeta.PrimaryKeyColumns) != 1 {
+		t.Fatalf("unexpected live metadata for public.\"orders\": meta=%+v err=%v", ordersExactMeta, err)
+	}
+	ordersSpaceMeta, err := sqlexec.InspectPGRepackSafety(ctx, adminDSN, "depthpg", "public", "orders ", execPolicy, execPin)
+	if err != nil || !ordersSpaceMeta.Exists || ordersSpaceMeta.TableName != "orders " || len(ordersSpaceMeta.PrimaryKeyColumns) != 0 {
+		t.Fatalf("unexpected live metadata for public.\"orders \": meta=%+v err=%v", ordersSpaceMeta, err)
+	}
+	ordersSpaceMeta.PGRepackExtVersion = "1.5.3"
+	if err := sqlexec.VerifyPGRepackLiveSafety(ordersSpaceMeta, repackBounds); err == nil || !strings.Contains(err.Error(), "PRIMARY KEY or NOT NULL UNIQUE") {
+		t.Fatalf("expected heap-only \"orders \" to fail key check (not silently validate \"orders\"), got: %v", err)
+	}
 }
 
 func TestV1190_MySQL8_PGRepackRunnerLifecycle(t *testing.T) {
@@ -643,7 +700,7 @@ func TestV1190_MySQL8_PGRepackRunnerLifecycle(t *testing.T) {
 	credID64, _ := resCred.LastInsertId()
 	credID := uint64(credID64)
 
-	// Register pull-runner with allowedModes=["pg_repack"] and heartbeat pgRepackVersion.
+	// Register pull-runner with allowedModes=["pg_repack"].
 	runnerRepo := mysql.NewDBDDLRunnerRepository(db)
 	runnerSvc := service.NewDBDDLRunnerService(runnerRepo, kr, nil)
 	createdRunner, err := runnerSvc.CreateRunner(ctx, adminUser, model.DBDDLRunnerCreateRequest{
@@ -653,16 +710,6 @@ func TestV1190_MySQL8_PGRepackRunnerLifecycle(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("CreateRunner(pg_repack): %v", err)
-	}
-	if _, err := runnerSvc.RecordHeartbeat(ctx, createdRunner.Runner, model.DDLRunnerHeartbeatRequest{
-		RunnerVersion:   "v1.19.0",
-		PgRepackVersion: "pg_repack 1.5.0",
-	}); err != nil {
-		t.Fatalf("RecordHeartbeat: %v", err)
-	}
-	storedRunner, err := runnerRepo.GetRunnerByID(ctx, createdRunner.Runner.ID)
-	if err != nil || storedRunner.ToolVersions == nil || storedRunner.ToolVersions.PgRepackVersion != "pg_repack 1.5.0" {
-		t.Fatalf("expected persisted pgRepackVersion, got runner=%+v err=%v", storedRunner, err)
 	}
 
 	// Seed real change request (with canonical spec_sha256) + pg_repack plan + executing/queued state.
@@ -766,13 +813,47 @@ func TestV1190_MySQL8_PGRepackRunnerLifecycle(t *testing.T) {
 		t.Fatalf("in-process worker MUST NOT claim pg_repack jobs, got %+v", inProcClaimed)
 	}
 
+	// Runner WITHOUT confirmed pgRepackVersion heartbeat MUST NOT claim pg_repack jobs.
+	unprobedRunner, err := runnerRepo.GetRunnerByID(ctx, createdRunner.Runner.ID)
+	if err != nil {
+		t.Fatalf("GetRunnerByID(unprobed): %v", err)
+	}
+	unprobedClaim, err := runnerSvc.ClaimJob(ctx, unprobedRunner.DBDDLRunner)
+	if err != nil {
+		t.Fatalf("ClaimJob(unprobed): %v", err)
+	}
+	if unprobedClaim.Claimed {
+		t.Fatalf("runner without confirmed pgRepackVersion MUST NOT claim pg_repack job, got %+v", unprobedClaim)
+	}
+
+	// After heartbeating a confirmed pgRepackVersion, the runner claims the job cleanly.
+	if _, err := runnerSvc.RecordHeartbeat(ctx, createdRunner.Runner, model.DDLRunnerHeartbeatRequest{
+		RunnerVersion:   "v1.19.0",
+		PgRepackVersion: "pg_repack 1.5.0",
+	}); err != nil {
+		t.Fatalf("RecordHeartbeat: %v", err)
+	}
+	storedRunner, err := runnerRepo.GetRunnerByID(ctx, createdRunner.Runner.ID)
+	if err != nil || storedRunner.ToolVersions == nil || storedRunner.ToolVersions.PgRepackVersion != "pg_repack 1.5.0" {
+		t.Fatalf("expected persisted pgRepackVersion, got runner=%+v err=%v", storedRunner, err)
+	}
+
 	// Pull-runner claims the queued pg_repack job.
 	claimed, err := runnerSvc.ClaimJob(ctx, storedRunner.DBDDLRunner)
 	if err != nil {
 		t.Fatalf("ClaimJob: %v", err)
 	}
-	if claimed.JobKind != model.DDLRunnerJobKindPGRepack || claimed.SchemaName != "public" || claimed.TableName != "orders" || claimed.TargetDSN != rawPGDSN {
+	if !claimed.Claimed || claimed.JobKind != model.DDLRunnerJobKindPGRepack || claimed.SchemaName != "public" || claimed.TableName != "orders" || claimed.TargetDSN != rawPGDSN {
 		t.Fatalf("unexpected claimed pg_repack job: %+v", claimed)
+	}
+
+	// Execution detail API (non-admin accessible) MUST surface live RunnerToolVersion!
+	liveExec, _, _, err := execRepo.GetExecutionByChangeID(ctx, crID)
+	if err != nil {
+		t.Fatalf("GetExecutionByChangeID(running): %v", err)
+	}
+	if liveExec.RunnerToolVersion != "pg_repack 1.5.0" {
+		t.Fatalf("liveExec.RunnerToolVersion = %q, want %q", liveExec.RunnerToolVersion, "pg_repack 1.5.0")
 	}
 
 	// Control gate: pause MUST be rejected on pg_repack, cancel MUST be accepted.
@@ -818,5 +899,226 @@ func TestV1190_MySQL8_PGRepackRunnerLifecycle(t *testing.T) {
 	}
 	if compResp.Status != model.SQLExecStatusCancelled {
 		t.Fatalf("completed status = %q, want cancelled", compResp.Status)
+	}
+	finalExec, _, _, err := execRepo.GetExecutionByChangeID(ctx, crID)
+	if err != nil {
+		t.Fatalf("GetExecutionByChangeID(final): %v", err)
+	}
+	if finalExec.RunnerToolVersion != "pg_repack 1.5.0" {
+		t.Fatalf("finalExec.RunnerToolVersion = %q, want %q", finalExec.RunnerToolVersion, "pg_repack 1.5.0")
+	}
+}
+
+func TestV1190_MySQL8_MixedQueue33JobsNoStarvation(t *testing.T) {
+	ctx := context.Background()
+	db := setupIsolatedV160DB(t, "ch_v1190_mixed_queue_33")
+	now := time.Now().UTC().Truncate(time.Millisecond)
+
+	var envID, ownerID uint64
+	_ = db.QueryRow(`SELECT id FROM environments WHERE tier = 'staging' ORDER BY id ASC LIMIT 1`).Scan(&envID)
+	_ = db.QueryRow(`SELECT id FROM owners ORDER BY id ASC LIMIT 1`).Scan(&ownerID)
+	adminID := insertAuthzTestUser(t, db, "v1190-mq-admin@example.com", "admin")
+	adminUser := service.AuthenticatedUser{ID: adminID, Role: "admin", AccessMode: model.AccessModeGlobal, AccessScope: model.UnrestrictedAccessScope()}
+
+	kr, err := credvault.NewDerivedKeyring("v1190-mixed-queue-secret", nil)
+	if err != nil {
+		t.Fatalf("NewDerivedKeyring: %v", err)
+	}
+
+	resRepo := mysql.NewResourceRepository(db)
+	crRepo := mysql.NewChangeRequestRepository(db)
+	allowedResIDs := make([]uint64, 0, 33)
+
+	// Seed 32 older queued mysql_ghost jobs on 32 resources.
+	for i := 1; i <= 32; i++ {
+		res, err := resRepo.CreateResource(ctx, model.ResourceCreateInput{
+			ResourceType: model.ResourceTypeDatabaseInstance, ResourceSubtype: "mysql",
+			Name: fmt.Sprintf("v1190-mq-mysql-%02d", i), DisplayName: fmt.Sprintf("MQ MySQL %02d", i),
+			EnvironmentID: envID, OwnerID: ownerID,
+			LifecycleStatus: model.LifecycleStatusRunning, HealthStatus: model.HealthStatusHealthy,
+			Source: "manual", Labels: map[string]string{},
+		})
+		if err != nil {
+			t.Fatalf("create mysql resource %d: %v", i, err)
+		}
+		if err := resRepo.UpsertDatabaseInstanceProfile(ctx, res.ID, "mysql", "8.0", "10.30.0.10", 3306, "primary"); err != nil {
+			t.Fatalf("upsert mysql profile %d: %v", i, err)
+		}
+		allowedResIDs = append(allowedResIDs, res.ID)
+
+		secRef := fmt.Sprintf("%032x", i)
+		ct, keyID, err := kr.EncryptContext(ctx, service.DBExecCredentialAAD(secRef), "u:p@tcp(10.30.0.10:3306)/appdb")
+		if err != nil {
+			t.Fatalf("encrypt mysql dsn %d: %v", i, err)
+		}
+		credRes, err := db.Exec(`
+			INSERT INTO db_execution_credentials (
+				name, resource_id, engine, bound_host, bound_port,
+				allowed_databases_json, allowed_modes_json, max_dml_rows_per_change,
+				secret_ref, dsn_ciphertext, key_id, enabled, version, policy_version,
+				created_by_user_id, rotated_at, created_at, updated_at
+			) VALUES (?, ?, 'mysql', '10.30.0.10', 3306, '["appdb"]', '["mysql_ghost"]', 1000, ?, ?, ?, 1, 1, 1, ?, ?, ?, ?)
+		`, fmt.Sprintf("mq-mysql-cred-%02d", i), res.ID, secRef, ct, keyID, adminID, now, now, now)
+		if err != nil {
+			t.Fatalf("insert mysql cred %d: %v", i, err)
+		}
+		credID, _ := credRes.LastInsertId()
+
+		createdCR, err := crRepo.CreateChangeRequestWithAudit(ctx, adminUser, model.ChangeRequestCreateRequest{
+			Title: fmt.Sprintf("Ghost DDL %02d", i), Description: "Alter", ChangeType: model.ChangeTypeDatabaseDDL,
+			ExecutionKind: model.ChangeExecutionKindManagedSQL, RiskLevel: "medium",
+			ResourceID: &res.ID, ScopeEnvironmentID: &envID,
+		}, now)
+		if err != nil {
+			t.Fatalf("create mysql cr %d: %v", i, err)
+		}
+		var specHex string
+		_ = db.QueryRow(`SELECT LOWER(HEX(spec_sha256)) FROM change_requests WHERE id = ?`, createdCR.ID).Scan(&specHex)
+		preRes, err := db.Exec(`
+			INSERT INTO change_sql_prechecks (
+				change_request_id, change_spec_sha256, engine, target_resource_id, target_environment_tier, database_name, schema_name,
+				sql_text, sql_sha256, statement_count, risk_level, has_critical_findings, findings_truncated,
+				findings_json, live_check_status, created_by_user_id, created_at
+			) VALUES (?, ?, 'mysql', ?, 'staging', 'appdb', '', 'ALTER TABLE t ADD COLUMN c INT', ?, 1, 'medium', 0, 0, '[]', 'not_requested', ?, ?)
+		`, createdCR.ID, specHex, res.ID, strings.Repeat("a", 64), adminID, now)
+		if err != nil {
+			t.Fatalf("insert mysql precheck %d: %v", i, err)
+		}
+		preID, _ := preRes.LastInsertId()
+		stepsJSON, _ := json.Marshal([]model.SQLExecPlanStep{{Ordinal: 1, Kind: model.SQLExecModeMySQLGhost, DatabaseName: "appdb", TableName: "t", RenderedSQL: "ADD COLUMN c INT"}})
+		planRes, err := db.Exec(`
+			INSERT INTO change_sql_execution_plans (
+				change_request_id, precheck_id, change_spec_sha256, original_sql_sha256, plan_sha256,
+				physical_engine, server_flavor, engine_version, target_resource_id, target_environment_tier,
+				database_name, schema_name, exec_credential_id, exec_credential_policy_version,
+				execution_mode, rendered_steps_json, bounds_json, created_by_user_id, created_at
+			) VALUES (?, ?, ?, ?, ?, 'mysql', 'mysql', '8.0', ?, 'staging', 'appdb', '', ?, 1, 'mysql_ghost', ?, '{}', ?, ?)
+		`, createdCR.ID, preID, specHex, strings.Repeat("a", 64), fmt.Sprintf("%064x", i), res.ID, credID, string(stepsJSON), adminID, now)
+		if err != nil {
+			t.Fatalf("insert mysql plan %d: %v", i, err)
+		}
+		planID, _ := planRes.LastInsertId()
+		_, _ = db.Exec(`UPDATE change_requests SET status='executing', approved_sql_precheck_id=?, approved_sql_execution_plan_id=? WHERE id=?`, preID, planID, createdCR.ID)
+		olderAt := now.Add(-time.Duration(100-i) * time.Second)
+		if _, err := db.Exec(`
+			INSERT INTO change_sql_executions (
+				execution_key, change_request_id, plan_id, precheck_id, target_resource_id,
+				canonical_db_key, status, exec_credential_id, exec_credential_policy_version,
+				engine, execution_mode, initiated_by_user_id, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, 'appdb', 'queued', ?, 1, 'mysql', 'mysql_ghost', ?, ?, ?)
+		`, fmt.Sprintf("SQLEXEC-MQ-GHOST-%02d", i), createdCR.ID, planID, preID, res.ID, credID, adminID, olderAt, olderAt); err != nil {
+			t.Fatalf("insert mysql exec %d: %v", i, err)
+		}
+	}
+
+	// Seed the 33rd (newest!) job as pg_repack on resource #33.
+	pgRes, err := resRepo.CreateResource(ctx, model.ResourceCreateInput{
+		ResourceType: model.ResourceTypeDatabaseInstance, ResourceSubtype: "postgresql",
+		Name: "v1190-mq-pg-33", DisplayName: "MQ PG 33",
+		EnvironmentID: envID, OwnerID: ownerID,
+		LifecycleStatus: model.LifecycleStatusRunning, HealthStatus: model.HealthStatusHealthy,
+		Source: "manual", Labels: map[string]string{},
+	})
+	if err != nil {
+		t.Fatalf("create pg resource 33: %v", err)
+	}
+	if err := resRepo.UpsertDatabaseInstanceProfile(ctx, pgRes.ID, "postgresql", "16.4", "10.30.0.33", 5432, "primary"); err != nil {
+		t.Fatalf("upsert pg profile 33: %v", err)
+	}
+	allowedResIDs = append(allowedResIDs, pgRes.ID)
+
+	pgSecRef := strings.Repeat("9", 32)
+	pgDSN := "postgres://repack:pw@10.30.0.33:5432/orders_pg?sslmode=disable"
+	pgCT, pgKeyID, err := kr.EncryptContext(ctx, service.DBExecCredentialAAD(pgSecRef), pgDSN)
+	if err != nil {
+		t.Fatalf("encrypt pg dsn: %v", err)
+	}
+	pgCredRes, err := db.Exec(`
+		INSERT INTO db_execution_credentials (
+			name, resource_id, engine, bound_host, bound_port,
+			allowed_databases_json, allowed_modes_json, max_dml_rows_per_change,
+			secret_ref, dsn_ciphertext, key_id, enabled, version, policy_version,
+			created_by_user_id, rotated_at, created_at, updated_at
+		) VALUES ('mq-pg-cred-33', ?, 'postgresql', '10.30.0.33', 5432, '["orders_pg"]', '["pg_repack"]', 1000, ?, ?, ?, 1, 1, 1, ?, ?, ?, ?)
+	`, pgRes.ID, pgSecRef, pgCT, pgKeyID, adminID, now, now, now)
+	if err != nil {
+		t.Fatalf("insert pg cred: %v", err)
+	}
+	pgCredID, _ := pgCredRes.LastInsertId()
+
+	pgCR, err := crRepo.CreateChangeRequestWithAudit(ctx, adminUser, model.ChangeRequestCreateRequest{
+		Title: "Repack 33rd job", Description: "Repack", ChangeType: model.ChangeTypeDatabaseDDL,
+		ExecutionKind: model.ChangeExecutionKindManagedSQL, RiskLevel: "medium",
+		ResourceID: &pgRes.ID, ScopeEnvironmentID: &envID,
+	}, now)
+	if err != nil {
+		t.Fatalf("create pg cr: %v", err)
+	}
+	var pgSpecHex string
+	_ = db.QueryRow(`SELECT LOWER(HEX(spec_sha256)) FROM change_requests WHERE id = ?`, pgCR.ID).Scan(&pgSpecHex)
+	pgPreRes, err := db.Exec(`
+		INSERT INTO change_sql_prechecks (
+			change_request_id, change_spec_sha256, engine, target_resource_id, target_environment_tier, database_name, schema_name,
+			sql_text, sql_sha256, statement_count, risk_level, has_critical_findings, findings_truncated,
+			findings_json, live_check_status, created_by_user_id, created_at
+		) VALUES (?, ?, 'postgresql', ?, 'staging', 'orders_pg', 'public', 'pg_repack --table "public"."orders"', ?, 1, 'low', 0, 0, '[]', 'not_requested', ?, ?)
+	`, pgCR.ID, pgSpecHex, pgRes.ID, strings.Repeat("b", 64), adminID, now)
+	if err != nil {
+		t.Fatalf("insert pg precheck: %v", err)
+	}
+	pgPreID, _ := pgPreRes.LastInsertId()
+	pgStepsJSON, _ := json.Marshal([]model.SQLExecPlanStep{{Ordinal: 1, Kind: model.SQLExecModePGRepack, DatabaseName: "orders_pg", SchemaName: "public", TableName: "orders", ObjectName: `"public"."orders"`, RenderedSQL: `pg_repack --table "public"."orders" --wait-timeout 60 --jobs 1 --no-kill-backend`}})
+	pgPlanRes, err := db.Exec(`
+		INSERT INTO change_sql_execution_plans (
+			change_request_id, precheck_id, change_spec_sha256, original_sql_sha256, plan_sha256,
+			physical_engine, server_flavor, engine_version, target_resource_id, target_environment_tier,
+			database_name, schema_name, exec_credential_id, exec_credential_policy_version,
+			execution_mode, rendered_steps_json, bounds_json, created_by_user_id, created_at
+		) VALUES (?, ?, ?, ?, ?, 'postgresql', 'postgresql', '16.4', ?, 'staging', 'orders_pg', 'public', ?, 1, 'pg_repack', ?, '{}', ?, ?)
+	`, pgCR.ID, pgPreID, pgSpecHex, strings.Repeat("b", 64), strings.Repeat("c", 64), pgRes.ID, pgCredID, string(pgStepsJSON), adminID, now)
+	if err != nil {
+		t.Fatalf("insert pg plan: %v", err)
+	}
+	pgPlanID, _ := pgPlanRes.LastInsertId()
+	_, _ = db.Exec(`UPDATE change_requests SET status='executing', approved_sql_precheck_id=?, approved_sql_execution_plan_id=? WHERE id=?`, pgPreID, pgPlanID, pgCR.ID)
+	if _, err := db.Exec(`
+		INSERT INTO change_sql_executions (
+			execution_key, change_request_id, plan_id, precheck_id, target_resource_id,
+			canonical_db_key, status, exec_credential_id, exec_credential_policy_version,
+			engine, execution_mode, initiated_by_user_id, created_at, updated_at
+		) VALUES ('SQLEXEC-MQ-PG-33', ?, ?, ?, ?, 'orders_pg', 'queued', ?, 1, 'postgresql', 'pg_repack', ?, ?, ?)
+	`, pgCR.ID, pgPlanID, pgPreID, pgRes.ID, pgCredID, adminID, now, now); err != nil {
+		t.Fatalf("insert pg exec 33: %v", err)
+	}
+
+	// Register PG-only runner authorized on ALL 33 resources.
+	runnerRepo := mysql.NewDBDDLRunnerRepository(db)
+	runnerSvc := service.NewDBDDLRunnerService(runnerRepo, kr, nil)
+	createdRunner, err := runnerSvc.CreateRunner(ctx, adminUser, model.DBDDLRunnerCreateRequest{
+		Name:               "pg-only-33-runner",
+		AllowedResourceIDs: allowedResIDs,
+		AllowedModes:       []string{model.DDLRunnerModePGRepack},
+	})
+	if err != nil {
+		t.Fatalf("CreateRunner: %v", err)
+	}
+	if _, err := runnerSvc.RecordHeartbeat(ctx, createdRunner.Runner, model.DDLRunnerHeartbeatRequest{
+		RunnerVersion:   "v1.19.0",
+		PgRepackVersion: "pg_repack 1.5.3",
+	}); err != nil {
+		t.Fatalf("RecordHeartbeat: %v", err)
+	}
+	storedRunner, err := runnerRepo.GetRunnerByID(ctx, createdRunner.Runner.ID)
+	if err != nil {
+		t.Fatalf("GetRunnerByID: %v", err)
+	}
+
+	// MUST claim the 33rd pg_repack job immediately without being starved by the 32 older mysql_ghost jobs!
+	claimed, err := runnerSvc.ClaimJob(ctx, storedRunner.DBDDLRunner)
+	if err != nil {
+		t.Fatalf("ClaimJob(mixed 33): %v", err)
+	}
+	if !claimed.Claimed || claimed.ExecutionKey != "SQLEXEC-MQ-PG-33" || claimed.JobKind != model.DDLRunnerJobKindPGRepack {
+		t.Fatalf("PG-only runner was starved or claimed wrong job: %+v", claimed)
 	}
 }
