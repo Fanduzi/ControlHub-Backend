@@ -324,6 +324,9 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"change sql prechecks list stays operator session only", http.MethodGet, "/changes/1/sql-prechecks", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"change sql prechecks attach stays operator session only", http.MethodPost, "/changes/1/sql-prechecks", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"change sql precheck detail stays operator session only", http.MethodGet, "/changes/1/sql-prechecks/1", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"sql audit rules read stays operator session only", http.MethodGet, "/sql-audit-rules", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"sql audit rules update stays operator session only", http.MethodPut, "/admin/sql-audit-rules", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"sql audit rules reset stays operator session only", http.MethodPost, "/admin/sql-audit-rules/reset", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"team sql snippets list stays operator session only", http.MethodGet, "/query/team-snippets", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"team sql snippets create stays operator session only", http.MethodPost, "/query/team-snippets", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"team sql snippet detail stays operator session only", http.MethodGet, "/query/team-snippets/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
@@ -441,6 +444,7 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.ExpiryRadarService = &stubExpiryRadarBoundaryAPI{}
 			server.deps.StatusPageService = &stubStatusPageBoundaryAPI{}
 			server.deps.SQLPrecheckService = &stubSQLPrecheckBoundaryAPI{}
+			server.deps.SQLAuditRuleService = &stubSQLAuditRuleBoundaryAPI{}
 			server.deps.TeamSQLSnippetService = &stubTeamSnippetBoundaryAPI{}
 			server.deps.SchemaDiffService = &stubSchemaDiffBoundaryAPI{}
 			server.deps.DisclosureDiscoveryService = &stubDisclosureDiscoveryBoundaryAPI{}
@@ -613,6 +617,7 @@ func TestPersonalSRERouteScopeBudgetAndMFAMatrix(t *testing.T) {
 		server.deps.SREMetricsService = &stubSREMetricsBoundaryAPI{}
 		server.deps.ServiceSLOService = &stubServiceSLOBoundaryAPI{}
 		server.deps.SQLPrecheckService = &stubSQLPrecheckBoundaryAPI{}
+		server.deps.SQLAuditRuleService = &stubSQLAuditRuleBoundaryAPI{}
 		server.deps.TeamSQLSnippetService = &stubTeamSnippetBoundaryAPI{}
 		server.deps.SchemaDiffService = &stubSchemaDiffBoundaryAPI{}
 		server.deps.DisclosureDiscoveryService = &stubDisclosureDiscoveryBoundaryAPI{}
@@ -715,6 +720,9 @@ func TestPersonalSRERouteScopeBudgetAndMFAMatrix(t *testing.T) {
 		{http.MethodGet, "/changes/1/sql-prechecks", model.MachineScopeOpsRead},
 		{http.MethodPost, "/changes/1/sql-prechecks", model.MachineScopeOpsRead},
 		{http.MethodGet, "/changes/1/sql-prechecks/1", model.MachineScopeOpsRead},
+		{http.MethodGet, "/sql-audit-rules", model.MachineScopeOpsRead},
+		{http.MethodPut, "/admin/sql-audit-rules", model.MachineScopeOpsRead},
+		{http.MethodPost, "/admin/sql-audit-rules/reset", model.MachineScopeOpsRead},
 		{http.MethodGet, "/query/team-snippets", model.MachineScopeOpsRead},
 		{http.MethodPost, "/query/team-snippets", model.MachineScopeOpsRead},
 		{http.MethodGet, "/query/team-snippets/1", model.MachineScopeOpsRead},

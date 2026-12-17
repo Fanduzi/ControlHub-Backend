@@ -420,6 +420,10 @@ func All() []Operation {
 		{FreshAnyRole, "GET", "/presence", "/presence"},
 		{FreshAnyRole, "GET", "/agent-bridge/install-info", "/agent-bridge/install-info"},
 		{FreshAnyRole, "POST", "/ai-assistant/proxy/chat", "/ai-assistant/proxy/chat"},
+		// Phase 6 (v1.14.0): Configurable Per-Environment SQL Audit Rule Engine (human operator sessions only).
+		{AuthenticatedRead, "GET", "/sql-audit-rules", "/sql-audit-rules"},
+		{RouterAdmin, "PUT", "/admin/sql-audit-rules", "/admin/sql-audit-rules"},
+		{RouterAdmin, "POST", "/admin/sql-audit-rules/reset", "/admin/sql-audit-rules/reset"},
 		// Conditional saved-statement mutations (38R, service-level scope/owner policy).
 		{ConditionalSavedStatementMutation, "POST", "/query-targets/{id}/saved-statements", "/query-targets/22/saved-statements"},
 		{ConditionalSavedStatementMutation, "PUT", "/query-targets/{id}/saved-statements/{statementId}", "/query-targets/22/saved-statements/1"},

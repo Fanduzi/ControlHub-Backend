@@ -50,6 +50,7 @@ type Dependencies struct {
 	ExpiryRadarService         expiryRadarAPI
 	StatusPageService          statusPageAPI
 	SQLPrecheckService         sqlPrecheckAPI
+	SQLAuditRuleService        sqlAuditRuleAPI
 	TeamSQLSnippetService      teamSnippetAPI
 	SchemaDiffService          schemaDiffAPI
 	DisclosureDiscoveryService disclosureDiscoveryAPI

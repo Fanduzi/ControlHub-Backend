@@ -1,6 +1,7 @@
 package sqllint
 
 import (
+	"fmt"
 	"strings"
 
 	pg "github.com/pganalyze/pg_query_go/v6"
@@ -20,7 +21,7 @@ var pgRCEFuncs = map[string]bool{
 	"dblink_exec":         true,
 }
 
-func analyzePGStatement(stmtSQL string, idx int) (StatementSummary, []Finding) {
+func analyzePGStatement(stmtSQL string, idx int, policy EffectivePolicy) (StatementSummary, []Finding) {
 	summary := StatementSummary{
 		Index: idx,
 		Kind:  StatementKindOther,
@@ -77,11 +78,11 @@ func analyzePGStatement(stmtSQL string, idx int) (StatementSummary, []Finding) {
 	findings = append(findings, inspectPGCommonFuncs(tree, idx)...)
 	summary.Tables = collectPGTables(root, idx)
 
-	findings = append(findings, inspectPGNode(root, stmtSQL, idx, true, &summary)...)
+	findings = append(findings, inspectPGNode(root, stmtSQL, idx, true, &summary, policy)...)
 	return summary, findings
 }
 
-func inspectPGWithClause(wc *pg.WithClause, idx int, summary *StatementSummary) (findings []Finding, hasWritableCTE bool) {
+func inspectPGWithClause(wc *pg.WithClause, idx int, summary *StatementSummary, policy EffectivePolicy) (findings []Finding, hasWritableCTE bool) {
 	if wc == nil {
 		return nil, false
 	}
@@ -96,7 +97,7 @@ func inspectPGWithClause(wc *pg.WithClause, idx int, summary *StatementSummary) 
 			hasWritableCTE = true
 		}
 		subSummary := StatementSummary{Index: idx}
-		subFindings := inspectPGNode(q, "", idx, false, &subSummary)
+		subFindings := inspectPGNode(q, "", idx, false, &subSummary, policy)
 		findings = append(findings, subFindings...)
 		if subSummary.Kind == StatementKindDML || subSummary.Kind == StatementKindDDL {
 			hasWritableCTE = true
@@ -112,7 +113,7 @@ func inspectPGWithClause(wc *pg.WithClause, idx int, summary *StatementSummary) 
 	return findings, hasWritableCTE
 }
 
-func inspectPGNode(node *pg.Node, stmtSQL string, idx int, isRoot bool, summary *StatementSummary) []Finding {
+func inspectPGNode(node *pg.Node, stmtSQL string, idx int, isRoot bool, summary *StatementSummary, policy EffectivePolicy) []Finding {
 	if node == nil {
 		return nil
 	}
@@ -136,7 +137,7 @@ func inspectPGNode(node *pg.Node, stmtSQL string, idx int, isRoot bool, summary 
 		}
 		if n.CopyStmt.GetQuery() != nil {
 			sub := StatementSummary{Index: idx}
-			findings = append(findings, inspectPGNode(n.CopyStmt.GetQuery(), "", idx, false, &sub)...)
+			findings = append(findings, inspectPGNode(n.CopyStmt.GetQuery(), "", idx, false, &sub, policy)...)
 		}
 
 	case *pg.Node_ExplainStmt:
@@ -148,7 +149,7 @@ func inspectPGNode(node *pg.Node, stmtSQL string, idx int, isRoot bool, summary 
 			}
 		}
 		sub := StatementSummary{Index: idx}
-		innerFindings := inspectPGNode(n.ExplainStmt.GetQuery(), "", idx, true, &sub)
+		innerFindings := inspectPGNode(n.ExplainStmt.GetQuery(), "", idx, true, &sub, policy)
 		findings = append(findings, innerFindings...)
 		if isRoot {
 			summary.Kind = sub.Kind
@@ -172,7 +173,7 @@ func inspectPGNode(node *pg.Node, stmtSQL string, idx int, isRoot bool, summary 
 		}
 		for _, act := range n.RuleStmt.GetActions() {
 			sub := StatementSummary{Index: idx}
-			findings = append(findings, inspectPGNode(act, "", idx, false, &sub)...)
+			findings = append(findings, inspectPGNode(act, "", idx, false, &sub, policy)...)
 		}
 
 	case *pg.Node_LoadStmt:
@@ -462,6 +463,22 @@ func inspectPGNode(node *pg.Node, stmtSQL string, idx int, isRoot bool, summary 
 					Message:        "ALTER TABLE ALTER COLUMN ... TYPE rewrites the table under ACCESS EXCLUSIVE lock",
 					Suggestion:     "Use expand-and-contract column migration for large tables.",
 				})
+			case pg.AlterTableType_AT_AddColumn:
+				if col := cmd.GetDef().GetColumnDef(); col != nil && policy.IsEnabled(RuleDDLDisallowForeignKey) {
+					for _, cn := range col.GetConstraints() {
+						if c := cn.GetConstraint(); c != nil && c.GetContype() == pg.ConstrType_CONSTR_FOREIGN {
+							findings = append(findings, Finding{
+								RuleCode:       RuleDDLDisallowForeignKey,
+								Severity:       SeverityMedium,
+								Category:       CategorySchema,
+								StatementIndex: idx,
+								Message:        "ALTER TABLE ADD COLUMN defines a FOREIGN KEY constraint",
+								Suggestion:     "Enforce referential integrity at the application layer rather than adding database-level FOREIGN KEY constraints.",
+							})
+							break
+						}
+					}
+				}
 			case pg.AlterTableType_AT_AddConstraint:
 				if c := cmd.GetDef().GetConstraint(); c != nil {
 					ct := c.GetContype()
@@ -473,6 +490,16 @@ func inspectPGNode(node *pg.Node, stmtSQL string, idx int, isRoot bool, summary 
 							StatementIndex: idx,
 							Message:        "ALTER TABLE ADD FOREIGN KEY/CHECK without NOT VALID scans the full table under lock",
 							Suggestion:     "Add the constraint with NOT VALID first, then run ALTER TABLE VALIDATE CONSTRAINT.",
+						})
+					}
+					if ct == pg.ConstrType_CONSTR_FOREIGN && policy.IsEnabled(RuleDDLDisallowForeignKey) {
+						findings = append(findings, Finding{
+							RuleCode:       RuleDDLDisallowForeignKey,
+							Severity:       SeverityMedium,
+							Category:       CategorySchema,
+							StatementIndex: idx,
+							Message:        "ALTER TABLE adds a FOREIGN KEY constraint",
+							Suggestion:     "Enforce referential integrity at the application layer rather than adding database-level FOREIGN KEY constraints.",
 						})
 					}
 				}
@@ -535,7 +562,14 @@ func inspectPGNode(node *pg.Node, stmtSQL string, idx int, isRoot bool, summary 
 			})
 		}
 
-	case *pg.Node_CreateStmt, *pg.Node_ViewStmt, *pg.Node_RenameStmt:
+	case *pg.Node_CreateStmt:
+		if isRoot {
+			summary.Kind = StatementKindDDL
+			summary.Candidate.SkipReason = ExplainSkipDDL
+		}
+		findings = append(findings, inspectPGCreateTable(n.CreateStmt, idx, policy)...)
+
+	case *pg.Node_ViewStmt, *pg.Node_RenameStmt:
 		if isRoot {
 			summary.Kind = StatementKindDDL
 			summary.Candidate.SkipReason = ExplainSkipDDL
@@ -561,7 +595,7 @@ func inspectPGNode(node *pg.Node, stmtSQL string, idx int, isRoot bool, summary 
 			summary.Kind = StatementKindDML
 			summary.Candidate.Kind = "update"
 		}
-		cteFindings, _ := inspectPGWithClause(u.GetWithClause(), idx, summary)
+		cteFindings, _ := inspectPGWithClause(u.GetWithClause(), idx, summary, policy)
 		findings = append(findings, cteFindings...)
 		if u.GetWhereClause() == nil {
 			if isRoot {
@@ -602,7 +636,7 @@ func inspectPGNode(node *pg.Node, stmtSQL string, idx int, isRoot bool, summary 
 			summary.Kind = StatementKindDML
 			summary.Candidate.Kind = "delete"
 		}
-		cteFindings, _ := inspectPGWithClause(d.GetWithClause(), idx, summary)
+		cteFindings, _ := inspectPGWithClause(d.GetWithClause(), idx, summary, policy)
 		findings = append(findings, cteFindings...)
 		if d.GetWhereClause() == nil {
 			if isRoot {
@@ -642,11 +676,11 @@ func inspectPGNode(node *pg.Node, stmtSQL string, idx int, isRoot bool, summary 
 		if isRoot {
 			summary.Kind = StatementKindDML
 		}
-		cteFindings, _ := inspectPGWithClause(ins.GetWithClause(), idx, summary)
+		cteFindings, _ := inspectPGWithClause(ins.GetWithClause(), idx, summary, policy)
 		findings = append(findings, cteFindings...)
 		if ins.GetSelectStmt() != nil {
 			sub := StatementSummary{Index: idx}
-			findings = append(findings, inspectPGNode(ins.GetSelectStmt(), "", idx, false, &sub)...)
+			findings = append(findings, inspectPGNode(ins.GetSelectStmt(), "", idx, false, &sub, policy)...)
 		}
 		if isRoot && ins.GetWithClause() == nil && ins.GetSelectStmt() != nil {
 			if innerSel := ins.GetSelectStmt().GetSelectStmt(); innerSel != nil && len(innerSel.GetValuesLists()) == 0 && innerSel.GetWithClause() == nil {
@@ -666,7 +700,7 @@ func inspectPGNode(node *pg.Node, stmtSQL string, idx int, isRoot bool, summary 
 			summary.Kind = StatementKindDML
 			summary.Candidate.SkipReason = ExplainSkipUnsupported
 		}
-		cteFindings, _ := inspectPGWithClause(m.GetWithClause(), idx, summary)
+		cteFindings, _ := inspectPGWithClause(m.GetWithClause(), idx, summary, policy)
 		findings = append(findings, cteFindings...)
 		if m.GetJoinCondition() == nil || isPGTautology(m.GetJoinCondition()) {
 			for _, wcNode := range m.GetMergeWhenClauses() {
@@ -697,7 +731,7 @@ func inspectPGNode(node *pg.Node, stmtSQL string, idx int, isRoot bool, summary 
 			summary.Candidate.SynthesizedSelectSQL = stmtSQL
 			summary.Candidate.SkipReason = ""
 		}
-		cteFindings, hasWritableCTE := inspectPGWithClause(s.GetWithClause(), idx, summary)
+		cteFindings, hasWritableCTE := inspectPGWithClause(s.GetWithClause(), idx, summary, policy)
 		findings = append(findings, cteFindings...)
 		if s.GetIntoClause() != nil {
 			if isRoot {
@@ -716,11 +750,11 @@ func inspectPGNode(node *pg.Node, stmtSQL string, idx int, isRoot bool, summary 
 		}
 		if s.GetLarg() != nil {
 			sub := StatementSummary{Index: idx}
-			findings = append(findings, inspectPGNode(&pg.Node{Node: &pg.Node_SelectStmt{SelectStmt: s.GetLarg()}}, "", idx, false, &sub)...)
+			findings = append(findings, inspectPGNode(&pg.Node{Node: &pg.Node_SelectStmt{SelectStmt: s.GetLarg()}}, "", idx, false, &sub, policy)...)
 		}
 		if s.GetRarg() != nil {
 			sub := StatementSummary{Index: idx}
-			findings = append(findings, inspectPGNode(&pg.Node{Node: &pg.Node_SelectStmt{SelectStmt: s.GetRarg()}}, "", idx, false, &sub)...)
+			findings = append(findings, inspectPGNode(&pg.Node{Node: &pg.Node_SelectStmt{SelectStmt: s.GetRarg()}}, "", idx, false, &sub, policy)...)
 		}
 		if isRoot && !hasWritableCTE && s.GetIntoClause() == nil {
 			findings = append(findings, inspectPGSelectStyle(s, idx)...)
@@ -735,6 +769,93 @@ func inspectPGNode(node *pg.Node, stmtSQL string, idx int, isRoot bool, summary 
 		}
 	}
 
+	return findings
+}
+
+func inspectPGCreateTable(cs *pg.CreateStmt, idx int, policy EffectivePolicy) []Finding {
+	if cs == nil {
+		return nil
+	}
+	var (
+		hasPK             bool
+		hasLike           bool
+		hasFK             bool
+		secondaryIdxCount int
+		findings          []Finding
+	)
+	inspectConstraint := func(c *pg.Constraint) {
+		if c == nil {
+			return
+		}
+		switch c.GetContype() {
+		case pg.ConstrType_CONSTR_PRIMARY:
+			hasPK = true
+		case pg.ConstrType_CONSTR_UNIQUE, pg.ConstrType_CONSTR_EXCLUSION:
+			secondaryIdxCount++
+		case pg.ConstrType_CONSTR_FOREIGN:
+			hasFK = true
+		}
+	}
+
+	for _, elt := range cs.GetTableElts() {
+		if elt == nil {
+			continue
+		}
+		if elt.GetTableLikeClause() != nil {
+			hasLike = true
+			continue
+		}
+		if c := elt.GetConstraint(); c != nil {
+			inspectConstraint(c)
+			continue
+		}
+		if col := elt.GetColumnDef(); col != nil {
+			for _, cn := range col.GetConstraints() {
+				inspectConstraint(cn.GetConstraint())
+			}
+		}
+	}
+	for _, cn := range cs.GetConstraints() {
+		inspectConstraint(cn.GetConstraint())
+	}
+
+	inheritsStructure := hasLike || cs.GetPartbound() != nil || len(cs.GetInhRelations()) > 0 || cs.GetOfTypename() != nil
+	if !hasPK && !inheritsStructure && policy.IsEnabled(RuleDDLRequirePrimaryKey) {
+		findings = append(findings, Finding{
+			RuleCode:       RuleDDLRequirePrimaryKey,
+			Severity:       SeverityHigh,
+			Category:       CategorySchema,
+			StatementIndex: idx,
+			Message:        "CREATE TABLE does not define a PRIMARY KEY",
+			Suggestion:     "Add an explicit PRIMARY KEY column or constraint to guarantee unique row identity and logical replication support.",
+		})
+	}
+	if policy.IsEnabled(RuleDDLMaxIndexesPerTable) {
+		maxIdx := policy.Threshold(RuleDDLMaxIndexesPerTable)
+		if maxIdx <= 0 {
+			maxIdx = 5
+		}
+		if secondaryIdxCount > maxIdx {
+			findings = append(findings, Finding{
+				RuleCode:       RuleDDLMaxIndexesPerTable,
+				Severity:       SeverityMedium,
+				Category:       CategoryPerformance,
+				StatementIndex: idx,
+				Message:        fmt.Sprintf("CREATE TABLE defines %d secondary/unique constraints, exceeding the maximum of %d", secondaryIdxCount, maxIdx),
+				Suggestion:     "Consolidate redundant unique/exclusion constraints within the configured environment threshold.",
+			})
+		}
+	}
+	if hasFK && policy.IsEnabled(RuleDDLDisallowForeignKey) {
+		findings = append(findings, Finding{
+			RuleCode:       RuleDDLDisallowForeignKey,
+			Severity:       SeverityMedium,
+			Category:       CategorySchema,
+			StatementIndex: idx,
+			Message:        "CREATE TABLE defines a FOREIGN KEY constraint",
+			Suggestion:     "Enforce referential integrity at the application layer rather than using database-level FOREIGN KEY constraints.",
+		})
+	}
 	return findings
 }
 

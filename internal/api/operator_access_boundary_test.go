@@ -78,6 +78,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	deps.ExpiryRadarService = &stubExpiryRadarBoundaryAPI{}
 	deps.StatusPageService = &stubStatusPageBoundaryAPI{}
 	deps.SQLPrecheckService = &stubSQLPrecheckBoundaryAPI{}
+	deps.SQLAuditRuleService = &stubSQLAuditRuleBoundaryAPI{}
 	deps.TeamSQLSnippetService = &stubTeamSnippetBoundaryAPI{}
 	deps.SchemaDiffService = &stubSchemaDiffBoundaryAPI{}
 	deps.DisclosureDiscoveryService = &stubDisclosureDiscoveryBoundaryAPI{}
@@ -343,6 +344,7 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 	deps.ExpiryRadarService = &stubExpiryRadarBoundaryAPI{}
 	deps.StatusPageService = &stubStatusPageBoundaryAPI{}
 	deps.SQLPrecheckService = &stubSQLPrecheckBoundaryAPI{}
+	deps.SQLAuditRuleService = &stubSQLAuditRuleBoundaryAPI{}
 	deps.TeamSQLSnippetService = &stubTeamSnippetBoundaryAPI{}
 	deps.SchemaDiffService = &stubSchemaDiffBoundaryAPI{}
 	deps.DisclosureDiscoveryService = &stubDisclosureDiscoveryBoundaryAPI{}
@@ -423,6 +425,7 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 		{http.MethodGet, "/incidents/1/status-updates", ""},
 		{http.MethodGet, "/changes/1/sql-prechecks", ""},
 		{http.MethodGet, "/changes/1/sql-prechecks/1", ""},
+		{http.MethodGet, "/sql-audit-rules", ""},
 		{http.MethodGet, "/changes/1/execution-plans", ""},
 		{http.MethodGet, "/changes/1/execution", ""},
 		{http.MethodGet, "/query/team-snippets", ""},
@@ -796,6 +799,10 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"engine":"mysql","sql":"SELECT 1"}`
 	case "POST /changes/{id}/sql-prechecks":
 		return `{"engine":"mysql","sql":"SELECT 1"}`
+	case "PUT /admin/sql-audit-rules":
+		return `{"environmentId":0,"rules":[{"ruleCode":"DDL_REQUIRE_PRIMARY_KEY","enabled":true,"severity":"high"}]}`
+	case "POST /admin/sql-audit-rules/reset":
+		return `{"environmentId":0,"preset":"default"}`
 	case "POST /query/team-snippets":
 		return `{"name":"Boundary Snippet","engineType":"mysql","statement":"SELECT 1","owningTeamId":1}`
 	case "PATCH /query/team-snippets/{id}":
@@ -2427,5 +2434,34 @@ func (*stubAIProxyBoundaryAPI) Chat(_ context.Context, req model.AIProxyChatRequ
 		Content: "boundary ok",
 		Model:   req.Model,
 		Usage:   &model.AIProxyUsage{PromptTokens: 10, CompletionTokens: 5},
+	}, nil
+}
+
+type stubSQLAuditRuleBoundaryAPI struct{}
+
+func (*stubSQLAuditRuleBoundaryAPI) GetPolicy(_ context.Context, environmentID uint64) (model.SQLAuditRulePolicyResponse, error) {
+	return model.SQLAuditRulePolicyResponse{
+		EnvironmentID:   environmentID,
+		EnvironmentName: "Global Default",
+		IsGlobalDefault: environmentID == 0,
+		Rules:           []model.SQLAuditRulePolicyItem{},
+	}, nil
+}
+
+func (*stubSQLAuditRuleBoundaryAPI) Update(_ context.Context, _ service.AuthenticatedUser, req model.SQLAuditRulePolicyUpdateRequest) (model.SQLAuditRulePolicyResponse, error) {
+	return model.SQLAuditRulePolicyResponse{
+		EnvironmentID:   req.EnvironmentID,
+		EnvironmentName: "Global Default",
+		IsGlobalDefault: req.EnvironmentID == 0,
+		Rules:           []model.SQLAuditRulePolicyItem{},
+	}, nil
+}
+
+func (*stubSQLAuditRuleBoundaryAPI) Reset(_ context.Context, _ service.AuthenticatedUser, req model.SQLAuditRulePolicyResetRequest) (model.SQLAuditRulePolicyResponse, error) {
+	return model.SQLAuditRulePolicyResponse{
+		EnvironmentID:   req.EnvironmentID,
+		EnvironmentName: "Global Default",
+		IsGlobalDefault: req.EnvironmentID == 0,
+		Rules:           []model.SQLAuditRulePolicyItem{},
 	}, nil
 }

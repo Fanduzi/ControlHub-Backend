@@ -221,8 +221,8 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 	if err != nil {
 		t.Fatalf("query max version: %v", err)
 	}
-	if maxVersion != 67 {
-		t.Fatalf("migration version = %d, want 67", maxVersion)
+	if maxVersion != 68 {
+		t.Fatalf("migration version = %d, want 68", maxVersion)
 	}
 	for _, idx := range []struct{ table, name string }{
 		{"audit_events", "idx_audit_created"},
@@ -285,6 +285,7 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 		{"db_slow_query_snapshots", "idx_db_sq_snap_captured"},
 		{"user_presence_sessions", "idx_user_presence_sessions_last_seen"},
 		{"user_presence_daily_minutes", "idx_user_presence_daily_date"},
+		{"sql_audit_rule_policies", "idx_sql_audit_rule_policies_updated"},
 	} {
 		if !indexExists(t, db, idx.table, idx.name) {
 			t.Fatalf("expected index %s.%s after migration chain", idx.table, idx.name)
@@ -366,6 +367,8 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 		"sql_rollout_pipelines", "sql_rollout_pipeline_stages", "sql_rollout_pipeline_stage_targets",
 		"gitops_sql_integrations", "gitops_sql_revisions", "gitops_sql_deliveries",
 		"sql_rollout_runs", "sql_rollout_run_targets",
+		"user_presence_sessions", "user_presence_daily_minutes",
+		"sql_audit_rule_policies",
 	}
 	for _, table := range expectedTables {
 		if !tableExists(t, db, table) {

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ControlHub API
-  version: 1.13.1
+  version: 1.14.0
   description: >
     The Operator Access Boundary requires a Backend Bearer Credential for all
     operational APIs. Authenticated editors can read Inventory and use governed
@@ -15902,6 +15902,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Environment not found when explicit environmentId > 0 does not exist
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "413":
           description: Request body exceeds size limit
           content:
@@ -16126,6 +16132,165 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: SQL precheck not found or outside operator scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /sql-audit-rules:
+    get:
+      summary: Read effective per-environment SQL audit rule policy
+      description: >
+        Returns all 23 closed-catalog SQL audit rules resolved through the
+        three-tier inheritance chain (built-in defaults -> Global Default
+        environmentId=0 -> Environment overrides). Authenticated human operator
+        session only (viewer, editor, and admin allowed; machine credentials
+        rejected with 403 machine_scope_denied).
+      operationId: getSQLAuditRules
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: environmentId
+          required: false
+          description: Target environment ID (0 or omitted selects Global Default).
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+            default: 0
+      responses:
+        "200":
+          description: Resolved 23-rule SQL audit policy for the target scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SQLAuditRulePolicyResponse"
+        "400":
+          description: Invalid or unsupported query parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Target environment does not exist (not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/sql-audit-rules:
+    put:
+      summary: Update per-environment SQL audit rule overrides
+      description: >
+        Atomically upserts one or more SQL audit rule overrides for Global
+        Default (environmentId=0) or a specific environment and emits a
+        sql_audit_rules.updated audit event. Rejects unknown/duplicate rule
+        codes, disabling or downgrading locked security/syntax rules
+        (RCE_FILE_EXFIL, PRIVILEGE_ESCALATION, SQL_PARSE_ERROR), and
+        out-of-range or unsupported thresholds. Fresh global admin human
+        operator session only (strict JSON max 64 KiB).
+      operationId: updateSQLAuditRules
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SQLAuditRulePolicyUpdateRequest"
+      responses:
+        "200":
+          description: Updated 23-rule resolved SQL audit policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SQLAuditRulePolicyResponse"
+        "400":
+          description: Validation error (unknown/duplicate ruleCode, locked rule violation, invalid severity or thresholdInt)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global admin operator session required (forbidden or machine_scope_denied)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Target environment does not exist (not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request body exceeds 64 KiB limit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/sql-audit-rules/reset:
+    post:
+      summary: Reset or apply a named SQL audit rule preset
+      description: >
+        Atomically replaces all stored SQL audit rule overrides for Global
+        Default (environmentId=0) or a specific environment with a named preset
+        (default, dev_relaxed, staging_standard, prod_strict) and emits a
+        sql_audit_rules.reset audit event. Fresh global admin human operator
+        session only (strict JSON max 4 KiB).
+      operationId: resetSQLAuditRules
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SQLAuditRulePolicyResetRequest"
+      responses:
+        "200":
+          description: Updated 23-rule resolved SQL audit policy after preset reset
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SQLAuditRulePolicyResponse"
+        "400":
+          description: Invalid preset or malformed payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global admin operator session required (forbidden or machine_scope_denied)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Target environment does not exist (not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request body exceeds 4 KiB limit
           content:
             application/json:
               schema:
@@ -31835,36 +32000,52 @@ components:
     SQLPrecheckLiveCheckStatus:
       type: string
       enum: [not_requested, succeeded, skipped_unsupported, failed_target]
+    SQLAuditRuleCode:
+      type: string
+      enum:
+        - RCE_FILE_EXFIL
+        - PRIVILEGE_ESCALATION
+        - SQL_PARSE_ERROR
+        - DESTRUCTIVE_DROP_DATABASE
+        - DESTRUCTIVE_DROP_OR_TRUNCATE
+        - DML_MISSING_WHERE
+        - DML_TAUTOLOGY_WHERE
+        - DDL_LOCK_RISK
+        - MYSQL_EXECUTABLE_COMMENT
+        - DYNAMIC_SQL_OR_DO_BLOCK
+        - MULTI_STATEMENT_DDL_DML_MIX
+        - LIVE_IMPACT_HIGH_ROWS
+        - MULTI_STATEMENT_SCRIPT
+        - DDL_DROP_COLUMN_OR_INDEX
+        - DML_UNBOUNDED_BATCH
+        - LIVE_TARGET_TABLE_MISSING
+        - SELECT_STAR_OR_MISSING_LIMIT
+        - DDL_REQUIRE_PRIMARY_KEY
+        - DDL_REQUIRE_TABLE_COMMENT
+        - DDL_REQUIRE_COLUMN_COMMENT
+        - DDL_REQUIRE_UTF8MB4
+        - DDL_MAX_INDEXES_PER_TABLE
+        - DDL_DISALLOW_FOREIGN_KEY
+    SQLAuditRuleCategory:
+      type: string
+      enum: [security, destructive, availability, syntax, transaction, compatibility, performance, schema]
+    SQLAuditRuleSource:
+      type: string
+      enum: [builtin, global_override, environment_override]
+    SQLAuditRulePreset:
+      type: string
+      enum: [default, dev_relaxed, staging_standard, prod_strict]
     SQLPrecheckFinding:
       type: object
       additionalProperties: false
       required: [ruleCode, severity, category, statementIndex, message]
       properties:
         ruleCode:
-          type: string
-          enum:
-            - RCE_FILE_EXFIL
-            - PRIVILEGE_ESCALATION
-            - DESTRUCTIVE_DROP_DATABASE
-            - DESTRUCTIVE_DROP_OR_TRUNCATE
-            - DML_MISSING_WHERE
-            - DML_TAUTOLOGY_WHERE
-            - DDL_LOCK_RISK
-            - MYSQL_EXECUTABLE_COMMENT
-            - DYNAMIC_SQL_OR_DO_BLOCK
-            - SQL_PARSE_ERROR
-            - MULTI_STATEMENT_DDL_DML_MIX
-            - LIVE_IMPACT_HIGH_ROWS
-            - MULTI_STATEMENT_SCRIPT
-            - DDL_DROP_COLUMN_OR_INDEX
-            - DML_UNBOUNDED_BATCH
-            - LIVE_TARGET_TABLE_MISSING
-            - SELECT_STAR_OR_MISSING_LIMIT
+          $ref: "#/components/schemas/SQLAuditRuleCode"
         severity:
           $ref: "#/components/schemas/SQLPrecheckRiskLevel"
         category:
-          type: string
-          enum: [security, destructive, availability, syntax, transaction, compatibility, performance, schema]
+          $ref: "#/components/schemas/SQLAuditRuleCategory"
         statementIndex:
           type: integer
           minimum: 0
@@ -31884,6 +32065,11 @@ components:
           description: Raw SQL script to statically lint (maximum 65536 UTF-8 bytes; max 50 statements).
           minLength: 1
           maxLength: 65536
+        environmentId:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Optional environment ID whose live SQL audit rule policy is evaluated (0 or omitted uses Global Default).
     SQLLintResponse:
       type: object
       additionalProperties: false
@@ -37556,3 +37742,122 @@ components:
           type: string
         usage:
           $ref: "#/components/schemas/AIProxyUsage"
+    SQLAuditRulePolicyItem:
+      type: object
+      additionalProperties: false
+      required:
+        - ruleCode
+        - category
+        - locked
+        - defaultEnabled
+        - defaultSeverity
+        - defaultThresholdInt
+        - minThresholdInt
+        - maxThresholdInt
+        - enabled
+        - severity
+        - thresholdInt
+        - source
+        - updatedAt
+      properties:
+        ruleCode:
+          $ref: "#/components/schemas/SQLAuditRuleCode"
+        category:
+          $ref: "#/components/schemas/SQLAuditRuleCategory"
+        locked:
+          type: boolean
+        defaultEnabled:
+          type: boolean
+        defaultSeverity:
+          $ref: "#/components/schemas/SQLPrecheckRiskLevel"
+        defaultThresholdInt:
+          oneOf:
+            - type: integer
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        minThresholdInt:
+          oneOf:
+            - type: integer
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        maxThresholdInt:
+          oneOf:
+            - type: integer
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        enabled:
+          type: boolean
+        severity:
+          $ref: "#/components/schemas/SQLPrecheckRiskLevel"
+        thresholdInt:
+          oneOf:
+            - type: integer
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        source:
+          $ref: "#/components/schemas/SQLAuditRuleSource"
+        updatedAt:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    SQLAuditRulePolicyResponse:
+      type: object
+      additionalProperties: false
+      required: [environmentId, environmentName, isGlobalDefault, rules]
+      properties:
+        environmentId:
+          type: integer
+          format: int64
+          minimum: 0
+        environmentName:
+          type: string
+        isGlobalDefault:
+          type: boolean
+        rules:
+          type: array
+          items:
+            $ref: "#/components/schemas/SQLAuditRulePolicyItem"
+    SQLAuditRuleOverrideInput:
+      type: object
+      additionalProperties: false
+      required: [ruleCode, enabled, severity]
+      properties:
+        ruleCode:
+          $ref: "#/components/schemas/SQLAuditRuleCode"
+        enabled:
+          type: boolean
+        severity:
+          $ref: "#/components/schemas/SQLPrecheckRiskLevel"
+        thresholdInt:
+          oneOf:
+            - type: integer
+              minimum: 1
+              maximum: 100000000
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    SQLAuditRulePolicyUpdateRequest:
+      type: object
+      additionalProperties: false
+      required: [environmentId, rules]
+      properties:
+        environmentId:
+          type: integer
+          format: int64
+          minimum: 0
+        rules:
+          type: array
+          minItems: 1
+          maxItems: 23
+          items:
+            $ref: "#/components/schemas/SQLAuditRuleOverrideInput"
+    SQLAuditRulePolicyResetRequest:
+      type: object
+      additionalProperties: false
+      required: [environmentId, preset]
+      properties:
+        environmentId:
+          type: integer
+          format: int64
+          minimum: 0
+        preset:
+          $ref: "#/components/schemas/SQLAuditRulePreset"

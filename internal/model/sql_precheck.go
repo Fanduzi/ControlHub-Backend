@@ -87,8 +87,9 @@ func ValidatePlainTextInput(field, raw string, minRunes, maxRunes int, allowNewl
 
 // SQLLintRequest is the payload for stateless POST /changes/sql-lint.
 type SQLLintRequest struct {
-	Engine string `json:"engine"`
-	SQL    string `json:"sql"`
+	Engine        string  `json:"engine"`
+	SQL           string  `json:"sql"`
+	EnvironmentID *uint64 `json:"environmentId,omitempty"`
 }
 
 // SQLLintResponse is the stateless static lint preview response.
