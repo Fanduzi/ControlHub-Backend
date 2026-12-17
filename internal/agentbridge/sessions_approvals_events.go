@@ -189,6 +189,14 @@ func (s *managedSession) emitFromRuntime(ev BridgeEvent) {
 				ev.Payload = mustMarshalPayload(deltaPayload{Delta: safe})
 			}
 		case EventTurnCompleted, EventTurnFailed:
+			if ev.Type == EventTurnFailed {
+				var fp struct {
+					Code string `json:"code"`
+				}
+				_ = json.Unmarshal(ev.Payload, &fp)
+				s.manager.logf("turn failed: session=%s adapter=%s turn=%s code=%s",
+					s.id, sanitizeLogValue(s.adapterID, 64), publicTurnID, cmp.Or(sanitizeLogValue(fp.Code, 64), "unknown"))
+			}
 			flushed = flushStreamEvents(s.id, publicTurnID, s.streams)
 			s.cancelPendingApprovalsLocked(ApprovalCancel, ErrApprovalCanceled)
 			s.turnActive = false

@@ -407,3 +407,25 @@ func (r *streamRedactor) Reset() {
 		clear(r.streams)
 	}
 }
+
+func sanitizeLogValue(s string, maxLen int) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	prevSpace := false
+	for _, r := range s {
+		if r == '\n' || r == '\r' || r == '\t' || r < 0x20 || r == 0x7f {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		prevSpace = false
+	}
+	return truncateText(strings.TrimSpace(b.String()), maxLen)
+}

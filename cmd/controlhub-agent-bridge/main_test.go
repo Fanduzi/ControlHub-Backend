@@ -662,3 +662,92 @@ func TestRunMCPEnvFileRejectsPermissiveAndNonRegularFiles(t *testing.T) {
 		}
 	})
 }
+
+func TestRunEmitsRedactedDiagnosticLogsToStderr(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var stderr lockedBuffer
+	readyCh := make(chan string, 1)
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- run(
+			ctx,
+			[]string{
+				"--listen", "127.0.0.1:0",
+				"--allow-origin", "http://localhost:3000",
+			},
+			func(string) string { return "" },
+			&stderr,
+			[]agentbridge.Runtime{},
+			func(addr string) { readyCh <- addr },
+		)
+	}()
+
+	var boundAddr string
+	select {
+	case boundAddr = <-readyCh:
+	case err := <-doneCh:
+		t.Fatalf("bridge exited prematurely: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for bridge startup")
+	}
+
+	reCode := regexp.MustCompile(`CHB-[A-Z2-7]{24,}`)
+	pairingCode := reCode.FindString(stderr.String())
+	if pairingCode == "" {
+		t.Fatalf("missing pairing code in banner:\n%s", stderr.String())
+	}
+
+	baseURL := "http://" + boundAddr
+	pairReq, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/pair", strings.NewReader(`{"pairingCode":"`+pairingCode+`"}`))
+	pairReq.Header.Set("Origin", "http://localhost:3000")
+	pairReq.Header.Set("Content-Type", "application/json")
+	pairResp, err := http.DefaultClient.Do(pairReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paired struct {
+		SessionToken string `json:"sessionToken"`
+	}
+	_ = json.NewDecoder(pairResp.Body).Decode(&paired)
+	pairResp.Body.Close()
+
+	// Trigger a session start failure (unknown adapter) and a rejected MCP configure.
+	const badSecret = "chmp_cli_diag_secret_never_log_999"
+	sessReq, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/sessions", strings.NewReader(`{"adapter":"missing-rt","action":"console_assistant","context":{"schema":"controlhub.agent-context/v1","kind":"page_assistant"}}`))
+	sessReq.Header.Set("Origin", "http://localhost:3000")
+	sessReq.Header.Set("Authorization", "Bearer "+paired.SessionToken)
+	sessReq.Header.Set("Content-Type", "application/json")
+	sessResp, err := http.DefaultClient.Do(sessReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessResp.Body.Close()
+
+	mcpReq, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/mcp/configure", strings.NewReader(`{"mcpUrl":"http://evil.example","personalToken":"`+badSecret+`","allowInsecureLoopback":true}`))
+	mcpReq.Header.Set("Origin", "http://localhost:3000")
+	mcpReq.Header.Set("Authorization", "Bearer "+paired.SessionToken)
+	mcpReq.Header.Set("Content-Type", "application/json")
+	mcpResp, err := http.DefaultClient.Do(mcpReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mcpResp.Body.Close()
+
+	cancel()
+	if err := <-doneCh; err != nil {
+		t.Fatalf("shutdown error: %v", err)
+	}
+
+	out := stderr.String()
+	if !strings.Contains(out, "agentbridge: session start failed:") || !strings.Contains(out, "adapter=missing-rt") {
+		t.Fatalf("stderr missing session start diagnostic log:\n%s", out)
+	}
+	if !strings.Contains(out, "agentbridge: mcp configure rejected:") {
+		t.Fatalf("stderr missing mcp configure diagnostic log:\n%s", out)
+	}
+	if strings.Contains(out, badSecret) || strings.Contains(out, paired.SessionToken) {
+		t.Fatalf("stderr leaked secret token:\n%s", out)
+	}
+}

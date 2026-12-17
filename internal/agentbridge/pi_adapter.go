@@ -96,18 +96,126 @@ func (a *PiRPCAdapter) Rescan(ctx context.Context) {
 }
 
 const (
-	piAuthUserConfigFile  = "auth.json"
-	maxPiProfileFileBytes = 16 << 20 // 16 MiB
+	piAuthUserConfigFile     = "auth.json"
+	piSettingsUserConfigFile = "settings.json"
+	maxPiProfileFileBytes    = 16 << 20 // 16 MiB
 )
 
 // piCopiedUserConfigFiles are always materialized as private 0600 copies inside
 // the ephemeral Pi --agent-dir rather than symlinked, so Pi startup migrations
 // (such as migrating legacy settings.json apiKeys into auth.json) never mutate
-// or strip the operator's real profile files.
+// or strip the operator's real profile files. settings.json is additionally
+// sanitized via stagePiSanitizedSettingsFile to remove resource-package loading
+// fields that would trigger npm/git installs inside the fresh temp directory.
 var piCopiedUserConfigFiles = []string{
-	"settings.json",
+	piSettingsUserConfigFile,
 	"models.json",
 	"keybindings.json",
+}
+
+// piStrippedSettingsKeys are top-level Pi settings.json fields that trigger
+// extension/package installation or resource discovery inside an ephemeral
+// --agent-dir. Stripping them keeps provider/model/thinking/auth defaults while
+// preventing startup npm install / git clone delays and stdout pollution.
+var piStrippedSettingsKeys = []string{
+	"packages",
+	"extensions",
+	"skills",
+	"prompts",
+	"themes",
+}
+
+func sanitizePiSettingsJSON(raw []byte) []byte {
+	trimmed := bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf})
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &doc); err != nil || doc == nil {
+		return raw
+	}
+	stripped := false
+	for _, key := range piStrippedSettingsKeys {
+		if _, exists := doc[key]; exists {
+			delete(doc, key)
+			stripped = true
+		}
+	}
+	if !stripped {
+		return raw
+	}
+	sanitized, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return raw
+	}
+	sanitized = append(sanitized, '\n')
+	if int64(len(sanitized)) > maxPiProfileFileBytes {
+		compact, compactErr := json.Marshal(doc)
+		if compactErr != nil {
+			return raw
+		}
+		return compact
+	}
+	return sanitized
+}
+
+func stagePiSanitizedSettingsFile(baseDir, dstDir string) error {
+	src := filepath.Join(baseDir, piSettingsUserConfigFile)
+	info, err := os.Stat(src)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("stat pi profile file %s: %w", piSettingsUserConfigFile, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("pi profile file %s must be a regular file", piSettingsUserConfigFile)
+	}
+
+	in, err := os.Open(src)
+	if err != nil {
+		return fmt.Errorf("open pi profile file %s: %w", piSettingsUserConfigFile, err)
+	}
+	defer func() { _ = in.Close() }()
+
+	finfo, err := in.Stat()
+	if err != nil {
+		return fmt.Errorf("stat pi profile file %s: %w", piSettingsUserConfigFile, err)
+	}
+	if !finfo.Mode().IsRegular() {
+		return fmt.Errorf("pi profile file %s must be a regular file", piSettingsUserConfigFile)
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(in, maxPiProfileFileBytes+1))
+	if err != nil {
+		return fmt.Errorf("read pi profile file %s: %w", piSettingsUserConfigFile, err)
+	}
+	if int64(len(raw)) > maxPiProfileFileBytes {
+		return fmt.Errorf("pi profile file %s exceeds maximum allowed size", piSettingsUserConfigFile)
+	}
+
+	staged := sanitizePiSettingsJSON(raw)
+	dst := filepath.Join(dstDir, piSettingsUserConfigFile)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("create staged pi profile file %s: %w", piSettingsUserConfigFile, err)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(dst)
+		}
+	}()
+	if err := out.Chmod(0o600); err != nil {
+		_ = out.Close()
+		return fmt.Errorf("chmod staged pi profile file %s: %w", piSettingsUserConfigFile, err)
+	}
+	if _, err := out.Write(staged); err != nil {
+		_ = out.Close()
+		return fmt.Errorf("write staged pi profile file %s: %w", piSettingsUserConfigFile, err)
+	}
+	if err := out.Close(); err != nil {
+		return fmt.Errorf("close staged pi profile file %s: %w", piSettingsUserConfigFile, err)
+	}
+	cleanup = false
+	return nil
 }
 
 func copyPrivateRegularFile(src, dst string) error {
@@ -232,6 +340,12 @@ func preparePiEphemeralAgentDirWith(baseDir string, mcpCfg MCPConfig, iso mcpIso
 			return "", err
 		}
 		for _, name := range piCopiedUserConfigFiles {
+			if name == piSettingsUserConfigFile {
+				if err := stagePiSanitizedSettingsFile(baseDir, dir); err != nil {
+					return "", err
+				}
+				continue
+			}
 			if err := stagePiUserConfigFile(baseDir, dir, name, false, symlinkFn); err != nil {
 				return "", err
 			}
@@ -273,11 +387,20 @@ func preparePiEphemeralAgentDirWith(baseDir string, mcpCfg MCPConfig, iso mcpIso
 }
 
 func (a *PiRPCAdapter) buildSpawnArgs(ephemeralWorkspace bool, agentDir, model, effort string) []string {
-	args := make([]string, 0, len(a.extraArgs)+10)
+	args := make([]string, 0, len(a.extraArgs)+16)
 	args = append(args, a.extraArgs...)
 	args = append(args, "--mode", "rpc", "--no-session")
 	if agentDir != "" {
 		args = append(args, "--agent-dir", agentDir)
+	}
+	if agentDir != "" || ephemeralWorkspace {
+		args = append(args, "--no-extensions")
+		if agentDir != "" {
+			// Pi implements native mcp.json loading via the built-in "mcp" extension,
+			// which --no-extensions disables unless explicitly re-enabled here.
+			args = append(args, "--extension", "builtin:mcp")
+		}
+		args = append(args, "--no-skills", "--no-prompt-templates", "--no-themes")
 	}
 	if ephemeralWorkspace {
 		args = append(args, "--no-builtin-tools")
@@ -412,8 +535,15 @@ func (a *PiRPCAdapter) StartSession(ctx context.Context, req SessionStartRequest
 		"id":   "init-1",
 		"type": "get_state",
 	})
-	if callErr != nil || !resp.Success || resp.Command != "get_state" {
+	if callErr != nil {
 		_ = handle.Close(context.Background())
+		return nil, fmt.Errorf("pi get_state handshake failed: %w", callErr)
+	}
+	if !resp.Success || resp.Command != "get_state" {
+		_ = handle.Close(context.Background())
+		if msg := strings.TrimSpace(redactor.scrubString(resp.Error)); msg != "" {
+			return nil, fmt.Errorf("pi get_state handshake failed: %s", truncateText(msg, 160))
+		}
 		return nil, errors.New("pi get_state handshake failed")
 	}
 	return handle, nil

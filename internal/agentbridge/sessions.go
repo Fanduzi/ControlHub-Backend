@@ -76,6 +76,7 @@ type SessionManagerConfig struct {
 	EventBufferSize    int
 	ApprovalTimeout    time.Duration
 	Now                func() time.Time
+	Logf               func(format string, args ...any)
 	isAuthValid        func(authSessionID string) bool
 }
 
@@ -91,6 +92,7 @@ type SessionManager struct {
 	eventBufferSize    int
 	approvalTimeout    time.Duration
 	now                func() time.Time
+	logFn              func(format string, args ...any)
 	isAuthValid        func(authSessionID string) bool
 	managerCtx         context.Context
 	managerCancel      context.CancelFunc
@@ -159,6 +161,10 @@ func NewSessionManager(cfg SessionManagerConfig) (*SessionManager, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	logFn := cfg.Logf
+	if logFn == nil {
+		logFn = log.Printf
+	}
 	runtimes := make(map[string]Runtime, len(cfg.Runtimes))
 	order := make([]string, 0, len(cfg.Runtimes))
 	for _, rt := range cfg.Runtimes {
@@ -188,6 +194,7 @@ func NewSessionManager(cfg SessionManagerConfig) (*SessionManager, error) {
 		eventBufferSize:    cmp.Or(cfg.EventBufferSize, DefaultEventBufferSize),
 		approvalTimeout:    cmp.Or(cfg.ApprovalTimeout, DefaultApprovalTimeout),
 		now:                nowFn,
+		logFn:              logFn,
 		isAuthValid:        cfg.isAuthValid,
 		managerCtx:         managerCtx,
 		managerCancel:      managerCancel,
@@ -264,12 +271,20 @@ func (m *SessionManager) releaseSlot(authSessionID string) {
 	m.mu.Unlock()
 }
 
+func (m *SessionManager) logf(format string, args ...any) {
+	if m == nil || m.logFn == nil {
+		return
+	}
+	msg := m.currentRedactor().scrubString(fmt.Sprintf(format, args...))
+	m.logFn("agentbridge: %s", sanitizeLogValue(msg, 512))
+}
+
 func (m *SessionManager) removeEphemeralWorkspace(dir string) {
 	if dir == "" {
 		return
 	}
 	if err := os.RemoveAll(dir); err != nil {
-		log.Printf("agentbridge: warning: failed to remove ephemeral workspace: %s", m.currentRedactor().scrubString(err.Error()))
+		m.logf("warning: failed to remove ephemeral workspace: %s", sanitizeLogValue(err.Error(), 160))
 	}
 }
 
@@ -294,10 +309,14 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 	}
 	rt, ok := m.runtimes[params.AdapterID]
 	if !ok {
+		m.logf("session start failed: adapter=%s action=%s code=bad_request err=unknown adapter",
+			sanitizeLogValue(params.AdapterID, 64), sanitizeLogValue(string(params.Action), 64))
 		return SessionInfo{}, fmt.Errorf("%w: unknown adapter %q", ErrBadRequest, params.AdapterID)
 	}
 	if avail, reason := rt.Available(); !avail {
 		msg := cmp.Or(m.currentRedactor().scrubString(strings.TrimSpace(reason)), "adapter is not available")
+		m.logf("session start failed: adapter=%s action=%s code=adapter_unavailable err=%s",
+			sanitizeLogValue(params.AdapterID, 64), sanitizeLogValue(string(params.Action), 64), sanitizeLogValue(msg, 160))
 		return SessionInfo{}, fmt.Errorf("%w: %s", ErrAdapterUnavailable, msg)
 	}
 	authCtx := params.AuthCtx
@@ -390,18 +409,36 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 	cancelStart()
 
 	if err != nil || handle == nil {
+		errMsg := "nil session handle"
+		if err != nil {
+			errMsg = err.Error()
+		}
+		errMsg = sanitizeLogValue(redactor.scrubString(errMsg), 200)
 		if m.authExpired(authCtx, params.AuthSessionID) {
+			m.logf("session start failed: session=%s adapter=%s action=%s mcp=%t code=unauthorized err=%s",
+				sessionID, sanitizeLogValue(params.AdapterID, 64), sanitizeLogValue(string(params.Action), 64), mcpCfg.Configured(), errMsg)
 			return SessionInfo{}, ErrUnauthorized
 		}
 		m.mu.Lock()
 		isClosed := m.closed
 		m.mu.Unlock()
 		if isClosed {
+			m.logf("session start failed: session=%s adapter=%s action=%s mcp=%t code=session_closed err=%s",
+				sessionID, sanitizeLogValue(params.AdapterID, 64), sanitizeLogValue(string(params.Action), 64), mcpCfg.Configured(), errMsg)
 			return SessionInfo{}, ErrSessionClosed
 		}
-		if errors.Is(err, ErrAdapterUnavailable) || errors.Is(err, ErrBadRequest) {
+		if errors.Is(err, ErrAdapterUnavailable) {
+			m.logf("session start failed: session=%s adapter=%s action=%s mcp=%t code=adapter_unavailable err=%s",
+				sessionID, sanitizeLogValue(params.AdapterID, 64), sanitizeLogValue(string(params.Action), 64), mcpCfg.Configured(), errMsg)
 			return SessionInfo{}, err
 		}
+		if errors.Is(err, ErrBadRequest) {
+			m.logf("session start failed: session=%s adapter=%s action=%s mcp=%t code=bad_request err=%s",
+				sessionID, sanitizeLogValue(params.AdapterID, 64), sanitizeLogValue(string(params.Action), 64), mcpCfg.Configured(), errMsg)
+			return SessionInfo{}, err
+		}
+		m.logf("session start failed: session=%s adapter=%s action=%s mcp=%t code=internal_error err=%s",
+			sessionID, sanitizeLogValue(params.AdapterID, 64), sanitizeLogValue(string(params.Action), 64), mcpCfg.Configured(), errMsg)
 		return SessionInfo{}, errors.New("failed to start agent session")
 	}
 
@@ -496,12 +533,27 @@ func (m *SessionManager) StartTurn(ctx context.Context, authSessionID, sessionID
 			sess.cancelPendingApprovalsLocked(ApprovalCancel, ErrApprovalCanceled)
 		}
 		sess.mu.Unlock()
+		errMsg := "empty runtime turn id"
+		if startErr != nil {
+			errMsg = startErr.Error()
+		}
+		errMsg = m.currentRedactor().scrubString(errMsg)
+		if p := strings.TrimSpace(req.Prompt); len(p) >= 4 {
+			errMsg = newSecretRedactor(p).scrubString(errMsg)
+		}
+		errMsg = sanitizeLogValue(errMsg, 200)
 		if m.authExpired(sess.authCtx, authSessionID) {
+			m.logf("turn start failed: session=%s adapter=%s turn=%s code=unauthorized err=%s",
+				sess.id, sanitizeLogValue(sess.adapterID, 64), publicTurnID, errMsg)
 			return "", ErrUnauthorized
 		}
 		if errors.Is(startErr, ErrSessionClosed) {
+			m.logf("turn start failed: session=%s adapter=%s turn=%s code=not_found err=%s",
+				sess.id, sanitizeLogValue(sess.adapterID, 64), publicTurnID, errMsg)
 			return "", ErrSessionNotFound
 		}
+		m.logf("turn start failed: session=%s adapter=%s turn=%s code=internal_error err=%s",
+			sess.id, sanitizeLogValue(sess.adapterID, 64), publicTurnID, errMsg)
 		return "", errors.New("failed to start agent turn")
 	}
 
@@ -633,6 +685,11 @@ func (m *SessionManager) closeSession(ctx context.Context, sess *managedSession,
 	m.wg.Add(1)
 	m.mu.Unlock()
 	defer m.wg.Done()
+
+	if reason == "runtime_exited" {
+		m.logf("runtime process exited unexpectedly: session=%s adapter=%s",
+			sess.id, sanitizeLogValue(sess.adapterID, 64))
+	}
 
 	sess.mu.Lock()
 	sess.closed = true

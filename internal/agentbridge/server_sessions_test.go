@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -30,7 +31,11 @@ func (r *fakeRuntime) Available() (bool, string) {
 }
 func (r *fakeRuntime) StartSession(ctx context.Context, req SessionStartRequest, cb SessionCallbacks) (SessionHandle, error) {
 	if r.onStart != nil {
-		return r.onStart(ctx, req, cb)
+		h, err := r.onStart(ctx, req, cb)
+		if h == nil {
+			return nil, err
+		}
+		return h, err
 	}
 	return &fakeHandle{cb: cb, sessionID: req.SessionID}, nil
 }
@@ -932,7 +937,7 @@ func TestServerHealthRescanSessionOptionsAndPersistentPairingHTTP(t *testing.T) 
 
 	srv1, ts1 := makeServer("CHB-RESCANPERSISTTEST12345")
 
-	// 1. GET /v1/health exposes v1.16.0, persistentPairing=true, and adapters metadata.
+	// 1. GET /v1/health exposes v1.16.1, persistentPairing=true, and adapters metadata.
 	hResp, err := http.Get(ts1.URL + "/v1/health")
 	if err != nil {
 		t.Fatal(err)
@@ -942,7 +947,7 @@ func TestServerHealthRescanSessionOptionsAndPersistentPairingHTTP(t *testing.T) 
 		t.Fatal(err)
 	}
 	hResp.Body.Close()
-	if !health.OK || health.BridgeVersion != "v1.16.0" || !health.PersistentPairing || len(health.Adapters) != 1 || health.Adapters[0].Available {
+	if !health.OK || health.BridgeVersion != "v1.16.1" || !health.PersistentPairing || len(health.Adapters) != 1 || health.Adapters[0].Available {
 		t.Fatalf("unexpected /v1/health response: %+v", health)
 	}
 
@@ -1157,5 +1162,165 @@ func TestDeleteAuthSessionPersistentStoreFailureAndRecovery(t *testing.T) {
 	rRestart.Body.Close()
 	if rRestart.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("revoked token after restart = %d, want 401", rRestart.StatusCode)
+	}
+}
+
+func TestServerDiagnosticLoggingRedactsSecretsPromptsAndCoversLifecycle(t *testing.T) {
+	fakeMCP, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		pairingCode  = "CHB-DIAGLOGSECRETPAIRCODE12"
+		secretToken  = "chmp_diag_log_secret_token_888777"
+		secretURL    = "https://secret-controlhub.internal:9443"
+		secretPrompt = "SELECT * FROM payroll_secrets WHERE ssn = '123-45-6789'"
+	)
+
+	var logMu sync.Mutex
+	var logLines []string
+	captureLog := func(format string, args ...any) {
+		logMu.Lock()
+		logLines = append(logLines, fmt.Sprintf(format, args...))
+		logMu.Unlock()
+	}
+	snapshotLogs := func() string {
+		logMu.Lock()
+		defer logMu.Unlock()
+		return strings.Join(logLines, "\n")
+	}
+
+	var mu sync.Mutex
+	failNextStart := true
+	var activeHandle *fakeHandle
+	rt := &fakeRuntime{
+		id:          "pi",
+		displayName: "Pi Coding Agent",
+		available:   true,
+		onStart: func(_ context.Context, req SessionStartRequest, cb SessionCallbacks) (*fakeHandle, error) {
+			mu.Lock()
+			shouldFail := failNextStart
+			failNextStart = false
+			mu.Unlock()
+			if shouldFail {
+				return nil, fmt.Errorf("pi get_state handshake failed: url=%s token=%s pair=%s", secretURL, secretToken, pairingCode)
+			}
+			h := &fakeHandle{
+				cb:        cb,
+				sessionID: req.SessionID,
+				startTurnFn: func(_ context.Context, treq TurnStartRequest) (string, error) {
+					return "", fmt.Errorf("pi prompt rejected for %s with token %s", treq.Prompt, secretToken)
+				},
+			}
+			mu.Lock()
+			activeHandle = h
+			mu.Unlock()
+			return h, nil
+		},
+	}
+
+	srv, err := NewServer(Config{
+		AllowedOrigins:    []string{"http://localhost:3000"},
+		Runtimes:          []Runtime{rt},
+		MCPBin:            fakeMCP,
+		PairingCode:       pairingCode,
+		PersistentPairing: true,
+		StateDir:          t.TempDir(),
+		Logf:              captureLog,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer func() {
+		_ = srv.Close(context.Background())
+		ts.Close()
+	}()
+
+	tok := pairTestBridge(t, ts.URL, pairingCode)
+
+	// 1. Invalid MCP configure logs rejection without leaking secret token/URL.
+	rBadMCP := bridgeHTTPReq(t, ts.URL, http.MethodPost, "/v1/mcp/configure", tok,
+		`{"mcpUrl":"http://evil.example","personalToken":"`+secretToken+`","allowInsecureLoopback":true}`)
+	rBadMCP.Body.Close()
+	if rBadMCP.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bad mcp configure = %d, want 400", rBadMCP.StatusCode)
+	}
+
+	// 2. Valid MCP configure logs event without leaking secret token/URL.
+	rOKMCP := bridgeHTTPReq(t, ts.URL, http.MethodPost, "/v1/mcp/configure", tok,
+		`{"mcpUrl":"`+secretURL+`","personalToken":"`+secretToken+`","allowInsecureLoopback":false}`)
+	rOKMCP.Body.Close()
+	if rOKMCP.StatusCode != http.StatusOK {
+		t.Fatalf("valid mcp configure = %d, want 200", rOKMCP.StatusCode)
+	}
+
+	// 3. Session start failure logs adapter + redacted error.
+	rFailSess := bridgeHTTPReq(t, ts.URL, http.MethodPost, "/v1/sessions", tok,
+		`{"adapter":"pi","action":"console_assistant","context":{"schema":"controlhub.agent-context/v1","kind":"page_assistant"}}`)
+	rFailSess.Body.Close()
+	if rFailSess.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("failing session start = %d, want 500", rFailSess.StatusCode)
+	}
+
+	// 4. Next session succeeds -> turn start fails -> logs redacted error without prompt or token.
+	rOKSess := bridgeHTTPReq(t, ts.URL, http.MethodPost, "/v1/sessions", tok,
+		`{"adapter":"pi","action":"console_assistant","context":{"schema":"controlhub.agent-context/v1","kind":"page_assistant"}}`)
+	var sessOut struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.NewDecoder(rOKSess.Body).Decode(&sessOut)
+	rOKSess.Body.Close()
+	if rOKSess.StatusCode != http.StatusCreated || sessOut.SessionID == "" {
+		t.Fatalf("session create = %d (%+v)", rOKSess.StatusCode, sessOut)
+	}
+
+	rFailTurn := bridgeHTTPReq(t, ts.URL, http.MethodPost, "/v1/sessions/"+sessOut.SessionID+"/turns", tok,
+		fmt.Sprintf(`{"prompt":%q}`, secretPrompt))
+	rFailTurn.Body.Close()
+	if rFailTurn.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("failing turn start = %d, want 500", rFailTurn.StatusCode)
+	}
+
+	// 5. Unexpected runtime exit logs session + adapter.
+	mu.Lock()
+	h := activeHandle
+	mu.Unlock()
+	h.TriggerCrash()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(snapshotLogs(), "runtime process exited unexpectedly") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// 6. DELETE /v1/mcp/configure logs cleared event.
+	rDelMCP := bridgeHTTPReq(t, ts.URL, http.MethodDelete, "/v1/mcp/configure", tok, "")
+	rDelMCP.Body.Close()
+	if rDelMCP.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE /v1/mcp/configure = %d, want 200", rDelMCP.StatusCode)
+	}
+
+	logs := snapshotLogs()
+	for _, want := range []string{
+		"mcp configure rejected:",
+		"mcp configured: tools=36",
+		"session start failed:",
+		"adapter=pi",
+		"pi get_state handshake failed:",
+		"turn start failed:",
+		"runtime process exited unexpectedly:",
+		"mcp cleared: persistedRemoved=true",
+	} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("diagnostic logs missing %q:\n%s", want, logs)
+		}
+	}
+	for _, secret := range []string{pairingCode, secretToken, secretURL, secretPrompt, tok} {
+		if strings.Contains(logs, secret) {
+			t.Fatalf("diagnostic logs leaked sensitive value %q:\n%s", secret, logs)
+		}
 	}
 }

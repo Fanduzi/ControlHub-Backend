@@ -129,10 +129,14 @@ func ValidateContextEnvelope(action Action, raw json.RawMessage) error {
 		}
 	}
 	if env.Kind == ContextKindPageAssistant {
-		if trimmedSub := bytes.TrimSpace(env.Subject); len(trimmedSub) > 0 && !bytes.Equal(trimmedSub, []byte("null")) {
+		if trimmedSub := bytes.TrimSpace(env.Subject); len(trimmedSub) > 0 {
 			if err := validatePageAssistantSubject(trimmedSub); err != nil {
 				return err
 			}
+		}
+	} else if env.Kind != ContextKindTopology && env.Kind != ContextKindIncident {
+		if bytes.Equal(bytes.TrimSpace(env.Subject), []byte("null")) {
+			return fmt.Errorf("%w: context.subject must not be null", ErrBadRequest)
 		}
 	}
 	return nil

@@ -112,6 +112,9 @@ func TestValidateActionAndContextEnvelope(t *testing.T) {
 		{ActionTopologyQA, `{"schema":"controlhub.agent-context/v1","kind":"topology","subject":{"displayName":"orders-api"}}`},
 		{ActionTopologyQA, `{"schema":"controlhub.agent-context/v1","kind":"topology","rootResourceId":0}`},
 		{ActionTopologyQA, `{"schema":"controlhub.agent-context/v1","kind":"topology","subject":{"rootResourceId":-5}}`},
+		{ActionTopologyQA, `{"schema":"controlhub.agent-context/v1","kind":"topology","subject":null}`},
+		{ActionIncidentTriage, `{"schema":"controlhub.agent-context/v1","kind":"incident","subject":null}`},
+		{ActionQueryAssist, `{"schema":"controlhub.agent-context/v1","kind":"query_error","subject":null}`},
 		{ActionInvestigationDraft, `[]`},
 	}
 	for _, tc := range invalidCases {

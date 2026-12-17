@@ -42,6 +42,8 @@ func TestConsoleAssistantActionAndPageAssistantValidationAndInstructions(t *test
 		{"wrong action for page_assistant", ActionQueryAssist, `{"schema":"controlhub.agent-context/v1","kind":"page_assistant"}`},
 		{"wrong kind for console_assistant", ActionConsoleAssistant, `{"schema":"controlhub.agent-context/v1","kind":"topology","rootResourceId":1}`},
 		{"non-object subject", ActionConsoleAssistant, `{"schema":"controlhub.agent-context/v1","kind":"page_assistant","subject":["a"]}`},
+		{"explicit null subject", ActionConsoleAssistant, `{"schema":"controlhub.agent-context/v1","kind":"page_assistant","subject":null}`},
+		{"duplicate key null subject smuggling", ActionConsoleAssistant, `{"schema":"controlhub.agent-context/v1","kind":"page_assistant","subject":{"password":"secret"},"subject":null}`},
 		{"password field in subject", ActionConsoleAssistant, `{"schema":"controlhub.agent-context/v1","kind":"page_assistant","subject":{"password":"secret"}}`},
 		{"dsn field in subject", ActionConsoleAssistant, `{"schema":"controlhub.agent-context/v1","kind":"page_assistant","subject":{"dsn":"mysql://root:pw@host/db"}}`},
 		{"nested personalToken in subject", ActionConsoleAssistant, `{"schema":"controlhub.agent-context/v1","kind":"page_assistant","subject":{"meta":{"personal_token":"chmp_abc"}}}`},

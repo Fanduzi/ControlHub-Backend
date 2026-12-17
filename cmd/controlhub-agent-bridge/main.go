@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/signal"
 	"strings"
@@ -235,6 +236,11 @@ func run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		runtimes = buildDefaultRuntimes(opts)
 	}
 
+	var diagLogf func(format string, args ...any)
+	if stderr != nil {
+		diagLogf = log.New(stderr, "", log.LstdFlags).Printf
+	}
+
 	srv, err := agentbridge.NewServer(agentbridge.Config{
 		AllowedOrigins:       opts.allowedOrigins,
 		Workspaces:           opts.workspaces,
@@ -247,6 +253,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		PairingTTL:           opts.pairingTTL,
 		PersistentPairing:    opts.persistentPairing,
 		StateDir:             opts.stateDir,
+		Logf:                 diagLogf,
 	})
 	if err != nil {
 		return err
