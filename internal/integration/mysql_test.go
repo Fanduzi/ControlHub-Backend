@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/fan/controlhub/migrations"
 )
 
 func TestGooseCleanMigration(t *testing.T) {
@@ -222,14 +224,18 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 		t.Fatal("goose_db_version has no rows — migrations not recorded")
 	}
 
-	// Latest version should be current.
+	// Latest version should match the highest embedded migration.
+	expectedVersion, err := migrations.LatestVersion()
+	if err != nil {
+		t.Fatalf("resolve latest migration version: %v", err)
+	}
 	var maxVersion int64
 	err = db.QueryRow("SELECT max(version_id) FROM goose_db_version WHERE is_applied = true").Scan(&maxVersion)
 	if err != nil {
 		t.Fatalf("query max version: %v", err)
 	}
-	if maxVersion != 69 {
-		t.Fatalf("migration version = %d, want 69", maxVersion)
+	if maxVersion != expectedVersion {
+		t.Fatalf("migration version = %d, want %d", maxVersion, expectedVersion)
 	}
 	for _, idx := range []struct{ table, name string }{
 		{"audit_events", "idx_audit_created"},
