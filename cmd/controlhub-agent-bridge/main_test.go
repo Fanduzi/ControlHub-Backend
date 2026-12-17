@@ -46,7 +46,7 @@ func TestParseFlagsDefaultsAndValidation(t *testing.T) {
 	if len(opts.allowedOrigins) != 2 || opts.allowedOrigins[0] != "http://localhost:3000" || opts.allowedOrigins[1] != "http://localhost:3100" {
 		t.Errorf("allowedOrigins = %v", opts.allowedOrigins)
 	}
-	if opts.codexBin != "codex" || opts.pairingTTL != 10*time.Minute || opts.acpAllowUnsandboxed {
+	if opts.codexBin != "codex" || opts.piBin != "pi" || opts.pairingTTL != 10*time.Minute || opts.acpAllowUnsandboxed || opts.persistentPairing || opts.stateDir != "" || opts.bootstrapPairingCodeFile != "" {
 		t.Errorf("unexpected defaults: %+v", opts)
 	}
 
@@ -55,16 +55,21 @@ func TestParseFlagsDefaultsAndValidation(t *testing.T) {
 		"--allow-origin", "http://localhost:3000,https://console.example",
 		"--allow-origin", "http://localhost:3100",
 		"--workspace", "/tmp",
+		"--pi-bin", "/usr/local/bin/pi",
 		"--acp-cmd", "opencode",
 		"--acp-arg", "acp",
 		"--acp-arg", "--stdio",
 		"--acp-allow-unsandboxed",
 		"--pairing-ttl", "5m",
+		"--bootstrap-pairing-code-file", "/tmp/pair.code",
+		"--persistent-pairing",
+		"--state-dir", "/tmp/bridge-state",
 	}, &stderr)
 	if err != nil {
 		t.Fatalf("parseFlags custom: %v", err)
 	}
-	if len(opts.allowedOrigins) != 3 || len(opts.acpArgs) != 2 || opts.pairingTTL != 5*time.Minute || !opts.acpAllowUnsandboxed {
+	if len(opts.allowedOrigins) != 3 || len(opts.acpArgs) != 2 || opts.pairingTTL != 5*time.Minute || !opts.acpAllowUnsandboxed ||
+		opts.piBin != "/usr/local/bin/pi" || !opts.persistentPairing || opts.stateDir != "/tmp/bridge-state" || opts.bootstrapPairingCodeFile != "/tmp/pair.code" {
 		t.Fatalf("unexpected custom opts: %+v", opts)
 	}
 
@@ -220,22 +225,28 @@ func TestRunEndToEndBannerNoSecretLeakAndGracefulShutdown(t *testing.T) {
 	}
 }
 
-func TestBuildDefaultRuntimesWiresRealCodexAndACPAdapters(t *testing.T) {
+func TestBuildDefaultRuntimesWiresRealCodexPiAndACPAdapters(t *testing.T) {
 	tmp := t.TempDir()
 	fakeCodex := filepath.Join(tmp, "codex")
+	fakePi := filepath.Join(tmp, "pi")
 	fakeACP := filepath.Join(tmp, "opencode")
-	for _, p := range []string{fakeCodex, fakeACP} {
-		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.WriteFile(fakeCodex, []byte("#!/bin/sh\necho 'codex-cli 0.177.3'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fakePi, []byte("#!/bin/sh\necho '1.10.0'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fakeACP, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
 	}
 
-	// 1. Default ACP unset -> codex available (fake), acp unavailable with clear hint.
+	// 1. Default ACP unset -> codex & pi available (fake), acp unavailable with clear hint.
 	rts := buildDefaultRuntimes(cliOptions{
 		codexBin: fakeCodex,
+		piBin:    fakePi,
 	})
-	if len(rts) != 2 {
-		t.Fatalf("len(rts) = %d, want 2", len(rts))
+	if len(rts) != 3 {
+		t.Fatalf("len(rts) = %d, want 3", len(rts))
 	}
 	if rts[0].ID() != "codex" || rts[0].DisplayName() != "Codex app-server" {
 		t.Fatalf("unexpected codex runtime: id=%q display=%q", rts[0].ID(), rts[0].DisplayName())
@@ -243,38 +254,141 @@ func TestBuildDefaultRuntimesWiresRealCodexAndACPAdapters(t *testing.T) {
 	if avail, reason := rts[0].Available(); !avail || reason != "" {
 		t.Fatalf("expected codex available, got (%v, %q)", avail, reason)
 	}
-	if rts[1].ID() != "acp" || rts[1].DisplayName() != "ACP agent" {
-		t.Fatalf("unexpected acp runtime: id=%q display=%q", rts[1].ID(), rts[1].DisplayName())
+	if rts[1].ID() != "pi" || rts[1].DisplayName() != "Pi Coding Agent" {
+		t.Fatalf("unexpected pi runtime: id=%q display=%q", rts[1].ID(), rts[1].DisplayName())
 	}
-	if avail, reason := rts[1].Available(); avail || !strings.Contains(reason, "--acp-cmd") {
+	if avail, reason := rts[1].Available(); !avail || reason != "" {
+		t.Fatalf("expected pi available, got (%v, %q)", avail, reason)
+	}
+	if rts[2].ID() != "acp" || rts[2].DisplayName() != "ACP agent" {
+		t.Fatalf("unexpected acp runtime: id=%q display=%q", rts[2].ID(), rts[2].DisplayName())
+	}
+	if avail, reason := rts[2].Available(); avail || !strings.Contains(reason, "--acp-cmd") {
 		t.Fatalf("expected acp unavailable with --acp-cmd hint, got (%v, %q)", avail, reason)
 	}
 
 	// 2. ACP binary configured WITHOUT --acp-allow-unsandboxed -> unavailable with clear hint.
 	rtsNoOptIn := buildDefaultRuntimes(cliOptions{
 		codexBin: fakeCodex,
+		piBin:    fakePi,
 		acpCmd:   fakeACP,
 		acpArgs:  []string{"acp"},
 	})
-	if rtsNoOptIn[1].DisplayName() != "ACP agent (opencode)" {
-		t.Fatalf("acp displayName = %q, want %q", rtsNoOptIn[1].DisplayName(), "ACP agent (opencode)")
+	if rtsNoOptIn[2].DisplayName() != "ACP agent (opencode)" {
+		t.Fatalf("acp displayName = %q, want %q", rtsNoOptIn[2].DisplayName(), "ACP agent (opencode)")
 	}
-	if avail, reason := rtsNoOptIn[1].Available(); avail || !strings.Contains(reason, "--acp-allow-unsandboxed") {
+	if avail, reason := rtsNoOptIn[2].Available(); avail || !strings.Contains(reason, "--acp-allow-unsandboxed") {
 		t.Fatalf("expected acp unavailable without --acp-allow-unsandboxed, got (%v, %q)", avail, reason)
 	}
 
-	// 3. Both configured with --acp-allow-unsandboxed -> both available and labeled cleanly.
-	rtsBoth := buildDefaultRuntimes(cliOptions{
+	// 3. All configured with --acp-allow-unsandboxed -> all available and labeled cleanly.
+	rtsAll := buildDefaultRuntimes(cliOptions{
 		codexBin:            fakeCodex,
+		piBin:               fakePi,
 		acpCmd:              fakeACP,
 		acpArgs:             []string{"acp"},
 		acpAllowUnsandboxed: true,
 	})
-	if rtsBoth[1].DisplayName() != "ACP agent (opencode)" {
-		t.Fatalf("acp displayName = %q, want %q", rtsBoth[1].DisplayName(), "ACP agent (opencode)")
+	if rtsAll[2].DisplayName() != "ACP agent (opencode)" {
+		t.Fatalf("acp displayName = %q, want %q", rtsAll[2].DisplayName(), "ACP agent (opencode)")
 	}
-	if avail, reason := rtsBoth[1].Available(); !avail || reason != "" {
+	if avail, reason := rtsAll[2].Available(); !avail || reason != "" {
 		t.Fatalf("expected configured acp with opt-in available, got (%v, %q)", avail, reason)
+	}
+}
+
+func TestRunBootstrapPairingCodeFileAndPersistentPairing(t *testing.T) {
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "state")
+	codePath := filepath.Join(tmp, "bootstrap-pair.code")
+	const bootstrapCode = "CHB-ONECLICKBOOTSTRAP12345"
+	if err := os.WriteFile(codePath, []byte(bootstrapCode+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	startInstance := func() (string, context.CancelFunc, <-chan error) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var stderr lockedBuffer
+		readyCh := make(chan string, 1)
+		doneCh := make(chan error, 1)
+		go func() {
+			doneCh <- run(
+				ctx,
+				[]string{
+					"--listen", "127.0.0.1:0",
+					"--allow-origin", "http://localhost:3000",
+					"--bootstrap-pairing-code-file", codePath,
+					"--persistent-pairing",
+					"--state-dir", stateDir,
+				},
+				func(string) string { return "" },
+				&stderr,
+				[]agentbridge.Runtime{},
+				func(addr string) { readyCh <- addr },
+			)
+		}()
+		select {
+		case addr := <-readyCh:
+			return addr, cancel, doneCh
+		case err := <-doneCh:
+			cancel()
+			t.Fatalf("bridge exited prematurely: %v (stderr=%s)", err, stderr.String())
+			return "", nil, nil
+		case <-time.After(10 * time.Second):
+			cancel()
+			t.Fatal("timed out waiting for bridge startup")
+			return "", nil, nil
+		}
+	}
+
+	// Instance 1 consumes and immediately deletes the bootstrap pairing code file.
+	addr1, cancel1, done1 := startInstance()
+	if _, err := os.Stat(codePath); !os.IsNotExist(err) {
+		cancel1()
+		t.Fatalf("expected bootstrap pairing code file deleted on startup, stat err=%v", err)
+	}
+
+	pairReq, _ := http.NewRequest(http.MethodPost, "http://"+addr1+"/v1/pair", strings.NewReader(`{"pairingCode":"`+bootstrapCode+`"}`))
+	pairReq.Header.Set("Origin", "http://localhost:3000")
+	pairReq.Header.Set("Content-Type", "application/json")
+	pairResp, err := http.DefaultClient.Do(pairReq)
+	if err != nil {
+		cancel1()
+		t.Fatal(err)
+	}
+	var paired struct {
+		SessionToken string `json:"sessionToken"`
+		Persistent   bool   `json:"persistent"`
+	}
+	_ = json.NewDecoder(pairResp.Body).Decode(&paired)
+	pairResp.Body.Close()
+	if pairResp.StatusCode != http.StatusOK || !paired.Persistent || paired.SessionToken == "" {
+		cancel1()
+		t.Fatalf("bootstrap pair failed: status=%d paired=%+v", pairResp.StatusCode, paired)
+	}
+
+	cancel1()
+	if err := <-done1; err != nil {
+		t.Fatalf("instance 1 shutdown error: %v", err)
+	}
+
+	// Instance 2 starts cleanly even though bootstrap file is gone, and still honors the persisted token!
+	addr2, cancel2, done2 := startInstance()
+	defer func() {
+		cancel2()
+		<-done2
+	}()
+
+	capsReq, _ := http.NewRequest(http.MethodGet, "http://"+addr2+"/v1/capabilities", nil)
+	capsReq.Header.Set("Origin", "http://localhost:3000")
+	capsReq.Header.Set("Authorization", "Bearer "+paired.SessionToken)
+	capsResp, err := http.DefaultClient.Do(capsReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capsResp.Body.Close()
+	if capsResp.StatusCode != http.StatusOK {
+		t.Fatalf("persisted token after CLI restart status = %d, want 200", capsResp.StatusCode)
 	}
 }
 

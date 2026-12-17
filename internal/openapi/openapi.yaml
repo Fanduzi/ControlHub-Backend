@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ControlHub API
-  version: 1.12.1
+  version: 1.13.0
   description: >
     The Operator Access Boundary requires a Backend Bearer Credential for all
     operational APIs. Authenticated editors can read Inventory and use governed
@@ -372,6 +372,88 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: Credential not found or not owned by the caller
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /me/profile:
+    get:
+      summary: Read the current operator's profile
+      description: >
+        Returns the authenticated human operator's profile metadata including
+        displayName, curated avatarKey, role, and live MFA enrollment status.
+        Machine credentials are rejected with 403 machine_scope_denied.
+      operationId: getOwnProfile
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Current operator profile
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserProfileResponse"
+        "401":
+          description: Missing or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Machine credential rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Operator account not found or inactive
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    patch:
+      summary: Update the current operator's displayName and/or curated avatarKey
+      description: >
+        Updates the authenticated human operator's displayName and/or curated
+        allowlisted avatarKey without rotating sessions. Allowed for viewer,
+        editor, and admin operator sessions; machine credentials are rejected
+        with 403 machine_scope_denied.
+      operationId: updateOwnProfile
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateOwnProfileRequest"
+      responses:
+        "200":
+          description: Updated operator profile
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserProfileResponse"
+        "400":
+          description: Invalid payload, unknown field, invalid displayName, or non-allowlisted avatarKey
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: MFA enrollment required or machine credential rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Operator account not found or inactive
           content:
             application/json:
               schema:
@@ -20942,6 +21024,283 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /presence/heartbeat:
+    post:
+      summary: Record an operator presence heartbeat
+      description: >
+        Upserts the caller's per-client presence session and atomically counts
+        at most one active UTC minute per minute bucket across all tabs/devices.
+        Authenticated human operator sessions only (viewer, editor, and admin);
+        machine credentials are rejected with 403 machine_scope_denied.
+      operationId: recordPresenceHeartbeat
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PresenceHeartbeatRequest"
+      responses:
+        "200":
+          description: Presence heartbeat acknowledged with current online count and today's active minutes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PresenceHeartbeatResponse"
+        "400":
+          description: Invalid clientId, osLabel, or malformed payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: MFA enrollment required or machine credential rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /presence:
+    get:
+      summary: List currently online operators and active duration statistics
+      description: >
+        Returns currently online active operators (deduplicated per user within
+        the 120-second online window) alongside aggregated active presence
+        minutes over today, 7d, or 30d. Authenticated human operator sessions
+        only; machine credentials are rejected with 403 machine_scope_denied.
+      operationId: getTeamPresence
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: range
+          required: false
+          description: Aggregation date window in UTC (defaults to today)
+          schema:
+            type: string
+            enum: [today, 7d, 30d]
+            default: today
+      responses:
+        "200":
+          description: Live team online presence and active duration summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamPresenceResponse"
+        "400":
+          description: Invalid range query parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: MFA enrollment required or machine credential rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /agent-bridge/install-info:
+    get:
+      summary: Get local Agent Bridge installer metadata
+      description: >
+        Returns version, default localhost listen address, GitHub Releases base
+        URL, self-hosted binary platform list, and one-click installer script
+        paths for controlhub-agent-bridge. Authenticated human operator sessions
+        only; machine credentials are rejected with 403 machine_scope_denied.
+      operationId: getAgentBridgeInstallInfo
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Agent Bridge installer distribution metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentBridgeInstallInfoResponse"
+        "401":
+          description: Missing or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: MFA enrollment required or machine credential rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /agent-bridge/install.sh:
+    get:
+      summary: Download POSIX shell installer for controlhub-agent-bridge
+      description: >
+        Public endpoint returning a POSIX sh installer script for macOS and
+        Linux. Strictly validates optional origin query parameter against exact
+        http(s)://host[:port] syntax to prevent shell injection.
+      operationId: getAgentBridgeInstallScript
+      security: []
+      parameters:
+        - in: query
+          name: origin
+          required: false
+          description: Exact console origin http(s)://host[:port] to allow on the local bridge
+          schema:
+            type: string
+            maxLength: 256
+      responses:
+        "200":
+          description: POSIX shell installer script
+          content:
+            text/x-shellscript:
+              schema:
+                type: string
+        "400":
+          description: Invalid origin query parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /agent-bridge/install.ps1:
+    get:
+      summary: Download PowerShell installer for controlhub-agent-bridge
+      description: >
+        Public endpoint returning a PowerShell installer script for Windows.
+        Strictly validates optional origin query parameter against exact
+        http(s)://host[:port] syntax.
+      operationId: getAgentBridgeInstallPs1
+      security: []
+      parameters:
+        - in: query
+          name: origin
+          required: false
+          description: Exact console origin http(s)://host[:port] to allow on the local bridge
+          schema:
+            type: string
+            maxLength: 256
+      responses:
+        "200":
+          description: PowerShell installer script
+          content:
+            text/plain:
+              schema:
+                type: string
+        "400":
+          description: Invalid origin query parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /agent-bridge/binary/{os}/{arch}:
+    get:
+      summary: Download self-hosted controlhub-agent-bridge binary
+      description: >
+        Public endpoint serving an optional operator-hosted controlhub-agent-bridge
+        binary from CONTROLHUB_AGENT_BRIDGE_BIN_DIR for allowlisted os and arch
+        combinations. Returns 404 when not hosted so installers fall back to
+        GitHub Releases.
+      operationId: downloadAgentBridgeBinary
+      security: []
+      parameters:
+        - in: path
+          name: os
+          required: true
+          schema:
+            type: string
+            enum: [darwin, linux, windows]
+        - in: path
+          name: arch
+          required: true
+          schema:
+            type: string
+            enum: [amd64, arm64]
+      responses:
+        "200":
+          description: Executable agent bridge binary stream
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "400":
+          description: Unsupported os or arch parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Binary not hosted on this server
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /ai-assistant/proxy/chat:
+    post:
+      summary: Optional stateless SSRF-guarded AI chat completion relay
+      description: >
+        Stateless CORS relay for browser Custom API Key mode supporting OpenAI
+        and Anthropic providers. Enforces HTTPS and dial-time SSRF controls
+        (blocking private, loopback, link-local, and cloud metadata targets
+        unless explicitly listed in CONTROLHUB_AI_PROXY_ALLOWLIST) and never
+        logs or persists API keys, prompts, or responses. Authenticated human
+        operator sessions only; machine credentials are rejected with 403
+        machine_scope_denied.
+      operationId: proxyAIAssistantChat
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AIProxyChatRequest"
+      responses:
+        "200":
+          description: Normalized AI completion response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AIProxyChatResponse"
+        "400":
+          description: Invalid provider, baseUrl, messages, or payload validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Target URL blocked by SSRF policy (ai_proxy_ssrf_blocked), MFA enrollment required, or machine credential rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload exceeds 256 KiB bound
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Upstream provider rejected credentials (ai_proxy_auth_failed) or returned an upstream error (ai_proxy_upstream_error)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 components:
   securitySchemes:
     ddlRunnerAuth:
@@ -22302,6 +22661,13 @@ components:
         userId:
           type: integer
           format: int64
+        email:
+          type: string
+          format: email
+        displayName:
+          type: string
+        avatarKey:
+          $ref: "#/components/schemas/AvatarKey"
     ResourceType:
       type: string
       enum:
@@ -23588,6 +23954,9 @@ components:
             snake_case codes.
           enum:
             - actor_mfa_enrollment_required
+            - ai_proxy_auth_failed
+            - ai_proxy_ssrf_blocked
+            - ai_proxy_upstream_error
             - alert_ingest_rate_limited
             - alert_integration_key_conflict
             - alert_integration_not_found
@@ -25358,6 +25727,8 @@ components:
           format: email
         displayName:
           type: string
+        avatarKey:
+          $ref: "#/components/schemas/AvatarKey"
         role:
           type: string
           enum: [admin, editor, viewer]
@@ -36901,3 +37272,279 @@ components:
             $ref: "#/components/schemas/DataExportTicket"
         pagination:
           $ref: "#/components/schemas/PageInfo"
+    AvatarKey:
+      type: string
+      description: Curated allowlisted operator avatar key or empty string for initials fallback
+      enum:
+        - ""
+        - corgi
+        - shiba
+        - cat
+        - tabby-cat
+        - calico-cat
+        - tuxedo-cat
+        - black-cat
+        - orange-cat
+        - siamese-cat
+        - ragdoll-cat
+        - maine-coon
+        - koala
+        - panda
+        - penguin
+        - owl
+        - frog
+        - whale
+        - capybara
+        - red-panda
+        - raccoon
+        - fox
+        - rabbit
+        - hedgehog
+        - otter
+        - seal
+        - turtle
+        - axolotl
+        - alpaca
+        - quokka
+        - narwhal
+        - flamingo
+        - bumblebee
+        - crocodile
+        - tiger
+        - squirrel
+        - elephant
+        - giraffe
+        - sloth
+        - octopus
+        - pufferfish
+    UserProfileResponse:
+      type: object
+      additionalProperties: false
+      required: [userId, email, displayName, avatarKey, role, mfaEnabled]
+      properties:
+        userId:
+          type: integer
+          format: int64
+        email:
+          type: string
+          format: email
+        displayName:
+          type: string
+        avatarKey:
+          $ref: "#/components/schemas/AvatarKey"
+        role:
+          type: string
+          enum: [admin, editor, viewer]
+        mfaEnabled:
+          type: boolean
+    UpdateOwnProfileRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        displayName:
+          type: string
+          minLength: 1
+          maxLength: 120
+        avatarKey:
+          $ref: "#/components/schemas/AvatarKey"
+    PresenceHeartbeatRequest:
+      type: object
+      additionalProperties: false
+      required: [clientId]
+      properties:
+        clientId:
+          type: string
+          minLength: 8
+          maxLength: 64
+          pattern: "^[A-Za-z0-9._:-]+$"
+        osLabel:
+          type: string
+          maxLength: 32
+    PresenceHeartbeatResponse:
+      type: object
+      additionalProperties: false
+      required: [ok, onlineCount, todayMinutes, serverTime]
+      properties:
+        ok:
+          type: boolean
+        onlineCount:
+          type: integer
+          minimum: 0
+        todayMinutes:
+          type: integer
+          minimum: 0
+        serverTime:
+          type: string
+          format: date-time
+    OnlineUserPresence:
+      type: object
+      additionalProperties: false
+      required: [userId, displayName, avatarKey, role, osLabel, lastSeenAt, todayMinutes, isCurrentUser]
+      properties:
+        userId:
+          type: integer
+          format: int64
+        displayName:
+          type: string
+        avatarKey:
+          $ref: "#/components/schemas/AvatarKey"
+        role:
+          type: string
+          enum: [admin, editor, viewer]
+        osLabel:
+          type: string
+        lastSeenAt:
+          type: string
+          format: date-time
+        todayMinutes:
+          type: integer
+          minimum: 0
+        isCurrentUser:
+          type: boolean
+    UserDurationStat:
+      type: object
+      additionalProperties: false
+      required: [userId, displayName, avatarKey, role, minutes, isOnline, isCurrentUser]
+      properties:
+        userId:
+          type: integer
+          format: int64
+        displayName:
+          type: string
+        avatarKey:
+          $ref: "#/components/schemas/AvatarKey"
+        role:
+          type: string
+          enum: [admin, editor, viewer]
+        minutes:
+          type: integer
+          minimum: 0
+        isOnline:
+          type: boolean
+        isCurrentUser:
+          type: boolean
+    PresenceDurationSummary:
+      type: object
+      additionalProperties: false
+      required: [range, activeUserCount, totalMinutes, items]
+      properties:
+        range:
+          type: string
+          enum: [today, 7d, 30d]
+        activeUserCount:
+          type: integer
+          minimum: 0
+        totalMinutes:
+          type: integer
+          minimum: 0
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/UserDurationStat"
+    TeamPresenceResponse:
+      type: object
+      additionalProperties: false
+      required: [range, onlineWindowSeconds, onlineCount, onlineUsers, durationSummary]
+      properties:
+        range:
+          type: string
+          enum: [today, 7d, 30d]
+        onlineWindowSeconds:
+          type: integer
+        onlineCount:
+          type: integer
+          minimum: 0
+        onlineUsers:
+          type: array
+          items:
+            $ref: "#/components/schemas/OnlineUserPresence"
+        durationSummary:
+          $ref: "#/components/schemas/PresenceDurationSummary"
+    AgentBridgeInstallInfoResponse:
+      type: object
+      additionalProperties: false
+      required: [version, defaultListenAddr, githubReleaseBaseUrl, hostedPlatforms, installScriptPath, installPs1Path]
+      properties:
+        version:
+          type: string
+        defaultListenAddr:
+          type: string
+        githubReleaseBaseUrl:
+          type: string
+          format: uri
+        hostedPlatforms:
+          type: array
+          items:
+            type: string
+        installScriptPath:
+          type: string
+        installPs1Path:
+          type: string
+    AIProxyMessage:
+      type: object
+      additionalProperties: false
+      required: [role, content]
+      properties:
+        role:
+          type: string
+          enum: [system, user, assistant]
+        content:
+          type: string
+          minLength: 1
+    AIProxyChatRequest:
+      type: object
+      additionalProperties: false
+      required: [provider, baseUrl, apiKey, model, messages]
+      properties:
+        provider:
+          type: string
+          enum: [openai, anthropic]
+        baseUrl:
+          type: string
+          format: uri
+          maxLength: 512
+        apiKey:
+          type: string
+          writeOnly: true
+          minLength: 1
+          maxLength: 512
+        model:
+          type: string
+          minLength: 1
+          maxLength: 128
+        messages:
+          type: array
+          minItems: 1
+          maxItems: 64
+          items:
+            $ref: "#/components/schemas/AIProxyMessage"
+        temperature:
+          type: number
+          minimum: 0
+          maximum: 2
+        maxTokens:
+          type: integer
+          minimum: 1
+          maximum: 32768
+    AIProxyUsage:
+      type: object
+      additionalProperties: false
+      required: [promptTokens, completionTokens]
+      properties:
+        promptTokens:
+          type: integer
+          minimum: 0
+        completionTokens:
+          type: integer
+          minimum: 0
+    AIProxyChatResponse:
+      type: object
+      additionalProperties: false
+      required: [content, model]
+      properties:
+        content:
+          type: string
+        model:
+          type: string
+        usage:
+          $ref: "#/components/schemas/AIProxyUsage"

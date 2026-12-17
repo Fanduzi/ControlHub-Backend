@@ -1,6 +1,6 @@
 # Local BYOA Agent Bridge (`controlhub-agent-bridge`)
 
-ControlHub supports a **Bring Your Own Agent (BYOA)** copilot workflow without hosting multi-tenant LLMs or storing user AI credentials on the central backend. Developers run `controlhub-agent-bridge` locally on loopback; the ControlHub Console connects directly from the browser over HTTP JSON + Fetch SSE (`controlhub.agent-bridge/v1`), and the bridge manages local stdio agent runtimes (`codex app-server --stdio` or any ACP v1 agent) with optional governed `controlhub-mcp` access.
+ControlHub supports a **Bring Your Own Agent (BYOA)** copilot workflow without hosting multi-tenant LLMs or storing user AI credentials on the central backend. Developers run `controlhub-agent-bridge` locally on loopback; the ControlHub Console connects directly from the browser over HTTP JSON + Fetch SSE (`controlhub.agent-bridge/v1`), and the bridge manages local stdio agent runtimes (`codex app-server --stdio`, `pi --mode rpc`, or any ACP v1 agent) with optional governed `controlhub-mcp` access.
 
 The central `cmd/server` stays untouched: no server-side LLM hosting, no database migrations, and no OpenAPI contract changes.
 
@@ -14,6 +14,7 @@ ControlHub Console (browser)
 controlhub-agent-bridge (127.0.0.1:4318 loopback only)
   ├─ CodexAppServerAdapter ──stdio NDJSON──▶ codex app-server --stdio (sandbox=read-only)
   │                                            └─ env-only CONTROLHUB_BRIDGE_* ──▶ controlhub-mcp
+  ├─ PiRPCAdapter          ──stdio JSONL───▶ pi --mode rpc --no-session [--no-builtin-tools]
   └─ ACPAdapter            ──stdio NDJSON──▶ ACP v1 agent (opencode acp / gemini --acp / claude-code-acp)
                                                └─ session/new mcpServers[] ──▶ controlhub-mcp
 ```
@@ -27,10 +28,11 @@ Every security boundary fails closed:
    - All pairing and authenticated routes reject requests whose `Origin` is missing, duplicated (multiple `Origin` headers), or outside `--allow-origin` (`403`). `GET /v1/health` allows missing `Origin` for local CLI probes while still rejecting untrusted or duplicate `Origin` values.
    - Preflight `OPTIONS` requests enforce allowlisted `Origin`, allowed `Access-Control-Request-Method` (`GET`, `POST`, `DELETE`), and allowed `Access-Control-Request-Headers` (`Authorization`, `Content-Type`), echoing `Access-Control-Allow-Private-Network: true` when requested.
    - JSON `POST` routes enforce `Content-Type: application/json`, bounded body sizes (`4 KiB` on `/v1/pair` and `/cancel`, `64 KiB` on session/turn/approval routes via `http.MaxBytesReader`), and strict unknown-field rejection (`DisallowUnknownFields`).
-3. **One-time pairing and memory-only session token**:
-   - On startup, the bridge generates a random 128-bit pairing code (`CHB-...`), prints it once to `stderr`, validates it in constant time (`POST /v1/pair`), and consumes it immediately on success.
+3. **One-time pairing and ephemeral or optional persistent origin-bound session tokens**:
+   - On startup, the bridge generates a random 128-bit pairing code (`CHB-...`) — or, when `--bootstrap-pairing-code-file <path>` points to an existing file, reads the one-time code (>= 16 chars) and immediately unlinks the file on disk — prints it once to `stderr`, validates it in constant time (`POST /v1/pair`), and consumes it immediately on success.
    - Pairing codes expire after `--pairing-ttl` (default `10m`). Ten failed attempts permanently lock pairing fail-closed (`429 rate_limited`).
-   - Successful pairing mints a random 256-bit in-memory bearer token with active absolute (8h) and idle (2h) timers and explicit revocation via `DELETE /v1/auth/session`. Auth expiry or explicit revocation immediately cancels in-flight startups, closes active sessions, and terminates open SSE streams. During graceful bridge shutdown, the bridge stops accepting new requests, closes active sessions (publishing `session.closed`), drains HTTP connections via `http.Server.Shutdown`, and closes auth state. The browser keeps this token strictly in memory, never in `localStorage` or `sessionStorage`.
+   - By default (`--persistent-pairing=false`), successful pairing mints a random 256-bit memory-only bearer token with active absolute (8h) and idle (2h) timers. When `--persistent-pairing` is explicitly enabled, the bridge persists only the token's SHA-256 hash, exact paired `Origin`, and timestamps to `<state-dir>/paired-tokens.json` (`0700` dir / `0600` atomic write, 30-day sliding idle TTL) so previously paired browsers reconnect automatically across restarts while rejecting tokens presented from any other `Origin`. Explicit revocation via `DELETE /v1/auth/session` invalidates the token in memory and removes it from disk, immediately canceling in-flight startups, closing active sessions, and terminating open SSE streams.
+   - Authenticated `POST /v1/rescan` re-probes local `codex`, `pi`, and `acp` runtimes and returns refreshed `BridgeCapabilities` (including probed `cliVersion` and per-adapter feature flags).
 4. **Authorized workspace allowlist**:
    - Pass `--workspace <dir>` (repeatable) to authorize specific local directories. At startup, the bridge resolves paths (`filepath.Abs` + `filepath.EvalSymlinks`), deduplicates them, assigns opaque IDs (`ws-1`, ...), and exposes only `{ id, label }` (directory basename) to the browser. The browser never submits raw filesystem paths.
    - If no `--workspace` is chosen, each session runs inside a clean, empty ephemeral temp directory (`os.MkdirTemp("", "controlhub-agent-ws-*")`) that is removed (`os.RemoveAll`) when the session closes.
@@ -45,7 +47,8 @@ Every security boundary fails closed:
    - For ACP v1, the bridge never injects `CONTROLHUB_MCP_*` or `CONTROLHUB_PERSONAL_TOKEN` into the ACP process environment and passes them strictly scoped inside `session/new.mcpServers[0].env` alongside `--allowed-tools=...` in `session/new.mcpServers[0].args` over the private stdin pipe.
    - Bridge-generated opaque `turnId` (`turn_...`) and `optionId` (`opt-1`, ...) identifiers isolate runtime-supplied IDs from HTTP/SSE. Streaming redaction (`strings.NewReplacer` + `(maxSecretLen - 1)` holdback window) scrubs both `CONTROLHUB_PERSONAL_TOKEN` and `CONTROLHUB_MCP_URL` across SSE events, HTTP errors, and stderr — including when split across consecutive `message.delta` / `reasoning.delta` frames. Raw child `stderr` never reaches browser-facing HTTP or SSE responses.
 6. **Read-only sandbox, explicit approval, and process cleanup**:
-   - Codex threads start with `sandbox: "read-only"`, `approvalPolicy: "on-request"`, `approvalsReviewer: "user"`, and `ephemeral: true`, and the bridge verifies the effective `thread/start` policy and canonical workspace `cwd` before admitting the session. Command and file-change approvals validate `threadId`/`turnId`, auto-decline non-command or network-escalation variants (`kind != "command"` or `networkApprovalContext != null`), decline legacy v1 approvals (`execCommandApproval` / `applyPatchApproval`), auto-deny sandbox escalation requests (`item/permissions/requestApproval` → `{"permissions":{}}`), and fail closed (`decline` / `cancel`) on timeout, cancel, or close.
+   - Codex threads start with `sandbox: "read-only"`, `approvalPolicy: "on-request"`, `approvalsReviewer: "user"`, and `ephemeral: true` by default (callers may pass `"ephemeral": false` on `POST /v1/sessions` to retain a session in the local Codex sidebar, plus optional validated `model` and `effort` in `low|medium|high|xhigh`), and the bridge verifies the effective `thread/start` policy and canonical workspace `cwd` before admitting the session. Command and file-change approvals validate `threadId`/`turnId`, auto-decline non-command or network-escalation variants (`kind != "command"` or `networkApprovalContext != null`), decline legacy v1 approvals (`execCommandApproval` / `applyPatchApproval`), auto-deny sandbox escalation requests (`item/permissions/requestApproval` → `{"permissions":{}}`), and fail closed (`decline` / `cancel`) on timeout, cancel, or close.
+   - Pi Coding Agent sessions run `pi --mode rpc --no-session` (adding `--no-builtin-tools` when no explicit `--workspace` is selected, plus optional validated `--model` and `--thinking`) over strict LF-delimited JSONL framing, automatically canceling any interactive `extension_ui_request` dialogs fail-closed so the subprocess never blocks waiting for terminal input.
    - Because external ACP CLI binaries enforce their own sandboxing rather than bridge-enforced OS read-only isolation, ACP sessions require explicit opt-in via `--acp-allow-unsandboxed` alongside `--acp-cmd`. ACP v1 sessions advertise `clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }`, enforce `"jsonrpc": "2.0"` framing, validate `sessionId` and offered permission options before publishing, default `approve` to `allow_once` and `decline` to `reject_once` (never silently escalating to `*_always`), and fail closed (`{ outcome: { outcome: "cancelled" } }`) on timeout, cancel, or close.
    - **Cross-OS process cleanup**: On Unix (`//go:build unix`), each agent subprocess runs in its own process group (`Setpgid: true`); teardown sends `SIGTERM` to `-pid`, waits up to the grace window (`2s`) on `cmd.Wait()`, and escalates to `SIGKILL` on `-pid`. On Windows (`//go:build windows`), each child process is assigned to a Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) and terminated via `TerminateJobObject` before `cmd.Wait()`. On other platforms, teardown calls `Process.Kill()` + `cmd.Wait()`.
 7. **Human-in-the-loop action boundaries and SSE reliability**:
@@ -77,7 +80,17 @@ controlhub-agent-bridge \
 
 By default `--codex-bin` looks up `codex` on `PATH`. Pass `--codex-bin /abs/path/to/codex` if installed outside `PATH`.
 
-### Option B: ACP v1 agent (`opencode`, `gemini`, `claude-code-acp`)
+### Option B: Pi Coding Agent (`pi --mode rpc`)
+
+```bash
+controlhub-agent-bridge \
+  --allow-origin "http://localhost:3000" \
+  --workspace "/path/to/your-service-repo"
+```
+
+By default `--pi-bin` looks up `pi` on `PATH`. Pass `--pi-bin /abs/path/to/pi` if installed outside `PATH`. Sessions without an explicit `--workspace` run in a clean ephemeral directory with `--no-builtin-tools`.
+
+### Option C: ACP v1 agent (`opencode`, `gemini`, `claude-code-acp`)
 
 Pass `--acp-cmd`, repeatable `--acp-arg` flags (executed directly without a shell), and `--acp-allow-unsandboxed` to explicitly opt in (because external ACP binaries enforce their own sandboxing rather than bridge-enforced OS read-only isolation):
 
@@ -117,10 +130,14 @@ Copy the one-time `CHB-...` pairing code printed on `stderr` into the ControlHub
 | `--workspace` | *(none)* | Authorized local repository directory (repeatable) |
 | `--mcp-bin` | *(auto-discover `controlhub-mcp`)* | Explicit path to `controlhub-mcp` binary |
 | `--codex-bin` | `codex` | Binary name or path for Codex CLI |
+| `--pi-bin` | `pi` | Binary name or path for Pi Coding Agent CLI |
 | `--acp-cmd` | *(disabled)* | Optional ACP v1 agent executable |
 | `--acp-arg` | *(none)* | Argument forwarded to `--acp-cmd` (repeatable) |
 | `--acp-allow-unsandboxed` | `false` | Required explicit opt-in before `--acp-cmd` reports available (external ACP CLI manages its own sandbox) |
 | `--pairing-ttl` | `10m` | One-time pairing code expiration window |
+| `--bootstrap-pairing-code-file` | *(none)* | Optional file containing a one-time pairing code (>= 16 chars); read and immediately deleted on startup |
+| `--persistent-pairing` | `false` | Persist origin-bound SHA-256 paired token hashes in `<state-dir>/paired-tokens.json` (`0600`, 30-day idle TTL) |
+| `--state-dir` | `~/.config/controlhub-agent-bridge` | State directory for persistent pairing tokens when `--persistent-pairing` is enabled |
 | `--tls-cert` | *(none)* | Optional TLS certificate PEM path for HTTPS loopback |
 | `--tls-key` | *(none)* | Optional TLS private key PEM path for HTTPS loopback |
 

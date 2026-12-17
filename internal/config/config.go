@@ -56,6 +56,9 @@ type Config struct {
 	OIDCEditorGroups                []string
 	OIDCViewerGroups                []string
 	OIDCTeamGroupsMap               map[string]string
+	AgentBridgeBinDir               string
+	AgentBridgeReleaseVersion       string
+	AIProxyAllowlist                []string
 	BuildVersion                    string
 }
 
@@ -234,6 +237,20 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	agentBridgeBinDir := strings.TrimSpace(getenv("CONTROLHUB_AGENT_BRIDGE_BIN_DIR"))
+	if agentBridgeBinDir != "" && !filepath.IsAbs(agentBridgeBinDir) {
+		return Config{}, errors.New("CONTROLHUB_AGENT_BRIDGE_BIN_DIR must be absolute")
+	}
+	agentBridgeVersion := strings.TrimSpace(getenv("CONTROLHUB_AGENT_BRIDGE_RELEASE_VERSION"))
+	if agentBridgeVersion == "" {
+		agentBridgeVersion = "v1.13.0"
+	} else if !isValidReleaseVersion(agentBridgeVersion) {
+		return Config{}, errors.New("CONTROLHUB_AGENT_BRIDGE_RELEASE_VERSION must match ^[A-Za-z0-9._-]{1,64}$")
+	}
+	aiProxyAllowlist, err := parseAIProxyAllowlist(getenv("CONTROLHUB_AI_PROXY_ALLOWLIST"))
+	if err != nil {
+		return Config{}, err
+	}
 	return Config{
 		CatalogCollectorID:              catalogCollectorID,
 		RedisWorksheetPath:              redisPath,
@@ -256,6 +273,9 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 		OIDCEditorGroups:                oidcEditorGroups,
 		OIDCViewerGroups:                oidcViewerGroups,
 		OIDCTeamGroupsMap:               oidcTeamGroupsMap,
+		AgentBridgeBinDir:               agentBridgeBinDir,
+		AgentBridgeReleaseVersion:       agentBridgeVersion,
+		AIProxyAllowlist:                aiProxyAllowlist,
 		Port:                            port,
 		DatabaseDSN:                     getenv("DATABASE_DSN"),
 		JWTSecret:                       getenv("JWT_SECRET"),
@@ -470,4 +490,48 @@ func hasConfigControlChar(s string) bool {
 		}
 	}
 	return false
+}
+
+func isValidReleaseVersion(raw string) bool {
+	if raw == "" || len(raw) > 64 {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func parseAIProxyAllowlist(raw string) ([]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	seen := make(map[string]struct{})
+	out := make([]string, 0)
+	for _, part := range strings.Split(trimmed, ",") {
+		entry := strings.TrimSpace(part)
+		if entry == "" {
+			return nil, errors.New("CONTROLHUB_AI_PROXY_ALLOWLIST contains an empty entry")
+		}
+		if len(entry) > 256 || strings.ContainsAny(entry, " \t\r\n") || hasConfigControlChar(entry) {
+			return nil, errors.New("CONTROLHUB_AI_PROXY_ALLOWLIST contains an invalid entry")
+		}
+		if strings.Contains(entry, "://") {
+			u, err := url.Parse(entry)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+				return nil, errors.New("CONTROLHUB_AI_PROXY_ALLOWLIST URL entries must have format http(s)://host[:port]")
+			}
+		}
+		if _, dup := seen[entry]; dup {
+			continue
+		}
+		seen[entry] = struct{}{}
+		out = append(out, entry)
+	}
+	return out, nil
 }

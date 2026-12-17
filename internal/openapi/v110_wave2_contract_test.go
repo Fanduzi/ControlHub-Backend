@@ -20,8 +20,8 @@ func TestOpenAPIContractV110Wave2GitOpsAndRollouts(t *testing.T) {
 	}
 
 	// Preserve info.version 1.9.0 during Wave 2 (bumped to 1.10.0 in Wave 4).
-	if doc.Info.Version != "1.12.1" {
-		t.Fatalf("info.version = %q, want 1.12.1", doc.Info.Version)
+	if doc.Info.Version != "1.13.0" {
+		t.Fatalf("info.version = %q, want 1.13.0", doc.Info.Version)
 	}
 
 	// Public GitOps webhook must declare security: [] (no operator JWT).
@@ -71,8 +71,8 @@ func TestOpenAPIContractV110Wave2GitOpsAndRollouts(t *testing.T) {
 	}
 
 	errEnum := doc.Components.Schemas["ErrorResponse"].Value.Properties["error"].Value.Enum
-	if len(errEnum) != 211 {
-		t.Fatalf("ErrorResponse.error enum count = %d, want 211", len(errEnum))
+	if len(errEnum) != 214 {
+		t.Fatalf("ErrorResponse.error enum count = %d, want 214", len(errEnum))
 	}
 	for _, code := range []any{
 		"gitops_integration_conflict",

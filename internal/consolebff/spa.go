@@ -25,10 +25,11 @@ func isDirectAPIRoute(p string) bool {
 	switch p {
 	case "/health", "/readyz", "/metrics", "/openapi.yaml", "/docs", "/e2e",
 		"/status/overview",
+		"/agent-bridge/install.sh", "/agent-bridge/install.ps1",
 		"/__health", "/__cancel-forwarding", "/__recorded-requests", "/__reset-recorded-requests":
 		return true
 	}
-	return strings.HasPrefix(p, "/docs/") || strings.HasPrefix(p, "/e2e/")
+	return strings.HasPrefix(p, "/docs/") || strings.HasPrefix(p, "/e2e/") || strings.HasPrefix(p, "/agent-bridge/binary/")
 }
 
 // isDatabaseDiagnosticsConsoleRoute matches ONLY the 3-segment SPA page path

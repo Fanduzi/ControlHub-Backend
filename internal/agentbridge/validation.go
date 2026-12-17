@@ -25,6 +25,41 @@ func ValidateAction(action Action) error {
 	}
 }
 
+func ValidateEffort(raw string) (string, error) {
+	effort := strings.ToLower(strings.TrimSpace(raw))
+	if effort == "" {
+		return "", nil
+	}
+	switch effort {
+	case "low", "medium", "high", "xhigh":
+		return effort, nil
+	default:
+		return "", fmt.Errorf("%w: unsupported effort %q (allowed: low, medium, high, xhigh)", ErrBadRequest, raw)
+	}
+}
+
+func ValidateModel(raw string) (string, error) {
+	model := strings.TrimSpace(raw)
+	if model == "" {
+		return "", nil
+	}
+	if len(model) > 128 {
+		return "", fmt.Errorf("%w: model exceeds maximum length", ErrBadRequest)
+	}
+	if strings.HasPrefix(model, "-") {
+		return "", fmt.Errorf("%w: model must not start with '-'", ErrBadRequest)
+	}
+	for i := 0; i < len(model); i++ {
+		c := model[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == ':' || c == '/' || c == '@' || c == '-'
+		if !ok {
+			return "", fmt.Errorf("%w: model contains invalid characters", ErrBadRequest)
+		}
+	}
+	return model, nil
+}
+
 func ValidateContextKind(kind ContextKind) error {
 	switch kind {
 	case ContextKindQueryError, ContextKindQueryExplain, ContextKindQueryExecution,

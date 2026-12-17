@@ -17,6 +17,14 @@ type transportExitNotifier interface {
 	OnTransportClosed(fn func())
 }
 
+type capabilityDescriber interface {
+	DescribeAdapter() AdapterInfo
+}
+
+type rescanableRuntime interface {
+	Rescan(ctx context.Context)
+}
+
 type managedSession struct {
 	authCtx            context.Context
 	id                 string
@@ -55,6 +63,9 @@ type CreateSessionParams struct {
 	WorkspaceID   string
 	Action        Action
 	Context       json.RawMessage
+	Model         string
+	Effort        string
+	Ephemeral     *bool
 }
 
 type SessionManagerConfig struct {
@@ -133,14 +144,57 @@ func (m *SessionManager) Adapters() []AdapterInfo {
 	out := make([]AdapterInfo, 0, len(m.runtimeOrder))
 	for _, id := range m.runtimeOrder {
 		rt := m.runtimes[id]
-		avail, reason := rt.Available()
-		info := AdapterInfo{ID: id, DisplayName: rt.DisplayName(), Available: avail}
-		if !avail {
-			info.UnavailableReason = m.redactor.scrubString(reason)
+		var info AdapterInfo
+		if desc, ok := rt.(capabilityDescriber); ok {
+			info = desc.DescribeAdapter()
+			info.ID = id
+			info.DisplayName = cmp.Or(info.DisplayName, rt.DisplayName())
+		} else {
+			avail, reason := rt.Available()
+			info = AdapterInfo{ID: id, DisplayName: rt.DisplayName(), Available: avail}
+			if !avail {
+				info.UnavailableReason = reason
+			}
+		}
+		if info.Available {
+			info.UnavailableReason = ""
+		} else {
+			info.UnavailableReason = m.redactor.scrubString(info.UnavailableReason)
+		}
+		info.CLIVersion = m.redactor.scrubString(info.CLIVersion)
+		info.DefaultModel = m.redactor.scrubString(info.DefaultModel)
+		if len(info.AvailableModels) > 0 {
+			scrubbed := make([]string, len(info.AvailableModels))
+			for i, mod := range info.AvailableModels {
+				scrubbed[i] = m.redactor.scrubString(mod)
+			}
+			info.AvailableModels = scrubbed
 		}
 		out = append(out, info)
 	}
 	return out
+}
+
+func (m *SessionManager) RescanAdapters(ctx context.Context) []AdapterInfo {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rescanCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	for _, id := range m.runtimeOrder {
+		rt := m.runtimes[id]
+		if rr, ok := rt.(rescanableRuntime); ok {
+			wg.Add(1)
+			go func(r rescanableRuntime) {
+				defer wg.Done()
+				r.Rescan(rescanCtx)
+			}(rr)
+		}
+	}
+	wg.Wait()
+	return m.Adapters()
 }
 
 func (m *SessionManager) releaseSlot(authSessionID string) {
@@ -171,6 +225,14 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 		return SessionInfo{}, err
 	}
 	if err := ValidateContextEnvelope(params.Action, params.Context); err != nil {
+		return SessionInfo{}, err
+	}
+	model, err := ValidateModel(params.Model)
+	if err != nil {
+		return SessionInfo{}, err
+	}
+	effort, err := ValidateEffort(params.Effort)
+	if err != nil {
 		return SessionInfo{}, err
 	}
 	rt, ok := m.runtimes[params.AdapterID]
@@ -232,7 +294,6 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 		m.releaseSlot(params.AuthSessionID)
 	}()
 
-	var err error
 	wsDir, ephemeral, err = m.workspaces.Resolve(params.WorkspaceID)
 	if err != nil {
 		return SessionInfo{}, err
@@ -257,10 +318,14 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 	handle, err = rt.StartSession(startCtx, SessionStartRequest{
 		SessionID:             sessionID,
 		WorkspaceDir:          wsDir,
+		EphemeralWorkspace:    ephemeral,
 		Action:                params.Action,
 		Context:               append(json.RawMessage(nil), params.Context...),
 		DeveloperInstructions: DeveloperInstructionsForAction(params.Action, m.mcpConfig.Configured()),
 		MCPConfig:             m.mcpConfig.WithAllowedTools(MCPToolsForAction(params.Action)),
+		Model:                 model,
+		Effort:                effort,
+		Ephemeral:             params.Ephemeral,
 	}, &sessionCallbacksAdapter{session: sess})
 	stopReq()
 	stopMgr()

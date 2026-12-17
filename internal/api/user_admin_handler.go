@@ -16,7 +16,10 @@ import (
 	"github.com/fan/controlhub/internal/service"
 )
 
-const userAdminMaxBodyBytes = 8192
+const (
+	userAdminMaxBodyBytes   = 8192
+	userProfileMaxBodyBytes = 4096
+)
 
 type userAdminAPI interface {
 	ListUsers(ctx context.Context, filter model.ManagedUserListFilter) ([]model.ManagedUser, error)
@@ -25,6 +28,8 @@ type userAdminAPI interface {
 	RevokeUserSessions(ctx context.Context, actor service.AuthenticatedUser, targetUserID uint64) (model.SessionMutationResponse, error)
 	ChangeOwnPassword(ctx context.Context, actor service.AuthenticatedUser, req model.ChangeOwnPasswordRequest) (model.SessionMutationResponse, error)
 	RevokeOwnSessions(ctx context.Context, actor service.AuthenticatedUser, req model.RevokeOwnSessionsRequest) (model.SessionMutationResponse, error)
+	GetOwnProfile(ctx context.Context, actor service.AuthenticatedUser) (model.UserProfileResponse, error)
+	UpdateOwnProfile(ctx context.Context, actor service.AuthenticatedUser, req model.UpdateOwnProfileRequest) (model.UserProfileResponse, error)
 }
 
 var (
@@ -49,6 +54,10 @@ var (
 	}
 	revokeOwnSessionsAllowedFields = map[string][]string{
 		"currentPassword": nil,
+	}
+	updateOwnProfileAllowedFields = map[string][]string{
+		"displayName": nil,
+		"avatarKey":   nil,
 	}
 )
 
@@ -209,6 +218,48 @@ func handleRevokeOwnSessions(svc userAdminAPI) http.HandlerFunc {
 	}
 }
 
+func handleGetOwnProfile(svc userAdminAPI) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		actor, ok := actorFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusInternalServerError, "internal_error", "authenticated actor missing")
+			return
+		}
+		resp, err := svc.GetOwnProfile(r.Context(), actor)
+		if err != nil {
+			writeUserAdminError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	}
+}
+
+func handleUpdateOwnProfile(svc userAdminAPI) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		actor, ok := actorFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusInternalServerError, "internal_error", "authenticated actor missing")
+			return
+		}
+		var req model.UpdateOwnProfileRequest
+		if err := decodeStrictBoundedUserBody(r, userProfileMaxBodyBytes, false, updateOwnProfileAllowedFields, &req,
+			nullScalarField{"displayName", "string"},
+			nullScalarField{"avatarKey", "string"},
+		); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+			return
+		}
+		resp, err := svc.UpdateOwnProfile(r.Context(), actor, req)
+		if err != nil {
+			writeUserAdminError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	}
+}
+
 func parseManagedUserListFilter(r *http.Request) (model.ManagedUserListFilter, error) {
 	q := r.URL.Query()
 	var filter model.ManagedUserListFilter
@@ -234,17 +285,21 @@ func parseManagedUserListFilter(r *http.Request) (model.ManagedUserListFilter, e
 }
 
 func decodeStrictUserAdminBody(r *http.Request, allowEmpty bool, allowed map[string][]string, target any, scalars ...nullScalarField) error {
+	return decodeStrictBoundedUserBody(r, userAdminMaxBodyBytes, allowEmpty, allowed, target, scalars...)
+}
+
+func decodeStrictBoundedUserBody(r *http.Request, maxBytes int64, allowEmpty bool, allowed map[string][]string, target any, scalars ...nullScalarField) error {
 	if r.Body == nil {
 		if allowEmpty {
 			return nil
 		}
 		return errors.New("request body is required")
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, userAdminMaxBodyBytes+1))
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
 	if err != nil {
 		return errors.New("failed to read request body")
 	}
-	if int64(len(body)) > userAdminMaxBodyBytes {
+	if int64(len(body)) > maxBytes {
 		return errors.New("request body too large")
 	}
 	if !utf8.Valid(body) {

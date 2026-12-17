@@ -140,6 +140,23 @@ func releaseChildProcessGroup(cmd *exec.Cmd) {
 	}
 }
 
+func killChildProcessGroup(cmd *exec.Cmd) {
+	if cmd == nil {
+		return
+	}
+	if job, ok := takeChildJob(cmd); ok && job != 0 {
+		r1, _, _ := procTerminateJobObject.Call(uintptr(job), 1)
+		_ = syscall.CloseHandle(job)
+		if r1 == 0 && cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		return
+	}
+	if cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+}
+
 func terminateAndReapChild(_ context.Context, cmd *exec.Cmd, _ time.Duration) error {
 	if cmd == nil {
 		return nil

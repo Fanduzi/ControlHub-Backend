@@ -221,8 +221,8 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 	if err != nil {
 		t.Fatalf("query max version: %v", err)
 	}
-	if maxVersion != 66 {
-		t.Fatalf("migration version = %d, want 66", maxVersion)
+	if maxVersion != 67 {
+		t.Fatalf("migration version = %d, want 67", maxVersion)
 	}
 	for _, idx := range []struct{ table, name string }{
 		{"audit_events", "idx_audit_created"},
@@ -283,6 +283,8 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 		{"db_slow_query_snapshots", "idx_db_sq_snap_res_gen_time"},
 		{"db_slow_query_snapshots", "idx_db_sq_snap_res_gen_digest"},
 		{"db_slow_query_snapshots", "idx_db_sq_snap_captured"},
+		{"user_presence_sessions", "idx_user_presence_sessions_last_seen"},
+		{"user_presence_daily_minutes", "idx_user_presence_daily_date"},
 	} {
 		if !indexExists(t, db, idx.table, idx.name) {
 			t.Fatalf("expected index %s.%s after migration chain", idx.table, idx.name)
@@ -313,6 +315,9 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 	}
 	if !columnExists(t, db, "team_sql_snippets", "scope_uniqueness_key") {
 		t.Fatal("expected generated column team_sql_snippets.scope_uniqueness_key after migration 00061")
+	}
+	if !columnExists(t, db, "users", "avatar_key") {
+		t.Fatal("expected column users.avatar_key after migration 00067")
 	}
 
 	expectedTables := []string{

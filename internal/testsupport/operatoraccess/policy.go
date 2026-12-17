@@ -82,7 +82,9 @@ func All() []Operation {
 		{AuthenticatedRead, "GET", "/me/machine-principals", "/me/machine-principals"},
 		{FreshAnyRole, "POST", "/me/machine-principals", "/me/machine-principals"},
 		{FreshAnyRole, "POST", "/me/machine-credentials/{credentialId}/revoke", "/me/machine-credentials/1/revoke"},
-		// Self-service account security (fresh operator session only, never machine credentials).
+		// Self-service account security & profile (fresh operator session only, never machine credentials).
+		{FreshAnyRole, "GET", "/me/profile", "/me/profile"},
+		{FreshAnyRole, "PATCH", "/me/profile", "/me/profile"},
 		{FreshAnyRole, "GET", "/security-policy/me", "/security-policy/me"},
 		{FreshAnyRole, "POST", "/me/password", "/me/password"},
 		{FreshAnyRole, "POST", "/me/sessions/revoke-all", "/me/sessions/revoke-all"},
@@ -413,6 +415,11 @@ func All() []Operation {
 		{FreshAnyRole, "POST", "/data-exports/{id}/cancel", "/data-exports/1/cancel"},
 		{FreshAnyRole, "POST", "/data-exports/{id}/revoke", "/data-exports/1/revoke"},
 		{FreshAnyRole, "GET", "/data-exports/{id}/download", "/data-exports/1/download"},
+		// Phase 6 (v1.13.0): Team online presence, Agent Bridge installer metadata, and optional stateless AI chat proxy (human operator sessions only).
+		{FreshAnyRole, "POST", "/presence/heartbeat", "/presence/heartbeat"},
+		{FreshAnyRole, "GET", "/presence", "/presence"},
+		{FreshAnyRole, "GET", "/agent-bridge/install-info", "/agent-bridge/install-info"},
+		{FreshAnyRole, "POST", "/ai-assistant/proxy/chat", "/ai-assistant/proxy/chat"},
 		// Conditional saved-statement mutations (38R, service-level scope/owner policy).
 		{ConditionalSavedStatementMutation, "POST", "/query-targets/{id}/saved-statements", "/query-targets/22/saved-statements"},
 		{ConditionalSavedStatementMutation, "PUT", "/query-targets/{id}/saved-statements/{statementId}", "/query-targets/22/saved-statements/1"},

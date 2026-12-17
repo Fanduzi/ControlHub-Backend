@@ -37,7 +37,7 @@ func (r *UserRepository) ListManagedUsers(ctx context.Context, filter model.Mana
 	}
 
 	query := `
-		select u.id, u.email, u.display_name, roles.name, u.access_mode, u.is_active, coalesce(m.enabled, 0), u.created_at
+		select u.id, u.email, u.display_name, u.avatar_key, roles.name, u.access_mode, u.is_active, coalesce(m.enabled, 0), u.created_at
 		from users u
 		join roles on roles.id = u.role_id
 		left join user_mfa_totp m on m.user_id = u.id`
@@ -57,7 +57,7 @@ func (r *UserRepository) ListManagedUsers(ctx context.Context, filter model.Mana
 		var item model.ManagedUser
 		var active int
 		var mfaEnabled int
-		if err := rows.Scan(&item.ID, &item.Email, &item.DisplayName, &item.Role, &item.AccessMode, &active, &mfaEnabled, &item.CreatedAt); err != nil {
+		if err := rows.Scan(&item.ID, &item.Email, &item.DisplayName, &item.AvatarKey, &item.Role, &item.AccessMode, &active, &mfaEnabled, &item.CreatedAt); err != nil {
 			return nil, fmt.Errorf("scan managed user: %w", err)
 		}
 		if item.AccessMode == "" {
@@ -81,12 +81,12 @@ func (r *UserRepository) FindManagedUserByID(ctx context.Context, userID uint64)
 	var active int
 	var mfaEnabled int
 	err := r.db.QueryRowContext(ctx, `
-		select u.id, u.email, u.display_name, roles.name, u.access_mode, u.is_active, coalesce(m.enabled, 0), u.created_at, u.password_hash
+		select u.id, u.email, u.display_name, u.avatar_key, roles.name, u.access_mode, u.is_active, coalesce(m.enabled, 0), u.created_at, u.password_hash
 		from users u
 		join roles on roles.id = u.role_id
 		left join user_mfa_totp m on m.user_id = u.id
 		where u.id = ?`, userID).Scan(
-		&item.ID, &item.Email, &item.DisplayName, &item.Role, &item.AccessMode, &active, &mfaEnabled, &item.CreatedAt, &hash,
+		&item.ID, &item.Email, &item.DisplayName, &item.AvatarKey, &item.Role, &item.AccessMode, &active, &mfaEnabled, &item.CreatedAt, &hash,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -151,11 +151,11 @@ func (r *UserRepository) CreateManagedUserWithAudit(
 	var created model.ManagedUser
 	var active int
 	if err := tx.QueryRowContext(ctx, `
-		select u.id, u.email, u.display_name, roles.name, u.access_mode, u.is_active, u.created_at
+		select u.id, u.email, u.display_name, u.avatar_key, roles.name, u.access_mode, u.is_active, u.created_at
 		from users u
 		join roles on roles.id = u.role_id
 		where u.id = ?`, uint64(id)).Scan(
-		&created.ID, &created.Email, &created.DisplayName, &created.Role, &created.AccessMode, &active, &created.CreatedAt,
+		&created.ID, &created.Email, &created.DisplayName, &created.AvatarKey, &created.Role, &created.AccessMode, &active, &created.CreatedAt,
 	); err != nil {
 		return model.ManagedUser{}, fmt.Errorf("reload created user: %w", err)
 	}
@@ -187,6 +187,7 @@ func (r *UserRepository) UpdateManagedUserWithAudit(
 	var (
 		currentEmail       string
 		currentDisplayName string
+		currentAvatarKey   string
 		currentRoleID      uint64
 		currentRoleName    string
 		currentAccessMode  string
@@ -194,12 +195,12 @@ func (r *UserRepository) UpdateManagedUserWithAudit(
 		createdAt          time.Time
 	)
 	err = tx.QueryRowContext(ctx, `
-		select u.email, u.display_name, u.role_id, roles.name, u.access_mode, u.is_active, u.created_at
+		select u.email, u.display_name, u.avatar_key, u.role_id, roles.name, u.access_mode, u.is_active, u.created_at
 		from users u
 		join roles on roles.id = u.role_id
 		where u.id = ?
 		for update`, targetUserID).Scan(
-		&currentEmail, &currentDisplayName, &currentRoleID, &currentRoleName, &currentAccessMode, &currentActiveInt, &createdAt,
+		&currentEmail, &currentDisplayName, &currentAvatarKey, &currentRoleID, &currentRoleName, &currentAccessMode, &currentActiveInt, &createdAt,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -301,11 +302,86 @@ func (r *UserRepository) UpdateManagedUserWithAudit(
 		ID:          targetUserID,
 		Email:       currentEmail,
 		DisplayName: nextDisplayName,
+		AvatarKey:   currentAvatarKey,
 		Role:        nextRoleName,
 		AccessMode:  nextAccessMode,
 		IsActive:    nextActive,
 		MFAEnabled:  mfaEnabledInt != 0,
 		CreatedAt:   createdAt.UTC(),
+	}, nil
+}
+
+// UpdateOwnProfileWithAudit updates the operator's own display_name and/or
+// avatar_key inside a transaction and records a non-secret user.profile_updated
+// audit event without bumping authorization_version.
+func (r *UserRepository) UpdateOwnProfileWithAudit(
+	ctx context.Context,
+	userID uint64,
+	displayName, avatarKey *string,
+	changes []model.AuditChange,
+) (model.UserProfileResponse, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.UserProfileResponse{}, fmt.Errorf("begin update own profile tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	var (
+		email       string
+		curName     string
+		curAvatar   string
+		roleName    string
+		mfaEnabledI int
+	)
+	err = tx.QueryRowContext(ctx, `
+		select u.email, u.display_name, u.avatar_key, roles.name, coalesce(m.enabled, 0)
+		from users u
+		join roles on roles.id = u.role_id
+		left join user_mfa_totp m on m.user_id = u.id
+		where u.id = ? and u.is_active = 1
+		for update`, userID).Scan(&email, &curName, &curAvatar, &roleName, &mfaEnabledI)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return model.UserProfileResponse{}, service.ErrUserNotFound
+		}
+		return model.UserProfileResponse{}, fmt.Errorf("lock user for profile update: %w", err)
+	}
+
+	nextName := curName
+	if displayName != nil {
+		nextName = *displayName
+	}
+	nextAvatar := curAvatar
+	if avatarKey != nil {
+		nextAvatar = *avatarKey
+	}
+
+	if nextName != curName || nextAvatar != curAvatar {
+		if _, err := tx.ExecContext(ctx, `
+			update users
+			set display_name = ?, avatar_key = ?
+			where id = ?`, nextName, nextAvatar, userID); err != nil {
+			return model.UserProfileResponse{}, fmt.Errorf("update own profile: %w", err)
+		}
+		if len(changes) > 0 {
+			if err := insertAuditEventWithChanges(ctx, tx, userID, 0, "user.profile_updated", "success", changes); err != nil {
+				return model.UserProfileResponse{}, err
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return model.UserProfileResponse{}, fmt.Errorf("commit update own profile tx: %w", err)
+	}
+	notifyReadModel(ctx, r.db, r.readModel)
+
+	return model.UserProfileResponse{
+		UserID:      userID,
+		Email:       email,
+		DisplayName: nextName,
+		AvatarKey:   nextAvatar,
+		Role:        roleName,
+		MFAEnabled:  mfaEnabledI != 0,
 	}, nil
 }
 

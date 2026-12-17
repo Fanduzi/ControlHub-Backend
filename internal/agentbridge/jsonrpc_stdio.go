@@ -27,6 +27,7 @@ const (
 	maxConcurrentServerReq = 16
 	defaultRPCInitTimeout  = 20 * time.Second
 	defaultShutdownGrace   = 2 * time.Second
+	defaultProbeTimeout    = 2 * time.Second
 )
 
 var (
@@ -528,7 +529,7 @@ var allowedChildEnvExact = func() map[string]struct{} {
 }()
 
 var allowedChildEnvPrefixes = []string{
-	"LC_", "XDG_", "OPENAI_", "CODEX_", "ANTHROPIC_", "CLAUDE_", "GEMINI_", "OPENCODE_",
+	"LC_", "XDG_", "OPENAI_", "CODEX_", "ANTHROPIC_", "CLAUDE_", "GEMINI_", "OPENCODE_", "PI_",
 	"OPENROUTER_", "AZURE_OPENAI_", "DEEPSEEK_", "GROQ_", "MISTRAL_", "XAI_", "OLLAMA_", "TOGETHER_", "FIREWORKS_",
 }
 
@@ -703,4 +704,133 @@ func mustMarshalPayload(v any) json.RawMessage {
 		return json.RawMessage(`{}`)
 	}
 	return json.RawMessage(raw)
+}
+
+type limitedWriter struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (w *limitedWriter) Write(p []byte) (int, error) {
+	if rem := w.max - w.buf.Len(); rem > 0 {
+		if len(p) <= rem {
+			_, _ = w.buf.Write(p)
+		} else {
+			_, _ = w.buf.Write(p[:rem])
+		}
+	}
+	return len(p), nil
+}
+
+type versionProbeCache struct {
+	mu      sync.Mutex
+	path    string
+	modUnix int64
+	size    int64
+	probed  bool
+	version string
+}
+
+func (c *versionProbeCache) Reset() {
+	c.mu.Lock()
+	c.probed = false
+	c.path = ""
+	c.modUnix = 0
+	c.size = 0
+	c.version = ""
+	c.mu.Unlock()
+}
+
+func (c *versionProbeCache) GetOrProbe(ctx context.Context, resolvedBin string, extraArgs, extraEnv []string, timeout time.Duration, force bool) string {
+	info, err := os.Stat(resolvedBin)
+	if err != nil {
+		c.Reset()
+		return ""
+	}
+	modUnix := info.ModTime().UnixNano()
+	size := info.Size()
+
+	if !force {
+		c.mu.Lock()
+		if c.probed && c.path == resolvedBin && c.modUnix == modUnix && c.size == size {
+			v := c.version
+			c.mu.Unlock()
+			return v
+		}
+		c.mu.Unlock()
+	}
+
+	version := probeCLIVersion(ctx, resolvedBin, extraArgs, extraEnv, timeout)
+
+	c.mu.Lock()
+	c.path = resolvedBin
+	c.modUnix = modUnix
+	c.size = size
+	c.probed = true
+	c.version = version
+	c.mu.Unlock()
+	return version
+}
+
+func probeCLIVersion(ctx context.Context, resolvedBin string, extraArgs, extraEnv []string, timeout time.Duration) string {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	probeTimeout := cmp.Or(timeout, defaultProbeTimeout)
+	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+
+	args := make([]string, 0, len(extraArgs)+1)
+	args = append(args, extraArgs...)
+	args = append(args, "--version")
+
+	cmd := exec.CommandContext(probeCtx, resolvedBin, args...)
+	cmd.Env = buildChildEnv(os.Environ(), extraEnv)
+	cmd.Stdin = nil
+	var stdout limitedWriter
+	stdout.max = 1024
+	cmd.Stdout = &stdout
+	cmd.Stderr = io.Discard
+	configureChildProcessGroup(cmd)
+	cmd.Cancel = func() error {
+		killChildProcessGroup(cmd)
+		return nil
+	}
+	cmd.WaitDelay = 200 * time.Millisecond
+
+	if err := cmd.Start(); err != nil {
+		return ""
+	}
+	if err := attachChildProcessGroup(cmd); err != nil {
+		killChildProcessGroup(cmd)
+		_ = cmd.Wait()
+		return ""
+	}
+	defer releaseChildProcessGroup(cmd)
+
+	if err := cmd.Wait(); err != nil {
+		return ""
+	}
+	return parseCLIVersionLine(stdout.buf.String())
+}
+
+func parseCLIVersionLine(raw string) string {
+	for _, line := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || !utf8.ValidString(trimmed) {
+			continue
+		}
+		var b strings.Builder
+		for _, r := range trimmed {
+			if r < 0x20 || r == 0x7f {
+				continue
+			}
+			b.WriteRune(r)
+		}
+		cleaned := strings.TrimSpace(b.String())
+		if cleaned != "" {
+			return truncateText(cleaned, 64)
+		}
+	}
+	return ""
 }

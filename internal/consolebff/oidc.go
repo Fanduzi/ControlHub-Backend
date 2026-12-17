@@ -327,12 +327,17 @@ func (h *handler) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	displayName := verified.DisplayName
+	if loginResp.DisplayName != "" {
+		displayName = loginResp.DisplayName
+	}
 	sealed, err := Seal(SessionPayload{
 		Token:       loginResp.Token,
 		Role:        loginResp.Role,
 		UserID:      loginResp.UserID,
 		Email:       canonicalEmail,
-		DisplayName: verified.DisplayName,
+		DisplayName: displayName,
+		AvatarKey:   loginResp.AvatarKey,
 	}, cfg, h.now())
 	if err != nil {
 		h.emitOIDCAudit("rejected", nil)

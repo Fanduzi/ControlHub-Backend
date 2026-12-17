@@ -46,17 +46,21 @@ func (f *csvRepeatableFlag) Set(value string) error {
 }
 
 type cliOptions struct {
-	listenAddr          string
-	allowedOrigins      []string
-	workspaces          []string
-	mcpBin              string
-	codexBin            string
-	acpCmd              string
-	acpArgs             []string
-	acpAllowUnsandboxed bool
-	pairingTTL          time.Duration
-	tlsCert             string
-	tlsKey              string
+	listenAddr               string
+	allowedOrigins           []string
+	workspaces               []string
+	mcpBin                   string
+	codexBin                 string
+	piBin                    string
+	acpCmd                   string
+	acpArgs                  []string
+	acpAllowUnsandboxed      bool
+	pairingTTL               time.Duration
+	bootstrapPairingCodeFile string
+	persistentPairing        bool
+	stateDir                 string
+	tlsCert                  string
+	tlsKey                   string
 }
 
 func parseFlags(args []string, stderr io.Writer) (cliOptions, error) {
@@ -73,10 +77,14 @@ func parseFlags(args []string, stderr io.Writer) (cliOptions, error) {
 	fs.Var(&workspaces, "workspace", "Authorized local workspace directory (repeatable)")
 	fs.StringVar(&opts.mcpBin, "mcp-bin", "", "Optional path to controlhub-mcp binary")
 	fs.StringVar(&opts.codexBin, "codex-bin", "codex", "Path or binary name for Codex CLI")
+	fs.StringVar(&opts.piBin, "pi-bin", "pi", "Path or binary name for Pi Coding Agent CLI")
 	fs.StringVar(&opts.acpCmd, "acp-cmd", "", "Optional ACP v1 agent command")
 	fs.Var(&acpArgs, "acp-arg", "Optional argument passed to --acp-cmd (repeatable)")
 	fs.BoolVar(&opts.acpAllowUnsandboxed, "acp-allow-unsandboxed", false, "Explicitly opt in to external ACP CLI sessions (external ACP CLI manages its own sandbox)")
 	fs.DurationVar(&opts.pairingTTL, "pairing-ttl", agentbridge.DefaultPairingTTL, "One-time pairing code expiration TTL")
+	fs.StringVar(&opts.bootstrapPairingCodeFile, "bootstrap-pairing-code-file", "", "Optional file containing a one-time pairing code (read and immediately deleted on startup)")
+	fs.BoolVar(&opts.persistentPairing, "persistent-pairing", false, "Persist origin-bound SHA-256 paired session token hashes across restarts (30-day idle TTL)")
+	fs.StringVar(&opts.stateDir, "state-dir", "", "State directory for persistent pairing tokens (default ~/.config/controlhub-agent-bridge)")
 	fs.StringVar(&opts.tlsCert, "tls-cert", "", "Optional TLS certificate path for HTTPS loopback")
 	fs.StringVar(&opts.tlsKey, "tls-key", "", "Optional TLS private key path for HTTPS loopback")
 
@@ -107,6 +115,9 @@ func buildDefaultRuntimes(opts cliOptions) []agentbridge.Runtime {
 		agentbridge.NewCodexRuntime(agentbridge.CodexRuntimeConfig{
 			Binary: opts.codexBin,
 		}),
+		agentbridge.NewPiRuntime(agentbridge.PiRuntimeConfig{
+			Binary: opts.piBin,
+		}),
 		agentbridge.NewACPRuntime(agentbridge.ACPRuntimeConfig{
 			Command:          opts.acpCmd,
 			Args:             opts.acpArgs,
@@ -129,7 +140,11 @@ func printStartupBanner(w io.Writer, scheme, boundAddr string, srv *agentbridge.
 	adapterParts := make([]string, len(caps.Adapters))
 	for i, ad := range caps.Adapters {
 		if ad.Available {
-			adapterParts[i] = fmt.Sprintf("%s (available)", ad.ID)
+			if ad.CLIVersion != "" {
+				adapterParts[i] = fmt.Sprintf("%s (available, %s)", ad.ID, ad.CLIVersion)
+			} else {
+				adapterParts[i] = fmt.Sprintf("%s (available)", ad.ID)
+			}
 		} else if ad.UnavailableReason != "" {
 			adapterParts[i] = fmt.Sprintf("%s (unavailable: %s)", ad.ID, ad.UnavailableReason)
 		} else {
@@ -155,6 +170,9 @@ func printStartupBanner(w io.Writer, scheme, boundAddr string, srv *agentbridge.
 	fmt.Fprintf(w, "  Adapters:        %s\n", adapterSummary)
 	fmt.Fprintf(w, "  Workspaces:      %s\n", wsSummary)
 	fmt.Fprintf(w, "  ControlHub MCP:  %s\n", mcpSummary)
+	if srv.PersistentPairing() {
+		fmt.Fprintf(w, "  Pairing mode:    persistent (origin-bound, 30d idle TTL)\n")
+	}
 	fmt.Fprintf(w, "  Pairing code:    %s (one-time, expires in %s)\n", srv.PairingCode(), pairingTTL)
 }
 
@@ -167,6 +185,10 @@ func run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		return err
 	}
 	if err := agentbridge.ValidateLoopbackAddr(opts.listenAddr); err != nil {
+		return err
+	}
+	bootstrapCode, err := agentbridge.ConsumeBootstrapPairingCodeFile(opts.bootstrapPairingCodeFile)
+	if err != nil {
 		return err
 	}
 
@@ -182,11 +204,14 @@ func run(ctx context.Context, args []string, getenv func(string) string, stderr 
 	}
 
 	srv, err := agentbridge.NewServer(agentbridge.Config{
-		AllowedOrigins: opts.allowedOrigins,
-		Workspaces:     opts.workspaces,
-		Runtimes:       runtimes,
-		MCPConfig:      mcpCfg,
-		PairingTTL:     opts.pairingTTL,
+		AllowedOrigins:    opts.allowedOrigins,
+		Workspaces:        opts.workspaces,
+		Runtimes:          runtimes,
+		MCPConfig:         mcpCfg,
+		PairingCode:       bootstrapCode,
+		PairingTTL:        opts.pairingTTL,
+		PersistentPairing: opts.persistentPairing,
+		StateDir:          opts.stateDir,
 	})
 	if err != nil {
 		return err

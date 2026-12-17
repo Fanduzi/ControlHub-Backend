@@ -8,6 +8,8 @@ package model
 type UserCredential struct {
 	ID                   uint64         `json:"id"`
 	Email                string         `json:"email"`
+	DisplayName          string         `json:"-"`
+	AvatarKey            string         `json:"-"`
 	RoleName             string         `json:"roleName"`
 	PasswordHash         string         `json:"-"`
 	IsActive             bool           `json:"-"`
@@ -26,7 +28,10 @@ type LoginRequest struct {
 }
 
 type LoginResponse struct {
-	Token  string `json:"token"`
-	Role   string `json:"role"`
-	UserID uint64 `json:"userId"`
+	Token       string `json:"token"`
+	Role        string `json:"role"`
+	UserID      uint64 `json:"userId"`
+	Email       string `json:"email,omitempty"`
+	DisplayName string `json:"displayName,omitempty"`
+	AvatarKey   string `json:"avatarKey,omitempty"`
 }

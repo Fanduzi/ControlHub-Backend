@@ -847,3 +847,211 @@ func TestServerMalformedAfterSeqRejected(t *testing.T) {
 		}
 	}
 }
+
+type rescanFakeRuntime struct {
+	mu          sync.Mutex
+	id          string
+	displayName string
+	available   bool
+	cliVersion  string
+	rescanCount int
+	onRescan    func()
+	lastStart   SessionStartRequest
+}
+
+func (r *rescanFakeRuntime) ID() string          { return r.id }
+func (r *rescanFakeRuntime) DisplayName() string { return r.displayName }
+func (r *rescanFakeRuntime) Available() (bool, string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.available {
+		return false, "not installed"
+	}
+	return true, ""
+}
+func (r *rescanFakeRuntime) DescribeAdapter() AdapterInfo {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	info := AdapterInfo{
+		ID:                      r.id,
+		DisplayName:             r.displayName,
+		Available:               r.available,
+		CLIVersion:              r.cliVersion,
+		SupportsModelSelection:  true,
+		SupportsEffort:          true,
+		SupportsEphemeralToggle: true,
+	}
+	if !r.available {
+		info.UnavailableReason = "not installed"
+	}
+	return info
+}
+func (r *rescanFakeRuntime) Rescan(_ context.Context) {
+	r.mu.Lock()
+	r.rescanCount++
+	fn := r.onRescan
+	r.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+func (r *rescanFakeRuntime) StartSession(_ context.Context, req SessionStartRequest, cb SessionCallbacks) (SessionHandle, error) {
+	r.mu.Lock()
+	r.lastStart = req
+	r.mu.Unlock()
+	return &fakeHandle{cb: cb, sessionID: req.SessionID}, nil
+}
+
+func TestServerHealthRescanSessionOptionsAndPersistentPairingHTTP(t *testing.T) {
+	stateDir := t.TempDir()
+	rt := &rescanFakeRuntime{
+		id:          "codex",
+		displayName: "Codex app-server",
+		available:   false,
+	}
+	rt.onRescan = func() {
+		rt.mu.Lock()
+		rt.available = true
+		rt.cliVersion = "codex-cli 0.177.3"
+		rt.mu.Unlock()
+	}
+
+	makeServer := func(pairCode string) (*Server, *httptest.Server) {
+		srv, err := NewServer(Config{
+			AllowedOrigins:    []string{"http://localhost:3000", "https://console.internal"},
+			Runtimes:          []Runtime{rt},
+			PairingCode:       pairCode,
+			PersistentPairing: true,
+			StateDir:          stateDir,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return srv, httptest.NewServer(srv.Handler())
+	}
+
+	srv1, ts1 := makeServer("CHB-RESCANPERSISTTEST12345")
+
+	// 1. GET /v1/health exposes v1.13.0, persistentPairing=true, and adapters metadata.
+	hResp, err := http.Get(ts1.URL + "/v1/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var health HealthResponse
+	if err := json.NewDecoder(hResp.Body).Decode(&health); err != nil {
+		t.Fatal(err)
+	}
+	hResp.Body.Close()
+	if !health.OK || health.BridgeVersion != "v1.13.0" || !health.PersistentPairing || len(health.Adapters) != 1 || health.Adapters[0].Available {
+		t.Fatalf("unexpected /v1/health response: %+v", health)
+	}
+
+	// 2. Pair from http://localhost:3000 -> persistent=true.
+	pairResp := bridgeHTTPReq(t, ts1.URL, http.MethodPost, "/v1/pair", "", `{"pairingCode":"CHB-RESCANPERSISTTEST12345"}`)
+	var pairOut struct {
+		SessionToken       string             `json:"sessionToken"`
+		IdleTimeoutSeconds int64              `json:"idleTimeoutSeconds"`
+		Persistent         bool               `json:"persistent"`
+		Capabilities       BridgeCapabilities `json:"capabilities"`
+	}
+	if err := json.NewDecoder(pairResp.Body).Decode(&pairOut); err != nil {
+		t.Fatal(err)
+	}
+	pairResp.Body.Close()
+	if !pairOut.Persistent || pairOut.SessionToken == "" || pairOut.IdleTimeoutSeconds != int64(DefaultPersistentIdleTTL/time.Second) {
+		t.Fatalf("unexpected /v1/pair response: %+v", pairOut)
+	}
+	tok := pairOut.SessionToken
+
+	// 3. POST /v1/rescan requires auth; authenticated call re-probes live and returns fresh capabilities!
+	rUnauth := bridgeHTTPReq(t, ts1.URL, http.MethodPost, "/v1/rescan", "", "")
+	rUnauth.Body.Close()
+	if rUnauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated POST /v1/rescan = %d, want 401", rUnauth.StatusCode)
+	}
+
+	rRescan := bridgeHTTPReq(t, ts1.URL, http.MethodPost, "/v1/rescan", tok, "")
+	if rRescan.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(rRescan.Body)
+		rRescan.Body.Close()
+		t.Fatalf("POST /v1/rescan = %d body=%s", rRescan.StatusCode, string(b))
+	}
+	var caps BridgeCapabilities
+	if err := json.NewDecoder(rRescan.Body).Decode(&caps); err != nil {
+		t.Fatal(err)
+	}
+	rRescan.Body.Close()
+	if len(caps.Adapters) != 1 || !caps.Adapters[0].Available || caps.Adapters[0].CLIVersion != "codex-cli 0.177.3" {
+		t.Fatalf("unexpected rescan capabilities: %+v", caps)
+	}
+
+	// 4. POST /v1/sessions validates model & effort and forwards ephemeral=false.
+	rBadEffort := bridgeHTTPReq(t, ts1.URL, http.MethodPost, "/v1/sessions", tok,
+		`{"adapter":"codex","action":"query_assist","effort":"turbo","context":{"schema":"controlhub.agent-context/v1","kind":"query_error"}}`)
+	rBadEffort.Body.Close()
+	if rBadEffort.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid effort status = %d, want 400", rBadEffort.StatusCode)
+	}
+	rBadModel := bridgeHTTPReq(t, ts1.URL, http.MethodPost, "/v1/sessions", tok,
+		`{"adapter":"codex","action":"query_assist","model":"--inject","context":{"schema":"controlhub.agent-context/v1","kind":"query_error"}}`)
+	rBadModel.Body.Close()
+	if rBadModel.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid model status = %d, want 400", rBadModel.StatusCode)
+	}
+
+	rSess := bridgeHTTPReq(t, ts1.URL, http.MethodPost, "/v1/sessions", tok,
+		`{"adapter":"codex","action":"query_assist","model":"gpt-5.4","effort":"high","ephemeral":false,"context":{"schema":"controlhub.agent-context/v1","kind":"query_error"}}`)
+	rSess.Body.Close()
+	if rSess.StatusCode != http.StatusCreated {
+		t.Fatalf("valid session with options status = %d, want 201", rSess.StatusCode)
+	}
+	rt.mu.Lock()
+	last := rt.lastStart
+	rt.mu.Unlock()
+	if last.Model != "gpt-5.4" || last.Effort != "high" || last.Ephemeral == nil || *last.Ephemeral != false || !last.EphemeralWorkspace {
+		t.Fatalf("runtime received unexpected SessionStartRequest: %+v", last)
+	}
+
+	// 5. Simulate bridge restart -> same token works on http://localhost:3000, rejected on https://console.internal!
+	_ = srv1.Close(context.Background())
+	ts1.Close()
+
+	srv2, ts2 := makeServer("CHB-RESCANPERSISTTEST99999")
+	rAlive := bridgeHTTPReq(t, ts2.URL, http.MethodGet, "/v1/capabilities", tok, "")
+	rAlive.Body.Close()
+	if rAlive.StatusCode != http.StatusOK {
+		t.Fatalf("reloaded token on paired origin status = %d, want 200", rAlive.StatusCode)
+	}
+
+	wrongOriginReq, _ := http.NewRequest(http.MethodGet, ts2.URL+"/v1/capabilities", nil)
+	wrongOriginReq.Header.Set("Origin", "https://console.internal")
+	wrongOriginReq.Header.Set("Authorization", "Bearer "+tok)
+	rWrongOrigin, err := http.DefaultClient.Do(wrongOriginReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rWrongOrigin.Body.Close()
+	if rWrongOrigin.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("reloaded token on different allowlisted origin status = %d, want 401", rWrongOrigin.StatusCode)
+	}
+
+	// 6. DELETE /v1/auth/session revokes from memory AND disk, persisting revocation across restart.
+	rDel := bridgeHTTPReq(t, ts2.URL, http.MethodDelete, "/v1/auth/session", tok, "")
+	rDel.Body.Close()
+	if rDel.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE /v1/auth/session = %d, want 204", rDel.StatusCode)
+	}
+	_ = srv2.Close(context.Background())
+	ts2.Close()
+
+	srv3, ts3 := makeServer("CHB-RESCANPERSISTTEST88888")
+	defer func() {
+		_ = srv3.Close(context.Background())
+		ts3.Close()
+	}()
+	rRevoked := bridgeHTTPReq(t, ts3.URL, http.MethodGet, "/v1/capabilities", tok, "")
+	rRevoked.Body.Close()
+	if rRevoked.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("revoked token after restart status = %d, want 401", rRevoked.StatusCode)
+	}
+}

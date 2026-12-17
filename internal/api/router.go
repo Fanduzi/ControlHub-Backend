@@ -62,6 +62,9 @@ type Dependencies struct {
 	SQLRolloutService          sqlRolloutAPI
 	MCPGovernanceService       mcpGovernanceAPI
 	DataExportService          dataExportAPI
+	PresenceService            presenceAPI
+	AgentBridgeInstall         AgentBridgeInstallConfig
+	AIProxyService             aiProxyAPI
 	PersonalQueryBudget        service.PersonalQueryBudget
 	ReadinessChecker           readinessChecker
 	MetricsRegistry            *metrics.Registry
@@ -187,6 +190,10 @@ func NewRouter(deps Dependencies) *chi.Mux {
 	registerDDLRunnerProtocolRoutes(router, deps)
 	router.Get("/openapi.yaml", handleOpenAPIYAML)
 	router.Get("/docs", handleDocs)
+	// Public GET one-click Agent Bridge installer scripts & optional self-hosted binaries.
+	router.Get("/agent-bridge/install.sh", handleGetAgentBridgeInstallScript(deps.AgentBridgeInstall))
+	router.Get("/agent-bridge/install.ps1", handleGetAgentBridgeInstallPs1(deps.AgentBridgeInstall))
+	router.Get("/agent-bridge/binary/{os}/{arch}", handleDownloadAgentBridgeBinary(deps.AgentBridgeInstall))
 	requireUser := requireAuthenticatedActor(deps.AuthService, deps.QueryExecutionAuth, emitter)
 	requireAdmin := func(next http.Handler) http.Handler {
 		return requireUser(requireAdminActor(emitter)(next))
@@ -504,14 +511,17 @@ func NewRouter(deps Dependencies) *chi.Mux {
 		})
 	}
 	if deps.UserAdminService != nil {
-		// M3: Self-service password rotation and session revocation stay
-		// accessible when MFA enrollment is pending so operators can remediate
-		// compromised credentials without bypassing MFA on general routes.
+		// M3: Self-service password rotation, session revocation, and profile
+		// read stay accessible when MFA enrollment is pending so operators can
+		// remediate credentials or load shell identity without bypassing MFA on
+		// general routes.
 		router.Group(func(r chi.Router) {
 			r.Use(requireFreshQueryActorAllowMFAPending(deps.AuthService, deps.QueryExecutionAuth, emitter))
+			r.Get("/me/profile", handleGetOwnProfile(deps.UserAdminService))
 			r.Post("/me/password", handleChangeOwnPassword(deps.UserAdminService))
 			r.Post("/me/sessions/revoke-all", handleRevokeOwnSessions(deps.UserAdminService))
 		})
+		router.With(requireUser).Patch("/me/profile", handleUpdateOwnProfile(deps.UserAdminService))
 		router.Group(func(r chi.Router) {
 			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
 			r.Use(requireAdminActor(emitter))
@@ -520,6 +530,17 @@ func NewRouter(deps Dependencies) *chi.Mux {
 			r.Patch("/admin/users/{id}", handleUpdateManagedUser(deps.UserAdminService))
 			r.Post("/admin/users/{id}/revoke-sessions", handleRevokeManagedUserSessions(deps.UserAdminService))
 		})
+	}
+	if deps.PresenceService != nil {
+		router.Group(func(r chi.Router) {
+			r.Use(requireUser)
+			r.Post("/presence/heartbeat", handlePresenceHeartbeat(deps.PresenceService))
+			r.Get("/presence", handleGetPresence(deps.PresenceService))
+		})
+	}
+	router.With(requireUser).Get("/agent-bridge/install-info", handleGetAgentBridgeInstallInfo(deps.AgentBridgeInstall))
+	if deps.AIProxyService != nil {
+		router.With(requireUser).Post("/ai-assistant/proxy/chat", handleAIProxyChat(deps.AIProxyService))
 	}
 	if deps.UserMFAService != nil {
 		// M3: Status, enrollment, and verification routes are explicitly

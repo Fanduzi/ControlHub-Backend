@@ -153,6 +153,31 @@ func (r *memoryUserAdminRepo) RevokeUserSessionsWithAudit(_ context.Context, act
 	return nil
 }
 
+func (r *memoryUserAdminRepo) UpdateOwnProfileWithAudit(_ context.Context, userID uint64, displayName, avatarKey *string, changes []model.AuditChange) (model.UserProfileResponse, error) {
+	u, ok := r.users[userID]
+	if !ok || !u.IsActive {
+		return model.UserProfileResponse{}, ErrUserNotFound
+	}
+	if displayName != nil {
+		u.DisplayName = *displayName
+	}
+	if avatarKey != nil {
+		u.AvatarKey = *avatarKey
+	}
+	r.users[userID] = u
+	if len(changes) > 0 {
+		r.auditLog = append(r.auditLog, recordedUserAudit{actorID: userID, eventType: "user.profile_updated", changes: changes})
+	}
+	return model.UserProfileResponse{
+		UserID:      u.ID,
+		Email:       u.Email,
+		DisplayName: u.DisplayName,
+		AvatarKey:   u.AvatarKey,
+		Role:        u.Role,
+		MFAEnabled:  u.MFAEnabled,
+	}, nil
+}
+
 func (r *memoryUserAdminRepo) ChangeOwnPasswordWithAudit(_ context.Context, userID uint64, newPasswordHash string) error {
 	u, ok := r.users[userID]
 	if !ok || !u.IsActive {

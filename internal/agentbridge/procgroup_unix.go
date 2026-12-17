@@ -20,6 +20,12 @@ func configureChildProcessGroup(cmd *exec.Cmd) {
 func attachChildProcessGroup(_ *exec.Cmd) error { return nil }
 func releaseChildProcessGroup(_ *exec.Cmd)      {}
 
+func killChildProcessGroup(cmd *exec.Cmd) {
+	if cmd != nil && cmd.Process != nil && cmd.Process.Pid > 0 {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+}
+
 // terminateAndReapChild sends SIGTERM to the child's process group (-pid),
 // waits up to grace on cmd.Wait(), escalates to SIGKILL on -pid if needed, and
 // returns the reaped cmd.Wait() result.

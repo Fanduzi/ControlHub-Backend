@@ -529,3 +529,43 @@ func TestLoadOIDCGroupRoleConfig(t *testing.T) {
 			cfg.OIDCGroupsClaim, cfg.OIDCAdminGroups, cfg.OIDCEditorGroups, cfg.OIDCViewerGroups)
 	}
 }
+
+func TestLoadV1130AgentBridgeAndAIProxyConfig(t *testing.T) {
+	unsetEnv(t, "CONTROLHUB_AGENT_BRIDGE_BIN_DIR")
+	unsetEnv(t, "CONTROLHUB_AGENT_BRIDGE_RELEASE_VERSION")
+	unsetEnv(t, "CONTROLHUB_AI_PROXY_ALLOWLIST")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("default Load: %v", err)
+	}
+	if cfg.AgentBridgeReleaseVersion != "v1.13.0" || cfg.AgentBridgeBinDir != "" || len(cfg.AIProxyAllowlist) != 0 {
+		t.Fatalf("unexpected defaults: version=%q binDir=%q allowlist=%v", cfg.AgentBridgeReleaseVersion, cfg.AgentBridgeBinDir, cfg.AIProxyAllowlist)
+	}
+
+	t.Setenv("CONTROLHUB_AGENT_BRIDGE_BIN_DIR", "relative/path")
+	if _, err := Load(); err == nil {
+		t.Fatal("relative CONTROLHUB_AGENT_BRIDGE_BIN_DIR must fail")
+	}
+
+	t.Setenv("CONTROLHUB_AGENT_BRIDGE_BIN_DIR", "/opt/controlhub/bridge-bins")
+	t.Setenv("CONTROLHUB_AGENT_BRIDGE_RELEASE_VERSION", "v1.13.0;id")
+	if _, err := Load(); err == nil {
+		t.Fatal("shell metacharacters in CONTROLHUB_AGENT_BRIDGE_RELEASE_VERSION must fail")
+	}
+
+	t.Setenv("CONTROLHUB_AGENT_BRIDGE_RELEASE_VERSION", "v1.13.0-rc1")
+	t.Setenv("CONTROLHUB_AI_PROXY_ALLOWLIST", "http://127.0.0.1:11434, llm.internal:8000, http://127.0.0.1:11434")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("valid v1.13.0 config failed: %v", err)
+	}
+	if cfg.AgentBridgeBinDir != "/opt/controlhub/bridge-bins" || cfg.AgentBridgeReleaseVersion != "v1.13.0-rc1" || len(cfg.AIProxyAllowlist) != 2 {
+		t.Fatalf("unexpected v1.13.0 config: binDir=%q version=%q allowlist=%v", cfg.AgentBridgeBinDir, cfg.AgentBridgeReleaseVersion, cfg.AIProxyAllowlist)
+	}
+
+	t.Setenv("CONTROLHUB_AI_PROXY_ALLOWLIST", "http://127.0.0.1:11434/with-path")
+	if _, err := Load(); err == nil {
+		t.Fatal("allowlist URL with path must fail")
+	}
+}
