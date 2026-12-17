@@ -507,8 +507,9 @@ func (s *Server) handleConfigureMCP(w http.ResponseWriter, r *http.Request, _ st
 	reqRedactor := newSecretRedactor(req.PersonalToken, req.MCPURL)
 	resolved, ok, reason := ResolveMCPConfigWithEnv(s.mcpBin, req.MCPURL, req.PersonalToken, req.AllowInsecureLoopback)
 	if !ok {
-		safeReason := sanitizeLogValue(reqRedactor.scrubString(reason), 160)
-		s.logf("mcp configure rejected: code=bad_request reason=%s", safeReason)
+		_, binOK := CheckMCPBinaryAvailable(s.mcpBin)
+		reasonCode := ClassifyMCPUnavailableReason(req.MCPURL, req.PersonalToken, binOK, reason)
+		s.logf("mcp configure rejected: code=bad_request reason=%s", reasonCode)
 		s.writeError(w, http.StatusBadRequest, "bad_request", reqRedactor.scrubString(reason))
 		return
 	}
@@ -517,7 +518,7 @@ func (s *Server) handleConfigureMCP(w http.ResponseWriter, r *http.Request, _ st
 	if s.saveMCPEnvHook != nil {
 		if err := s.saveMCPEnvHook(); err != nil {
 			s.mcpMu.Unlock()
-			s.logf("mcp configure persistence failed: code=internal_error err=%s", sanitizeLogValue(reqRedactor.scrubString(err.Error()), 160))
+			s.logf("mcp configure persistence failed: code=internal_error reason=%s", classifyRuntimeLogReason(err))
 			s.writeError(w, http.StatusInternalServerError, "internal_error", "failed to persist MCP configuration")
 			return
 		}
@@ -525,7 +526,7 @@ func (s *Server) handleConfigureMCP(w http.ResponseWriter, r *http.Request, _ st
 	if s.mcpEnvFile != "" {
 		if err := SaveMCPEnvFile(s.mcpEnvFile, resolved); err != nil {
 			s.mcpMu.Unlock()
-			s.logf("mcp configure persistence failed: code=internal_error err=%s", sanitizeLogValue(reqRedactor.scrubString(err.Error()), 160))
+			s.logf("mcp configure persistence failed: code=internal_error reason=%s", classifyRuntimeLogReason(err))
 			s.writeError(w, http.StatusInternalServerError, "internal_error", "failed to persist MCP configuration")
 			return
 		}
@@ -569,7 +570,7 @@ func (s *Server) handleDeleteMCP(w http.ResponseWriter, r *http.Request, _ strin
 	s.mcpMu.Unlock()
 
 	if removeErr != nil {
-		s.logf("mcp cleared in memory; failed to remove persisted mcp.env: err=%s", sanitizeLogValue(s.currentRedactor().scrubString(removeErr.Error()), 160))
+		s.logf("mcp cleared in memory; failed to remove persisted mcp.env: code=internal_error reason=%s", classifyRuntimeLogReason(removeErr))
 		s.writeError(w, http.StatusInternalServerError, "internal_error", "cleared MCP configuration in memory, but failed to remove persisted mcp.env; retry DELETE /v1/mcp/configure")
 		return
 	}

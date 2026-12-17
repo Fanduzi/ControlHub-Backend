@@ -194,8 +194,15 @@ func (s *managedSession) emitFromRuntime(ev BridgeEvent) {
 					Code string `json:"code"`
 				}
 				_ = json.Unmarshal(ev.Payload, &fp)
-				s.manager.logf("turn failed: session=%s adapter=%s turn=%s code=%s",
-					s.id, sanitizeLogValue(s.adapterID, 64), publicTurnID, cmp.Or(sanitizeLogValue(fp.Code, 64), "unknown"))
+				reason := "runtime_rejected"
+				switch fp.Code {
+				case "":
+					reason = "internal_error"
+				case "process_exited":
+					reason = "transport_closed"
+				}
+				s.manager.logf("turn failed: session=%s adapter=%s turn=%s reason=%s",
+					s.id, s.manager.logAdapterID(s.adapterID), publicTurnID, reason)
 			}
 			flushed = flushStreamEvents(s.id, publicTurnID, s.streams)
 			s.cancelPendingApprovalsLocked(ApprovalCancel, ErrApprovalCanceled)

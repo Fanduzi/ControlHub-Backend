@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -417,7 +418,7 @@ func sanitizeLogValue(s string, maxLen int) string {
 	b.Grow(len(s))
 	prevSpace := false
 	for _, r := range s {
-		if r == '\n' || r == '\r' || r == '\t' || r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) || r == '\u0085' || r == '\u2028' || r == '\u2029' {
 			if !prevSpace {
 				b.WriteByte(' ')
 				prevSpace = true

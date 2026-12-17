@@ -539,12 +539,13 @@ func (a *PiRPCAdapter) StartSession(ctx context.Context, req SessionStartRequest
 		_ = handle.Close(context.Background())
 		return nil, fmt.Errorf("pi get_state handshake failed: %w", callErr)
 	}
-	if !resp.Success || resp.Command != "get_state" {
+	if !resp.Success {
 		_ = handle.Close(context.Background())
-		if msg := strings.TrimSpace(redactor.scrubString(resp.Error)); msg != "" {
-			return nil, fmt.Errorf("pi get_state handshake failed: %s", truncateText(msg, 160))
-		}
-		return nil, errors.New("pi get_state handshake failed")
+		return nil, fmt.Errorf("pi get_state handshake failed: %w", errRuntimeRejected)
+	}
+	if resp.Command != "get_state" {
+		_ = handle.Close(context.Background())
+		return nil, fmt.Errorf("pi get_state handshake failed: %w", errRPCProtocol)
 	}
 	return handle, nil
 }
@@ -787,11 +788,17 @@ func (h *piSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) (
 
 	h.mu.Lock()
 	h.starting = false
-	if !resp.Success || (resp.Command != "" && resp.Command != "prompt") {
+	if !resp.Success {
 		h.activeTurnID = ""
 		h.preAckEvents = nil
 		h.mu.Unlock()
-		return "", fmt.Errorf("pi prompt rejected: %s", cmp.Or(h.redactor.scrubString(strings.TrimSpace(resp.Error)), "unknown error"))
+		return "", fmt.Errorf("pi prompt failed: %w", errRuntimeRejected)
+	}
+	if resp.Command != "" && resp.Command != "prompt" {
+		h.activeTurnID = ""
+		h.preAckEvents = nil
+		h.mu.Unlock()
+		return "", fmt.Errorf("pi prompt failed: %w", errRPCProtocol)
 	}
 	h.turnCount++
 
@@ -860,7 +867,7 @@ func (h *piSessionHandle) CancelTurn(ctx context.Context, _ string) error {
 		return err
 	}
 	if !resp.Success {
-		return fmt.Errorf("pi abort rejected: %s", cmp.Or(h.redactor.scrubString(strings.TrimSpace(resp.Error)), "unknown error"))
+		return fmt.Errorf("pi abort failed: %w", errRuntimeRejected)
 	}
 	return nil
 }

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -663,7 +665,54 @@ func TestRunMCPEnvFileRejectsPermissiveAndNonRegularFiles(t *testing.T) {
 	})
 }
 
+type cliEchoFailRuntime struct{}
+
+func (cliEchoFailRuntime) ID() string                { return "pi" }
+func (cliEchoFailRuntime) DisplayName() string       { return "Pi Coding Agent" }
+func (cliEchoFailRuntime) Available() (bool, string) { return true, "" }
+func (cliEchoFailRuntime) StartSession(_ context.Context, _ agentbridge.SessionStartRequest, _ agentbridge.SessionCallbacks) (agentbridge.SessionHandle, error) {
+	return &cliEchoFailHandle{}, nil
+}
+
+type cliEchoFailHandle struct {
+	mu      sync.Mutex
+	attempt int
+}
+
+func (h *cliEchoFailHandle) StartTurn(_ context.Context, req agentbridge.TurnStartRequest) (string, error) {
+	h.mu.Lock()
+	h.attempt++
+	n := h.attempt
+	h.mu.Unlock()
+	switch n {
+	case 1:
+		return "", fmt.Errorf("echoed short prompt: %s", req.Prompt)
+	case 2:
+		return "", errors.New("echoed partial: partial_secret_word")
+	default:
+		return "", fmt.Errorf("echoed token prompt: %s", req.Prompt)
+	}
+}
+
+func (h *cliEchoFailHandle) CancelTurn(_ context.Context, _ string) error { return nil }
+func (h *cliEchoFailHandle) Close(_ context.Context) error                { return nil }
+
 func TestRunEmitsRedactedDiagnosticLogsToStderr(t *testing.T) {
+	fakeMCP, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		mcpSecret       = "chmp_cli_configured_mcp_secret_777"
+		badSecret       = "chmp_cli_diag_secret_never_log_999"
+		unknownAdapter  = "missing-rt-bearer-secret"
+		shortPrompt     = "z!q"
+		partialPrompt   = "SELECT * FROM partial_secret_word WHERE id = 1"
+		tokenPromptTail = "cli_ledger_tail_88"
+		tokenPrompt     = "check " + mcpSecret + " on " + tokenPromptTail
+	)
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -676,10 +725,20 @@ func TestRunEmitsRedactedDiagnosticLogsToStderr(t *testing.T) {
 			[]string{
 				"--listen", "127.0.0.1:0",
 				"--allow-origin", "http://localhost:3000",
+				"--mcp-bin", fakeMCP,
 			},
-			func(string) string { return "" },
+			func(k string) string {
+				switch k {
+				case "CONTROLHUB_MCP_URL":
+					return "https://controlhub.internal"
+				case "CONTROLHUB_PERSONAL_TOKEN":
+					return mcpSecret
+				default:
+					return ""
+				}
+			},
 			&stderr,
-			[]agentbridge.Runtime{},
+			[]agentbridge.Runtime{cliEchoFailRuntime{}},
 			func(addr string) { readyCh <- addr },
 		)
 	}()
@@ -713,9 +772,8 @@ func TestRunEmitsRedactedDiagnosticLogsToStderr(t *testing.T) {
 	_ = json.NewDecoder(pairResp.Body).Decode(&paired)
 	pairResp.Body.Close()
 
-	// Trigger a session start failure (unknown adapter) and a rejected MCP configure.
-	const badSecret = "chmp_cli_diag_secret_never_log_999"
-	sessReq, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/sessions", strings.NewReader(`{"adapter":"missing-rt","action":"console_assistant","context":{"schema":"controlhub.agent-context/v1","kind":"page_assistant"}}`))
+	// 1. Trigger a session start failure with an unknown adapter -> must log adapter=unknown.
+	sessReq, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/sessions", strings.NewReader(`{"adapter":"`+unknownAdapter+`","action":"console_assistant","context":{"schema":"controlhub.agent-context/v1","kind":"page_assistant"}}`))
 	sessReq.Header.Set("Origin", "http://localhost:3000")
 	sessReq.Header.Set("Authorization", "Bearer "+paired.SessionToken)
 	sessReq.Header.Set("Content-Type", "application/json")
@@ -725,6 +783,41 @@ func TestRunEmitsRedactedDiagnosticLogsToStderr(t *testing.T) {
 	}
 	sessResp.Body.Close()
 
+	// 2. Create a valid Pi session and trigger failing turns echoing short (3-byte), partial, and token-bearing prompts.
+	okSessReq, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/sessions", strings.NewReader(`{"adapter":"pi","action":"console_assistant","context":{"schema":"controlhub.agent-context/v1","kind":"page_assistant"}}`))
+	okSessReq.Header.Set("Origin", "http://localhost:3000")
+	okSessReq.Header.Set("Authorization", "Bearer "+paired.SessionToken)
+	okSessReq.Header.Set("Content-Type", "application/json")
+	okSessResp, err := http.DefaultClient.Do(okSessReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var created struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.NewDecoder(okSessResp.Body).Decode(&created)
+	okSessResp.Body.Close()
+	if okSessResp.StatusCode != http.StatusCreated || created.SessionID == "" {
+		t.Fatalf("create pi session = %d (%+v)", okSessResp.StatusCode, created)
+	}
+
+	for _, prompt := range []string{shortPrompt, partialPrompt, tokenPrompt} {
+		turnReq, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/sessions/"+created.SessionID+"/turns",
+			strings.NewReader(fmt.Sprintf(`{"prompt":%q}`, prompt)))
+		turnReq.Header.Set("Origin", "http://localhost:3000")
+		turnReq.Header.Set("Authorization", "Bearer "+paired.SessionToken)
+		turnReq.Header.Set("Content-Type", "application/json")
+		turnResp, err := http.DefaultClient.Do(turnReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		turnResp.Body.Close()
+		if turnResp.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("failing turn (%q) = %d, want 500", prompt, turnResp.StatusCode)
+		}
+	}
+
+	// 3. Trigger a rejected MCP configure.
 	mcpReq, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/mcp/configure", strings.NewReader(`{"mcpUrl":"http://evil.example","personalToken":"`+badSecret+`","allowInsecureLoopback":true}`))
 	mcpReq.Header.Set("Origin", "http://localhost:3000")
 	mcpReq.Header.Set("Authorization", "Bearer "+paired.SessionToken)
@@ -741,13 +834,30 @@ func TestRunEmitsRedactedDiagnosticLogsToStderr(t *testing.T) {
 	}
 
 	out := stderr.String()
-	if !strings.Contains(out, "agentbridge: session start failed:") || !strings.Contains(out, "adapter=missing-rt") {
-		t.Fatalf("stderr missing session start diagnostic log:\n%s", out)
+	for _, want := range []string{
+		"agentbridge: session start failed: adapter=unknown action=console_assistant code=bad_request reason=invalid_request",
+		"agentbridge: turn start failed: session=",
+		"adapter=pi turn=",
+		"code=internal_error reason=internal_error",
+		"agentbridge: mcp configure rejected: code=bad_request reason=invalid_mcp_url",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stderr missing expected diagnostic %q:\n%s", want, out)
+		}
 	}
-	if !strings.Contains(out, "agentbridge: mcp configure rejected:") {
-		t.Fatalf("stderr missing mcp configure diagnostic log:\n%s", out)
-	}
-	if strings.Contains(out, badSecret) || strings.Contains(out, paired.SessionToken) {
-		t.Fatalf("stderr leaked secret token:\n%s", out)
+	for _, forbidden := range []string{
+		unknownAdapter,
+		shortPrompt,
+		partialPrompt,
+		"partial_secret_word",
+		tokenPrompt,
+		tokenPromptTail,
+		mcpSecret,
+		badSecret,
+		paired.SessionToken,
+	} {
+		if strings.Contains(out, forbidden) {
+			t.Fatalf("stderr leaked forbidden value %q:\n%s", forbidden, out)
+		}
 	}
 }

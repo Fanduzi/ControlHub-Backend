@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -71,10 +72,58 @@ func ValidateContextKind(kind ContextKind) error {
 	}
 }
 
+func rejectDuplicateContextSubjectKey(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("%w: invalid context JSON: %v", ErrBadRequest, err)
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return fmt.Errorf("%w: context must be a JSON object", ErrBadRequest)
+	}
+
+	subjectCount := 0
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return fmt.Errorf("%w: invalid context JSON: %v", ErrBadRequest, err)
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return fmt.Errorf("%w: invalid context JSON object key", ErrBadRequest)
+		}
+		if strings.EqualFold(key, "subject") {
+			subjectCount++
+			if subjectCount > 1 {
+				return fmt.Errorf("%w: context must not contain duplicate subject fields", ErrBadRequest)
+			}
+		}
+		var discard json.RawMessage
+		if err := dec.Decode(&discard); err != nil {
+			return fmt.Errorf("%w: invalid context JSON: %v", ErrBadRequest, err)
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("%w: invalid context JSON: %v", ErrBadRequest, err)
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return fmt.Errorf("%w: invalid context JSON", ErrBadRequest)
+	}
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return fmt.Errorf("%w: context must contain a single JSON object", ErrBadRequest)
+	}
+	return nil
+}
+
 func ValidateContextEnvelope(action Action, raw json.RawMessage) error {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return fmt.Errorf("%w: context must be a JSON object", ErrBadRequest)
+	}
+	if err := rejectDuplicateContextSubjectKey(trimmed); err != nil {
+		return err
 	}
 	var env struct {
 		Schema         string          `json:"schema"`

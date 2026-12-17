@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"unicode"
 )
 
 func TestValidateLoopbackAddr(t *testing.T) {
@@ -342,5 +343,42 @@ func TestBuildChildEnvAllowlist(t *testing.T) {
 		if _, leaked := envMap[denied]; leaked {
 			t.Errorf("forbidden env %q leaked into child env", denied)
 		}
+	}
+}
+
+func TestSanitizeLogValueStripsControlsAndUnicodeLineBreaks(t *testing.T) {
+	cases := []struct {
+		name   string
+		input  string
+		maxLen int
+		want   string
+	}{
+		{name: "embedded_cr", input: "alpha\rbeta", maxLen: 64, want: "alpha beta"},
+		{name: "embedded_lf", input: "alpha\nbeta", maxLen: 64, want: "alpha beta"},
+		{name: "embedded_crlf", input: "alpha\r\nbeta", maxLen: 64, want: "alpha beta"},
+		{name: "embedded_esc", input: "alpha\x1b[31mbeta", maxLen: 64, want: "alpha [31mbeta"},
+		{name: "embedded_del", input: "alpha\x7fbeta", maxLen: 64, want: "alpha beta"},
+		{name: "embedded_nel_u0085", input: "alpha\u0085beta", maxLen: 64, want: "alpha beta"},
+		{name: "embedded_ls_u2028", input: "alpha\u2028beta", maxLen: 64, want: "alpha beta"},
+		{name: "embedded_ps_u2029", input: "alpha\u2029beta", maxLen: 64, want: "alpha beta"},
+		{name: "embedded_c1_csi", input: "alpha\u009b31mbeta", maxLen: 64, want: "alpha 31mbeta"},
+		{name: "mixed_run_collapsed", input: "alpha\r\n\x1b\x7f\u0085\u2028\u2029beta", maxLen: 64, want: "alpha beta"},
+		{name: "leading_and_trailing_unicode_separators", input: "\u2028hello world\u2029", maxLen: 64, want: "hello world"},
+		{name: "truncated_after_stripping", input: "abc\u2028defghij", maxLen: 8, want: "abc d..."},
+		{name: "only_controls_and_separators", input: "\r\n\x1b\x7f\u0085\u2028\u2029", maxLen: 64, want: ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sanitizeLogValue(tc.input, tc.maxLen)
+			if got != tc.want {
+				t.Fatalf("sanitizeLogValue(%q, %d) = %q, want %q", tc.input, tc.maxLen, got, tc.want)
+			}
+			for _, r := range got {
+				if unicode.IsControl(r) || r == '\u0085' || r == '\u2028' || r == '\u2029' {
+					t.Fatalf("sanitizeLogValue(%q, %d) retained forbidden rune %U in %q", tc.input, tc.maxLen, r, got)
+				}
+			}
+		})
 	}
 }

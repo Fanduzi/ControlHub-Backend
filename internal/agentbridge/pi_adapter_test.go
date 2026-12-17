@@ -224,6 +224,16 @@ func TestHelperFakePiRPC(t *testing.T) {
 							_, _ = fmt.Fprintln(os.Stdout, `{"type":"agent_settled","aborted":false}`)
 						}
 
+					case "reject_prompt":
+						rawResp, _ := json.Marshal(map[string]any{
+							"id":      cmd.ID,
+							"type":    "response",
+							"command": "prompt",
+							"success": false,
+							"error":   "echoed prompt: " + cmd.Message,
+						})
+						_, _ = os.Stdout.Write(append(rawResp, '\n'))
+
 					case "delayed_ack":
 						// Do not immediately acknowledge prompt (simulates slow preflight/compaction);
 						// keep reading stdin so abort can still be observed and logged.
@@ -1465,6 +1475,43 @@ func TestPiAdapterSanitizesSettingsAndBuildSpawnArgs(t *testing.T) {
 			if got := sanitizePiSettingsJSON(raw); !bytes.Equal(got, raw) {
 				t.Errorf("%s: got %q, want original fallback %q", name, string(got), string(raw))
 			}
+		}
+	})
+
+	t.Run("bad_init_and_prompt_rejection_use_bounded_sentinel_without_raw_error_text", func(t *testing.T) {
+		wsDir := canonicalTempDir(t)
+		rtBadInit := newFakePiRuntime(t, "bad_init")
+		_, err := rtBadInit.StartSession(context.Background(), SessionStartRequest{
+			SessionID:          "sess_pi_bad_init",
+			WorkspaceDir:       wsDir,
+			EphemeralWorkspace: true,
+			Action:             ActionConsoleAssistant,
+		}, CallbackFuncs{})
+		if !errors.Is(err, errRuntimeRejected) {
+			t.Fatalf("bad_init StartSession err = %v, want errRuntimeRejected", err)
+		}
+		if strings.Contains(err.Error(), "init failed") {
+			t.Fatalf("bad_init StartSession err leaked raw runtime error text: %v", err)
+		}
+
+		rtRejectPrompt := newFakePiRuntime(t, "reject_prompt")
+		handle, err := rtRejectPrompt.StartSession(context.Background(), SessionStartRequest{
+			SessionID:          "sess_pi_reject_prompt",
+			WorkspaceDir:       wsDir,
+			EphemeralWorkspace: true,
+			Action:             ActionConsoleAssistant,
+		}, CallbackFuncs{})
+		if err != nil {
+			t.Fatalf("reject_prompt StartSession: %v", err)
+		}
+		defer handle.Close(context.Background())
+
+		_, err = handle.StartTurn(context.Background(), TurnStartRequest{TurnID: "turn_reject_1", Prompt: "z!q"})
+		if !errors.Is(err, errRuntimeRejected) {
+			t.Fatalf("reject_prompt StartTurn err = %v, want errRuntimeRejected", err)
+		}
+		if strings.Contains(err.Error(), "z!q") || strings.Contains(err.Error(), "echoed prompt") {
+			t.Fatalf("reject_prompt StartTurn err leaked raw runtime prompt echo: %v", err)
 		}
 	})
 

@@ -271,6 +271,45 @@ func (m *SessionManager) releaseSlot(authSessionID string) {
 	m.mu.Unlock()
 }
 
+var errRuntimeRejected = errors.New("runtime rejected request")
+
+func classifyRuntimeLogReason(err error) string {
+	if err == nil {
+		return "internal_error"
+	}
+	var rErr *rpcError
+	var syntaxErr *json.SyntaxError
+	var unmarshalTypeErr *json.UnmarshalTypeError
+	switch {
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, os.ErrDeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, errTransportClosed), errors.Is(err, ErrSessionClosed):
+		return "transport_closed"
+	case errors.Is(err, ErrAdapterUnavailable):
+		return "adapter_unavailable"
+	case errors.Is(err, errRPCProtocol), errors.Is(err, errRPCLineTooLong),
+		errors.As(err, &syntaxErr), errors.As(err, &unmarshalTypeErr):
+		return "protocol_error"
+	case errors.Is(err, ErrBadRequest):
+		return "invalid_request"
+	case errors.Is(err, errRuntimeRejected), errors.As(err, &rErr):
+		return "runtime_rejected"
+	default:
+		return "internal_error"
+	}
+}
+
+func (m *SessionManager) logAdapterID(adapterID string) string {
+	if m != nil {
+		if _, ok := m.runtimes[adapterID]; ok {
+			return sanitizeLogValue(adapterID, 64)
+		}
+	}
+	return "unknown"
+}
+
 func (m *SessionManager) logf(format string, args ...any) {
 	if m == nil || m.logFn == nil {
 		return
@@ -284,7 +323,7 @@ func (m *SessionManager) removeEphemeralWorkspace(dir string) {
 		return
 	}
 	if err := os.RemoveAll(dir); err != nil {
-		m.logf("warning: failed to remove ephemeral workspace: %s", sanitizeLogValue(err.Error(), 160))
+		m.logf("warning: failed to remove ephemeral workspace: reason=%s", classifyRuntimeLogReason(err))
 	}
 }
 
@@ -309,14 +348,13 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 	}
 	rt, ok := m.runtimes[params.AdapterID]
 	if !ok {
-		m.logf("session start failed: adapter=%s action=%s code=bad_request err=unknown adapter",
-			sanitizeLogValue(params.AdapterID, 64), sanitizeLogValue(string(params.Action), 64))
+		m.logf("session start failed: adapter=unknown action=%s code=bad_request reason=invalid_request", string(params.Action))
 		return SessionInfo{}, fmt.Errorf("%w: unknown adapter %q", ErrBadRequest, params.AdapterID)
 	}
 	if avail, reason := rt.Available(); !avail {
 		msg := cmp.Or(m.currentRedactor().scrubString(strings.TrimSpace(reason)), "adapter is not available")
-		m.logf("session start failed: adapter=%s action=%s code=adapter_unavailable err=%s",
-			sanitizeLogValue(params.AdapterID, 64), sanitizeLogValue(string(params.Action), 64), sanitizeLogValue(msg, 160))
+		m.logf("session start failed: adapter=%s action=%s code=adapter_unavailable reason=adapter_unavailable",
+			m.logAdapterID(params.AdapterID), string(params.Action))
 		return SessionInfo{}, fmt.Errorf("%w: %s", ErrAdapterUnavailable, msg)
 	}
 	authCtx := params.AuthCtx
@@ -409,36 +447,33 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 	cancelStart()
 
 	if err != nil || handle == nil {
-		errMsg := "nil session handle"
-		if err != nil {
-			errMsg = err.Error()
-		}
-		errMsg = sanitizeLogValue(redactor.scrubString(errMsg), 200)
+		reason := classifyRuntimeLogReason(err)
+		adapterName := m.logAdapterID(params.AdapterID)
 		if m.authExpired(authCtx, params.AuthSessionID) {
-			m.logf("session start failed: session=%s adapter=%s action=%s mcp=%t code=unauthorized err=%s",
-				sessionID, sanitizeLogValue(params.AdapterID, 64), sanitizeLogValue(string(params.Action), 64), mcpCfg.Configured(), errMsg)
+			m.logf("session start failed: session=%s adapter=%s action=%s mcp=%t code=unauthorized reason=%s",
+				sessionID, adapterName, string(params.Action), mcpCfg.Configured(), reason)
 			return SessionInfo{}, ErrUnauthorized
 		}
 		m.mu.Lock()
 		isClosed := m.closed
 		m.mu.Unlock()
 		if isClosed {
-			m.logf("session start failed: session=%s adapter=%s action=%s mcp=%t code=session_closed err=%s",
-				sessionID, sanitizeLogValue(params.AdapterID, 64), sanitizeLogValue(string(params.Action), 64), mcpCfg.Configured(), errMsg)
+			m.logf("session start failed: session=%s adapter=%s action=%s mcp=%t code=session_closed reason=%s",
+				sessionID, adapterName, string(params.Action), mcpCfg.Configured(), reason)
 			return SessionInfo{}, ErrSessionClosed
 		}
 		if errors.Is(err, ErrAdapterUnavailable) {
-			m.logf("session start failed: session=%s adapter=%s action=%s mcp=%t code=adapter_unavailable err=%s",
-				sessionID, sanitizeLogValue(params.AdapterID, 64), sanitizeLogValue(string(params.Action), 64), mcpCfg.Configured(), errMsg)
+			m.logf("session start failed: session=%s adapter=%s action=%s mcp=%t code=adapter_unavailable reason=%s",
+				sessionID, adapterName, string(params.Action), mcpCfg.Configured(), reason)
 			return SessionInfo{}, err
 		}
 		if errors.Is(err, ErrBadRequest) {
-			m.logf("session start failed: session=%s adapter=%s action=%s mcp=%t code=bad_request err=%s",
-				sessionID, sanitizeLogValue(params.AdapterID, 64), sanitizeLogValue(string(params.Action), 64), mcpCfg.Configured(), errMsg)
+			m.logf("session start failed: session=%s adapter=%s action=%s mcp=%t code=bad_request reason=%s",
+				sessionID, adapterName, string(params.Action), mcpCfg.Configured(), reason)
 			return SessionInfo{}, err
 		}
-		m.logf("session start failed: session=%s adapter=%s action=%s mcp=%t code=internal_error err=%s",
-			sessionID, sanitizeLogValue(params.AdapterID, 64), sanitizeLogValue(string(params.Action), 64), mcpCfg.Configured(), errMsg)
+		m.logf("session start failed: session=%s adapter=%s action=%s mcp=%t code=internal_error reason=%s",
+			sessionID, adapterName, string(params.Action), mcpCfg.Configured(), reason)
 		return SessionInfo{}, errors.New("failed to start agent session")
 	}
 
@@ -533,27 +568,20 @@ func (m *SessionManager) StartTurn(ctx context.Context, authSessionID, sessionID
 			sess.cancelPendingApprovalsLocked(ApprovalCancel, ErrApprovalCanceled)
 		}
 		sess.mu.Unlock()
-		errMsg := "empty runtime turn id"
-		if startErr != nil {
-			errMsg = startErr.Error()
-		}
-		errMsg = m.currentRedactor().scrubString(errMsg)
-		if p := strings.TrimSpace(req.Prompt); len(p) >= 4 {
-			errMsg = newSecretRedactor(p).scrubString(errMsg)
-		}
-		errMsg = sanitizeLogValue(errMsg, 200)
+		reason := classifyRuntimeLogReason(startErr)
+		adapterName := m.logAdapterID(sess.adapterID)
 		if m.authExpired(sess.authCtx, authSessionID) {
-			m.logf("turn start failed: session=%s adapter=%s turn=%s code=unauthorized err=%s",
-				sess.id, sanitizeLogValue(sess.adapterID, 64), publicTurnID, errMsg)
+			m.logf("turn start failed: session=%s adapter=%s turn=%s code=unauthorized reason=%s",
+				sess.id, adapterName, publicTurnID, reason)
 			return "", ErrUnauthorized
 		}
 		if errors.Is(startErr, ErrSessionClosed) {
-			m.logf("turn start failed: session=%s adapter=%s turn=%s code=not_found err=%s",
-				sess.id, sanitizeLogValue(sess.adapterID, 64), publicTurnID, errMsg)
+			m.logf("turn start failed: session=%s adapter=%s turn=%s code=not_found reason=%s",
+				sess.id, adapterName, publicTurnID, reason)
 			return "", ErrSessionNotFound
 		}
-		m.logf("turn start failed: session=%s adapter=%s turn=%s code=internal_error err=%s",
-			sess.id, sanitizeLogValue(sess.adapterID, 64), publicTurnID, errMsg)
+		m.logf("turn start failed: session=%s adapter=%s turn=%s code=internal_error reason=%s",
+			sess.id, adapterName, publicTurnID, reason)
 		return "", errors.New("failed to start agent turn")
 	}
 
@@ -687,8 +715,8 @@ func (m *SessionManager) closeSession(ctx context.Context, sess *managedSession,
 	defer m.wg.Done()
 
 	if reason == "runtime_exited" {
-		m.logf("runtime process exited unexpectedly: session=%s adapter=%s",
-			sess.id, sanitizeLogValue(sess.adapterID, 64))
+		m.logf("runtime process exited unexpectedly: session=%s adapter=%s reason=transport_closed",
+			sess.id, m.logAdapterID(sess.adapterID))
 	}
 
 	sess.mu.Lock()
