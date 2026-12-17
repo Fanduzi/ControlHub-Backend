@@ -38230,7 +38230,7 @@ components:
       properties:
         targetId: {type: integer, format: int64, minimum: 1}
         displayName: {type: string}
-        engine: {type: string}
+        engine: {type: string, enum: [mysql, tidb, postgresql]}
         environment: {type: string}
         readiness: {type: string}
         database: {type: string}

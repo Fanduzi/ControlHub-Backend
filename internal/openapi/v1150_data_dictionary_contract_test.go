@@ -56,10 +56,14 @@ func TestOpenAPIV1150DataDictionaryContract(t *testing.T) {
 		}
 	}
 
-	// Verify additive optional fields on SchemaCatalogMatch (must NOT be required).
+	// Verify SchemaCatalogMatch preserves legacy engine enum and additive optional fields.
 	matchSchema := doc.Components.Schemas["SchemaCatalogMatch"].Value
 	if matchSchema == nil {
 		t.Fatal("missing SchemaCatalogMatch schema")
+	}
+	engineProp := matchSchema.Properties["engine"]
+	if engineProp == nil || engineProp.Value == nil || !slices.Equal(engineProp.Value.Enum, []any{"mysql", "tidb", "postgresql"}) {
+		t.Fatalf("SchemaCatalogMatch.engine enum = %#v, want [mysql tidb postgresql]", engineProp)
 	}
 	for _, field := range []string{"comment", "businessNote", "tags", "isFavorite"} {
 		if matchSchema.Properties[field] == nil {

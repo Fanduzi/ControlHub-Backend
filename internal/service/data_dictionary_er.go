@@ -14,13 +14,16 @@ import (
 
 const erGraphMaxColumnsPerTable = 256
 
-// PhysicalEREdge represents a physical foreign key constraint discovered in the
-// target database's catalog.
+// PhysicalEREdge represents one column mapping of a physical foreign key
+// constraint discovered in the target database's catalog. Composite foreign
+// keys share (SourceTable, ConstraintName, TargetTable) ordered by OrdinalPosition.
 type PhysicalEREdge struct {
-	SourceTable  string
-	SourceColumn string
-	TargetTable  string
-	TargetColumn string
+	ConstraintName  string
+	OrdinalPosition int
+	SourceTable     string
+	SourceColumn    string
+	TargetTable     string
+	TargetColumn    string
 }
 
 // RawERGraphSnapshot is the live schema metadata returned by the target engine
@@ -43,12 +46,22 @@ type liveERGraphInspector struct {
 	poolCache *TargetPoolCache
 }
 
-// InferEREdges merges physical foreign-key edges with deterministic naming-convention
-// inferred edges (<prefix>_id -> <prefix>|<prefix>s|<prefix>es|<prefix-y>ies.(id|<prefix>_id)),
-// marks physical FK columns on nodes, skips self-table links and table pairs already
-// connected by a physical FK, and synthesizes dialect-safe read-only JOIN snippets.
-func InferEREdges(engine, schema string, nodes []model.ERGraphNode, physicalEdges []PhysicalEREdge) []model.ERGraphEdge {
-	nodeIdxByLower := make(map[string]int, len(nodes))
+type erJoinColumnPair struct {
+	sourceColumn string
+	targetColumn string
+}
+
+// InferEREdges merges physical foreign-key edges (preserving exact case-sensitive
+// catalog identities and grouping composite foreign keys by constraint into one
+// multi-column AND join edge) with deterministic naming-convention inferred edges
+// (<prefix>_id -> <prefix>|<prefix>s|<prefix>es|<prefix-y>ies.(id|<prefix>_id)
+// against single-column primary keys), marks physical FK columns on nodes, skips
+// self-table links, source columns already bound by a physical FK, and table pairs
+// already connected by a physical FK, and synthesizes dialect-safe qualified
+// read-only JOIN snippets.
+func InferEREdges(engine, database, schema string, nodes []model.ERGraphNode, physicalEdges []PhysicalEREdge) []model.ERGraphEdge {
+	nodeIdxByExact := make(map[string]int, len(nodes))
+	nodeIdxsByLower := make(map[string][]int, len(nodes))
 	for i := range nodes {
 		if nodes[i].Tags == nil {
 			nodes[i].Tags = []string{}
@@ -56,21 +69,65 @@ func InferEREdges(engine, schema string, nodes []model.ERGraphNode, physicalEdge
 		if nodes[i].Columns == nil {
 			nodes[i].Columns = []model.ERGraphColumn{}
 		}
-		key := strings.ToLower(nodes[i].Table)
-		if _, exists := nodeIdxByLower[key]; !exists {
-			nodeIdxByLower[key] = i
+		if _, exists := nodeIdxByExact[nodes[i].Table]; !exists {
+			nodeIdxByExact[nodes[i].Table] = i
 		}
+		lower := strings.ToLower(nodes[i].Table)
+		nodeIdxsByLower[lower] = append(nodeIdxsByLower[lower], i)
 	}
 
-	// Track canonical edge IDs to deduplicate, and unordered table pairs connected
-	// by physical FKs so inferred edges never duplicate a physical FK pair.
-	seenEdges := make(map[string]struct{}, len(physicalEdges))
-	physicalPairs := make(map[string]struct{}, len(physicalEdges))
-	edges := make([]model.ERGraphEdge, 0, len(physicalEdges))
+	resolveNode := func(name string) (int, bool) {
+		if idx, ok := nodeIdxByExact[name]; ok {
+			return idx, true
+		}
+		if idxs := nodeIdxsByLower[strings.ToLower(name)]; len(idxs) == 1 {
+			return idxs[0], true
+		}
+		return 0, false
+	}
+
+	resolveCol := func(cols []model.ERGraphColumn, name string) (int, bool) {
+		for i := range cols {
+			if cols[i].Name == name {
+				return i, true
+			}
+		}
+		matchIdx := -1
+		for i := range cols {
+			if strings.EqualFold(cols[i].Name, name) {
+				if matchIdx != -1 {
+					return -1, false
+				}
+				matchIdx = i
+			}
+		}
+		return matchIdx, matchIdx != -1
+	}
+
+	type physicalFKGroupKey struct {
+		srcTable       string
+		constraintName string
+		dstTable       string
+	}
+	type physicalFKColEntry struct {
+		ordinal      int
+		sourceColumn string
+		targetColumn string
+	}
+	type physicalFKGroup struct {
+		constraintName string
+		srcTable       string
+		dstTable       string
+		entries        []physicalFKColEntry
+	}
+
+	groupByKey := make(map[physicalFKGroupKey]*physicalFKGroup, len(physicalEdges))
+	groups := make([]*physicalFKGroup, 0, len(physicalEdges))
+	physicalSourceCols := make(map[string]struct{}, len(physicalEdges))
 
 	for _, fk := range physicalEdges {
-		srcIdx, hasSrc := nodeIdxByLower[strings.ToLower(fk.SourceTable)]
-		dstIdx, hasDst := nodeIdxByLower[strings.ToLower(fk.TargetTable)]
+		srcIdx, hasSrc := resolveNode(fk.SourceTable)
+		dstIdx, hasDst := resolveNode(fk.TargetTable)
 		if !hasSrc || !hasDst {
 			continue
 		}
@@ -78,39 +135,132 @@ func InferEREdges(engine, schema string, nodes []model.ERGraphNode, physicalEdge
 		dstNode := &nodes[dstIdx]
 
 		srcCol := fk.SourceColumn
-		for ci := range srcNode.Columns {
-			if strings.EqualFold(srcNode.Columns[ci].Name, fk.SourceColumn) {
-				srcNode.Columns[ci].IsForeignKey = true
-				srcCol = srcNode.Columns[ci].Name
-				break
-			}
+		if ci, ok := resolveCol(srcNode.Columns, fk.SourceColumn); ok {
+			srcNode.Columns[ci].IsForeignKey = true
+			srcCol = srcNode.Columns[ci].Name
 		}
 		dstCol := fk.TargetColumn
-		for ci := range dstNode.Columns {
-			if strings.EqualFold(dstNode.Columns[ci].Name, fk.TargetColumn) {
-				dstCol = dstNode.Columns[ci].Name
-				break
-			}
+		if ci, ok := resolveCol(dstNode.Columns, fk.TargetColumn); ok {
+			dstCol = dstNode.Columns[ci].Name
 		}
 
-		edgeID := formatEREdgeID(srcNode.Table, srcCol, dstNode.Table, dstCol)
+		physicalSourceCols[srcNode.Table+"\x00"+srcCol] = struct{}{}
+
+		groupConstraint := fk.ConstraintName
+		if groupConstraint == "" {
+			// Unnamed synthetic physical edge: keep distinct per column pair so
+			// independent unnamed FKs never collapse into one composite edge.
+			groupConstraint = "\x00" + srcCol + "\x00" + dstCol
+		}
+		gKey := physicalFKGroupKey{
+			srcTable:       srcNode.Table,
+			constraintName: groupConstraint,
+			dstTable:       dstNode.Table,
+		}
+		g, exists := groupByKey[gKey]
+		if !exists {
+			g = &physicalFKGroup{
+				constraintName: fk.ConstraintName,
+				srcTable:       srcNode.Table,
+				dstTable:       dstNode.Table,
+			}
+			groupByKey[gKey] = g
+			groups = append(groups, g)
+		}
+		g.entries = append(g.entries, physicalFKColEntry{
+			ordinal:      fk.OrdinalPosition,
+			sourceColumn: srcCol,
+			targetColumn: dstCol,
+		})
+	}
+
+	sort.Slice(groups, func(i, j int) bool {
+		if groups[i].srcTable != groups[j].srcTable {
+			return groups[i].srcTable < groups[j].srcTable
+		}
+		if groups[i].dstTable != groups[j].dstTable {
+			return groups[i].dstTable < groups[j].dstTable
+		}
+		return groups[i].constraintName < groups[j].constraintName
+	})
+
+	type resolvedPhysicalGroup struct {
+		constraintName string
+		srcTable       string
+		dstTable       string
+		srcCols        []string
+		dstCols        []string
+		pairs          []erJoinColumnPair
+		baseID         string
+	}
+
+	resolvedGroups := make([]resolvedPhysicalGroup, 0, len(groups))
+	baseIDCounts := make(map[string]int, len(groups))
+	for _, g := range groups {
+		sort.SliceStable(g.entries, func(i, j int) bool {
+			return g.entries[i].ordinal < g.entries[j].ordinal
+		})
+		seenPair := make(map[string]struct{}, len(g.entries))
+		srcCols := make([]string, 0, len(g.entries))
+		dstCols := make([]string, 0, len(g.entries))
+		pairs := make([]erJoinColumnPair, 0, len(g.entries))
+		for _, e := range g.entries {
+			pk := e.sourceColumn + "\x00" + e.targetColumn
+			if _, dup := seenPair[pk]; dup {
+				continue
+			}
+			seenPair[pk] = struct{}{}
+			srcCols = append(srcCols, e.sourceColumn)
+			dstCols = append(dstCols, e.targetColumn)
+			pairs = append(pairs, erJoinColumnPair{
+				sourceColumn: e.sourceColumn,
+				targetColumn: e.targetColumn,
+			})
+		}
+		if len(pairs) == 0 {
+			continue
+		}
+		baseID := formatERCompositeEdgeID(g.srcTable, srcCols, g.dstTable, dstCols)
+		baseIDCounts[baseID]++
+		resolvedGroups = append(resolvedGroups, resolvedPhysicalGroup{
+			constraintName: g.constraintName,
+			srcTable:       g.srcTable,
+			dstTable:       g.dstTable,
+			srcCols:        srcCols,
+			dstCols:        dstCols,
+			pairs:          pairs,
+			baseID:         baseID,
+		})
+	}
+
+	// Track canonical edge IDs to deduplicate, and unordered exact table pairs
+	// connected by physical FKs so inferred edges never duplicate a physical FK pair.
+	seenEdges := make(map[string]struct{}, len(resolvedGroups))
+	physicalPairs := make(map[string]struct{}, len(resolvedGroups))
+	edges := make([]model.ERGraphEdge, 0, len(resolvedGroups))
+
+	for _, rg := range resolvedGroups {
+		edgeID := rg.baseID
+		if baseIDCounts[rg.baseID] > 1 && rg.constraintName != "" {
+			edgeID = rg.baseID + "#" + rg.constraintName
+		}
 		if _, dup := seenEdges[edgeID]; dup {
 			continue
 		}
 		seenEdges[edgeID] = struct{}{}
-		physicalPairs[erTablePairKey(srcNode.Table, dstNode.Table)] = struct{}{}
+		physicalPairs[erTablePairKey(rg.srcTable, rg.dstTable)] = struct{}{}
 		edges = append(edges, model.ERGraphEdge{
 			ID:             edgeID,
-			SourceTable:    srcNode.Table,
-			SourceColumn:   srcCol,
-			TargetTable:    dstNode.Table,
-			TargetColumn:   dstCol,
+			SourceTable:    rg.srcTable,
+			SourceColumn:   strings.Join(rg.srcCols, ", "),
+			TargetTable:    rg.dstTable,
+			TargetColumn:   strings.Join(rg.dstCols, ", "),
 			RelationType:   model.ERRelationForeignKey,
-			JoinSQLSnippet: BuildERJoinSQLSnippet(engine, schema, srcNode.Table, srcCol, dstNode.Table, dstCol),
+			JoinSQLSnippet: buildERCompositeJoinSQLSnippet(engine, database, schema, rg.srcTable, rg.dstTable, rg.pairs),
 		})
 	}
 
-	// Sort node iteration order deterministically by table name.
+	// Sort node iteration order deterministically by exact table name.
 	orderedIndices := make([]int, len(nodes))
 	for i := range nodes {
 		orderedIndices[i] = i
@@ -121,8 +271,12 @@ func InferEREdges(engine, schema string, nodes []model.ERGraphNode, physicalEdge
 
 	for _, srcIdx := range orderedIndices {
 		srcNode := nodes[srcIdx]
-		srcLower := strings.ToLower(srcNode.Table)
 		for _, col := range srcNode.Columns {
+			// Never synthesize a contradictory inferred edge from a source column
+			// already bound by a physical foreign key constraint.
+			if _, boundByFK := physicalSourceCols[srcNode.Table+"\x00"+col.Name]; boundByFK {
+				continue
+			}
 			colLower := strings.ToLower(col.Name)
 			if !strings.HasSuffix(colLower, "_id") || len(colLower) <= len("_id") {
 				continue
@@ -133,12 +287,13 @@ func InferEREdges(engine, schema string, nodes []model.ERGraphNode, physicalEdge
 			}
 			candidates := erTableNameCandidates(prefix)
 			for _, cand := range candidates {
-				dstIdx, ok := nodeIdxByLower[cand]
-				if !ok {
+				idxs := nodeIdxsByLower[cand]
+				// Only infer when the naming-convention target resolves unambiguously.
+				if len(idxs) != 1 {
 					continue
 				}
-				dstNode := nodes[dstIdx]
-				if strings.ToLower(dstNode.Table) == srcLower {
+				dstNode := nodes[idxs[0]]
+				if dstNode.Table == srcNode.Table {
 					continue
 				}
 				if _, hasPhys := physicalPairs[erTablePairKey(srcNode.Table, dstNode.Table)]; hasPhys {
@@ -160,7 +315,7 @@ func InferEREdges(engine, schema string, nodes []model.ERGraphNode, physicalEdge
 					TargetTable:    dstNode.Table,
 					TargetColumn:   dstPKCol,
 					RelationType:   model.ERRelationInferred,
-					JoinSQLSnippet: BuildERJoinSQLSnippet(engine, schema, srcNode.Table, col.Name, dstNode.Table, dstPKCol),
+					JoinSQLSnippet: BuildERJoinSQLSnippet(engine, database, schema, srcNode.Table, col.Name, dstNode.Table, dstPKCol),
 				})
 				break
 			}
@@ -182,7 +337,10 @@ func InferEREdges(engine, schema string, nodes []model.ERGraphNode, physicalEdge
 		if edges[i].TargetTable != edges[j].TargetTable {
 			return edges[i].TargetTable < edges[j].TargetTable
 		}
-		return edges[i].TargetColumn < edges[j].TargetColumn
+		if edges[i].TargetColumn != edges[j].TargetColumn {
+			return edges[i].TargetColumn < edges[j].TargetColumn
+		}
+		return edges[i].ID < edges[j].ID
 	})
 
 	return edges
@@ -198,55 +356,74 @@ func erTableNameCandidates(prefix string) []string {
 }
 
 func findERPrimaryKeyMatch(columns []model.ERGraphColumn, prefix string) (string, bool) {
-	prefixID := prefix + "_id"
-	var fallback string
+	var pkCols []string
 	for _, col := range columns {
-		if !col.IsPrimaryKey {
-			continue
-		}
-		lower := strings.ToLower(col.Name)
-		if lower == "id" {
-			return col.Name, true
-		}
-		if lower == prefixID && fallback == "" {
-			fallback = col.Name
+		if col.IsPrimaryKey {
+			pkCols = append(pkCols, col.Name)
 		}
 	}
-	if fallback != "" {
-		return fallback, true
+	// Single-column *_id inference requires a single-column primary key so we
+	// never propose a cross-tenant fan-out join onto one half of a composite PK.
+	if len(pkCols) != 1 {
+		return "", false
+	}
+	pkName := pkCols[0]
+	lower := strings.ToLower(pkName)
+	if lower == "id" || lower == prefix+"_id" {
+		return pkName, true
 	}
 	return "", false
 }
 
 func erTablePairKey(a, b string) string {
-	la := strings.ToLower(a)
-	lb := strings.ToLower(b)
-	if la <= lb {
-		return la + "\x00" + lb
+	if a <= b {
+		return a + "\x00" + b
 	}
-	return lb + "\x00" + la
+	return b + "\x00" + a
 }
 
 func formatEREdgeID(srcTable, srcCol, dstTable, dstCol string) string {
 	return fmt.Sprintf("%s.%s->%s.%s", srcTable, srcCol, dstTable, dstCol)
 }
 
+func formatERCompositeEdgeID(srcTable string, srcCols []string, dstTable string, dstCols []string) string {
+	if len(srcCols) == 1 && len(dstCols) == 1 {
+		return formatEREdgeID(srcTable, srcCols[0], dstTable, dstCols[0])
+	}
+	return fmt.Sprintf("%s.(%s)->%s.(%s)", srcTable, strings.Join(srcCols, ","), dstTable, strings.Join(dstCols, ","))
+}
+
 // BuildERJoinSQLSnippet synthesizes a dialect-safe read-only SELECT ... INNER JOIN ... LIMIT 50;
-// query for two related tables in an ER diagram.
-func BuildERJoinSQLSnippet(engine, schema, srcTable, srcCol, dstTable, dstCol string) string {
-	srcRef := quoteERTableRef(engine, schema, srcTable)
-	dstRef := quoteERTableRef(engine, schema, dstTable)
-	qSrcCol := quoteERIdentifier(engine, srcCol)
-	qDstCol := quoteERIdentifier(engine, dstCol)
+// query for two related tables in an ER diagram, qualifying MySQL/TiDB tables by
+// database when non-empty and PostgreSQL tables by schema when non-empty.
+func BuildERJoinSQLSnippet(engine, database, schema, srcTable, srcCol, dstTable, dstCol string) string {
+	return buildERCompositeJoinSQLSnippet(engine, database, schema, srcTable, dstTable, []erJoinColumnPair{
+		{sourceColumn: srcCol, targetColumn: dstCol},
+	})
+}
+
+func buildERCompositeJoinSQLSnippet(engine, database, schema, srcTable, dstTable string, pairs []erJoinColumnPair) string {
+	srcRef := quoteERTableRef(engine, database, schema, srcTable)
+	dstRef := quoteERTableRef(engine, database, schema, dstTable)
+	preds := make([]string, 0, len(pairs))
+	for _, p := range pairs {
+		preds = append(preds, fmt.Sprintf("a.%s = b.%s", quoteERIdentifier(engine, p.sourceColumn), quoteERIdentifier(engine, p.targetColumn)))
+	}
 	return fmt.Sprintf(
-		"SELECT a.*, b.*\nFROM %s AS a\nINNER JOIN %s AS b ON a.%s = b.%s\nLIMIT 50;",
-		srcRef, dstRef, qSrcCol, qDstCol,
+		"SELECT a.*, b.*\nFROM %s AS a\nINNER JOIN %s AS b ON %s\nLIMIT 50;",
+		srcRef, dstRef, strings.Join(preds, " AND "),
 	)
 }
 
-func quoteERTableRef(engine, schema, table string) string {
-	if isPGEngine(engine) && schema != "" && schema != "public" {
-		return quoteERIdentifier(engine, schema) + "." + quoteERIdentifier(engine, table)
+func quoteERTableRef(engine, database, schema, table string) string {
+	if isPGEngine(engine) {
+		if schema != "" {
+			return quoteERIdentifier(engine, schema) + "." + quoteERIdentifier(engine, table)
+		}
+		return quoteERIdentifier(engine, table)
+	}
+	if database != "" {
+		return quoteERIdentifier(engine, database) + "." + quoteERIdentifier(engine, table)
 	}
 	return quoteERIdentifier(engine, table)
 }
@@ -393,7 +570,7 @@ func (i liveERGraphInspector) InspectMySQL(ctx context.Context, dsn, database st
 	}
 	fkRows, err := tx.QueryContext(
 		ctx,
-		`SELECT TABLE_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
+		`SELECT CONSTRAINT_NAME, ORDINAL_POSITION, TABLE_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
 		 FROM information_schema.KEY_COLUMN_USAGE
 		 WHERE TABLE_SCHEMA = ?
 		   AND REFERENCED_TABLE_SCHEMA = ?
@@ -411,7 +588,14 @@ func (i liveERGraphInspector) InspectMySQL(ctx context.Context, dsn, database st
 
 	for fkRows.Next() {
 		var fk PhysicalEREdge
-		if scanErr := fkRows.Scan(&fk.SourceTable, &fk.SourceColumn, &fk.TargetTable, &fk.TargetColumn); scanErr != nil {
+		if scanErr := fkRows.Scan(
+			&fk.ConstraintName,
+			&fk.OrdinalPosition,
+			&fk.SourceTable,
+			&fk.SourceColumn,
+			&fk.TargetTable,
+			&fk.TargetColumn,
+		); scanErr != nil {
 			return RawERGraphSnapshot{}, scanErr
 		}
 		snap.PhysicalEdges = append(snap.PhysicalEdges, fk)
@@ -566,7 +750,7 @@ func (i liveERGraphInspector) InspectPG(ctx context.Context, cfg *pgx.ConnConfig
 		}
 
 		fkRows, err := tx.Query(ctx, `
-			SELECT con.conrelid, src_att.attname, con.confrelid, dst_att.attname
+			SELECT con.conname, cols.ord, con.conrelid, src_att.attname, con.confrelid, dst_att.attname
 			FROM pg_catalog.pg_constraint con
 			JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS cols(src_attnum, dst_attnum, ord) ON true
 			JOIN pg_catalog.pg_attribute src_att ON src_att.attrelid = con.conrelid AND src_att.attnum = cols.src_attnum
@@ -582,10 +766,12 @@ func (i liveERGraphInspector) InspectPG(ctx context.Context, cfg *pgx.ConnConfig
 		defer fkRows.Close()
 		for fkRows.Next() {
 			var (
+				conName        string
+				ordinal        int
 				srcOID, dstOID uint32
 				srcCol, dstCol string
 			)
-			if scanErr := fkRows.Scan(&srcOID, &srcCol, &dstOID, &dstCol); scanErr != nil {
+			if scanErr := fkRows.Scan(&conName, &ordinal, &srcOID, &srcCol, &dstOID, &dstCol); scanErr != nil {
 				return scanErr
 			}
 			srcIdx, hasSrc := oidToIdx[srcOID]
@@ -594,10 +780,12 @@ func (i liveERGraphInspector) InspectPG(ctx context.Context, cfg *pgx.ConnConfig
 				continue
 			}
 			snap.PhysicalEdges = append(snap.PhysicalEdges, PhysicalEREdge{
-				SourceTable:  snap.Nodes[srcIdx].Table,
-				SourceColumn: srcCol,
-				TargetTable:  snap.Nodes[dstIdx].Table,
-				TargetColumn: dstCol,
+				ConstraintName:  conName,
+				OrdinalPosition: ordinal,
+				SourceTable:     snap.Nodes[srcIdx].Table,
+				SourceColumn:    srcCol,
+				TargetTable:     snap.Nodes[dstIdx].Table,
+				TargetColumn:    dstCol,
 			})
 		}
 		return fkRows.Err()

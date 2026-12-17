@@ -108,10 +108,14 @@ func (r *DataDictionaryRepository) ListNotes(ctx context.Context, filter model.S
 	if filter.Query != "" {
 		pattern := "%" + escapeLike(strings.ToLower(filter.Query)) + "%"
 		query += ` AND (
-			LOWER(n.table_name) LIKE ? ESCAPE '\\'
-			OR LOWER(n.column_name) LIKE ? ESCAPE '\\'
-			OR LOWER(n.business_note) LIKE ? ESCAPE '\\'
-			OR LOWER(CAST(n.tags_json AS CHAR)) LIKE ? ESCAPE '\\'
+			LOWER(n.table_name) LIKE LOWER(?) ESCAPE '\\'
+			OR LOWER(n.column_name) LIKE LOWER(?) ESCAPE '\\'
+			OR LOWER(n.business_note) LIKE LOWER(?) ESCAPE '\\'
+			OR EXISTS (
+				SELECT 1
+				FROM JSON_TABLE(n.tags_json, '$[*]' COLUMNS (tag VARCHAR(128) PATH '$')) jt
+				WHERE LOWER(jt.tag) LIKE LOWER(?) ESCAPE '\\'
+			)
 		)`
 		args = append(args, pattern, pattern, pattern, pattern)
 	}
@@ -121,10 +125,11 @@ func (r *DataDictionaryRepository) ListNotes(ctx context.Context, filter model.S
 	return r.scanNotesQuery(ctx, query, args...)
 }
 
-// SearchScopedNotes searches team business notes across active database targets
-// visible under the caller's live AccessScope and optional environmentId.
-func (r *DataDictionaryRepository) SearchScopedNotes(ctx context.Context, environmentID uint64, q string, limit int) ([]model.SchemaCatalogNote, error) {
-	if r == nil || r.db == nil {
+// SearchScopedNotes searches team business notes across the eligible
+// non-production SQL database targets visible under the caller's live
+// AccessScope and optional environmentId.
+func (r *DataDictionaryRepository) SearchScopedNotes(ctx context.Context, environmentID uint64, targetIDs []uint64, q string, limit int) ([]model.SchemaCatalogNote, error) {
+	if r == nil || r.db == nil || len(targetIDs) == 0 {
 		return []model.SchemaCatalogNote{}, nil
 	}
 	q = strings.TrimSpace(q)
@@ -150,14 +155,25 @@ func (r *DataDictionaryRepository) SearchScopedNotes(ctx context.Context, enviro
 		LEFT JOIN users u ON u.id = n.updated_by_user_id
 		WHERE r.resource_type = 'database_instance'
 		  AND r.archived_at IS NULL
+		  AND e.tier IN ('staging', 'development', 'test')
+		  AND COALESCE(NULLIF(LOWER(p.engine), ''), NULLIF(LOWER(r.resource_subtype), ''), '') IN ('mysql', 'tidb', 'postgresql')
+		  AND n.resource_id IN (` + buildInClause(len(targetIDs)) + `)
 		  AND (
-			LOWER(n.business_note) LIKE ? ESCAPE '\\'
-			OR LOWER(CAST(n.tags_json AS CHAR)) LIKE ? ESCAPE '\\'
-			OR LOWER(n.table_name) LIKE ? ESCAPE '\\'
-			OR LOWER(n.column_name) LIKE ? ESCAPE '\\'
+			LOWER(n.business_note) LIKE LOWER(?) ESCAPE '\\'
+			OR EXISTS (
+				SELECT 1
+				FROM JSON_TABLE(n.tags_json, '$[*]' COLUMNS (tag VARCHAR(128) PATH '$')) jt
+				WHERE LOWER(jt.tag) LIKE LOWER(?) ESCAPE '\\'
+			)
+			OR LOWER(n.table_name) LIKE LOWER(?) ESCAPE '\\'
+			OR LOWER(n.column_name) LIKE LOWER(?) ESCAPE '\\'
 		  )
 	`
-	args := []any{pattern, pattern, pattern, pattern}
+	args := make([]any, 0, len(targetIDs)+8)
+	for _, id := range targetIDs {
+		args = append(args, id)
+	}
+	args = append(args, pattern, pattern, pattern, pattern)
 	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
 		query += " AND (" + pred + ")"
 		args = append(args, predArgs...)
@@ -550,7 +566,21 @@ func (r *DataDictionaryRepository) UpsertFavorite(
 		return model.FavoriteTable{}, err
 	}
 
-	// Lock caller's favorite rows so count check + insert stays race-free.
+	// Lock the stable caller user row first to serialize concurrent favorite
+	// mutations for this operator. At zero existing favorites, locking only
+	// user_favorite_tables acquires compatible InnoDB gap locks that deadlock
+	// when two concurrent first-star transactions both try to INSERT.
+	var lockedUserID uint64
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM users WHERE id = ? FOR UPDATE`, userID).Scan(&lockedUserID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return model.FavoriteTable{}, fmt.Errorf("lock user %d for favorite upsert: user not found", userID)
+		}
+		return model.FavoriteTable{}, fmt.Errorf("lock user %d for favorite upsert: %w", userID, err)
+	}
+
+	// Perform a locking current read of caller's favorite rows so count check
+	// and idempotent membership detection see committed rows after waiting on
+	// the user row lock.
 	rows, err := tx.QueryContext(ctx, `
 		SELECT resource_id, database_name, schema_name, table_name, created_at
 		FROM user_favorite_tables
@@ -639,6 +669,8 @@ func (r *DataDictionaryRepository) UpsertFavorite(
 }
 
 // DeleteFavorite removes one of userID's own starred tables (idempotent).
+// Intentionally caller-isolated without a live AccessScope join on resources so
+// operators can always clean up hidden or out-of-scope favorites idempotently.
 func (r *DataDictionaryRepository) DeleteFavorite(ctx context.Context, userID uint64, key model.FavoriteTableDeleteKey) error {
 	if r == nil || r.db == nil {
 		return errors.New("data dictionary repository db is nil")

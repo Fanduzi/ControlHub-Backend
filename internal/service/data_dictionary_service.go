@@ -23,7 +23,7 @@ var (
 // QuerySchemaService.SearchCatalog to enrich live schema matches and merge
 // matching team business notes without coupling to mutation paths.
 type DataDictionaryCatalogReader interface {
-	SearchScopedNotes(ctx context.Context, environmentID uint64, query string, limit int) ([]model.SchemaCatalogNote, error)
+	SearchScopedNotes(ctx context.Context, environmentID uint64, targetIDs []uint64, query string, limit int) ([]model.SchemaCatalogNote, error)
 	ListNotesForTargets(ctx context.Context, targetIDs []uint64) ([]model.SchemaCatalogNote, error)
 	ListFavoriteTableKeysForUser(ctx context.Context, userID uint64) (map[model.TableIdentityKey]bool, error)
 }
@@ -331,7 +331,7 @@ func (s *DataDictionaryService) GetERGraph(
 		}
 	}
 
-	edges := InferEREdges(engine, snap.Schema, snap.Nodes, snap.PhysicalEdges)
+	edges := InferEREdges(engine, snap.Database, snap.Schema, snap.Nodes, snap.PhysicalEdges)
 	if edges == nil {
 		edges = []model.ERGraphEdge{}
 	}
