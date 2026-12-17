@@ -33,6 +33,7 @@ func (r *DBHealthDigestRepository) AggregateDigest(
 	lookbackHours int,
 	topLimit int,
 	excludeProduction bool,
+	includeSlowQueries bool,
 	now time.Time,
 ) (model.DBHealthDigestSummary, error) {
 	if r == nil || r.db == nil {
@@ -50,9 +51,12 @@ func (r *DBHealthDigestRepository) AggregateDigest(
 	if err != nil {
 		return model.DBHealthDigestSummary{}, err
 	}
-	topSlow, err := r.loadTopSlowQueries(ctx, cutoff, topLimit, excludeProduction)
-	if err != nil {
-		return model.DBHealthDigestSummary{}, err
+	topSlow := []model.DBHealthDigestSlowQuery{}
+	if includeSlowQueries {
+		topSlow, err = r.loadTopSlowQueries(ctx, cutoff, topLimit, excludeProduction)
+		if err != nil {
+			return model.DBHealthDigestSummary{}, err
+		}
 	}
 	openIncidents, err := r.countOpenDBIncidents(ctx, excludeProduction)
 	if err != nil {
@@ -239,6 +243,9 @@ func (r *DBHealthDigestRepository) loadTopSlowQueries(
 	topLimit int,
 	excludeProduction bool,
 ) ([]model.DBHealthDigestSlowQuery, error) {
+	if topLimit <= 0 {
+		return []model.DBHealthDigestSlowQuery{}, nil
+	}
 	query := `
 		SELECT sq.resource_id,
 		       COALESCE(r.display_name, ''),
@@ -250,13 +257,14 @@ func (r *DBHealthDigestRepository) loadTopSlowQueries(
 		       sq.total_latency_ms,
 		       sq.avg_latency_ms,
 		       sq.max_latency_ms,
-		       sq.delta_total_latency_ms,
+		       sq.window_delta_total_latency_ms,
 		       sq.full_scan_count,
 		       sq.captured_at
 		FROM (
 			SELECT s.resource_id, s.target_generation, s.engine, s.schema_name, s.digest, s.digest_text,
 			       s.count_star, s.total_latency_ms, s.avg_latency_ms, s.max_latency_ms,
-			       s.delta_total_latency_ms, s.full_scan_count, s.captured_at, s.id,
+			       SUM(s.delta_total_latency_ms) OVER (PARTITION BY s.resource_id, s.target_generation, s.schema_name, s.digest) AS window_delta_total_latency_ms,
+			       s.full_scan_count, s.captured_at, s.id,
 			       ROW_NUMBER() OVER (PARTITION BY s.resource_id, s.target_generation, s.schema_name, s.digest ORDER BY s.captured_at DESC, s.id DESC) AS rn
 			FROM db_slow_query_snapshots s
 			WHERE s.captured_at >= ?
@@ -274,7 +282,7 @@ func (r *DBHealthDigestRepository) loadTopSlowQueries(
 	if excludeProduction {
 		query += " AND e.tier IS NOT NULL AND e.tier <> 'production'"
 	}
-	query += " ORDER BY COALESCE(sq.delta_total_latency_ms, sq.total_latency_ms) DESC, sq.total_latency_ms DESC, sq.id DESC LIMIT ?"
+	query += " ORDER BY CASE WHEN sq.window_delta_total_latency_ms IS NOT NULL THEN 0 ELSE 1 END ASC, COALESCE(sq.window_delta_total_latency_ms, 0) DESC, sq.total_latency_ms DESC, sq.id DESC LIMIT ?"
 	args = append(args, topLimit)
 
 	rows, err := r.db.QueryContext(ctx, query, args...)
@@ -418,42 +426,6 @@ func (r *DBHealthDigestRepository) loadPendingApprovals(ctx context.Context, exc
 
 	out.TotalPending = out.PendingChanges + out.PendingDataExports + out.PendingQueryAccessRequests
 	return out, nil
-}
-
-// EnqueueDBHealthDigestEvent writes one db.health_digest event durably into
-// ops_event_outbox for multi-channel webhook fan-out.
-func (r *DBHealthDigestRepository) EnqueueDBHealthDigestEvent(
-	ctx context.Context,
-	jobID uint64,
-	teamID *uint64,
-	dedupeKey string,
-	payloadJSON string,
-) error {
-	if r == nil || r.db == nil {
-		return nil
-	}
-	tx, err := r.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin enqueue db health digest tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	if err := insertOutboxEventWithTypeTx(
-		ctx, tx,
-		"db_health_digest",
-		model.WebhookEventDBHealthDigest,
-		jobID,
-		1,
-		dedupeKey,
-		teamID,
-		payloadJSON,
-	); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit enqueue db health digest tx: %w", err)
-	}
-	return nil
 }
 
 func digestStatusSeverityRank(status string) int {

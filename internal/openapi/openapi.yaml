@@ -4841,11 +4841,14 @@ paths:
       summary: Scan table/column metadata to detect sensitive columns and exposed raw policies
       operationId: discoverDisclosurePolicies
       description: >
-        v1.10.0 Wave 1. Admin-only zero-row-read metadata classification across
-        MySQL/TiDB and PostgreSQL catalogs cross-referenced with live
+        Admin-only zero-row-read metadata classification across MySQL/TiDB and
+        PostgreSQL catalogs enriched with team Data Dictionary business notes and
+        tags (schema_catalog_notes) and cross-referenced with live
         query_result_disclosure_policies. Classifies sensitive columns into
-        exposed_raw (actionable tightening), unconfigured_blocked (informational),
-        or already_masked, and records a counts-only audit event.
+        exposed_raw (actionable tightening or policy deletion), unconfigured_blocked
+        (opt-in bulk masking when the column satisfies canonical engine-specific
+        policy identifier rules), or already_masked, and records a counts-only
+        audit event.
       security:
         - bearerAuth: []
       requestBody:
@@ -4905,14 +4908,17 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
   /admin/query-disclosure-policies/apply-suggestions:
     post:
-      summary: Atomically tighten selected exposed_raw disclosure policies
+      summary: Atomically tighten exposed_raw policies or opt-in mask unconfigured_blocked columns
       operationId: applyDisclosureDiscoverySuggestions
       description: >
-        v1.10.0 Wave 1. Admin-only tightening-only batch transition. Re-scans live
-        metadata, verifies expectedScanSha256, locks selected existing exposed_raw
-        policy rows in deterministic ID order FOR UPDATE, and transitions them to
-        masked_no_copy or deletes them back to the fail-closed absent/blocked state.
-        Unconfigured columns stay absent and are never bulk-created.
+        Admin-only tightening and opt-in masking batch transition. Re-scans live
+        metadata and Data Dictionary annotations, verifies expectedScanSha256
+        (invalidated by policy, schema, or annotation drift), locks existing
+        selected exposed_raw policy rows FOR UPDATE to tighten them to
+        masked_no_copy or delete them back to fail-closed absent/blocked, and
+        optionally inserts explicit masked_no_copy policies for selected
+        actionable unconfigured_blocked columns (policyId omitted or 0, counted
+        in createdMaskedCount). Never widens any column to raw_copy_allowed.
       security:
         - bearerAuth: []
       requestBody:
@@ -8720,12 +8726,15 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
   /admin/webhooks/{id}/test:
     post:
-      summary: Send a synchronous test ping to a governance webhook
+      summary: Send a synchronous test ping or synthetic preview card to a governance webhook
       description: >
-        Dispatches a single signed webhook.test delivery using the stored
-        encrypted secret and returns the structured outcome (delivered,
-        httpStatus, latencyMs, errorCode). Requires a fresh administrator
-        operator session.
+        Dispatches a single signed test delivery using the stored encrypted
+        secret and returns the structured outcome (delivered, httpStatus,
+        latencyMs, errorCode). An empty request body defaults to webhook.test;
+        callers may optionally pass eventType (webhook.test,
+        data_export.submitted, or db.health_digest) to preview synthetic
+        non-actionable channel cards. Requires a fresh administrator operator
+        session.
       operationId: testGovernanceWebhook
       security:
         - bearerAuth: []
@@ -8737,6 +8746,12 @@ paths:
             type: integer
             format: int64
             minimum: 1
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GovernanceWebhookTestRequest"
       responses:
         "200":
           description: Test delivery outcome
@@ -15875,6 +15890,12 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "401":
           description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Machine credentials are not permitted on human operator preview routes (machine_scope_denied)
           content:
             application/json:
               schema:
@@ -26727,6 +26748,17 @@ components:
           format: int64
           minimum: 1
           nullable: true
+    GovernanceWebhookTestRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        eventType:
+          type: string
+          enum: [webhook.test, data_export.submitted, db.health_digest]
+          description: >
+            Optional event type to preview. Omit or pass webhook.test for a
+            standard ping; pass data_export.submitted or db.health_digest to
+            deliver a synthetic non-actionable preview card.
     GovernanceWebhookTestResult:
       type: object
       required: [delivered, httpStatus, latencyMs, deliveryId]
@@ -32010,6 +32042,10 @@ components:
         configJson:
           type: object
           additionalProperties: true
+          description: >
+            Job-kind-specific closed configuration object. For db_health_digest,
+            supports optional integer lookbackHours (1..168, default 24) and
+            topLimit (1..10, default 5).
     ScheduledJobPatchRequest:
       type: object
       additionalProperties: false
@@ -32038,6 +32074,10 @@ components:
         configJson:
           type: object
           additionalProperties: true
+          description: >
+            Job-kind-specific closed configuration object. For db_health_digest,
+            supports optional integer lookbackHours (1..168, default 24) and
+            topLimit (1..10, default 5).
     ScheduledJobRun:
       type: object
       additionalProperties: false

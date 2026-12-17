@@ -104,7 +104,11 @@ func TestOpsMetrics_PreSeeded_ClosedEnum_And_KMSHistogram(t *testing.T) {
 	reg.RecordTeamSnippet("deleted", "postgresql")
 	reg.RecordTeamSnippet("evil_action", "tidb")
 	reg.RecordSchedulerRun("db_diagnostics_sweep", "succeeded", 400*time.Millisecond)
+	reg.RecordSchedulerRun("db_health_digest", "succeeded", 320*time.Millisecond)
+	reg.RecordSchedulerRun("db_health_digest", "failed", 80*time.Millisecond)
 	reg.RecordOutboxEvent("db_remediation", "delivered")
+	reg.RecordOutboxEvent("db_health_digest", "delivered")
+	reg.RecordOutboxEvent("data_export_ticket", "dead_letter")
 	reg.RecordDBDiagPoll("postgresql", "healthy", 120*time.Millisecond)
 	reg.RecordDBDiagPoll("mysql", "critical", 850*time.Millisecond)
 	reg.RecordDBDiagPoll("oracle_evil", "evil_outcome", time.Millisecond)
@@ -173,7 +177,14 @@ func TestOpsMetrics_PreSeeded_ClosedEnum_And_KMSHistogram(t *testing.T) {
 		`controlhub_team_snippets_total{action="updated",engine="clickhouse"} 1`,
 		`controlhub_team_snippets_total{action="deleted",engine="postgresql"} 1`,
 		`controlhub_scheduler_runs_total{job_kind="db_diagnostics_sweep",result="succeeded"} 1`,
+		`controlhub_scheduler_runs_total{job_kind="db_health_digest",result="succeeded"} 1`,
+		`controlhub_scheduler_runs_total{job_kind="db_health_digest",result="failed"} 1`,
+		`controlhub_scheduler_run_duration_seconds_count{job_kind="db_health_digest"} 2`,
+		`controlhub_scheduler_run_duration_seconds_bucket{job_kind="db_health_digest",le="0.5"} 2`,
+		`controlhub_scheduler_run_duration_seconds_bucket{job_kind="db_health_digest",le="0.1"} 1`,
 		`controlhub_outbox_events_total{aggregate_type="db_remediation",result="delivered"} 1`,
+		`controlhub_outbox_events_total{aggregate_type="db_health_digest",result="delivered"} 1`,
+		`controlhub_outbox_events_total{aggregate_type="data_export_ticket",result="dead_letter"} 1`,
 		`controlhub_db_diagnostics_polls_total{engine="postgresql",outcome="healthy"} 1`,
 		`controlhub_db_diagnostics_polls_total{engine="mysql",outcome="critical"} 1`,
 		`controlhub_db_diagnostics_poll_duration_seconds_count{engine="postgresql"} 1`,

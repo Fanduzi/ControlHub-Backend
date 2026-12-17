@@ -41,6 +41,14 @@ func signDingTalkForTest(secret, tsMs string) string {
 	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
 }
 
+func signDingTalkBodyForTest(secret, tsMs string, body []byte) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte(tsMs))
+	_, _ = mac.Write([]byte("."))
+	_, _ = mac.Write(body)
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
 func encryptWeComForTest(t *testing.T, aesKeyBytes []byte, plaintext []byte, corpID string) (encodingAESKey, encryptB64 string) {
 	t.Helper()
 	encodingAESKey = strings.TrimRight(base64.StdEncoding.EncodeToString(aesKeyBytes), "=")
@@ -230,7 +238,7 @@ func TestVerifyAndParseIMCallback_AllFourProviders(t *testing.T) {
 		}
 	})
 
-	t.Run("dingtalk ms timestamp + base64 HMAC + disallowed actions rejected", func(t *testing.T) {
+	t.Run("dingtalk requires signed raw body + rejects timestamp-only and disallowed actions", func(t *testing.T) {
 		secret := "ding-app-secret-01"
 		body, _ := json.Marshal(map[string]any{
 			"corpId":     "ding_corp_1",
@@ -242,16 +250,33 @@ func TestVerifyAndParseIMCallback_AllFourProviders(t *testing.T) {
 				"action":     "approve",
 			},
 		})
-		headers := IMCallbackHeaders{
+		// Timestamp-only DingTalk headers (without X-ControlHub-Body-Signature) MUST be rejected!
+		tsOnlyHeaders := IMCallbackHeaders{
 			DingTalkTimestamp: tsMs,
 			DingTalkSign:      signDingTalkForTest(secret, tsMs),
 		}
+		if _, err := VerifyAndParseIMCallback(model.IMProviderDingTalk, secret, "", "ding_corp_1", tsOnlyHeaders, body, now); !errors.Is(err, ErrIMCallbackUnauthorized) {
+			t.Fatalf("dingtalk timestamp-only callback err = %v, want ErrIMCallbackUnauthorized", err)
+		}
+
+		// Valid timestamp + sign + body signature succeeds.
+		headers := IMCallbackHeaders{
+			DingTalkTimestamp:     tsMs,
+			DingTalkSign:          signDingTalkForTest(secret, tsMs),
+			DingTalkBodySignature: signDingTalkBodyForTest(secret, tsMs, body),
+		}
 		got, err := VerifyAndParseIMCallback(model.IMProviderDingTalk, secret, "", "ding_corp_1", headers, body, now)
 		if err != nil {
-			t.Fatalf("dingtalk valid callback: %v", err)
+			t.Fatalf("dingtalk valid signed-body callback: %v", err)
 		}
 		if got.ExternalUserID != "dt_user_7" || got.EntityID != 77 || got.Action != model.IMCallbackActionApprove {
 			t.Fatalf("unexpected dingtalk parsed: %+v", got)
+		}
+
+		// Tampering body bytes while reusing valid timestamp+sign+original body sig MUST fail!
+		tamperedBody := bytes.Replace(body, []byte(`"entityId":77`), []byte(`"entityId":88`), 1)
+		if _, err := VerifyAndParseIMCallback(model.IMProviderDingTalk, secret, "", "ding_corp_1", headers, tamperedBody, now); !errors.Is(err, ErrIMCallbackUnauthorized) {
+			t.Fatalf("dingtalk tampered body err = %v, want ErrIMCallbackUnauthorized", err)
 		}
 
 		// Disallowed mutating/dispatch actions via IM MUST return ErrIMCallbackProductionForbidden!
@@ -266,7 +291,12 @@ func TestVerifyAndParseIMCallback_AllFourProviders(t *testing.T) {
 					"action":     forbiddenAction,
 				},
 			})
-			if _, err := VerifyAndParseIMCallback(model.IMProviderDingTalk, secret, "", "ding_corp_1", headers, badBody, now); !errors.Is(err, ErrIMCallbackProductionForbidden) {
+			badHeaders := IMCallbackHeaders{
+				DingTalkTimestamp:     tsMs,
+				DingTalkSign:          signDingTalkForTest(secret, tsMs),
+				DingTalkBodySignature: signDingTalkBodyForTest(secret, tsMs, badBody),
+			}
+			if _, err := VerifyAndParseIMCallback(model.IMProviderDingTalk, secret, "", "ding_corp_1", badHeaders, badBody, now); !errors.Is(err, ErrIMCallbackProductionForbidden) {
 				t.Fatalf("action %q err = %v, want ErrIMCallbackProductionForbidden", forbiddenAction, err)
 			}
 		}
@@ -286,16 +316,17 @@ func FuzzVerifyAndParseIMCallback(f *testing.F) {
 	f.Fuzz(func(t *testing.T, providerIdx uint8, secret, tenant, ts, nonce string, rawBody []byte) {
 		p := providers[int(providerIdx)%len(providers)]
 		h := IMCallbackHeaders{
-			ContentType:        "application/x-www-form-urlencoded",
-			SlackTimestamp:     ts,
-			SlackSignature:     signSlackForTest(secret, ts, rawBody),
-			LarkTimestamp:      ts,
-			LarkNonce:          nonce,
-			LarkSignature:      signFeishuForTest(secret, ts, nonce, rawBody),
-			WeComHMACTimestamp: ts,
-			WeComHMACNonce:     nonce,
-			DingTalkTimestamp:  ts,
-			DingTalkSign:       signDingTalkForTest(secret, ts),
+			ContentType:           "application/x-www-form-urlencoded",
+			SlackTimestamp:        ts,
+			SlackSignature:        signSlackForTest(secret, ts, rawBody),
+			LarkTimestamp:         ts,
+			LarkNonce:             nonce,
+			LarkSignature:         signFeishuForTest(secret, ts, nonce, rawBody),
+			WeComHMACTimestamp:    ts,
+			WeComHMACNonce:        nonce,
+			DingTalkTimestamp:     ts,
+			DingTalkSign:          signDingTalkForTest(secret, ts),
+			DingTalkBodySignature: signDingTalkBodyForTest(secret, ts, rawBody),
 		}
 		_, _ = VerifyAndParseIMCallback(p, secret, secret, tenant, h, rawBody, now)
 	})

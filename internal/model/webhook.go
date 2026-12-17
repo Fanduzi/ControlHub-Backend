@@ -1,6 +1,10 @@
 package model
 
-import "time"
+import (
+	"fmt"
+	"strings"
+	"time"
+)
 
 // Supported governance webhook event types (closed allowlist).
 const (
@@ -230,6 +234,38 @@ type GovernanceWebhookDelivery struct {
 // GovernanceWebhookDeliveryListResponse wraps paginated webhook delivery logs.
 type GovernanceWebhookDeliveryListResponse struct {
 	Items []GovernanceWebhookDelivery `json:"items"`
+}
+
+// GovernanceWebhookTestRequest is the optional request body for
+// POST /admin/webhooks/{id}/test allowing operators to preview synthetic
+// non-actionable cards for supported test event types.
+type GovernanceWebhookTestRequest struct {
+	EventType string `json:"eventType,omitempty"`
+}
+
+// SupportedGovernanceWebhookTestEventTypes returns the closed allowlist of
+// event types accepted by POST /admin/webhooks/{id}/test.
+func SupportedGovernanceWebhookTestEventTypes() []string {
+	return []string{
+		WebhookEventTestPing,
+		WebhookEventDataExportSubmitted,
+		WebhookEventDBHealthDigest,
+	}
+}
+
+// NormalizeGovernanceWebhookTestEventType validates an optional eventType for
+// POST /admin/webhooks/{id}/test, defaulting empty input to webhook.test.
+func NormalizeGovernanceWebhookTestEventType(raw string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return WebhookEventTestPing, nil
+	}
+	switch v {
+	case WebhookEventTestPing, WebhookEventDataExportSubmitted, WebhookEventDBHealthDigest:
+		return v, nil
+	default:
+		return "", fmt.Errorf("eventType must be one of webhook.test, data_export.submitted, or db.health_digest")
+	}
 }
 
 // GovernanceWebhookTestResult reports the outcome of POST /admin/webhooks/{id}/test.

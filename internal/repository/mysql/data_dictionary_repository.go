@@ -223,43 +223,88 @@ func (r *DataDictionaryRepository) ListNotesForTargets(ctx context.Context, targ
 	return r.scanNotesQuery(ctx, query, args...)
 }
 
-// ListColumnNotesByScope fetches team column-level business notes for one exact
-// (targetResourceID, database, schema) scope visible under live AccessScope.
+const noteScopeBatchTableSize = 50
+
+// ListColumnNotesByScope fetches all team column-level business notes for the
+// bounded set of scanned tables within one exact (targetResourceID, database,
+// schema) scope visible under live AccessScope. Tables are queried in IN(...)
+// batches of 50 without any arbitrary row cap so scopes with >2,000 notes are
+// never silently truncated.
 func (r *DataDictionaryRepository) ListColumnNotesByScope(
 	ctx context.Context,
 	targetResourceID uint64,
 	database, schema string,
+	tableNames []string,
 ) ([]model.SchemaCatalogNote, error) {
-	if r == nil || r.db == nil || targetResourceID == 0 || database == "" {
+	if r == nil || r.db == nil || targetResourceID == 0 || database == "" || len(tableNames) == 0 {
 		return []model.SchemaCatalogNote{}, nil
 	}
-	query := `
-		SELECT n.id, n.resource_id, r.display_name,
-		       COALESCE(NULLIF(LOWER(p.engine), ''), NULLIF(LOWER(r.resource_subtype), ''), '') AS engine,
-		       COALESCE(e.name, '') AS env_name,
-		       n.database_name, n.schema_name, n.table_name, n.column_name,
-		       n.business_note, n.tags_json, n.updated_by_user_id,
-		       COALESCE(u.display_name, '') AS updated_by_name,
-		       n.created_at, n.updated_at
-		FROM schema_catalog_notes n
-		JOIN resources r ON r.id = n.resource_id
-		LEFT JOIN resource_profiles_database_instance p ON p.resource_id = r.id
-		LEFT JOIN environments e ON e.id = r.environment_id
-		LEFT JOIN users u ON u.id = n.updated_by_user_id
-		WHERE r.resource_type = 'database_instance'
-		  AND r.archived_at IS NULL
-		  AND n.resource_id = ?
-		  AND n.database_name = ?
-		  AND n.schema_name = ?
-		  AND n.column_name <> ''
-	`
-	args := []any{targetResourceID, database, schema}
-	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
-		query += " AND (" + pred + ")"
-		args = append(args, predArgs...)
+	seen := make(map[string]struct{}, len(tableNames))
+	uniqueTables := make([]string, 0, len(tableNames))
+	for _, tbl := range tableNames {
+		if tbl == "" {
+			continue
+		}
+		if _, dup := seen[tbl]; dup {
+			continue
+		}
+		seen[tbl] = struct{}{}
+		uniqueTables = append(uniqueTables, tbl)
 	}
-	query += " ORDER BY n.table_name ASC, n.column_name ASC LIMIT 2000"
-	return r.scanNotesQuery(ctx, query, args...)
+	if len(uniqueTables) == 0 {
+		return []model.SchemaCatalogNote{}, nil
+	}
+
+	pred, predArgs, restricted := accessScopePredicate(ctx, "r")
+	out := make([]model.SchemaCatalogNote, 0)
+	for start := 0; start < len(uniqueTables); start += noteScopeBatchTableSize {
+		end := start + noteScopeBatchTableSize
+		if end > len(uniqueTables) {
+			end = len(uniqueTables)
+		}
+		chunk := uniqueTables[start:end]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+
+		query := `
+			SELECT n.id, n.resource_id, r.display_name,
+			       COALESCE(NULLIF(LOWER(p.engine), ''), NULLIF(LOWER(r.resource_subtype), ''), '') AS engine,
+			       COALESCE(e.name, '') AS env_name,
+			       n.database_name, n.schema_name, n.table_name, n.column_name,
+			       n.business_note, n.tags_json, n.updated_by_user_id,
+			       COALESCE(u.display_name, '') AS updated_by_name,
+			       n.created_at, n.updated_at
+			FROM schema_catalog_notes n
+			JOIN resources r ON r.id = n.resource_id
+			LEFT JOIN resource_profiles_database_instance p ON p.resource_id = r.id
+			LEFT JOIN environments e ON e.id = r.environment_id
+			LEFT JOIN users u ON u.id = n.updated_by_user_id
+			WHERE r.resource_type = 'database_instance'
+			  AND r.archived_at IS NULL
+			  AND n.resource_id = ?
+			  AND n.database_name = ?
+			  AND n.schema_name = ?
+			  AND n.table_name IN (` + placeholders + `)
+			  AND n.column_name <> ''
+		`
+		args := make([]any, 0, 3+len(chunk)+len(predArgs))
+		args = append(args, targetResourceID, database, schema)
+		for _, tbl := range chunk {
+			args = append(args, tbl)
+		}
+		if restricted {
+			query += " AND (" + pred + ")"
+			args = append(args, predArgs...)
+		}
+		query += " ORDER BY n.table_name ASC, n.column_name ASC"
+
+		batch, err := r.scanNotesQuery(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, batch...)
+	}
+	return out, nil
 }
 
 func (r *DataDictionaryRepository) scanNotesQuery(ctx context.Context, query string, args ...any) ([]model.SchemaCatalogNote, error) {

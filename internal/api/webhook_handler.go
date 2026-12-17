@@ -20,7 +20,7 @@ type webhookAPI interface {
 	Update(ctx context.Context, actor service.AuthenticatedUser, id uint64, input model.GovernanceWebhookUpdateInput) (model.GovernanceWebhook, error)
 	Delete(ctx context.Context, actor service.AuthenticatedUser, id uint64) error
 	RewrapAll(ctx context.Context, actor service.AuthenticatedUser) (model.QueryCredentialSecretRewrapResult, error)
-	TestPing(ctx context.Context, actor service.AuthenticatedUser, id uint64) (model.GovernanceWebhookTestResult, error)
+	TestPing(ctx context.Context, actor service.AuthenticatedUser, id uint64, eventType string) (model.GovernanceWebhookTestResult, error)
 	ListDeliveries(ctx context.Context, webhookID uint64, limit int) ([]model.GovernanceWebhookDelivery, error)
 	ReplayDelivery(ctx context.Context, actor service.AuthenticatedUser, webhookID, deliveryID uint64) (model.GovernanceWebhookDelivery, error)
 }
@@ -43,6 +43,9 @@ var (
 		"payloadFormat": nil,
 		"isActive":      nil,
 		"teamId":        nil,
+	}
+	testWebhookAllowedFields = map[string][]string{
+		"eventType": nil,
 	}
 )
 
@@ -181,12 +184,14 @@ func handleTestWebhook(svc webhookAPI) http.HandlerFunc {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
 		}
-		var empty struct{}
-		if err := decodeStrictUserAdminBody(r, true, emptyBodyAllowedFields, &empty); err != nil {
+		var req model.GovernanceWebhookTestRequest
+		if err := decodeStrictUserAdminBody(r, true, testWebhookAllowedFields, &req,
+			nullScalarField{"eventType", "string"},
+		); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
 		}
-		result, err := svc.TestPing(r.Context(), actor, id)
+		result, err := svc.TestPing(r.Context(), actor, id, req.EventType)
 		if err != nil {
 			writeWebhookError(w, err)
 			return

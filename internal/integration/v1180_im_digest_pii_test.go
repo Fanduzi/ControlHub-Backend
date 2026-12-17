@@ -5,7 +5,9 @@ package integration
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -310,17 +312,21 @@ func TestV1180IMDigestAndPIIDiscoveryMySQL(t *testing.T) {
 	qarRepo := mysql.NewQueryAccessRequestRepository(db)
 	qarSvc := service.NewQueryAccessRequestService(qarRepo, qarRepo, wallClock{}).
 		WithDisclosurePolicyReader(discRepo)
+	imApprovalRepo := mysql.NewIMApprovalRepository(db)
 	imCallbackSvc := service.NewIMCallbackService(
 		mysql.NewIMCallbackRepository(db),
-		mysql.NewIMApprovalRepository(db),
+		imApprovalRepo,
 		userRepo,
 		mysql.NewAlertIngestRateLimitRepository(db),
 		kr,
 		wallClock{},
 	)
-	dbHealthDigestSvc := service.NewDBHealthDigestService(mysql.NewDBHealthDigestRepository(db), wallClock{})
-	schedJobSvc := service.NewScheduledJobService(mysql.NewScheduledJobRepository(db), wallClock{})
+	digestRepo := mysql.NewDBHealthDigestRepository(db)
+	dbHealthDigestSvc := service.NewDBHealthDigestService(digestRepo, wallClock{})
+	schedRepo := mysql.NewScheduledJobRepository(db)
+	schedJobSvc := service.NewScheduledJobService(schedRepo, wallClock{})
 	schedExecutors := service.NewSchedulerExecutors(service.SchedulerExecutorsOptions{
+		ScopeResolver:     schedRepo,
 		DBHealthDigestSvc: dbHealthDigestSvc,
 		Clock:             wallClock{},
 	})
@@ -480,10 +486,21 @@ func TestV1180IMDigestAndPIIDiscoveryMySQL(t *testing.T) {
 			}
 			return ticket.ID
 		}
-		stgExport1ID := createExport(editorToken, stgTargetID, "Staging export 1 for IM approval")
+		stgExport1ID := createExport(editorToken, stgTargetID, "Staging export 1 for IM approval: SELECT ssn FROM vip_users WHERE card='4111-9999'")
 		stgExport2ID := createExport(editorToken, stgTargetID, "Staging export 2 for IM rejection")
 		prodExportID := createExport(editorToken, prodTargetID, "Production export must stay console MFA only")
 		adminSelfExportID := createExport(adminToken, stgTargetID, "Admin self-requested export must forbid self-approval")
+
+		// P1 #3 regression: persisted ops_event_outbox JSON MUST NOT leak raw SQL or free-text justification!
+		var persistedExportOutbox string
+		if err := db.QueryRow(`SELECT payload_json FROM ops_event_outbox WHERE event_type = 'data_export.submitted' AND aggregate_id = ? LIMIT 1`, stgExport1ID).Scan(&persistedExportOutbox); err != nil {
+			t.Fatalf("read data_export.submitted outbox payload: %v", err)
+		}
+		for _, secretTok := range []string{"SELECT", "vip_users", "4111-9999", "Staging export 1"} {
+			if strings.Contains(persistedExportOutbox, secretTok) {
+				t.Fatalf("ops_event_outbox data_export.submitted leaked %q: %s", secretTok, persistedExportOutbox)
+			}
+		}
 
 		// Verify ops_event_outbox captured data_export.submitted and outboxWorker delivers live Console URLs (zero controlhub://).
 		if _, err := outboxWorker.ProcessOnce(context.Background()); err != nil {
@@ -493,6 +510,12 @@ func TestV1180IMDigestAndPIIDiscoveryMySQL(t *testing.T) {
 		slackPayloads := strings.Join(capturedWebhooks["/slack"], "\n")
 		dingPayloads := strings.Join(capturedWebhooks["/dingtalk"], "\n")
 		capturedMu.Unlock()
+
+		for _, secretTok := range []string{"SELECT", "vip_users", "4111-9999", "Staging export 1"} {
+			if strings.Contains(slackPayloads, secretTok) || strings.Contains(dingPayloads, secretTok) {
+				t.Fatalf("outbound webhook card leaked raw SQL or justification token %q", secretTok)
+			}
+		}
 
 		wantExportLink := fmt.Sprintf("https://console.v1180.example/query/exports?ticketId=%d", stgExport1ID)
 		if !strings.Contains(slackPayloads, `"action_id":"controlhub_approve"`) || !strings.Contains(slackPayloads, wantExportLink) {
@@ -573,6 +596,101 @@ func TestV1180IMDigestAndPIIDiscoveryMySQL(t *testing.T) {
 		if err := db.QueryRow(`SELECT status FROM query_access_requests WHERE id = ?`, stgExportExcID).Scan(&status); err != nil || status != "approved" {
 			t.Fatalf("stgExportExcID status = %q err=%v, want approved", status, err)
 		}
+
+		// P1 #4 regression: two-transaction live MySQL race proving a concurrent
+		// inventory reassignment from staging -> production serializes on resources
+		// FOR UPDATE and prevents an out-of-policy IM approval commit for BOTH
+		// data_export_ticket and query_access_request!
+		t.Run("concurrent staging-to-production resource reassignment blocks IM approval", func(t *testing.T) {
+			raceTargetID := createDBTarget("v1180-race-stg", "Race Staging MySQL", stgEnvID, ownerID, "V1180_STG_MYSQL")
+			for _, col := range []string{"id", "plain_code"} {
+				if _, err := discRepo.Insert(context.Background(), model.ResultDisclosurePolicyUpsertRequest{
+					TargetResourceID: raceTargetID, DatabaseName: liveDemoDB, SchemaName: "",
+					ObjectName: "member_ext", ColumnName: col, Mode: model.ResultDisclosureRawCopyAllowed,
+				}); err != nil {
+					t.Fatalf("insert disclosure policy %s for race target: %v", col, err)
+				}
+			}
+			expRec := doWave2JSON(t, router, http.MethodPost, "/data-exports", editorToken, map[string]any{
+				"targetResourceId": raceTargetID,
+				"databaseName":     liveDemoDB,
+				"statement":        "SELECT id, plain_code FROM member_ext LIMIT 10",
+				"format":           "csv",
+				"maxRows":          500,
+				"reason":           "Race export ticket",
+			})
+			if expRec.Code != http.StatusCreated {
+				t.Fatalf("POST /data-exports (race) = %d %s", expRec.Code, expRec.Body.String())
+			}
+			var raceTicket model.DataExportTicket
+			if err := json.Unmarshal(expRec.Body.Bytes(), &raceTicket); err != nil {
+				t.Fatalf("decode race export ticket: %v", err)
+			}
+			raceExportID := raceTicket.ID
+			raceQARID := insertRevealQAR(raceTargetID, string(model.QueryAccessRequestKindDisclosureReveal))
+			adminActor := service.AuthenticatedUser{
+				ID:          adminID,
+				Role:        "admin",
+				AccessMode:  model.AccessModeGlobal,
+				AccessScope: model.UnrestrictedAccessScope(),
+			}
+			auditCtx := service.IMApprovalAuditContext{Provider: "slack", CallbackConfigID: slackCfg.ID, ExternalUserIDHash: "racehash"}
+
+			// Tx1 acquires FOR UPDATE lock on resources and reassigns raceTargetID -> production (uncommitted).
+			txReassign, err := db.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+			if err != nil {
+				t.Fatalf("begin txReassign: %v", err)
+			}
+			defer func() { _ = txReassign.Rollback() }()
+			var lockedResID uint64
+			if err := txReassign.QueryRow(`SELECT id FROM resources WHERE id = ? FOR UPDATE`, raceTargetID).Scan(&lockedResID); err != nil {
+				t.Fatalf("lock raceTargetID FOR UPDATE: %v", err)
+			}
+			if _, err := txReassign.Exec(`UPDATE resources SET environment_id = ? WHERE id = ?`, prodEnvID, raceTargetID); err != nil {
+				t.Fatalf("reassign raceTargetID to prod: %v", err)
+			}
+
+			// Tx2a (IM data export approval) and Tx2b (IM query access approval) MUST block until Tx1 commits,
+			// then observe tier='production' and fail with ErrIMCallbackProductionForbidden!
+			exportErrCh := make(chan error, 1)
+			go func() {
+				_, dErr := imApprovalRepo.ProcessIMDataExportDecision(context.Background(), adminActor, raceExportID, model.IMCallbackActionApprove, "race", auditCtx, time.Now().UTC())
+				exportErrCh <- dErr
+			}()
+			qarErrCh := make(chan error, 1)
+			go func() {
+				_, qErr := imApprovalRepo.ProcessIMQueryAccessDecision(context.Background(), adminActor, raceQARID, model.IMCallbackActionApprove, "race", auditCtx, time.Now().UTC())
+				qarErrCh <- qErr
+			}()
+
+			select {
+			case err := <-exportErrCh:
+				t.Fatalf("IM data export approval did not serialize on resources FOR UPDATE lock (finished before reassignment commit): err=%v", err)
+			case err := <-qarErrCh:
+				t.Fatalf("IM query access approval did not serialize on resources FOR UPDATE lock (finished before reassignment commit): err=%v", err)
+			case <-time.After(150 * time.Millisecond):
+				// Expected: both IM decision transactions are blocked waiting for Tx1's X-lock on resources.
+			}
+
+			if err := txReassign.Commit(); err != nil {
+				t.Fatalf("commit txReassign: %v", err)
+			}
+
+			if dErr := <-exportErrCh; !errors.Is(dErr, service.ErrIMCallbackProductionForbidden) {
+				t.Fatalf("concurrent data export IM decision err = %v, want ErrIMCallbackProductionForbidden", dErr)
+			}
+			if qErr := <-qarErrCh; !errors.Is(qErr, service.ErrIMCallbackProductionForbidden) {
+				t.Fatalf("concurrent query access IM decision err = %v, want ErrIMCallbackProductionForbidden", qErr)
+			}
+
+			var exportSt, qarSt string
+			if err := db.QueryRow(`SELECT status FROM data_export_requests WHERE id = ?`, raceExportID).Scan(&exportSt); err != nil || exportSt != model.DataExportStatusPendingApproval {
+				t.Fatalf("raceExportID status = %q err=%v, want pending_approval", exportSt, err)
+			}
+			if err := db.QueryRow(`SELECT status FROM query_access_requests WHERE id = ?`, raceQARID).Scan(&qarSt); err != nil || qarSt != "pending" {
+				t.Fatalf("raceQARID status = %q err=%v, want pending", qarSt, err)
+			}
+		})
 	})
 
 	// =========================================================================
@@ -615,13 +733,30 @@ func TestV1180IMDigestAndPIIDiscoveryMySQL(t *testing.T) {
 		seedDiagTarget(stgTargetID, "warning", &warnLag, nil, nil)
 		seedDiagTarget(outsideTargetID, "healthy", nil, nil, nil)
 
+		// Seed multi-snapshot slow-query series covering P2 #9 ranking semantics:
+		//   digest_v1180_hot: single interval delta=42000 (rank #1)
+		//   rank_A: 9000 then 1 => in-window sum 9001 (rank #2)
+		//   rank_B: 20 then 20 => in-window sum 40 (rank #3)
+		//   rank_C: 80000 baseline-only (delta=NULL) => ranked behind measured intervals (rank #4)
 		mustExec(t, db, `
 			INSERT INTO db_slow_query_snapshots (
 				resource_id, target_generation, engine, captured_at, schema_name, digest, digest_text,
 				count_star, total_latency_ms, avg_latency_ms, max_latency_ms, delta_total_latency_ms, full_scan_count
-			) VALUES (?, 1, 'mysql', ?, 'crm', 'digest_v1180_hot', 'SELECT * FROM member_ext WHERE ext_1 = ?',
-			          450, 128500.50, 285.56, 1420.00, 42000.00, 12)
-		`, prodTargetID, now.Add(-10*time.Minute))
+			) VALUES
+				(?, 1, 'mysql', ?, 'crm', 'digest_v1180_hot', 'SELECT * FROM member_ext WHERE ext_1 = ?', 450, 128500.50, 285.56, 1420.00, 42000.00, 12),
+				(?, 1, 'mysql', ?, 'crm', 'rank_A', 'SELECT * FROM orders WHERE tenant_id = ?', 100, 9000.00, 90.00, 500.00, 9000.00, 2),
+				(?, 1, 'mysql', ?, 'crm', 'rank_A', 'SELECT * FROM orders WHERE tenant_id = ?', 101, 9001.00, 89.12, 500.00, 1.00, 2),
+				(?, 1, 'mysql', ?, 'crm', 'rank_B', 'SELECT * FROM invoices WHERE status = ?', 10, 20.00, 2.00, 5.00, 20.00, 0),
+				(?, 1, 'mysql', ?, 'crm', 'rank_B', 'SELECT * FROM invoices WHERE status = ?', 20, 40.00, 2.00, 5.00, 20.00, 0),
+				(?, 1, 'mysql', ?, 'crm', 'rank_C', 'SELECT * FROM archive_logs WHERE id > ?', 800, 80000.00, 100.00, 900.00, NULL, 5)
+		`,
+			prodTargetID, now.Add(-10*time.Minute),
+			prodTargetID, now.Add(-30*time.Minute),
+			prodTargetID, now.Add(-20*time.Minute),
+			prodTargetID, now.Add(-25*time.Minute),
+			prodTargetID, now.Add(-15*time.Minute),
+			prodTargetID, now.Add(-5*time.Minute),
+		)
 
 		// Seed 1 open DB incident on prodTargetID + 1 pending change.
 		mustExec(t, db, `
@@ -682,17 +817,33 @@ func TestV1180IMDigestAndPIIDiscoveryMySQL(t *testing.T) {
 		if len(summary.TopDegradedTargets) != 2 || summary.TopDegradedTargets[0].ResourceID != prodTargetID {
 			t.Fatalf("unexpected topDegradedTargets: %+v", summary.TopDegradedTargets)
 		}
-		if len(summary.TopSlowQueries) != 1 || summary.TopSlowQueries[0].Digest != "digest_v1180_hot" {
-			t.Fatalf("unexpected topSlowQueries: %+v", summary.TopSlowQueries)
+		if len(summary.TopSlowQueries) != 4 {
+			t.Fatalf("unexpected topSlowQueries count = %d (%+v), want 4", len(summary.TopSlowQueries), summary.TopSlowQueries)
+		}
+		wantOrder := []string{"digest_v1180_hot", "rank_A", "rank_B", "rank_C"}
+		for i, wantDigest := range wantOrder {
+			if summary.TopSlowQueries[i].Digest != wantDigest {
+				t.Fatalf("topSlowQueries[%d].Digest = %q, want %q (all=%+v)", i, summary.TopSlowQueries[i].Digest, wantDigest, summary.TopSlowQueries)
+			}
+		}
+		if summary.TopSlowQueries[1].DeltaLatencyMs == nil || *summary.TopSlowQueries[1].DeltaLatencyMs != 9001.0 {
+			t.Fatalf("rank_A window delta = %v, want 9001.0", summary.TopSlowQueries[1].DeltaLatencyMs)
+		}
+		if summary.TopSlowQueries[2].DeltaLatencyMs == nil || *summary.TopSlowQueries[2].DeltaLatencyMs != 40.0 {
+			t.Fatalf("rank_B window delta = %v, want 40.0", summary.TopSlowQueries[2].DeltaLatencyMs)
+		}
+		if summary.TopSlowQueries[3].DeltaLatencyMs != nil {
+			t.Fatalf("rank_C baseline-only delta = %v, want nil", *summary.TopSlowQueries[3].DeltaLatencyMs)
 		}
 		if summary.OpenIncidentsCount < 1 || summary.PendingApprovals.PendingChanges < 1 || summary.PendingApprovals.PendingDataExports < 1 {
 			t.Fatalf("unexpected incident/approval counts: openInc=%d pending=%+v", summary.OpenIncidentsCount, summary.PendingApprovals)
 		}
-		if !strings.Contains(summary.MarkdownPreview, "CRM Production MySQL") {
-			t.Fatalf("markdownPreview missing critical target: %s", summary.MarkdownPreview)
+		if !strings.Contains(summary.MarkdownPreview, "CRM Production MySQL") || !strings.Contains(summary.MarkdownPreview, "digest_v1180") {
+			t.Fatalf("markdownPreview missing critical target or slow digest: %s", summary.MarkdownPreview)
 		}
 
-		// Scoped viewer (ownerID only) MUST NOT see outsideTargetID (otherOwnerID)!
+		// P1 #1 regression: Scoped viewer (ownerID only) MUST NOT see outsideTargetID
+		// AND MUST have whole-instance slow queries redacted from BOTH JSON and markdownPreview!
 		scopedRec := doWave2JSON(t, router, http.MethodGet, "/ops/db-health-digest/preview", scopedViewerToken, nil)
 		if scopedRec.Code != http.StatusOK {
 			t.Fatalf("scoped viewer preview = %d %s", scopedRec.Code, scopedRec.Body.String())
@@ -702,8 +853,18 @@ func TestV1180IMDigestAndPIIDiscoveryMySQL(t *testing.T) {
 		if scopedSummary.FleetHealth.TotalTargets != 2 || scopedSummary.FleetHealth.HealthyCount != 0 {
 			t.Fatalf("scoped viewer leaked outside target: %+v", scopedSummary.FleetHealth)
 		}
+		if len(scopedSummary.TopSlowQueries) != 0 {
+			t.Fatalf("scoped viewer leaked whole-instance topSlowQueries in JSON: %+v", scopedSummary.TopSlowQueries)
+		}
+		for _, forbidden := range []string{"digest_v1180", "rank_A", "member_ext", "Top Slow Query Fingerprints"} {
+			if strings.Contains(scopedSummary.MarkdownPreview, forbidden) {
+				t.Fatalf("scoped viewer markdownPreview leaked %q: %s", forbidden, scopedSummary.MarkdownPreview)
+			}
+		}
 
-		// Create scheduled db_health_digest job via POST /ops/schedules and execute it -> outbox -> webhook delivery!
+		// P1 #5 regression: Create scheduled db_health_digest job, trigger manually, simulate
+		// Replica 1 claim + execute + lease expiry (crash before fenced completion) -> Replica 2
+		// reclaim + fenced completion -> stale Replica 1 late completion rejected -> STRICTLY 1 outbox row!
 		createJobRec := doWave2JSON(t, router, http.MethodPost, "/ops/schedules", adminToken, map[string]any{
 			"name":       "Daily DB Health Digest",
 			"jobKind":    "db_health_digest",
@@ -719,13 +880,68 @@ func TestV1180IMDigestAndPIIDiscoveryMySQL(t *testing.T) {
 		var createdJob model.ScheduledJob
 		_ = json.Unmarshal(createJobRec.Body.Bytes(), &createdJob)
 
-		execRes := schedExecutors.Execute(context.Background(), createdJob)
-		if !execRes.Succeeded {
-			t.Fatalf("schedExecutors.Execute(db_health_digest) failed: %s %s", execRes.ErrorCode, execRes.ErrorSummary)
+		trigRec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/ops/schedules/%d/trigger", createdJob.ID), adminToken, nil)
+		if trigRec.Code != http.StatusAccepted && trigRec.Code != http.StatusOK {
+			t.Fatalf("POST /ops/schedules/%d/trigger = %d %s", createdJob.ID, trigRec.Code, trigRec.Body.String())
+		}
+
+		// Replica 1 claims the manual trigger run and executes in memory (NO outbox row committed yet).
+		claimed1, err := schedRepo.ClaimDueJobs(context.Background(), "replica-1", 30*time.Second, 4)
+		if err != nil || len(claimed1) != 1 {
+			t.Fatalf("Replica 1 ClaimDueJobs = (%d, %v), want 1", len(claimed1), err)
+		}
+		res1 := schedExecutors.Execute(context.Background(), claimed1[0].Job)
+		if !res1.Succeeded || res1.OutboxEvent == nil {
+			t.Fatalf("Replica 1 Execute(db_health_digest) = %+v", res1)
 		}
 		var outboxDigestCount int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM ops_event_outbox WHERE event_type = 'db.health_digest'`).Scan(&outboxDigestCount); err != nil || outboxDigestCount != 0 {
+			t.Fatalf("outbox count BEFORE fenced completion = %d err=%v, want 0 (must not commit before lease fence!)", outboxDigestCount, err)
+		}
+
+		// Simulate Replica 1 crash/stall until lease expires, then Replica 2 reclaims and completes with fence.
+		mustExec(t, db, `
+			UPDATE ops_scheduled_jobs
+			SET claimable_at = DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 5 SECOND),
+			    lease_expires_at = DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 5 SECOND)
+			WHERE id = ?
+		`, createdJob.ID)
+		claimed2, err := schedRepo.ClaimDueJobs(context.Background(), "replica-2", 30*time.Second, 4)
+		if err != nil || len(claimed2) != 1 || claimed2[0].ReclaimedPriorID == nil || *claimed2[0].ReclaimedPriorID != claimed1[0].RunID {
+			t.Fatalf("Replica 2 reclaim ClaimDueJobs = (%+v, %v)", claimed2, err)
+		}
+		res2 := schedExecutors.Execute(context.Background(), claimed2[0].Job)
+		if !res2.Succeeded || res2.OutboxEvent == nil {
+			t.Fatalf("Replica 2 Execute(db_health_digest) = %+v", res2)
+		}
+		applied2, err := schedRepo.CompleteJobRunWithFence(context.Background(), service.ScheduledJobCompletionInput{
+			JobID:       claimed2[0].Job.ID,
+			RunID:       claimed2[0].RunID,
+			LeaseToken:  claimed2[0].LeaseToken,
+			RunStatus:   model.ScheduledJobRunStatusSucceeded,
+			DurationMs:  15,
+			SummaryJSON: res2.SummaryJSON,
+			OutboxEvent: res2.OutboxEvent,
+		})
+		if err != nil || !applied2 {
+			t.Fatalf("Replica 2 CompleteJobRunWithFence = (%v, %v), want (true, nil)", applied2, err)
+		}
+
+		// Stale Replica 1 wakes up late and attempts fenced completion -> MUST be rejected with zero extra outbox rows!
+		applied1, err := schedRepo.CompleteJobRunWithFence(context.Background(), service.ScheduledJobCompletionInput{
+			JobID:       claimed1[0].Job.ID,
+			RunID:       claimed1[0].RunID,
+			LeaseToken:  claimed1[0].LeaseToken,
+			RunStatus:   model.ScheduledJobRunStatusSucceeded,
+			DurationMs:  999,
+			SummaryJSON: res1.SummaryJSON,
+			OutboxEvent: res1.OutboxEvent,
+		})
+		if err != nil || applied1 {
+			t.Fatalf("stale Replica 1 CompleteJobRunWithFence = (%v, %v), want (false, nil)", applied1, err)
+		}
 		if err := db.QueryRow(`SELECT COUNT(*) FROM ops_event_outbox WHERE event_type = 'db.health_digest'`).Scan(&outboxDigestCount); err != nil || outboxDigestCount != 1 {
-			t.Fatalf("ops_event_outbox db.health_digest count = %d err=%v, want 1", outboxDigestCount, err)
+			t.Fatalf("ops_event_outbox db.health_digest count after failover reclaim = %d err=%v, want strictly 1", outboxDigestCount, err)
 		}
 
 		if _, err := outboxWorker.ProcessOnce(context.Background()); err != nil {
@@ -804,7 +1020,7 @@ func TestV1180IMDigestAndPIIDiscoveryMySQL(t *testing.T) {
 			t.Fatalf("unexpected email discovery item: %+v", emailItem)
 		}
 
-		// Stale expectedScanSha256 MUST fail with 409 disclosure_discovery_stale!
+		// Stale expectedScanSha256 (wrong digest) MUST fail with 409 disclosure_discovery_stale!
 		staleRec := doWave2JSON(t, router, http.MethodPost, "/admin/query-disclosure-policies/apply-suggestions", adminToken, map[string]any{
 			"targetResourceId":   stgTargetID,
 			"databaseName":       liveDemoDB,
@@ -815,11 +1031,51 @@ func TestV1180IMDigestAndPIIDiscoveryMySQL(t *testing.T) {
 		})
 		assertAPIErrorCode(t, staleRec, http.StatusConflict, "disclosure_discovery_stale")
 
+		// P2 #8 regression: Real same-rule dictionary edit (phone note -> generic note + phone tag;
+		// ruleId remains pii_phone) MUST invalidate disc.ScanSHA256 and return 409 disclosure_discovery_stale
+		// with ZERO policy write!
+		editNoteRec := doWave2JSON(t, router, http.MethodPut, "/schema-catalog/notes", editorToken, map[string]any{
+			"resourceId": stgTargetID, "database": liveDemoDB, "schema": "",
+			"table": "member_ext", "column": "ext_1",
+			"businessNote": "客户联系扩展字段", "tags": []string{"phone"},
+		})
+		if editNoteRec.Code != http.StatusOK {
+			t.Fatalf("PUT /schema-catalog/notes (same-rule drift) = %d %s", editNoteRec.Code, editNoteRec.Body.String())
+		}
+		driftRec := doWave2JSON(t, router, http.MethodPost, "/admin/query-disclosure-policies/apply-suggestions", adminToken, map[string]any{
+			"targetResourceId":   stgTargetID,
+			"databaseName":       liveDemoDB,
+			"expectedScanSha256": disc.ScanSHA256,
+			"items": []map[string]any{
+				{"objectName": "member_ext", "columnName": "ext_1", "action": "mask"},
+			},
+		})
+		assertAPIErrorCode(t, driftRec, http.StatusConflict, "disclosure_discovery_stale")
+		var driftedRowCount int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM query_result_disclosure_policies WHERE target_resource_id = ? AND database_name = ? AND object_name = 'member_ext' AND column_name = 'ext_1'`, stgTargetID, liveDemoDB).Scan(&driftedRowCount); err != nil || driftedRowCount != 0 {
+			t.Fatalf("same-rule stale apply must not insert policy row: count=%d err=%v", driftedRowCount, err)
+		}
+
+		// Re-scan after dictionary edit to get the current scanSha256, then bulk apply!
+		rescanRec := doWave2JSON(t, router, http.MethodPost, "/admin/query-disclosure-policies/discover", adminToken, map[string]any{
+			"targetResourceId": stgTargetID, "databaseName": liveDemoDB,
+		})
+		if rescanRec.Code != http.StatusOK {
+			t.Fatalf("re-scan discover = %d %s", rescanRec.Code, rescanRec.Body.String())
+		}
+		var freshDisc model.DisclosureDiscoveryResponse
+		if err := json.Unmarshal(rescanRec.Body.Bytes(), &freshDisc); err != nil {
+			t.Fatalf("decode re-scan discover: %v", err)
+		}
+		if freshDisc.ScanSHA256 == disc.ScanSHA256 {
+			t.Fatal("expected same-rule dictionary edit to change scanSha256")
+		}
+
 		// Bulk apply: one-click mask ext_1 & c_val (unconfigured_blocked, policyId omitted/0) + tighten email (exposed_raw)!
 		applyRec := doWave2JSON(t, router, http.MethodPost, "/admin/query-disclosure-policies/apply-suggestions", adminToken, map[string]any{
 			"targetResourceId":   stgTargetID,
 			"databaseName":       liveDemoDB,
-			"expectedScanSha256": disc.ScanSHA256,
+			"expectedScanSha256": freshDisc.ScanSHA256,
 			"items": []map[string]any{
 				{"objectName": "member_ext", "columnName": "ext_1", "action": "mask"},
 				{"objectName": "member_ext", "columnName": "c_val", "action": "tighten_to_masked"},
@@ -854,5 +1110,71 @@ func TestV1180IMDigestAndPIIDiscoveryMySQL(t *testing.T) {
 		if !strings.Contains(applyAuditChanges, `"createdMaskedCount"`) {
 			t.Fatalf("discovery.applied audit missing createdMaskedCount: %s", applyAuditChanges)
 		}
+
+		// P1 #6 regression: >2,000 column notes in schema_catalog_notes MUST NOT be silently truncated!
+		t.Run("batched column notes fetch retrieves note 2001+ without silent truncation", func(t *testing.T) {
+			const bulkDB = "ch_v1180_bulk_notes"
+			txBulk, err := db.BeginTx(context.Background(), nil)
+			if err != nil {
+				t.Fatalf("begin bulk notes tx: %v", err)
+			}
+			stmt, err := txBulk.Prepare(`
+				INSERT INTO schema_catalog_notes (
+					resource_id, database_name, schema_name, table_name, column_name,
+					business_note, tags_json, updated_by_user_id, created_at, updated_at
+				) VALUES (?, ?, '', ?, ?, ?, ?, ?, NOW(6), NOW(6))
+			`)
+			if err != nil {
+				_ = txBulk.Rollback()
+				t.Fatalf("prepare bulk notes insert: %v", err)
+			}
+			tables := make([]string, 0, 10)
+			for ti := 1; ti <= 10; ti++ {
+				tbl := fmt.Sprintf("bulk_tbl_%02d", ti)
+				tables = append(tables, tbl)
+				for ci := 1; ci <= 201; ci++ {
+					col := fmt.Sprintf("c_%03d", ci)
+					tagsJSON := `["analytics"]`
+					noteText := "regular metric"
+					if ti == 10 && ci == 201 {
+						tagsJSON = `["PII"]`
+						noteText = "late column 2010"
+					}
+					if _, err := stmt.Exec(stgTargetID, bulkDB, tbl, col, noteText, tagsJSON, editorID); err != nil {
+						_ = stmt.Close()
+						_ = txBulk.Rollback()
+						t.Fatalf("insert bulk note %s.%s: %v", tbl, col, err)
+					}
+				}
+			}
+			_ = stmt.Close()
+			if err := txBulk.Commit(); err != nil {
+				t.Fatalf("commit bulk notes tx: %v", err)
+			}
+
+			gotNotes, err := dataDictRepo.ListColumnNotesByScope(context.Background(), stgTargetID, bulkDB, "", tables)
+			if err != nil {
+				t.Fatalf("ListColumnNotesByScope(>2000 notes): %v", err)
+			}
+			if len(gotNotes) != 2010 {
+				t.Fatalf("ListColumnNotesByScope returned %d notes, want 2010 (no 2000-row truncation!)", len(gotNotes))
+			}
+			var found2010 bool
+			for _, n := range gotNotes {
+				if n.Table == "bulk_tbl_10" && n.Column == "c_201" {
+					found2010 = true
+					m, hit := dataclassification.Classify(dataclassification.ColumnMetadata{
+						TableName: n.Table, ColumnName: n.Column, DataType: "varchar(64)",
+						BusinessNote: n.BusinessNote, Tags: n.Tags,
+					})
+					if !hit || m.RuleID != dataclassification.RulePIITagged || m.MatchSource != dataclassification.MatchSourceTag {
+						t.Fatalf("note #2010 classification = (%+v, %v), want pii_annotated/tag", m, hit)
+					}
+				}
+			}
+			if !found2010 {
+				t.Fatal("note #2010 (bulk_tbl_10.c_201) missing from ListColumnNotesByScope output")
+			}
+		})
 	})
 }

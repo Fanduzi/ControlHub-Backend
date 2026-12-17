@@ -65,9 +65,10 @@ type SchedulerDBDiagnosticsSweeper interface {
 
 // SchedulerDBHealthDigestRunner aggregates persisted database fleet health,
 // slow queries, open DB incidents, and pending approvals inside the scheduled
-// job's immutable AccessScope and commits a db.health_digest outbox event.
+// job's immutable AccessScope and produces a db.health_digest outbox event to
+// commit atomically with the fenced job completion.
 type SchedulerDBHealthDigestRunner interface {
-	RunDigestForJob(ctx context.Context, job model.ScheduledJob, cfg model.DBHealthDigestJobConfig) (DBHealthDigestRunSummary, error)
+	RunDigestForJob(ctx context.Context, job model.ScheduledJob, cfg model.DBHealthDigestJobConfig) (DBHealthDigestRunSummary, *ScheduledJobOutboxEvent, error)
 }
 
 // SchedulerExecutionResult captures the sanitized outcome of one scheduled run.
@@ -76,6 +77,7 @@ type SchedulerExecutionResult struct {
 	SummaryJSON  string
 	ErrorCode    string
 	ErrorSummary string
+	OutboxEvent  *ScheduledJobOutboxEvent
 }
 
 const maxReplicaSchedulerConcurrency = 8
@@ -604,11 +606,13 @@ func (e *SchedulerExecutors) runDBHealthDigest(ctx context.Context, job model.Sc
 			return failExec("invalid_job_config", "invalid db_health_digest configJson")
 		}
 	}
-	summary, err := e.dbHealthDigestSvc.RunDigestForJob(ctx, job, cfg)
+	summary, outboxEv, err := e.dbHealthDigestSvc.RunDigestForJob(ctx, job, cfg)
 	if err != nil {
 		return failExecWithSummary("db_health_digest_failed", sanitizeSchedulerError(err.Error()), summary)
 	}
-	return succeedExec(summary)
+	res := succeedExec(summary)
+	res.OutboxEvent = outboxEv
+	return res
 }
 
 func succeedExec(summary any) SchedulerExecutionResult {

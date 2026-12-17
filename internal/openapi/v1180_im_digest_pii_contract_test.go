@@ -34,10 +34,24 @@ func TestOpenAPIV1180IMDigestAndPIIDiscoveryContract(t *testing.T) {
 	if _, hasMachine := reqSec["machineCredential"]; hasMachine {
 		t.Fatal("GET /ops/db-health-digest/preview must NOT admit machineCredential")
 	}
-	for _, code := range []string{"200", "400", "401"} {
+	for _, code := range []string{"200", "400", "401", "403"} {
 		if previewOp.Responses.Value(code) == nil {
 			t.Fatalf("GET /ops/db-health-digest/preview missing response %s", code)
 		}
+	}
+
+	// 1b. POST /admin/webhooks/{id}/test exposes optional eventType preview body.
+	testWebhookOp := operationAt(t, doc, "/admin/webhooks/{id}/test", "POST")
+	if testWebhookOp.RequestBody == nil || testWebhookOp.RequestBody.Value == nil || testWebhookOp.RequestBody.Value.Required {
+		t.Fatal("POST /admin/webhooks/{id}/test must document an optional requestBody")
+	}
+	testReqSchema := doc.Components.Schemas["GovernanceWebhookTestRequest"].Value
+	if testReqSchema == nil || testReqSchema.Properties["eventType"] == nil {
+		t.Fatal("missing GovernanceWebhookTestRequest.eventType schema")
+	}
+	wantTestEvents := []any{"webhook.test", "data_export.submitted", "db.health_digest"}
+	if got := testReqSchema.Properties["eventType"].Value.Enum; !slices.Equal(got, wantTestEvents) {
+		t.Fatalf("GovernanceWebhookTestRequest.eventType enum = %#v, want %#v", got, wantTestEvents)
 	}
 
 	// 2. ScheduledJobKind enum includes db_health_digest (6 closed kinds).

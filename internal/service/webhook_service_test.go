@@ -200,14 +200,16 @@ func (r *memWebhookRepo) RecordReplayDeliveryWithAudit(_ context.Context, _ uint
 type stubWebhookDeliverer struct {
 	lastSecret        string
 	lastPayloadFormat string
+	lastEventType     string
 	lastReplayPayload string
 	result            model.GovernanceWebhookTestResult
 	replayOutcome     webhook.ReplaySendOutcome
 }
 
-func (s *stubWebhookDeliverer) DeliverTest(_ context.Context, _ uint64, _, secret, payloadFormat string, _ uint64) model.GovernanceWebhookTestResult {
+func (s *stubWebhookDeliverer) DeliverTest(_ context.Context, _ uint64, _, secret, payloadFormat string, _ uint64, eventType string) model.GovernanceWebhookTestResult {
 	s.lastSecret = secret
 	s.lastPayloadFormat = payloadFormat
+	s.lastEventType = eventType
 	return s.result
 }
 
@@ -287,10 +289,20 @@ func TestWebhookService_LifecycleSSRFAndSecretIsolation(t *testing.T) {
 		t.Fatal("stored ciphertext must never contain plaintext secret")
 	}
 
-	// TestPing decrypts and passes secret to deliverer
-	ping, err := svc.TestPing(context.Background(), admin, created.ID)
-	if err != nil || !ping.Delivered || deliv.lastSecret != "whsec_secret_never_exposed_1234" {
-		t.Fatalf("TestPing = %+v err=%v lastSecret=%q", ping, err, deliv.lastSecret)
+	// TestPing decrypts and passes secret to deliverer (empty eventType defaults to webhook.test)
+	ping, err := svc.TestPing(context.Background(), admin, created.ID, "")
+	if err != nil || !ping.Delivered || deliv.lastSecret != "whsec_secret_never_exposed_1234" || deliv.lastEventType != model.WebhookEventTestPing {
+		t.Fatalf("TestPing = %+v err=%v lastSecret=%q lastEventType=%q", ping, err, deliv.lastSecret, deliv.lastEventType)
+	}
+	// Supported preview event types pass through cleanly; invalid eventType fails validation.
+	if _, err := svc.TestPing(context.Background(), admin, created.ID, model.WebhookEventDataExportSubmitted); err != nil || deliv.lastEventType != model.WebhookEventDataExportSubmitted {
+		t.Fatalf("TestPing(data_export.submitted) err=%v lastEventType=%q", err, deliv.lastEventType)
+	}
+	if _, err := svc.TestPing(context.Background(), admin, created.ID, model.WebhookEventDBHealthDigest); err != nil || deliv.lastEventType != model.WebhookEventDBHealthDigest {
+		t.Fatalf("TestPing(db.health_digest) err=%v lastEventType=%q", err, deliv.lastEventType)
+	}
+	if _, err := svc.TestPing(context.Background(), admin, created.ID, "arbitrary.unsupported"); !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("TestPing(invalid) err = %v, want ErrValidationFailed", err)
 	}
 
 	// Rotate secret records only boolean flag in audit
@@ -347,7 +359,7 @@ func TestWebhookService_PayloadFormatsDeliveriesAndReplay(t *testing.T) {
 	if err != nil || created.PayloadFormat != model.WebhookPayloadFormatSlack {
 		t.Fatalf("Create slack webhook = %+v err=%v", created, err)
 	}
-	if _, err := svc.TestPing(context.Background(), admin, created.ID); err != nil || deliv.lastPayloadFormat != model.WebhookPayloadFormatSlack {
+	if _, err := svc.TestPing(context.Background(), admin, created.ID, ""); err != nil || deliv.lastPayloadFormat != model.WebhookPayloadFormatSlack {
 		t.Fatalf("TestPing payloadFormat = %q err=%v", deliv.lastPayloadFormat, err)
 	}
 

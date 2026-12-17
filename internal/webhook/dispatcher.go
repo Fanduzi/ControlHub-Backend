@@ -241,22 +241,15 @@ func (d *Dispatcher) FailedCount() int64 {
 	return d.failed.Load()
 }
 
-// DeliverTest sends a single synchronous webhook.test ping using payloadFormat,
-// persists the delivery outcome, and reports the structured result without
-// exposing secret material.
-func (d *Dispatcher) DeliverTest(ctx context.Context, webhookID uint64, targetURL, signingSecret, payloadFormat string, actorUserID uint64) model.GovernanceWebhookTestResult {
+// DeliverTest sends a single synchronous test delivery (default webhook.test,
+// or synthetic non-actionable data_export.submitted / db.health_digest preview)
+// using payloadFormat, persists the delivery outcome, and reports the
+// structured result without exposing secret material.
+func (d *Dispatcher) DeliverTest(ctx context.Context, webhookID uint64, targetURL, signingSecret, payloadFormat string, actorUserID uint64, eventType string) model.GovernanceWebhookTestResult {
 	deliveryID := newDeliveryID()
 	start := d.now().UTC()
 	format := normalizePayloadFormat(payloadFormat)
-	ev := model.GovernanceWebhookEvent{
-		EventType:   model.WebhookEventTestPing,
-		OccurredAt:  start,
-		ActorUserID: &actorUserID,
-		Summary: map[string]any{
-			"webhookId": webhookID,
-			"test":      true,
-		},
-	}
+	ev := buildSyntheticTestWebhookEvent(eventType, webhookID, actorUserID, start)
 
 	body, err := FormatPayloadWithOptions(format, deliveryID, ev, FormatOptions{ConsoleOrigin: d.consoleOrigin})
 	var statusCode *int
@@ -731,6 +724,99 @@ func SignPayload(secret, timestamp string, body []byte) string {
 	mac.Write([]byte("."))
 	mac.Write(body)
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+func buildSyntheticTestWebhookEvent(eventType string, webhookID, actorUserID uint64, now time.Time) model.GovernanceWebhookEvent {
+	norm, err := model.NormalizeGovernanceWebhookTestEventType(eventType)
+	if err != nil {
+		norm = model.WebhookEventTestPing
+	}
+	switch norm {
+	case model.WebhookEventDataExportSubmitted:
+		return model.GovernanceWebhookEvent{
+			EventType:   model.WebhookEventDataExportSubmitted,
+			OccurredAt:  now,
+			ActorUserID: &actorUserID,
+			Summary: map[string]any{
+				"webhookId":          webhookID,
+				"test":               true,
+				"entityType":         model.IMCallbackEntityDataExportTicket,
+				"entityId":           uint64(0),
+				"entityKey":          "EXP-TEST",
+				"requester":          "test-operator",
+				"targetName":         "sample-staging-db",
+				"databaseName":       "sample_db",
+				"maxRows":            uint64(1000),
+				"maskingMode":        "masked",
+				"reason":             "Review justification in ControlHub Console",
+				"environmentTier":    model.EnvironmentTierStaging,
+				"imApprovalEligible": false,
+				"consolePath":        "/query/exports",
+			},
+		}
+	case model.WebhookEventDBHealthDigest:
+		return model.GovernanceWebhookEvent{
+			EventType:   model.WebhookEventDBHealthDigest,
+			OccurredAt:  now,
+			ActorUserID: &actorUserID,
+			Summary: map[string]any{
+				"webhookId":          webhookID,
+				"test":               true,
+				"jobName":            "Test DB Health Digest",
+				"generatedAt":        now.UTC().Format(time.RFC3339),
+				"lookbackHours":      24,
+				"openIncidentsCount": 1,
+				"consolePath":        "/db-diagnostics",
+				"fleetHealth": map[string]any{
+					"totalTargets":     3,
+					"healthyCount":     1,
+					"warningCount":     1,
+					"criticalCount":    0,
+					"unreachableCount": 1,
+				},
+				"topDegradedTargets": []any{
+					map[string]any{
+						"resourceId":       0,
+						"displayName":      "sample-replica-db",
+						"engine":           "mysql",
+						"environmentName":  "staging",
+						"status":           "warning",
+						"replicationLagMs": 1200,
+					},
+				},
+				"topSlowQueries": []any{
+					map[string]any{
+						"resourceId":          0,
+						"displayName":         "sample-replica-db",
+						"schemaName":          "sample_db",
+						"digest":              "sample_digest_01",
+						"totalLatencyMs":      12400.0,
+						"deltaTotalLatencyMs": 420.5,
+						"avgLatencyMs":        42.0,
+						"countStar":           10,
+					},
+				},
+				"pendingApprovals": map[string]any{
+					"pendingChanges":             1,
+					"pendingDataExports":         1,
+					"pendingQueryAccessRequests": 1,
+					"pendingDisclosureReveals":   0,
+					"totalPending":               3,
+				},
+				"markdownPreview": "### ControlHub Daily Database Health Digest (Test Preview)\n- **Fleet Health:** 1 healthy / 1 warning / 0 critical / 1 unreachable (total 3)\n- **Open DB Incidents:** 1",
+			},
+		}
+	default:
+		return model.GovernanceWebhookEvent{
+			EventType:   model.WebhookEventTestPing,
+			OccurredAt:  now,
+			ActorUserID: &actorUserID,
+			Summary: map[string]any{
+				"webhookId": webhookID,
+				"test":      true,
+			},
+		}
+	}
 }
 
 func newDeliveryID() string {

@@ -265,8 +265,8 @@ func formatDBHealthDigestPayload(format, deliveryID, occurredAt string, ev model
 
 	switch format {
 	case model.WebhookPayloadFormatSlack:
-		fallback := fmt.Sprintf("[ControlHub] Daily DB Health Digest (healthy=%d, warning=%d, critical=%d, openIncidents=%d)",
-			data.Healthy, data.Warning, data.Critical+data.Unreachable, data.OpenIncidents)
+		fallback := fmt.Sprintf("[ControlHub] Daily DB Health Digest (healthy=%d, warning=%d, critical=%d, unreachable=%d, openIncidents=%d)",
+			data.Healthy, data.Warning, data.Critical, data.Unreachable, data.OpenIncidents)
 		blocks := []map[string]any{
 			{
 				"type": "header",
@@ -278,7 +278,7 @@ func formatDBHealthDigestPayload(format, deliveryID, occurredAt string, ev model
 			{
 				"type": "section",
 				"fields": []map[string]any{
-					{"type": "mrkdwn", "text": fmt.Sprintf("*Fleet Health:*\nHealthy `%d` | Warn `%d` | Critical `%d`", data.Healthy, data.Warning, data.Critical+data.Unreachable)},
+					{"type": "mrkdwn", "text": fmt.Sprintf("*Fleet Health:*\nHealthy `%d` | Warn `%d` | Critical `%d` | Unreachable `%d`", data.Healthy, data.Warning, data.Critical, data.Unreachable)},
 					{"type": "mrkdwn", "text": fmt.Sprintf("*Open DB Incidents:*\n`%d`", data.OpenIncidents)},
 					{"type": "mrkdwn", "text": fmt.Sprintf("*Pending Approvals:*\nChanges `%d` | Exports `%d` | Access `%d`", data.PendingChanges, data.PendingExports, data.PendingAccess)},
 					{"type": "mrkdwn", "text": fmt.Sprintf("*Generated At:*\n%s", occurredAt)},
@@ -481,7 +481,11 @@ func parseDigestSummaryForWebhook(summary map[string]any) digestRenderData {
 			digest := escapeMarkdownText(truncateRunes(summaryString(item, "digest"), 16))
 			totalMs := item["totalLatencyMs"]
 			countStar := item["countStar"]
-			out.SlowQueryLines = append(out.SlowQueryLines, fmt.Sprintf("• `%s` digest `%s` — total=%vms, calls=%v", name, digest, totalMs, countStar))
+			if deltaMs, hasDelta := item["deltaTotalLatencyMs"]; hasDelta && deltaMs != nil {
+				out.SlowQueryLines = append(out.SlowQueryLines, fmt.Sprintf("• `%s` digest `%s` — windowDelta=+%vms, cumulative=%vms, calls=%v", name, digest, deltaMs, totalMs, countStar))
+			} else {
+				out.SlowQueryLines = append(out.SlowQueryLines, fmt.Sprintf("• `%s` digest `%s` — cumulative=%vms (baseline), calls=%v", name, digest, totalMs, countStar))
+			}
 		}
 	}
 	return out

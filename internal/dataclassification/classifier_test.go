@@ -313,6 +313,71 @@ func TestClassifyWithDataDictionaryNotesAndTags(t *testing.T) {
 			},
 			wantHit: false,
 		},
+		{
+			name: "boolean column stays suppressed even with PII tag",
+			col: ColumnMetadata{
+				TableName:    "member_ext",
+				ColumnName:   "marketing_opt_in",
+				DataType:     "boolean",
+				BusinessNote: "Customer PII consent flag",
+				Tags:         []string{"PII"},
+			},
+			wantHit: false,
+		},
+		{
+			name: "mobile OS prose does NOT false-positive as phone",
+			col: ColumnMetadata{
+				TableName:    "devices",
+				ColumnName:   "ext_os",
+				DataType:     "varchar(64)",
+				BusinessNote: "mobile OS version collected by telemetry",
+			},
+			wantHit: false,
+		},
+		{
+			name: "non-PII and not pii prose do NOT match generic PII",
+			col: ColumnMetadata{
+				TableName:    "analytics",
+				ColumnName:   "ext_bucket",
+				DataType:     "varchar(64)",
+				BusinessNote: "non-PII marketing cohort (not pii, no PII stored)",
+			},
+			wantHit: false,
+		},
+		{
+			name: "explicit PII tag still matches even when prose says non-PII",
+			col: ColumnMetadata{
+				TableName:    "member_ext",
+				ColumnName:   "ext_tagged",
+				DataType:     "varchar(64)",
+				BusinessNote: "legacy note said non-PII",
+				Tags:         []string{"PII"},
+			},
+			wantHit:    true,
+			wantRule:   RulePIITagged,
+			wantSource: MatchSourceTag,
+		},
+		{
+			name: "PostgreSQL uuid column explicitly tagged PII matches",
+			col: ColumnMetadata{
+				TableName:  "accounts",
+				ColumnName: "external_ref",
+				DataType:   "uuid",
+				Tags:       []string{"PII"},
+			},
+			wantHit:    true,
+			wantRule:   RulePIITagged,
+			wantSource: MatchSourceTag,
+		},
+		{
+			name: "PostgreSQL uuid column without PII tag remains non-sensitive",
+			col: ColumnMetadata{
+				TableName:  "accounts",
+				ColumnName: "account_uuid",
+				DataType:   "uuid",
+			},
+			wantHit: false,
+		},
 	}
 
 	for _, tc := range tests {

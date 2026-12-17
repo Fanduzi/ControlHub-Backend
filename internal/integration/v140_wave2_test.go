@@ -656,7 +656,7 @@ func TestV140Wave2IMCallbacksZeroTrustAndBoundary(t *testing.T) {
 		t.Fatalf("remaining nonces after prune = %d err=%v, want 0", remainingNonces, err)
 	}
 
-	// Happy path 2: DingTalk rejects staging medium-risk change_request!
+	// Happy path 2: DingTalk rejects staging medium-risk change_request (strictly requiring signed body)!
 	{
 		dingBody := []byte(fmt.Sprintf(`{"corpId":"DING_W2_CORP","userId":"ding_approver","outTrackId":"ding-track-1","value":{"entityType":"change_request","entityId":%d,"action":"reject","reason":"needs staging soak"}}`, stgLowChg2ID))
 		// P1-1 regression: DingTalk timestamp/sign in URL query string ONLY (no headers) MUST be rejected with 401!
@@ -667,10 +667,26 @@ func TestV140Wave2IMCallbacksZeroTrustAndBoundary(t *testing.T) {
 		router.ServeHTTP(qRec, qReq)
 		assertAPIErrorCode(t, qRec, http.StatusUnauthorized, "unauthorized")
 
+		// v1.18 P1-2 regression: DingTalk timestamp+sign WITHOUT X-ControlHub-Body-Signature MUST be rejected with 401!
+		tsOnlyReq := httptest.NewRequest(http.MethodPost, "/api/v1/im-callbacks/"+dingCfg.CallbackKey, bytes.NewReader(dingBody))
+		tsOnlyReq.Header.Set("Content-Type", "application/json")
+		tsOnlyReq.Header.Set("timestamp", tsMs)
+		tsOnlyReq.Header.Set("sign", signDingTalkWave2(dingSecret, tsMs))
+		tsOnlyRec := httptest.NewRecorder()
+		router.ServeHTTP(tsOnlyRec, tsOnlyReq)
+		assertAPIErrorCode(t, tsOnlyRec, http.StatusUnauthorized, "unauthorized")
+
+		bodyMac := hmac.New(sha256.New, []byte(dingSecret))
+		_, _ = bodyMac.Write([]byte(tsMs))
+		_, _ = bodyMac.Write([]byte("."))
+		_, _ = bodyMac.Write(dingBody)
+		bodySig := "sha256=" + hex.EncodeToString(bodyMac.Sum(nil))
+
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/im-callbacks/"+dingCfg.CallbackKey, bytes.NewReader(dingBody))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("timestamp", tsMs)
 		req.Header.Set("sign", signDingTalkWave2(dingSecret, tsMs))
+		req.Header.Set("X-ControlHub-Body-Signature", bodySig)
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {

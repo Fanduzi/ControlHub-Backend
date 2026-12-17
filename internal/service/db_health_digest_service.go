@@ -14,8 +14,7 @@ import (
 // queries, open DB incidents, and pending approval counts within the caller's
 // or scheduled job's AccessScope, and enqueues db.health_digest outbox events.
 type DBHealthDigestStore interface {
-	AggregateDigest(ctx context.Context, lookbackHours, topLimit int, excludeProduction bool, now time.Time) (model.DBHealthDigestSummary, error)
-	EnqueueDBHealthDigestEvent(ctx context.Context, jobID uint64, teamID *uint64, dedupeKey, payloadJSON string) error
+	AggregateDigest(ctx context.Context, lookbackHours, topLimit int, excludeProduction, includeSlowQueries bool, now time.Time) (model.DBHealthDigestSummary, error)
 }
 
 // DBHealthDigestRunSummary is the sanitized counts-only summary persisted into
@@ -76,11 +75,15 @@ func (s *DBHealthDigestService) Preview(
 	if state, ok := ActorMFAStateFromContext(ctx); ok && state.RequireForProductionAccess && !state.Enrolled {
 		excludeProd = true
 	}
+	includeSlowQueries := canViewWholeInstanceSessionDetail(actor)
 
 	now := s.clock.Now().UTC()
-	summary, err := s.store.AggregateDigest(ctx, lookbackHours, model.DefaultDBHealthDigestTopLimit, excludeProd, now)
+	summary, err := s.store.AggregateDigest(ctx, lookbackHours, model.DefaultDBHealthDigestTopLimit, excludeProd, includeSlowQueries, now)
 	if err != nil {
 		return model.DBHealthDigestSummary{}, err
+	}
+	if !includeSlowQueries {
+		summary.TopSlowQueries = []model.DBHealthDigestSlowQuery{}
 	}
 	normalizeDigestSummary(&summary, now, lookbackHours)
 	summary.MarkdownPreview = BuildDBHealthDigestMarkdown(summary)
@@ -88,12 +91,15 @@ func (s *DBHealthDigestService) Preview(
 }
 
 // RunDigestForJob executes one scheduled db_health_digest run inside the job's
-// immutable AccessScope and commits a db.health_digest event into ops_event_outbox.
+// immutable AccessScope and returns both the sanitized run summary and the
+// db.health_digest outbox event payload to be committed atomically inside
+// CompleteJobRunWithFence so a fenced-out or crashed replica never emits an
+// orphan or duplicate outbox row.
 func (s *DBHealthDigestService) RunDigestForJob(
 	ctx context.Context,
 	job model.ScheduledJob,
 	cfg model.DBHealthDigestJobConfig,
-) (DBHealthDigestRunSummary, error) {
+) (DBHealthDigestRunSummary, *ScheduledJobOutboxEvent, error) {
 	if cfg.LookbackHours < model.MinDBHealthDigestLookbackHours || cfg.LookbackHours > model.MaxDBHealthDigestLookbackHours {
 		cfg.LookbackHours = model.DefaultDBHealthDigestLookbackHours
 	}
@@ -102,9 +108,9 @@ func (s *DBHealthDigestService) RunDigestForJob(
 	}
 
 	now := s.clock.Now().UTC()
-	summary, err := s.store.AggregateDigest(ctx, cfg.LookbackHours, cfg.TopLimit, false, now)
+	summary, err := s.store.AggregateDigest(ctx, cfg.LookbackHours, cfg.TopLimit, false, true, now)
 	if err != nil {
-		return DBHealthDigestRunSummary{}, err
+		return DBHealthDigestRunSummary{}, nil, err
 	}
 	normalizeDigestSummary(&summary, now, cfg.LookbackHours)
 	summary.MarkdownPreview = BuildDBHealthDigestMarkdown(summary)
@@ -115,11 +121,15 @@ func (s *DBHealthDigestService) RunDigestForJob(
 		Summary: summary,
 	})
 	if err != nil {
-		return DBHealthDigestRunSummary{}, err
+		return DBHealthDigestRunSummary{}, nil, err
 	}
-	dedupeKey := fmt.Sprintf("db_health_digest:%d:%d", job.ID, now.UnixNano())
-	if err := s.store.EnqueueDBHealthDigestEvent(ctx, job.ID, job.OwningTeamID, dedupeKey, payloadJSON); err != nil {
-		return DBHealthDigestRunSummary{}, err
+	outboxEv := &ScheduledJobOutboxEvent{
+		AggregateType: "db_health_digest",
+		EventType:     model.WebhookEventDBHealthDigest,
+		AggregateID:   job.ID,
+		EventVersion:  1,
+		OwningTeamID:  job.OwningTeamID,
+		PayloadJSON:   payloadJSON,
 	}
 
 	return DBHealthDigestRunSummary{
@@ -136,7 +146,7 @@ func (s *DBHealthDigestService) RunDigestForJob(
 		PendingQueryAccessRequests: summary.PendingApprovals.PendingQueryAccessRequests,
 		PendingDisclosureReveals:   summary.PendingApprovals.PendingDisclosureReveals,
 		OutboxEnqueued:             true,
-	}, nil
+	}, outboxEv, nil
 }
 
 func normalizeDigestSummary(summary *model.DBHealthDigestSummary, now time.Time, lookbackHours int) {
@@ -217,10 +227,12 @@ func BuildDBHealthDigestMarkdown(s model.DBHealthDigestSummary) string {
 			if len(shortDigest) > 12 {
 				shortDigest = shortDigest[:12]
 			}
-			line := fmt.Sprintf("- **%s** (`%s`, `%s`) — total=%.1fms, avg=%.1fms, calls=%d",
+			line := fmt.Sprintf("- **%s** (`%s`, `%s`) — cumulative=%.1fms, avg=%.1fms, calls=%d",
 				label, sq.Engine, shortDigest, sq.TotalLatencyMs, sq.AvgLatencyMs, sq.CountStar)
 			if sq.DeltaLatencyMs != nil {
-				line += fmt.Sprintf(", delta=+%.1fms", *sq.DeltaLatencyMs)
+				line += fmt.Sprintf(", windowDelta=+%.1fms", *sq.DeltaLatencyMs)
+			} else {
+				line += ", baselineOnly=true"
 			}
 			if sq.DigestPreview != "" {
 				line += fmt.Sprintf("\n  `%s`", strings.ReplaceAll(sq.DigestPreview, "`", "'"))

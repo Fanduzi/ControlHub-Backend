@@ -361,23 +361,10 @@ func (r *IMApprovalRepository) ProcessIMQueryAccessDecision(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	query := `
-		select qar.id, qar.kind, qar.target_resource_id, qar.database_name,
-		       qar.schema_name, qar.object_name, qar.column_name,
-		       qar.requester_user_id, qar.actor_machine_principal_id,
-		       qar.requested_duration_minutes, qar.status, r.archived_at, e.tier
-		from query_access_requests qar
-		join resources r on r.id = qar.target_resource_id
-		join environments e on e.id = r.environment_id
-		where qar.id = ?
-	`
-	args := []any{reqID}
-	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
-		query += " and (" + pred + ")"
-		args = append(args, predArgs...)
-	}
-	query += " for update of qar"
-
+	// Lock order: 1) query_access_requests (FOR UPDATE), 2) resources (FOR UPDATE),
+	// 3) environments (FOR SHARE). This serializes any concurrent resource
+	// environment reassignment or archive edit against the IM approval commit
+	// under READ COMMITTED without risking a lock-order cycle with resource edits.
 	var (
 		id              uint64
 		kind            string
@@ -390,20 +377,55 @@ func (r *IMApprovalRepository) ProcessIMQueryAccessDecision(
 		actorMachineID  sql.Null[uint64]
 		durationMinutes int
 		status          string
-		archivedAt      sql.NullTime
-		envTier         string
 	)
-	if err := tx.QueryRowContext(ctx, query, args...).Scan(
+	if err := tx.QueryRowContext(ctx, `
+		select qar.id, qar.kind, qar.target_resource_id, qar.database_name,
+		       qar.schema_name, qar.object_name, qar.column_name,
+		       qar.requester_user_id, qar.actor_machine_principal_id,
+		       qar.requested_duration_minutes, qar.status
+		from query_access_requests qar
+		where qar.id = ?
+		for update
+	`, reqID).Scan(
 		&id, &kind, &targetResID, &databaseName, &schemaName, &objectName, &columnName,
-		&requesterID, &actorMachineID, &durationMinutes, &status, &archivedAt, &envTier,
+		&requesterID, &actorMachineID, &durationMinutes, &status,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", service.ErrQueryAccessRequestNotFound
 		}
 		return "", fmt.Errorf("lock query access request for im decision: %w", err)
 	}
+
+	resQuery := `
+		select r.environment_id, r.archived_at
+		from resources r
+		where r.id = ?
+	`
+	resArgs := []any{targetResID}
+	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
+		resQuery += " and (" + pred + ")"
+		resArgs = append(resArgs, predArgs...)
+	}
+	resQuery += " for update"
+
+	var (
+		envID      sql.Null[uint64]
+		archivedAt sql.NullTime
+	)
+	if err := tx.QueryRowContext(ctx, resQuery, resArgs...).Scan(&envID, &archivedAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", service.ErrQueryAccessRequestNotFound
+		}
+		return "", fmt.Errorf("lock target resource for im query access decision: %w", err)
+	}
 	if archivedAt.Valid {
 		return "", service.ErrQueryAccessRequestNotFound
+	}
+	var envTierNull sql.NullString
+	if envID.Valid {
+		if err := tx.QueryRowContext(ctx, `select tier from environments where id = ? for share`, envID.V).Scan(&envTierNull); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", fmt.Errorf("read target environment tier for im query access decision: %w", err)
+		}
 	}
 	// ADR-7 & v1.10.0 P0-6 HARD BOUNDARY: blocks production targets AND
 	// agent/MCP-origin JIT requests from IM one-click approval; admits
@@ -411,7 +433,7 @@ func (r *IMApprovalRepository) ProcessIMQueryAccessDecision(
 	allowedKind := kind == string(model.QueryAccessRequestKindTargetAccess) ||
 		kind == string(model.QueryAccessRequestKindExportException) ||
 		kind == string(model.QueryAccessRequestKindDisclosureReveal)
-	if !model.IsNonProductionEnvironmentTier(&envTier) || !allowedKind || actorMachineID.Valid {
+	if !model.IsNonProductionEnvironmentTier(nullStringToPtr(envTierNull)) || !allowedKind || actorMachineID.Valid {
 		return "", service.ErrIMCallbackProductionForbidden
 	}
 	if requesterID == actor.ID {
@@ -537,40 +559,60 @@ func (r *IMApprovalRepository) ProcessIMDataExportDecision(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	query := `
-		select d.id, d.target_resource_id, d.requester_user_id, d.spec_sha256,
-		       d.status, r.archived_at, e.tier
-		from data_export_requests d
-		join resources r on r.id = d.target_resource_id
-		left join environments e on e.id = r.environment_id
-		where d.id = ?
-	`
-	args := []any{ticketID}
-	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
-		query += " and (" + pred + ")"
-		args = append(args, predArgs...)
-	}
-	query += " for update of d"
-
+	// Lock order: 1) data_export_requests (FOR UPDATE), 2) resources (FOR UPDATE),
+	// 3) environments (FOR SHARE). Serializes concurrent inventory environment
+	// reassignment or archival against the IM approval commit under READ COMMITTED.
 	var (
 		id          uint64
 		targetResID uint64
 		requesterID uint64
 		specSHA256  string
 		status      string
-		archivedAt  sql.NullTime
-		envTierNull sql.NullString
 	)
-	if err := tx.QueryRowContext(ctx, query, args...).Scan(
-		&id, &targetResID, &requesterID, &specSHA256, &status, &archivedAt, &envTierNull,
+	if err := tx.QueryRowContext(ctx, `
+		select d.id, d.target_resource_id, d.requester_user_id, d.spec_sha256, d.status
+		from data_export_requests d
+		where d.id = ?
+		for update
+	`, ticketID).Scan(
+		&id, &targetResID, &requesterID, &specSHA256, &status,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", service.ErrDataExportNotFound
 		}
 		return "", fmt.Errorf("lock data export ticket for im decision: %w", err)
 	}
+
+	resQuery := `
+		select r.environment_id, r.archived_at
+		from resources r
+		where r.id = ?
+	`
+	resArgs := []any{targetResID}
+	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
+		resQuery += " and (" + pred + ")"
+		resArgs = append(resArgs, predArgs...)
+	}
+	resQuery += " for update"
+
+	var (
+		envID      sql.Null[uint64]
+		archivedAt sql.NullTime
+	)
+	if err := tx.QueryRowContext(ctx, resQuery, resArgs...).Scan(&envID, &archivedAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", service.ErrDataExportNotFound
+		}
+		return "", fmt.Errorf("lock target resource for im data export decision: %w", err)
+	}
 	if archivedAt.Valid {
 		return "", service.ErrDataExportNotFound
+	}
+	var envTierNull sql.NullString
+	if envID.Valid {
+		if err := tx.QueryRowContext(ctx, `select tier from environments where id = ? for share`, envID.V).Scan(&envTierNull); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", fmt.Errorf("read target environment tier for im data export decision: %w", err)
+		}
 	}
 	// ADR-7 HARD NON-PRODUCTION BOUNDARY: production or unknown tiers require Console Step-Up TOTP.
 	if !model.IsNonProductionEnvironmentTier(nullStringToPtr(envTierNull)) {

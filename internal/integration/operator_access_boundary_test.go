@@ -933,7 +933,7 @@ func (*boundaryWebhookStub) RewrapAll(context.Context, service.AuthenticatedUser
 	}, nil
 }
 
-func (*boundaryWebhookStub) TestPing(context.Context, service.AuthenticatedUser, uint64) (model.GovernanceWebhookTestResult, error) {
+func (*boundaryWebhookStub) TestPing(context.Context, service.AuthenticatedUser, uint64, string) (model.GovernanceWebhookTestResult, error) {
 	code := http.StatusOK
 	return model.GovernanceWebhookTestResult{
 		Delivered:  true,

@@ -118,6 +118,7 @@ func Classify(col ColumnMetadata) (Match, bool) {
 
 	stringLike := isStringLikeOrUnknown(dt)
 	numericLike := isNumericAccountType(dt)
+	uuidLike := isUUIDType(dt)
 
 	if stringLike || numericLike {
 		if src, hit := matchNationalIDWithSource(nameSuppressed, joined, tokens, comment, businessNote, normTags); hit {
@@ -200,7 +201,7 @@ func Classify(col ColumnMetadata) (Match, bool) {
 		}
 	}
 
-	if hasDictionaryAnnotations && (stringLike || numericLike) {
+	if hasDictionaryAnnotations && (stringLike || numericLike || uuidLike) {
 		if src, hit := matchGenericPIIAnnotation(businessNote, normTags); hit {
 			return Match{
 				RuleID:      RulePIITagged,
@@ -403,15 +404,44 @@ func matchPhoneWithSource(nameSuppressed bool, joined string, tokens []string, c
 	nameHit := !nameSuppressed && (hasAnyExact(joined, "phone", "phone_number", "phone_no", "mobile", "mobile_number", "mobile_no", "cellphone", "cell_phone", "tel", "telephone", "contact_phone") ||
 		(hasAnyToken(tokens, "phone", "mobile", "cellphone", "telephone") && !hasAnyToken(tokens, "code", "prefix", "country", "brand", "os")))
 	commentHit := !nameSuppressed && containsAnyPhrase(comment, "手机号", "联系电话", "移动电话", "phone number", "mobile number")
-	noteHit := containsAnyPhrase(businessNote, "手机号", "联系电话", "移动电话", "电话号码", "手机", "phone", "mobile", "telephone", "cellphone")
+	noteHit := matchPhoneBusinessNote(businessNote)
 	tagHit := hasAnyTag(tags, "phone", "mobile", "tel", "手机号", "手机", "电话")
 	return resolveMatchSource(nameHit, commentHit, noteHit, tagHit)
 }
 
 func matchPhoneByAnnotations(businessNote string, tags []string) (string, bool) {
-	noteHit := containsAnyPhrase(businessNote, "手机号", "联系电话", "移动电话", "电话号码", "手机", "phone", "mobile", "telephone", "cellphone")
+	noteHit := matchPhoneBusinessNote(businessNote)
 	tagHit := hasAnyTag(tags, "phone", "mobile", "tel", "手机号", "手机", "电话")
 	return resolveMatchSource(false, false, noteHit, tagHit)
+}
+
+var phoneNoteNonNumberContextWords = []string{
+	"os", "brand", "model", "device", "app", "client", "platform",
+	"web", "sdk", "version", "type", "prefix", "country", "code", "carrier",
+}
+
+func matchPhoneBusinessNote(businessNote string) bool {
+	if businessNote == "" {
+		return false
+	}
+	if containsAnyPhrase(businessNote,
+		"手机号", "联系电话", "移动电话", "电话号码", "手机号码",
+		"phone number", "mobile number", "telephone number", "cellphone", "cell phone",
+		"phone_number", "mobile_number", "phone_no", "mobile_no",
+	) {
+		return true
+	}
+	if strings.Contains(businessNote, "手机") && !containsAnyPhrase(businessNote, "手机型号", "手机系统", "手机品牌", "手机设备", "手机端", "手机版本", "手机操作系统") {
+		return true
+	}
+	words := splitProseWords(businessNote)
+	if hasAnyToken(words, "telephone") {
+		return true
+	}
+	if hasAnyToken(words, "phone", "mobile") && !hasAnyToken(words, phoneNoteNonNumberContextWords...) {
+		return true
+	}
+	return false
 }
 
 func matchAddressWithSource(nameSuppressed bool, joined string, tokens []string, comment, businessNote string, tags []string) (string, bool) {
@@ -442,9 +472,86 @@ func matchAuthIdentifierWithSource(nameSuppressed bool, joined string, tokens []
 }
 
 func matchGenericPIIAnnotation(businessNote string, tags []string) (string, bool) {
-	noteHit := containsAnyPhrase(businessNote, "pii", "个人敏感", "敏感信息", "个人隐私", "隐私数据")
+	noteHit := matchGenericPIINote(businessNote)
 	tagHit := hasAnyTag(tags, "pii", "sensitive", "privacy", "confidential", "敏感", "敏感字段", "隐私", "个人隐私", "个人信息")
 	return resolveMatchSource(false, false, noteHit, tagHit)
+}
+
+func matchGenericPIINote(businessNote string) bool {
+	if businessNote == "" {
+		return false
+	}
+	for _, phrase := range []string{"个人敏感", "敏感信息", "个人隐私", "隐私数据"} {
+		if containsNonNegatedCJKPhrase(businessNote, phrase) {
+			return true
+		}
+	}
+	return containsNonNegatedASCIIWord(businessNote, "pii")
+}
+
+func containsNonNegatedCJKPhrase(text, phrase string) bool {
+	negPrefixes := []string{"非", "不含", "不包含", "无"}
+	offset := 0
+	for {
+		idx := strings.Index(text[offset:], phrase)
+		if idx < 0 {
+			return false
+		}
+		abs := offset + idx
+		before := strings.TrimRight(text[:abs], " \t-_:：/()（）")
+		negated := false
+		for _, neg := range negPrefixes {
+			if strings.HasSuffix(before, neg) {
+				negated = true
+				break
+			}
+		}
+		if !negated {
+			return true
+		}
+		offset = abs + len(phrase)
+	}
+}
+
+func containsNonNegatedASCIIWord(text, target string) bool {
+	words := splitProseWords(text)
+	for i, w := range words {
+		if w != target {
+			continue
+		}
+		if i > 0 {
+			prev := words[i-1]
+			if prev == "non" || prev == "not" || prev == "no" || prev == "without" ||
+				strings.HasSuffix(prev, "非") || strings.HasSuffix(prev, "不含") || strings.HasSuffix(prev, "不包含") || strings.HasSuffix(prev, "无") {
+				continue
+			}
+			if prev == "a" && i > 1 && words[i-2] == "not" {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func splitProseWords(text string) []string {
+	var out []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			out = append(out, string(cur))
+			cur = cur[:0]
+		}
+	}
+	for _, r := range text {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			cur = append(cur, unicode.ToLower(r))
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return out
 }
 
 func splitIdentifierTokens(raw string) []string {
@@ -508,6 +615,10 @@ func isTemporalType(dt string) bool {
 
 func isNumericAccountType(dt string) bool {
 	return strings.Contains(dt, "int") || strings.Contains(dt, "numeric") || strings.Contains(dt, "decimal")
+}
+
+func isUUIDType(dt string) bool {
+	return dt == "uuid" || strings.HasPrefix(dt, "uuid(") || dt == "uniqueidentifier"
 }
 
 func isStringLikeOrUnknown(dt string) bool {

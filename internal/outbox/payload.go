@@ -297,8 +297,11 @@ func MarshalSanitizedDBRemediationPayload(in DBRemediationPayloadInput) (string,
 }
 
 // DataExportPayloadInput supplies strictly allowlisted non-secret fields
+// DataExportPayloadInput supplies strictly allowlisted non-secret fields
 // serialized into ops_event_outbox.payload_json for data_export.submitted.
-// NEVER include raw SQL statements, credentials, or email addresses.
+// NEVER include raw SQL statements, credentials, email addresses, or free-text
+// user justification content. Reason is inspected only to set hasJustification
+// and is NEVER copied into durable outbox JSON.
 type DataExportPayloadInput struct {
 	OccurredAt         time.Time
 	TicketID           uint64
@@ -318,8 +321,12 @@ type DataExportPayloadInput struct {
 	IMApprovalEligible bool
 }
 
+const dataExportControlledReasonIndicator = "Review justification in ControlHub Console"
+
 // MarshalSanitizedDataExportPayload builds an allowlist-only JSON payload for
-// data_export.submitted governance outbox events.
+// data_export.submitted governance outbox events with a strict zero-raw-content
+// guarantee: raw SQL, result rows, and free-text justification are never
+// serialized into ops_event_outbox or outbound webhook cards.
 func MarshalSanitizedDataExportPayload(in DataExportPayloadInput) (string, error) {
 	occurredAt := in.OccurredAt.UTC()
 	if occurredAt.IsZero() {
@@ -327,7 +334,6 @@ func MarshalSanitizedDataExportPayload(in DataExportPayloadInput) (string, error
 	}
 	actorID := in.RequesterUserID
 	resID := in.TargetResourceID
-	cleanReason := sanitizeBoundedText(outboundEmailTokenRegexp.ReplaceAllString(in.Reason, "[redacted]"), 200)
 	cleanRequester := sanitizeBoundedText(outboundEmailTokenRegexp.ReplaceAllString(in.RequesterName, "[redacted]"), 80)
 	if cleanRequester == "" || strings.Contains(cleanRequester, "@") {
 		cleanRequester = fmt.Sprintf("user#%d", in.RequesterUserID)
@@ -345,7 +351,8 @@ func MarshalSanitizedDataExportPayload(in DataExportPayloadInput) (string, error
 		"format":             sanitizeBoundedText(in.Format, 16),
 		"maxRows":            in.MaxRows,
 		"maskingMode":        sanitizeBoundedText(in.MaskingMode, 32),
-		"reason":             cleanReason,
+		"hasJustification":   strings.TrimSpace(in.Reason) != "",
+		"reason":             dataExportControlledReasonIndicator,
 		"status":             sanitizeBoundedText(in.Status, 32),
 		"environmentTier":    sanitizeBoundedText(in.EnvironmentTier, 32),
 		"imApprovalEligible": in.IMApprovalEligible,

@@ -418,3 +418,123 @@ func TestFormatDBHealthDigestPayload_AllChannels(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatDBHealthDigestPayload_SlackSeparatesUnreachableFromCritical(t *testing.T) {
+	now := time.Date(2026, 12, 17, 8, 0, 0, 0, time.UTC)
+	ev := model.GovernanceWebhookEvent{
+		EventType:  model.WebhookEventDBHealthDigest,
+		OccurredAt: now,
+		Summary: map[string]any{
+			"generatedAt":        now.Format(time.RFC3339),
+			"lookbackHours":      24,
+			"openIncidentsCount": 1,
+			"consolePath":        "/db-diagnostics",
+			"fleetHealth": map[string]any{
+				"totalTargets":     5,
+				"healthyCount":     3,
+				"warningCount":     1,
+				"criticalCount":    0,
+				"unreachableCount": 1,
+			},
+		},
+	}
+	raw, err := FormatPayloadWithOptions(model.WebhookPayloadFormatSlack, "dlv_slack_unreach", ev, FormatOptions{
+		ConsoleOrigin: "https://console.controlhub.example",
+	})
+	if err != nil {
+		t.Fatalf("FormatPayloadWithOptions(slack): %v", err)
+	}
+	text := string(raw)
+	if !strings.Contains(text, "critical=0, unreachable=1") {
+		t.Fatalf("slack fallback text must separate critical=0 from unreachable=1: %s", text)
+	}
+	if !strings.Contains(text, "Critical `0` | Unreachable `1`") {
+		t.Fatalf("slack fleet health field must display Critical `0` | Unreachable `1`: %s", text)
+	}
+}
+
+func TestConsoleOriginValidation_RejectsMalformedAndFallsBackToRelative(t *testing.T) {
+	badOrigins := []string{
+		"https://console.example?lang=en",
+		"https://console.example#frag",
+		"https://user:pass@console.example",
+		"https://console.example/subpath",
+		"javascript:alert(1)",
+		"https://",
+		"ftp://console.example",
+		"",
+	}
+	for _, raw := range badOrigins {
+		if got := normalizeConsoleOrigin(raw); got != "" {
+			t.Errorf("normalizeConsoleOrigin(%q) = %q, want empty", raw, got)
+		}
+		if link := buildConsoleLink(raw, "/query/exports?ticketId=55"); link != "/query/exports?ticketId=55" {
+			t.Errorf("buildConsoleLink(%q, path) = %q, want relative fallback", raw, link)
+		}
+		if actionURL := buildDingTalkActionURL(raw, "/query/exports?ticketId=55", "approve"); actionURL != "/query/exports?ticketId=55#approve" {
+			t.Errorf("buildDingTalkActionURL(%q) = %q, want relative action URL", raw, actionURL)
+		}
+	}
+
+	if got := normalizeConsoleOrigin("https://CONSOLE.example:443/"); got != "https://console.example" {
+		t.Fatalf("normalizeConsoleOrigin canonical = %q", got)
+	}
+	if got := normalizeConsoleOrigin("https://console.example:8443/"); got != "https://console.example:8443" {
+		t.Fatalf("normalizeConsoleOrigin custom port = %q", got)
+	}
+	if got := buildConsoleLink("https://console.example", "//evil.example/phish"); got != "https://console.example" {
+		t.Fatalf("buildConsoleLink scheme-relative path = %q, want origin only", got)
+	}
+
+	// End-to-end card rendering with query-bearing ConsoleOrigin falls back cleanly without injecting path into ?lang=en.
+	ev := model.GovernanceWebhookEvent{
+		EventType:  model.WebhookEventDataExportSubmitted,
+		OccurredAt: time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC),
+		Summary: map[string]any{
+			"entityType":         model.IMCallbackEntityDataExportTicket,
+			"entityId":           uint64(55),
+			"entityKey":          "EXP-000055",
+			"environmentTier":    model.EnvironmentTierStaging,
+			"imApprovalEligible": true,
+			"consolePath":        "/query/exports?ticketId=55",
+		},
+	}
+	raw, err := FormatPayloadWithOptions(model.WebhookPayloadFormatDingTalk, "dlv_bad_origin", ev, FormatOptions{
+		ConsoleOrigin: "https://console.example?lang=en",
+	})
+	if err != nil {
+		t.Fatalf("FormatPayloadWithOptions(dingtalk): %v", err)
+	}
+	text := string(raw)
+	if strings.Contains(text, "?lang=en/query/exports") || strings.Contains(text, "lang=en") {
+		t.Fatalf("malformed ConsoleOrigin polluted actionURL: %s", text)
+	}
+	if !strings.Contains(text, "/query/exports?ticketId=55#approve") {
+		t.Fatalf("expected clean relative fallback actionURL: %s", text)
+	}
+}
+
+func TestBuildSyntheticTestWebhookEvent_NonActionablePreviews(t *testing.T) {
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	for _, evType := range model.SupportedGovernanceWebhookTestEventTypes() {
+		ev := buildSyntheticTestWebhookEvent(evType, 7, 1, now)
+		if ev.EventType != evType {
+			t.Fatalf("eventType = %q, want %q", ev.EventType, evType)
+		}
+		for _, format := range model.SupportedGovernanceWebhookPayloadFormats() {
+			raw, err := FormatPayloadWithOptions(format, "dlv_test_"+evType, ev, FormatOptions{
+				ConsoleOrigin: "https://console.controlhub.example",
+			})
+			if err != nil {
+				t.Fatalf("FormatPayloadWithOptions(%s, %s): %v", format, evType, err)
+			}
+			text := string(raw)
+			// Synthetic test cards MUST NEVER render actionable IM approval buttons.
+			if strings.Contains(text, `"action_id":"controlhub_approve"`) ||
+				strings.Contains(text, `"button_list"`) ||
+				strings.Contains(text, `"tag":"action"`) && evType == model.WebhookEventDataExportSubmitted {
+				t.Fatalf("synthetic %s preview in %s rendered actionable buttons: %s", evType, format, text)
+			}
+		}
+	}
+}

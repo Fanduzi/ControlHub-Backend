@@ -3,6 +3,9 @@ package webhook
 import (
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/url"
+	"path"
 	"strconv"
 	"strings"
 
@@ -152,29 +155,93 @@ func resolveInteractiveApprovalMeta(ev model.GovernanceWebhookEvent) interactive
 }
 
 func normalizeConsoleOrigin(raw string) string {
-	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
-	if trimmed == "" {
+	value := strings.TrimSpace(raw)
+	if value == "" {
 		return ""
 	}
-	lower := strings.ToLower(trimmed)
-	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+	if strings.ContainsAny(value, " \t\r\n,#?") {
 		return ""
 	}
-	return trimmed
+	u, err := url.Parse(value)
+	if err != nil {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	hostname := strings.ToLower(u.Hostname())
+	if hostname == "" {
+		return ""
+	}
+	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return ""
+	}
+	if u.Path != "" && u.Path != "/" {
+		return ""
+	}
+
+	port := u.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	host := hostname
+	if port != "" {
+		host = net.JoinHostPort(hostname, port)
+	} else if strings.Contains(hostname, ":") {
+		host = "[" + hostname + "]"
+	}
+	return scheme + "://" + host
+}
+
+func normalizeConsoleLocalPath(raw string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return ""
+	}
+	if strings.ContainsAny(p, " \t\r\n\\") || strings.HasPrefix(p, "//") {
+		return ""
+	}
+	if !strings.HasPrefix(p, "/") {
+		if strings.Contains(p, "://") {
+			return ""
+		}
+		p = "/" + p
+	}
+	parsed, err := url.Parse(p)
+	if err != nil || parsed.Scheme != "" || parsed.Host != "" || parsed.User != nil {
+		return ""
+	}
+	if strings.HasPrefix(parsed.Path, "//") {
+		return ""
+	}
+	cleanPath := path.Clean(parsed.Path)
+	if !strings.HasPrefix(cleanPath, "/") {
+		cleanPath = "/" + cleanPath
+	}
+	var b strings.Builder
+	b.WriteString(cleanPath)
+	if parsed.RawQuery != "" {
+		b.WriteByte('?')
+		b.WriteString(parsed.RawQuery)
+	}
+	if parsed.Fragment != "" {
+		b.WriteByte('#')
+		b.WriteString(parsed.Fragment)
+	}
+	return b.String()
 }
 
 func buildConsoleLink(consoleOrigin, consolePath string) string {
-	p := strings.TrimSpace(consolePath)
-	if p == "" {
-		return consoleOrigin
+	origin := normalizeConsoleOrigin(consoleOrigin)
+	localPath := normalizeConsoleLocalPath(consolePath)
+	if localPath == "" {
+		return origin
 	}
-	if !strings.HasPrefix(p, "/") {
-		p = "/" + p
+	if origin == "" {
+		return localPath
 	}
-	if consoleOrigin == "" {
-		return p
-	}
-	return consoleOrigin + p
+	return origin + localPath
 }
 
 func buildDingTalkActionURL(consoleOrigin, consolePath, action string) string {

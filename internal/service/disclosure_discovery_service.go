@@ -33,9 +33,10 @@ type DisclosureDiscoveryStore interface {
 }
 
 // DisclosureCatalogNotesReader loads team Data Dictionary business notes and
-// tags for columns in one exact (targetResourceID, database, schema) scope.
+// tags for columns across the bounded set of scanned tables in one exact
+// (targetResourceID, database, schema) scope.
 type DisclosureCatalogNotesReader interface {
-	ListColumnNotesByScope(ctx context.Context, targetResourceID uint64, database, schema string) ([]model.SchemaCatalogNote, error)
+	ListColumnNotesByScope(ctx context.Context, targetResourceID uint64, database, schema string, tableNames []string) ([]model.SchemaCatalogNote, error)
 }
 
 // DisclosureDiscoveryService scans read-only column metadata (zero row reads),
@@ -152,11 +153,20 @@ func (s *DisclosureDiscoveryService) ApplySuggestions(
 		return empty, ErrDisclosureDiscoveryStale
 	}
 
+	canonicalTarget := model.QueryTarget{
+		ResourceID: scan.TargetResourceID,
+		ConnectionContext: model.QueryTargetConnectionContext{
+			Engine: canonicalDisclosureEngine(scan.Engine),
+		},
+	}
 	byKey := make(map[string]model.DisclosureDiscoveryItem, len(scan.Items))
 	for _, it := range scan.Items {
 		byKey[it.ObjectName+"\x00"+it.ColumnName] = it
 	}
 	for _, sel := range req.Items {
+		if err := validatePolicyScope(canonicalTarget, scan.SchemaName, scan.DatabaseName, sel.ObjectName, sel.ColumnName); err != nil {
+			return empty, fmt.Errorf("%w: %v", ErrValidationFailed, err)
+		}
 		found, ok := byKey[sel.ObjectName+"\x00"+sel.ColumnName]
 		if !ok {
 			return empty, ErrDisclosureDiscoveryStale
@@ -291,17 +301,34 @@ func (s *DisclosureDiscoveryService) runDiscoveryScan(
 	}
 
 	notesMap := make(map[colScopeKey]model.SchemaCatalogNote)
-	if s.notesReader != nil {
-		notes, nErr := s.notesReader.ListColumnNotesByScope(ctx, target.ResourceID, dbName, schemaName)
-		if nErr != nil {
-			return empty, fmt.Errorf("%w: %v", ErrSchemaBackendError, nErr)
+	if s.notesReader != nil && len(cols) > 0 {
+		scannedTablesSet := make(map[string]struct{}, tableCount)
+		scannedTables := make([]string, 0, tableCount)
+		for _, col := range cols {
+			if col.TableName == "" {
+				continue
+			}
+			if _, seen := scannedTablesSet[col.TableName]; !seen {
+				scannedTablesSet[col.TableName] = struct{}{}
+				scannedTables = append(scannedTables, col.TableName)
+			}
 		}
-		for _, n := range notes {
-			if n.Column != "" {
-				notesMap[colScopeKey{obj: n.Table, col: n.Column}] = n
+		slices.Sort(scannedTables)
+		if len(scannedTables) > 0 {
+			notes, nErr := s.notesReader.ListColumnNotesByScope(ctx, target.ResourceID, dbName, schemaName, scannedTables)
+			if nErr != nil {
+				return empty, fmt.Errorf("%w: %v", ErrSchemaBackendError, nErr)
+			}
+			for _, n := range notes {
+				if n.Column != "" {
+					notesMap[colScopeKey{obj: n.Table, col: n.Column}] = n
+				}
 			}
 		}
 	}
+
+	canonicalTarget := target
+	canonicalTarget.ConnectionContext.Engine = canonicalDisclosureEngine(engine)
 
 	items := make([]model.DisclosureDiscoveryItem, 0)
 	summary := model.DisclosureDiscoverySummary{
@@ -368,12 +395,21 @@ func (s *DisclosureDiscoveryService) runDiscoveryScan(
 		} else {
 			item.PolicyState = model.DisclosureDiscoveryStateUnconfiguredBlocked
 			item.CurrentMode = model.ResultDisclosureBlocked
-			item.Actionable = true
-			item.AllowedActions = []string{model.DisclosureTightenToMasked}
-			if match.CredentialRisk {
-				item.RecommendedAction = model.DisclosureRecommendKeepBlk
+			// Only declare an absent column actionable if the canonical
+			// engine-specific policy management APIs can create AND later
+			// update/delete a policy for this exact identifier tuple.
+			if validatePolicyScope(canonicalTarget, schemaName, dbName, col.TableName, col.ColumnName) == nil {
+				item.Actionable = true
+				item.AllowedActions = []string{model.DisclosureTightenToMasked}
+				if match.CredentialRisk {
+					item.RecommendedAction = model.DisclosureRecommendKeepBlk
+				} else {
+					item.RecommendedAction = model.DisclosureTightenToMasked
+				}
 			} else {
-				item.RecommendedAction = model.DisclosureTightenToMasked
+				item.Actionable = false
+				item.AllowedActions = []string{}
+				item.RecommendedAction = model.DisclosureRecommendKeepBlk
 			}
 			summary.UnconfiguredBlocked++
 		}
@@ -439,6 +475,13 @@ func discoveryStateRank(state string) int {
 	}
 }
 
+func canonicalDisclosureEngine(engine string) string {
+	if isPGEngine(engine) {
+		return "postgresql"
+	}
+	return engine
+}
+
 func computeDiscoveryScanSHA256(
 	targetID uint64,
 	dbName, schemaName string,
@@ -446,22 +489,37 @@ func computeDiscoveryScanSHA256(
 	items []model.DisclosureDiscoveryItem,
 ) (string, error) {
 	type hashItem struct {
-		ObjectName      string  `json:"objectName"`
-		ColumnName      string  `json:"columnName"`
-		RuleID          string  `json:"ruleId"`
-		PolicyState     string  `json:"policyState"`
-		CurrentPolicyID *uint64 `json:"currentPolicyId,omitempty"`
-		CurrentMode     string  `json:"currentMode"`
+		ObjectName      string   `json:"objectName"`
+		ColumnName      string   `json:"columnName"`
+		DataType        string   `json:"dataType"`
+		RuleID          string   `json:"ruleId"`
+		MatchSource     string   `json:"matchSource"`
+		BusinessNote    string   `json:"businessNote"`
+		Tags            []string `json:"tags,omitempty"`
+		PolicyState     string   `json:"policyState"`
+		CurrentPolicyID *uint64  `json:"currentPolicyId,omitempty"`
+		CurrentMode     string   `json:"currentMode"`
+		Actionable      bool     `json:"actionable"`
 	}
 	payloadItems := make([]hashItem, 0, len(items))
 	for _, it := range items {
+		var sortedTags []string
+		if len(it.Tags) > 0 {
+			sortedTags = slices.Clone(it.Tags)
+			slices.Sort(sortedTags)
+		}
 		payloadItems = append(payloadItems, hashItem{
 			ObjectName:      it.ObjectName,
 			ColumnName:      it.ColumnName,
+			DataType:        it.DataType,
 			RuleID:          it.RuleID,
+			MatchSource:     it.MatchSource,
+			BusinessNote:    it.BusinessNote,
+			Tags:            sortedTags,
 			PolicyState:     it.PolicyState,
 			CurrentPolicyID: it.CurrentPolicyID,
 			CurrentMode:     string(it.CurrentMode),
+			Actionable:      it.Actionable,
 		})
 	}
 	raw, err := json.Marshal(struct {

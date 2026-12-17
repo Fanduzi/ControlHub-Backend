@@ -205,6 +205,7 @@ func (s *BuiltinScheduler) executeClaimed(parentCtx context.Context, claimed mod
 		SummaryJSON:  res.SummaryJSON,
 		ErrorCode:    res.ErrorCode,
 		ErrorSummary: res.ErrorSummary,
+		OutboxEvent:  res.OutboxEvent,
 	})
 	cancelComplete()
 

@@ -437,6 +437,33 @@ func (r *ScheduledJobRepository) CompleteJobRunWithFence(ctx context.Context, in
 		return false, fmt.Errorf("complete scheduled job run %d: %w", in.RunID, err)
 	}
 
+	if in.OutboxEvent != nil && in.RunStatus == model.ScheduledJobRunStatusSucceeded {
+		dedupeKey := strings.TrimSpace(in.OutboxEvent.DedupeKey)
+		if dedupeKey == "" {
+			dedupeKey = fmt.Sprintf("%s:%d:run:%d", in.OutboxEvent.AggregateType, in.JobID, in.RunID)
+		}
+		aggID := in.OutboxEvent.AggregateID
+		if aggID == 0 {
+			aggID = in.JobID
+		}
+		evVer := in.OutboxEvent.EventVersion
+		if evVer == 0 {
+			evVer = 1
+		}
+		if err := insertOutboxEventWithTypeTx(
+			ctx, tx,
+			in.OutboxEvent.AggregateType,
+			in.OutboxEvent.EventType,
+			aggID,
+			evVer,
+			dedupeKey,
+			in.OutboxEvent.OwningTeamID,
+			in.OutboxEvent.PayloadJSON,
+		); err != nil {
+			return false, fmt.Errorf("enqueue fenced scheduled job outbox event for run %d: %w", in.RunID, err)
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("commit complete scheduled job tx: %w", err)
 	}
