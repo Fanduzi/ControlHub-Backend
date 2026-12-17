@@ -16,8 +16,8 @@ func TestOpenAPIV180Wave2RemediationAndMultiEngineContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load openapi.yaml: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.17.0" {
-		t.Fatalf("info.version = %v, want 1.17.0", doc.Info)
+	if doc.Info == nil || doc.Info.Version != "1.18.0" {
+		t.Fatalf("info.version = %v, want 1.18.0", doc.Info)
 	}
 
 	// Verify /databases/{id}/remediations GET and POST require single bearerAuth only.
@@ -53,14 +53,14 @@ func TestOpenAPIV180Wave2RemediationAndMultiEngineContract(t *testing.T) {
 		t.Fatal("DBRemediationCreateRequest.totpCode must be writeOnly")
 	}
 
-	// Verify scheduled job creation docs accurately reflect 5 kinds and 60s floor for db_diagnostics_sweep (P1-18).
+	// Verify scheduled job creation docs accurately reflect 6 kinds and 60s floor for db_diagnostics_sweep (P1-18).
 	schedPath := doc.Paths.Find("/ops/schedules")
 	if schedPath == nil || schedPath.Post == nil {
 		t.Fatal("missing POST /ops/schedules")
 	}
 	desc := schedPath.Post.Description
-	if !strings.Contains(desc, "five closed job kinds") || !strings.Contains(desc, "db_diagnostics_sweep") {
-		t.Fatalf("POST /admin/scheduled-jobs description out of sync: %q", desc)
+	if !strings.Contains(desc, "six closed job kinds") || !strings.Contains(desc, "db_diagnostics_sweep") || !strings.Contains(desc, "db_health_digest") {
+		t.Fatalf("POST /ops/schedules description out of sync: %q", desc)
 	}
 
 	// Verify idempotencyKey pattern matches Go ValidateDBRemediationIdempotencyKey (P1-18).

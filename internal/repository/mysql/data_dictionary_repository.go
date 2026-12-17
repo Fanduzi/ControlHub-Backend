@@ -223,6 +223,45 @@ func (r *DataDictionaryRepository) ListNotesForTargets(ctx context.Context, targ
 	return r.scanNotesQuery(ctx, query, args...)
 }
 
+// ListColumnNotesByScope fetches team column-level business notes for one exact
+// (targetResourceID, database, schema) scope visible under live AccessScope.
+func (r *DataDictionaryRepository) ListColumnNotesByScope(
+	ctx context.Context,
+	targetResourceID uint64,
+	database, schema string,
+) ([]model.SchemaCatalogNote, error) {
+	if r == nil || r.db == nil || targetResourceID == 0 || database == "" {
+		return []model.SchemaCatalogNote{}, nil
+	}
+	query := `
+		SELECT n.id, n.resource_id, r.display_name,
+		       COALESCE(NULLIF(LOWER(p.engine), ''), NULLIF(LOWER(r.resource_subtype), ''), '') AS engine,
+		       COALESCE(e.name, '') AS env_name,
+		       n.database_name, n.schema_name, n.table_name, n.column_name,
+		       n.business_note, n.tags_json, n.updated_by_user_id,
+		       COALESCE(u.display_name, '') AS updated_by_name,
+		       n.created_at, n.updated_at
+		FROM schema_catalog_notes n
+		JOIN resources r ON r.id = n.resource_id
+		LEFT JOIN resource_profiles_database_instance p ON p.resource_id = r.id
+		LEFT JOIN environments e ON e.id = r.environment_id
+		LEFT JOIN users u ON u.id = n.updated_by_user_id
+		WHERE r.resource_type = 'database_instance'
+		  AND r.archived_at IS NULL
+		  AND n.resource_id = ?
+		  AND n.database_name = ?
+		  AND n.schema_name = ?
+		  AND n.column_name <> ''
+	`
+	args := []any{targetResourceID, database, schema}
+	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
+		query += " AND (" + pred + ")"
+		args = append(args, predArgs...)
+	}
+	query += " ORDER BY n.table_name ASC, n.column_name ASC LIMIT 2000"
+	return r.scanNotesQuery(ctx, query, args...)
+}
+
 func (r *DataDictionaryRepository) scanNotesQuery(ctx context.Context, query string, args ...any) ([]model.SchemaCatalogNote, error) {
 	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {

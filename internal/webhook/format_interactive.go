@@ -18,20 +18,31 @@ type interactiveApprovalMeta struct {
 	ConsolePath string
 }
 
+type approvalHighlight struct {
+	Label string
+	Value string
+}
+
 // resolveInteractiveApprovalMeta enforces ADR-7 at card-rendering time:
 // interactive Approve/Reject buttons are rendered ONLY when:
-//  1. EventType is an approval-request event,
+//  1. EventType is an approval-request event (change.submitted,
+//     runbook.approval_requested, query_access_request.submitted, or
+//     data_export.submitted),
 //  2. Summary["imApprovalEligible"] is explicitly true,
 //  3. Summary["environmentTier"] is strictly staging, development, or test,
-//  4. For change.submitted, Summary["riskLevel"] is strictly low or medium, and
-//  5. entityType + positive entityId are present.
+//  4. For change.submitted, Summary["riskLevel"] is strictly low or medium,
+//  5. For query_access_request.submitted, kind is target_access,
+//     export_exception, or disclosure_reveal, and
+//  6. entityType + positive entityId are present.
 //
-// Production, global (empty tier), high/critical changes, or any non-approval
-// event ALWAYS resolve to Eligible=false (informational Console deep-link only).
+// Production, global (empty tier), high/critical changes, freeze overrides, or
+// any non-approval event ALWAYS resolve to Eligible=false (informational Console
+// deep-link only).
 func resolveInteractiveApprovalMeta(ev model.GovernanceWebhookEvent) interactiveApprovalMeta {
 	isApproval := ev.EventType == model.WebhookEventChangeSubmitted ||
 		ev.EventType == model.WebhookEventRunbookApprovalRequested ||
-		ev.EventType == model.WebhookEventQueryAccessSubmitted
+		ev.EventType == model.WebhookEventQueryAccessSubmitted ||
+		ev.EventType == model.WebhookEventDataExportSubmitted
 	meta := interactiveApprovalMeta{
 		IsApproval:  isApproval,
 		EntityType:  summaryString(ev.Summary, "entityType"),
@@ -42,11 +53,31 @@ func resolveInteractiveApprovalMeta(ev model.GovernanceWebhookEvent) interactive
 	if !isApproval {
 		return meta
 	}
-	if meta.EntityType == "" && ev.EventType == model.WebhookEventQueryAccessSubmitted {
-		meta.EntityType = model.IMCallbackEntityQueryAccessRequest
+	if meta.EntityType == "" {
+		switch ev.EventType {
+		case model.WebhookEventQueryAccessSubmitted:
+			meta.EntityType = model.IMCallbackEntityQueryAccessRequest
+		case model.WebhookEventDataExportSubmitted:
+			meta.EntityType = model.IMCallbackEntityDataExportTicket
+		}
 	}
 	if meta.EntityID == 0 {
 		meta.EntityID = summaryUint64(ev.Summary, "requestId")
+	}
+	if meta.EntityID == 0 {
+		meta.EntityID = summaryUint64(ev.Summary, "ticketId")
+	}
+	if meta.EntityKey == "" && meta.EntityID > 0 {
+		switch meta.EntityType {
+		case model.IMCallbackEntityDataExportTicket:
+			meta.EntityKey = fmt.Sprintf("EXP-%06d", meta.EntityID)
+		case model.IMCallbackEntityQueryAccessRequest:
+			meta.EntityKey = fmt.Sprintf("QAR-%06d", meta.EntityID)
+		case model.IMCallbackEntityChangeRequest:
+			meta.EntityKey = fmt.Sprintf("CHG-%06d", meta.EntityID)
+		case model.IMCallbackEntityRunbookExecution:
+			meta.EntityKey = fmt.Sprintf("RBX-%06d", meta.EntityID)
+		}
 	}
 	if meta.ConsolePath == "" {
 		switch meta.EntityType {
@@ -59,7 +90,17 @@ func resolveInteractiveApprovalMeta(ev model.GovernanceWebhookEvent) interactive
 		case model.IMCallbackEntityRunbookExecution:
 			meta.ConsolePath = "/runbooks"
 		case model.IMCallbackEntityQueryAccessRequest:
-			meta.ConsolePath = "/query-access-requests"
+			if meta.EntityID > 0 {
+				meta.ConsolePath = fmt.Sprintf("/query-access?requestId=%d", meta.EntityID)
+			} else {
+				meta.ConsolePath = "/query-access"
+			}
+		case model.IMCallbackEntityDataExportTicket:
+			if meta.EntityID > 0 {
+				meta.ConsolePath = fmt.Sprintf("/query/exports?ticketId=%d", meta.EntityID)
+			} else {
+				meta.ConsolePath = "/query/exports"
+			}
 		}
 	}
 
@@ -87,12 +128,19 @@ func resolveInteractiveApprovalMeta(ev model.GovernanceWebhookEvent) interactive
 		if reqKind == "" {
 			reqKind = strings.ToLower(strings.TrimSpace(summaryString(ev.Summary, "requestKind")))
 		}
-		if reqKind != string(model.QueryAccessRequestKindTargetAccess) {
+		switch reqKind {
+		case string(model.QueryAccessRequestKindTargetAccess),
+			string(model.QueryAccessRequestKindExportException),
+			string(model.QueryAccessRequestKindDisclosureReveal):
+		default:
 			return meta
 		}
 	}
 	switch meta.EntityType {
-	case model.IMCallbackEntityChangeRequest, model.IMCallbackEntityRunbookExecution, model.IMCallbackEntityQueryAccessRequest:
+	case model.IMCallbackEntityChangeRequest,
+		model.IMCallbackEntityRunbookExecution,
+		model.IMCallbackEntityQueryAccessRequest,
+		model.IMCallbackEntityDataExportTicket:
 	default:
 		return meta
 	}
@@ -101,6 +149,123 @@ func resolveInteractiveApprovalMeta(ev model.GovernanceWebhookEvent) interactive
 	}
 	meta.Eligible = true
 	return meta
+}
+
+func normalizeConsoleOrigin(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return ""
+	}
+	lower := strings.ToLower(trimmed)
+	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+		return ""
+	}
+	return trimmed
+}
+
+func buildConsoleLink(consoleOrigin, consolePath string) string {
+	p := strings.TrimSpace(consolePath)
+	if p == "" {
+		return consoleOrigin
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	if consoleOrigin == "" {
+		return p
+	}
+	return consoleOrigin + p
+}
+
+func buildDingTalkActionURL(consoleOrigin, consolePath, action string) string {
+	base := buildConsoleLink(consoleOrigin, consolePath)
+	if base == "" {
+		base = "/"
+	}
+	if action == "" {
+		return base
+	}
+	return base + "#" + action
+}
+
+func extractApprovalCardHighlights(ev model.GovernanceWebhookEvent, meta interactiveApprovalMeta, opts FormatOptions) []approvalHighlight {
+	var out []approvalHighlight
+	add := func(label, val string) {
+		val = strings.TrimSpace(val)
+		if val == "" {
+			return
+		}
+		out = append(out, approvalHighlight{
+			Label: label,
+			Value: truncateRunes(escapeMarkdownText(val), 120),
+		})
+	}
+	switch meta.EntityType {
+	case model.IMCallbackEntityDataExportTicket:
+		if req := summaryString(ev.Summary, "requester"); req != "" {
+			add("Requester", req)
+		} else if uid := summaryUint64(ev.Summary, "requesterUserId"); uid > 0 {
+			add("Requester", fmt.Sprintf("user#%d", uid))
+		}
+		add("Target", summaryString(ev.Summary, "targetName"))
+		db := summaryString(ev.Summary, "databaseName")
+		if sc := summaryString(ev.Summary, "schemaName"); sc != "" && db != "" {
+			db = db + "." + sc
+		}
+		add("Database", db)
+		if maxRows := summaryUint64(ev.Summary, "maxRows"); maxRows > 0 {
+			add("Row Limit", strconv.FormatUint(maxRows, 10))
+		}
+		add("Masking", summaryString(ev.Summary, "maskingMode"))
+		add("Reason", summaryString(ev.Summary, "reason"))
+	case model.IMCallbackEntityQueryAccessRequest:
+		kind := summaryString(ev.Summary, "kind")
+		if kind == "" {
+			kind = summaryString(ev.Summary, "requestKind")
+		}
+		add("Kind", kind)
+		add("Target", summaryString(ev.Summary, "targetName"))
+		if colPath := resolveRevealColumnPath(ev.Summary); colPath != "" {
+			add("Column", colPath)
+		} else {
+			add("Database", summaryString(ev.Summary, "databaseName"))
+		}
+		if mins := summaryUint64(ev.Summary, "requestedDurationMinutes"); mins > 0 {
+			add("Duration", fmt.Sprintf("%dm", mins))
+		}
+		if uid := summaryUint64(ev.Summary, "requesterUserId"); uid > 0 {
+			add("Requester", fmt.Sprintf("user#%d", uid))
+		}
+		add("Reason", summaryString(ev.Summary, "reason"))
+	}
+	if link := buildConsoleLink(opts.ConsoleOrigin, meta.ConsolePath); link != "" {
+		add("Console", link)
+	}
+	return out
+}
+
+func resolveRevealColumnPath(summary map[string]any) string {
+	if p := summaryString(summary, "columnPath"); p != "" {
+		return p
+	}
+	obj := summaryString(summary, "objectName")
+	col := summaryString(summary, "columnName")
+	if obj == "" && col == "" {
+		return ""
+	}
+	parts := make([]string, 0, 3)
+	if sc := summaryString(summary, "schemaName"); sc != "" {
+		parts = append(parts, sc)
+	} else if db := summaryString(summary, "databaseName"); db != "" {
+		parts = append(parts, db)
+	}
+	if obj != "" {
+		parts = append(parts, obj)
+	}
+	if col != "" {
+		parts = append(parts, col)
+	}
+	return strings.Join(parts, ".")
 }
 
 func interactiveButtonValueJSON(entityType string, entityID uint64, action string) string {
@@ -112,30 +277,58 @@ func interactiveButtonValueJSON(entityType string, entityID uint64, action strin
 	return string(raw)
 }
 
-func appendSlackInteractiveBlocks(blocks []map[string]any, ev model.GovernanceWebhookEvent) []map[string]any {
+func appendSlackInteractiveBlocks(blocks []map[string]any, ev model.GovernanceWebhookEvent, opts FormatOptions) []map[string]any {
 	meta := resolveInteractiveApprovalMeta(ev)
 	if !meta.IsApproval {
 		return blocks
 	}
+	consoleLink := buildConsoleLink(opts.ConsoleOrigin, meta.ConsolePath)
+	if highlights := extractApprovalCardHighlights(ev, meta, opts); len(highlights) > 0 {
+		fields := make([]map[string]any, 0, len(highlights))
+		for _, h := range highlights {
+			if h.Label == "Console" {
+				continue
+			}
+			fields = append(fields, map[string]any{
+				"type": "mrkdwn",
+				"text": fmt.Sprintf("*%s:*\n`%s`", h.Label, h.Value),
+			})
+		}
+		if len(fields) > 0 {
+			blocks = append(blocks, map[string]any{
+				"type":   "section",
+				"fields": fields,
+			})
+		}
+	}
 	if meta.Eligible {
-		blocks = append(blocks, map[string]any{
-			"type": "actions",
-			"elements": []map[string]any{
-				{
-					"type":      "button",
-					"action_id": "controlhub_approve",
-					"style":     "primary",
-					"text":      map[string]any{"type": "plain_text", "text": "Approve"},
-					"value":     interactiveButtonValueJSON(meta.EntityType, meta.EntityID, model.IMCallbackActionApprove),
-				},
-				{
-					"type":      "button",
-					"action_id": "controlhub_reject",
-					"style":     "danger",
-					"text":      map[string]any{"type": "plain_text", "text": "Reject"},
-					"value":     interactiveButtonValueJSON(meta.EntityType, meta.EntityID, model.IMCallbackActionReject),
-				},
+		elements := []map[string]any{
+			{
+				"type":      "button",
+				"action_id": "controlhub_approve",
+				"style":     "primary",
+				"text":      map[string]any{"type": "plain_text", "text": "Approve"},
+				"value":     interactiveButtonValueJSON(meta.EntityType, meta.EntityID, model.IMCallbackActionApprove),
 			},
+			{
+				"type":      "button",
+				"action_id": "controlhub_reject",
+				"style":     "danger",
+				"text":      map[string]any{"type": "plain_text", "text": "Reject"},
+				"value":     interactiveButtonValueJSON(meta.EntityType, meta.EntityID, model.IMCallbackActionReject),
+			},
+		}
+		if opts.ConsoleOrigin != "" && consoleLink != "" {
+			elements = append(elements, map[string]any{
+				"type":      "button",
+				"action_id": "controlhub_open_console",
+				"text":      map[string]any{"type": "plain_text", "text": "Open Console"},
+				"url":       consoleLink,
+			})
+		}
+		blocks = append(blocks, map[string]any{
+			"type":     "actions",
+			"elements": elements,
 		})
 		return blocks
 	}
@@ -143,90 +336,138 @@ func appendSlackInteractiveBlocks(blocks []map[string]any, ev model.GovernanceWe
 		"type": "section",
 		"text": map[string]any{
 			"type": "mrkdwn",
-			"text": fmt.Sprintf("Console approval with MFA is required: `%s`", escapeMarkdownText(meta.ConsolePath)),
+			"text": fmt.Sprintf("Console approval with MFA is required: `%s`", escapeMarkdownText(consoleLink)),
 		},
 	})
 	return blocks
 }
 
-func appendFeishuInteractiveElements(elements []map[string]any, ev model.GovernanceWebhookEvent) []map[string]any {
+func appendFeishuInteractiveElements(elements []map[string]any, ev model.GovernanceWebhookEvent, opts FormatOptions) []map[string]any {
 	meta := resolveInteractiveApprovalMeta(ev)
 	if !meta.IsApproval {
 		return elements
 	}
-	if meta.Eligible {
+	consoleLink := buildConsoleLink(opts.ConsoleOrigin, meta.ConsolePath)
+	if highlights := extractApprovalCardHighlights(ev, meta, opts); len(highlights) > 0 {
+		var lines []string
+		for _, h := range highlights {
+			lines = append(lines, fmt.Sprintf("- **%s:** `%s`", h.Label, h.Value))
+		}
 		elements = append(elements, map[string]any{
-			"tag": "action",
-			"actions": []map[string]any{
-				{
-					"tag":  "button",
-					"type": "primary",
-					"text": map[string]any{"tag": "plain_text", "content": "Approve"},
-					"value": map[string]any{
-						"entityType": meta.EntityType,
-						"entityId":   meta.EntityID,
-						"action":     model.IMCallbackActionApprove,
-					},
-				},
-				{
-					"tag":  "button",
-					"type": "danger",
-					"text": map[string]any{"tag": "plain_text", "content": "Reject"},
-					"value": map[string]any{
-						"entityType": meta.EntityType,
-						"entityId":   meta.EntityID,
-						"action":     model.IMCallbackActionReject,
-					},
+			"tag":     "markdown",
+			"content": strings.Join(lines, "\n"),
+		})
+	}
+	if meta.Eligible {
+		actions := []map[string]any{
+			{
+				"tag":  "button",
+				"type": "primary",
+				"text": map[string]any{"tag": "plain_text", "content": "Approve"},
+				"value": map[string]any{
+					"entityType": meta.EntityType,
+					"entityId":   meta.EntityID,
+					"action":     model.IMCallbackActionApprove,
 				},
 			},
+			{
+				"tag":  "button",
+				"type": "danger",
+				"text": map[string]any{"tag": "plain_text", "content": "Reject"},
+				"value": map[string]any{
+					"entityType": meta.EntityType,
+					"entityId":   meta.EntityID,
+					"action":     model.IMCallbackActionReject,
+				},
+			},
+		}
+		if opts.ConsoleOrigin != "" && consoleLink != "" {
+			actions = append(actions, map[string]any{
+				"tag":  "button",
+				"type": "default",
+				"text": map[string]any{"tag": "plain_text", "content": "Open Console"},
+				"url":  consoleLink,
+			})
+		}
+		elements = append(elements, map[string]any{
+			"tag":     "action",
+			"actions": actions,
 		})
 		return elements
 	}
 	elements = append(elements, map[string]any{
 		"tag":     "markdown",
-		"content": fmt.Sprintf("**Review in ControlHub Console (MFA required):** `%s`", escapeMarkdownText(meta.ConsolePath)),
+		"content": fmt.Sprintf("**Review in ControlHub Console (MFA required):** `%s`", escapeMarkdownText(consoleLink)),
 	})
 	return elements
 }
 
-func formatWeComInteractivePayload(deliveryID, occurredAt string, ev model.GovernanceWebhookEvent) ([]byte, bool, error) {
+func formatWeComInteractivePayload(deliveryID, occurredAt string, ev model.GovernanceWebhookEvent, opts FormatOptions) ([]byte, bool, error) {
 	meta := resolveInteractiveApprovalMeta(ev)
 	if !meta.Eligible {
 		return nil, false, nil
 	}
 	subTitle := fmt.Sprintf("Event: %s | Occurred: %s | Delivery: %s", ev.EventType, occurredAt, deliveryID)
-	payload, err := json.Marshal(map[string]any{
-		"msgtype": "template_card",
-		"template_card": map[string]any{
-			"card_type": "button_interaction",
-			"main_title": map[string]any{
-				"title": fmt.Sprintf("ControlHub Approval: %s", escapeMarkdownText(meta.EntityKey)),
-				"desc":  truncateRunes(subTitle, 128),
+	card := map[string]any{
+		"card_type": "button_interaction",
+		"main_title": map[string]any{
+			"title": fmt.Sprintf("ControlHub Approval: %s", escapeMarkdownText(meta.EntityKey)),
+			"desc":  truncateRunes(subTitle, 128),
+		},
+		"task_id": fmt.Sprintf("ch:%s:%d:%s", meta.EntityType, meta.EntityID, deliveryID),
+		"button_list": []map[string]any{
+			{
+				"text":  "Approve",
+				"style": 1,
+				"key":   fmt.Sprintf("ch:%s:%d:%s", meta.EntityType, meta.EntityID, model.IMCallbackActionApprove),
 			},
-			"task_id": fmt.Sprintf("ch:%s:%d:%s", meta.EntityType, meta.EntityID, deliveryID),
-			"button_list": []map[string]any{
-				{
-					"text":  "Approve",
-					"style": 1,
-					"key":   fmt.Sprintf("ch:%s:%d:%s", meta.EntityType, meta.EntityID, model.IMCallbackActionApprove),
-				},
-				{
-					"text":  "Reject",
-					"style": 3,
-					"key":   fmt.Sprintf("ch:%s:%d:%s", meta.EntityType, meta.EntityID, model.IMCallbackActionReject),
-				},
+			{
+				"text":  "Reject",
+				"style": 3,
+				"key":   fmt.Sprintf("ch:%s:%d:%s", meta.EntityType, meta.EntityID, model.IMCallbackActionReject),
 			},
 		},
+	}
+	if highlights := extractApprovalCardHighlights(ev, meta, opts); len(highlights) > 0 {
+		hList := make([]map[string]any, 0, min(len(highlights), 6))
+		for _, h := range highlights {
+			if len(hList) >= 6 {
+				break
+			}
+			hList = append(hList, map[string]any{
+				"keyname": truncateRunes(h.Label, 16),
+				"value":   truncateRunes(h.Value, 64),
+			})
+		}
+		if len(hList) > 0 {
+			card["horizontal_content_list"] = hList
+		}
+	}
+	if consoleLink := buildConsoleLink(opts.ConsoleOrigin, meta.ConsolePath); opts.ConsoleOrigin != "" && consoleLink != "" {
+		card["jump_list"] = []map[string]any{
+			{
+				"type":  1,
+				"title": "Open in ControlHub Console",
+				"url":   consoleLink,
+			},
+		}
+	}
+	payload, err := json.Marshal(map[string]any{
+		"msgtype":       "template_card",
+		"template_card": card,
 	})
 	return payload, true, err
 }
 
-func formatDingTalkInteractivePayload(deliveryID, occurredAt string, ev model.GovernanceWebhookEvent, mdText string) ([]byte, bool, error) {
+func formatDingTalkInteractivePayload(deliveryID, occurredAt string, ev model.GovernanceWebhookEvent, mdText string, opts FormatOptions) ([]byte, bool, error) {
 	meta := resolveInteractiveApprovalMeta(ev)
 	if !meta.Eligible {
 		return nil, false, nil
 	}
 	title := fmt.Sprintf("ControlHub: %s", ev.EventType)
+	if consoleLink := buildConsoleLink(opts.ConsoleOrigin, meta.ConsolePath); consoleLink != "" {
+		mdText = mdText + fmt.Sprintf("\n- **Console:** `%s`", escapeMarkdownText(consoleLink))
+	}
 	payload, err := json.Marshal(map[string]any{
 		"msgtype": "actionCard",
 		"actionCard": map[string]any{
@@ -236,11 +477,11 @@ func formatDingTalkInteractivePayload(deliveryID, occurredAt string, ev model.Go
 			"btns": []map[string]any{
 				{
 					"title":     "Approve",
-					"actionURL": fmt.Sprintf("controlhub://im-action/%s/%d/%s", meta.EntityType, meta.EntityID, model.IMCallbackActionApprove),
+					"actionURL": buildDingTalkActionURL(opts.ConsoleOrigin, meta.ConsolePath, model.IMCallbackActionApprove),
 				},
 				{
 					"title":     "Reject",
-					"actionURL": fmt.Sprintf("controlhub://im-action/%s/%d/%s", meta.EntityType, meta.EntityID, model.IMCallbackActionReject),
+					"actionURL": buildDingTalkActionURL(opts.ConsoleOrigin, meta.ConsolePath, model.IMCallbackActionReject),
 				},
 			},
 		},
@@ -248,12 +489,13 @@ func formatDingTalkInteractivePayload(deliveryID, occurredAt string, ev model.Go
 	return payload, true, err
 }
 
-func appendConsoleApprovalGuidanceLine(lines []string, ev model.GovernanceWebhookEvent) []string {
+func appendConsoleApprovalGuidanceLine(lines []string, ev model.GovernanceWebhookEvent, opts FormatOptions) []string {
 	meta := resolveInteractiveApprovalMeta(ev)
 	if !meta.IsApproval || meta.Eligible {
 		return lines
 	}
-	return append(lines, fmt.Sprintf("- **Console Review (MFA required):** `%s`", escapeMarkdownText(meta.ConsolePath)))
+	consoleLink := buildConsoleLink(opts.ConsoleOrigin, meta.ConsolePath)
+	return append(lines, fmt.Sprintf("- **Console Review (MFA required):** `%s`", escapeMarkdownText(consoleLink)))
 }
 
 func summaryString(summary map[string]any, key string) string {

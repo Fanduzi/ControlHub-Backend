@@ -769,7 +769,7 @@ func TestV140Wave2IMCallbacksZeroTrustAndBoundary(t *testing.T) {
 		}
 	}
 
-	// Query access requests: staging target_access (eligible) vs prod target_access & staging export_exception (FORBIDDEN!).
+	// Query access requests: staging target_access & export_exception (eligible) vs prod target_access & prod export_exception (FORBIDDEN!).
 	resRepo := mysql.NewResourceRepository(db)
 	stgDB, err := resRepo.CreateResource(context.Background(), model.ResourceCreateInput{
 		ResourceType: model.ResourceTypeDatabaseInstance, ResourceSubtype: "mysql", Name: "im-stg-db", DisplayName: "IM Stg DB",
@@ -800,11 +800,11 @@ func TestV140Wave2IMCallbacksZeroTrustAndBoundary(t *testing.T) {
 		return uint64(id)
 	}
 	stgQARID := insertQAR(stgDB.ID, "target_access")
-	stgExportQARID := insertQAR(stgDB.ID, "export_exception")
+	prodExportQARID := insertQAR(prodDB.ID, "export_exception")
 	prodQARID := insertQAR(prodDB.ID, "target_access")
 
 	assertAPIErrorCode(t, sendSlack("T_W2_SLACK", "U_ADMIN", "query_access_request", prodQARID, "approve", "104.1", ""), http.StatusForbidden, "im_callback_production_forbidden")
-	assertAPIErrorCode(t, sendSlack("T_W2_SLACK", "U_ADMIN", "query_access_request", stgExportQARID, "approve", "104.2", ""), http.StatusForbidden, "im_callback_production_forbidden")
+	assertAPIErrorCode(t, sendSlack("T_W2_SLACK", "U_ADMIN", "query_access_request", prodExportQARID, "approve", "104.2", ""), http.StatusForbidden, "im_callback_production_forbidden")
 	// Non-admin editor MUST NOT approve query_access_request via IM callback!
 	assertAPIErrorCode(t, sendSlack("T_W2_SLACK", "U_APPROVER", "query_access_request", stgQARID, "approve", "104.3", ""), http.StatusForbidden, "forbidden")
 

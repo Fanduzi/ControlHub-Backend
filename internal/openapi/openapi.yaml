@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ControlHub API
-  version: 1.17.0
+  version: 1.18.0
   description: >
     The Operator Access Boundary requires a Backend Bearer Credential for all
     operational APIs. Authenticated editors can read Inventory and use governed
@@ -8970,7 +8970,10 @@ paths:
         +/-300s, enforces expectedTenantId isolation, deduplicates replay nonces
         in im_callback_nonces, resolves actors strictly via admin-verified
         user_im_identities with live user/role/MFA/AccessScope re-checks, and
-        enforces ADR-7 hard non-production low/medium risk approval boundaries.
+        enforces ADR-7 hard non-production low/medium risk approval boundaries
+        across change_request, runbook_execution, query_access_request
+        (target_access, export_exception, disclosure_reveal), and
+        data_export_ticket approvals.
       operationId: processIMCallback
       security: []
       parameters:
@@ -15438,9 +15441,9 @@ paths:
     post:
       summary: Create a built-in HA scheduled job
       description: >
-        Creates a scheduled job for one of the five closed job kinds
+        Creates a scheduled job for one of the six closed job kinds
         (active_health_probe, tls_cert_scan, expiry_radar_sweep, runbook_dry_run,
-        db_diagnostics_sweep).
+        db_diagnostics_sweep, db_health_digest).
         Enforces strict 5-field POSIX cron syntax, IANA timezone validation (Local
         forbidden), per-kind minimum cadence floors (60s for active_health_probe
         and db_diagnostics_sweep; 5m for others), workspace cap of 100 jobs, and
@@ -15826,6 +15829,46 @@ paths:
                 $ref: "#/components/schemas/ExpiryRadarListResponse"
         "400":
           description: Invalid filter, horizonDays, or pagination parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /ops/db-health-digest/preview:
+    get:
+      summary: Preview daily database health digest from persisted ControlHub tables
+      description: >
+        Authenticated human Operator Session only (viewer, editor, and admin;
+        machine credentials including personal tokens return 403 machine_scope_denied).
+        Aggregates latest persisted db_diagnostic_snapshots, top recent slow-query
+        digests, open database incidents, and pending governance approvals strictly
+        within the caller's live AccessScope (zero live target DB probes).
+      operationId: previewDBHealthDigest
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: lookbackHours
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 168
+            default: 24
+      responses:
+        "200":
+          description: Scope-isolated daily database health digest preview
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBHealthDigestSummary"
+        "400":
+          description: Invalid or unsupported query parameter
           content:
             application/json:
               schema:
@@ -31597,6 +31640,192 @@ components:
         - expiry_radar_sweep
         - runbook_dry_run
         - db_diagnostics_sweep
+        - db_health_digest
+    DBHealthDigestFleetHealth:
+      type: object
+      additionalProperties: false
+      required:
+        - totalTargets
+        - healthyCount
+        - warningCount
+        - criticalCount
+        - unreachableCount
+        - noSnapshotCount
+      properties:
+        totalTargets:
+          type: integer
+          minimum: 0
+        healthyCount:
+          type: integer
+          minimum: 0
+        warningCount:
+          type: integer
+          minimum: 0
+        criticalCount:
+          type: integer
+          minimum: 0
+        unreachableCount:
+          type: integer
+          minimum: 0
+        noSnapshotCount:
+          type: integer
+          minimum: 0
+    DBHealthDigestDegradedTarget:
+      type: object
+      additionalProperties: false
+      required:
+        - resourceId
+        - displayName
+        - engine
+        - status
+      properties:
+        resourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        displayName:
+          type: string
+        engine:
+          type: string
+        environmentName:
+          type: string
+        status:
+          type: string
+          enum: [warning, critical, unreachable]
+        replicationLagMs:
+          type: integer
+          format: int64
+        blockedSessions:
+          type: integer
+          minimum: 0
+        maxLockWaitMs:
+          type: integer
+          format: int64
+          minimum: 0
+        deadlockDelta:
+          type: integer
+          minimum: 0
+        pgXidFreezeRatioPct:
+          type: number
+          format: double
+        capturedAt:
+          type: string
+          format: date-time
+    DBHealthDigestSlowQuery:
+      type: object
+      additionalProperties: false
+      required:
+        - resourceId
+        - displayName
+        - engine
+        - schemaName
+        - digest
+        - countStar
+        - totalLatencyMs
+        - avgLatencyMs
+        - maxLatencyMs
+        - fullScanCount
+        - capturedAt
+      properties:
+        resourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        displayName:
+          type: string
+        engine:
+          type: string
+        schemaName:
+          type: string
+        digest:
+          type: string
+        digestPreview:
+          type: string
+        countStar:
+          type: integer
+          format: int64
+          minimum: 0
+        totalLatencyMs:
+          type: number
+          format: double
+        avgLatencyMs:
+          type: number
+          format: double
+        maxLatencyMs:
+          type: number
+          format: double
+        deltaTotalLatencyMs:
+          type: number
+          format: double
+        fullScanCount:
+          type: integer
+          format: int64
+          minimum: 0
+        capturedAt:
+          type: string
+          format: date-time
+    DBHealthDigestPendingApprovals:
+      type: object
+      additionalProperties: false
+      required:
+        - pendingChanges
+        - pendingDataExports
+        - pendingQueryAccessRequests
+        - pendingDisclosureReveals
+        - totalPending
+      properties:
+        pendingChanges:
+          type: integer
+          minimum: 0
+        pendingDataExports:
+          type: integer
+          minimum: 0
+        pendingQueryAccessRequests:
+          type: integer
+          minimum: 0
+        pendingDisclosureReveals:
+          type: integer
+          minimum: 0
+        totalPending:
+          type: integer
+          minimum: 0
+    DBHealthDigestSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - generatedAt
+        - lookbackHours
+        - fleetHealth
+        - topDegradedTargets
+        - topSlowQueries
+        - pendingApprovals
+        - openIncidentsCount
+        - markdownPreview
+      properties:
+        generatedAt:
+          type: string
+          format: date-time
+        lookbackHours:
+          type: integer
+          minimum: 1
+          maximum: 168
+        fleetHealth:
+          $ref: "#/components/schemas/DBHealthDigestFleetHealth"
+        topDegradedTargets:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBHealthDigestDegradedTarget"
+        topSlowQueries:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBHealthDigestSlowQuery"
+        pendingApprovals:
+          $ref: "#/components/schemas/DBHealthDigestPendingApprovals"
+        openIncidentsCount:
+          type: integer
+          minimum: 0
+        markdownPreview:
+          type: string
     ScheduledJob:
       type: object
       additionalProperties: false
@@ -37290,6 +37519,9 @@ components:
           type: integer
         actionableExposedRawCount:
           type: integer
+        businessNoteMatchedCount:
+          type: integer
+          minimum: 0
     DisclosureDiscoveryItem:
       type: object
       additionalProperties: false
@@ -37309,6 +37541,15 @@ components:
           type: string
         reason:
           type: string
+        matchSource:
+          type: string
+          enum: [column_name, column_comment, business_note, tag]
+        businessNote:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
         policyState:
           type: string
           enum: [exposed_raw, unconfigured_blocked, already_masked]
@@ -37358,12 +37599,13 @@ components:
     DisclosureDiscoveryApplyItem:
       type: object
       additionalProperties: false
-      required: [policyId, objectName, columnName, action]
+      required: [objectName, columnName, action]
       properties:
         policyId:
           type: integer
           format: int64
-          minimum: 1
+          minimum: 0
+          description: Existing policy ID for exposed_raw rows (required for delete_policy and exposed_raw tightening); omit or pass 0 when creating masked_no_copy for unconfigured_blocked columns.
         objectName:
           type: string
           minLength: 1
@@ -37374,7 +37616,7 @@ components:
           maxLength: 128
         action:
           type: string
-          enum: [tighten_to_masked, delete_policy]
+          enum: [tighten_to_masked, mask, delete_policy]
     DisclosureDiscoveryApplyRequest:
       type: object
       additionalProperties: false
@@ -37408,6 +37650,9 @@ components:
       properties:
         updatedToMaskedCount:
           type: integer
+        createdMaskedCount:
+          type: integer
+          minimum: 0
         deletedPolicyCount:
           type: integer
         totalTightenedCount:

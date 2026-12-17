@@ -15,6 +15,7 @@ import (
 type schedulerSubsystems struct {
 	scheduledJobSvc      *service.ScheduledJobService
 	expiryRadarSvc       *service.ExpiryRadarService
+	dbHealthDigestSvc    *service.DBHealthDigestService
 	statusPageSvc        *service.StatusPageService
 	builtinScheduler     *service.BuiltinScheduler
 	scheduledRunPruner   func(ctx context.Context, cutoff time.Time) error
@@ -38,6 +39,7 @@ func buildSchedulerSubsystems(
 
 	scheduledJobSvc := service.NewScheduledJobService(schedRepo, RealClock{})
 	expiryRadarSvc := service.NewExpiryRadarService(expiryRepo, RealClock{})
+	dbHealthDigestSvc := service.NewDBHealthDigestService(mysql.NewDBHealthDigestRepository(db), RealClock{})
 	statusPageSvc := service.NewStatusPageService(mysql.NewStatusPageRepository(db))
 
 	var (
@@ -65,16 +67,17 @@ func buildSchedulerSubsystems(
 			dbSweeper = dbDiagnosticsSvc
 		}
 		executors := service.NewSchedulerExecutors(service.SchedulerExecutorsOptions{
-			ProbeStore:       probeRepo,
-			ScopeResolver:    schedRepo,
-			ExpiryService:    expiryRadarSvc,
-			RunbookSvc:       runbookSvc,
-			DBDiagnosticsSvc: dbSweeper,
-			SSRFPolicy:       cfg.Scheduler.ProbeSSRFPolicy(),
-			Concurrency:      cfg.Scheduler.Concurrency,
-			Clock:            RealClock{},
-			OnProbeResult:    onProbeResult,
-			OnTLSScan:        onTLSScan,
+			ProbeStore:        probeRepo,
+			ScopeResolver:     schedRepo,
+			ExpiryService:     expiryRadarSvc,
+			RunbookSvc:        runbookSvc,
+			DBDiagnosticsSvc:  dbSweeper,
+			DBHealthDigestSvc: dbHealthDigestSvc,
+			SSRFPolicy:        cfg.Scheduler.ProbeSSRFPolicy(),
+			Concurrency:       cfg.Scheduler.Concurrency,
+			Clock:             RealClock{},
+			OnProbeResult:     onProbeResult,
+			OnTLSScan:         onTLSScan,
 		})
 		builtinScheduler = service.NewBuiltinScheduler(schedRepo, executors, service.BuiltinSchedulerOptions{
 			ReplicaID:     replicaID,
@@ -89,6 +92,7 @@ func buildSchedulerSubsystems(
 	return schedulerSubsystems{
 		scheduledJobSvc:      scheduledJobSvc,
 		expiryRadarSvc:       expiryRadarSvc,
+		dbHealthDigestSvc:    dbHealthDigestSvc,
 		statusPageSvc:        statusPageSvc,
 		builtinScheduler:     builtinScheduler,
 		scheduledRunPruner:   schedRepo.PruneScheduledJobRuns,

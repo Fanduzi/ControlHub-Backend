@@ -33,6 +33,9 @@ func registerPhase2Routes(
 	if deps.ExpiryRadarService != nil {
 		router.With(requireUser).Get("/ops/expiry-radar", handleListExpiryRadar(deps.ExpiryRadarService))
 	}
+	if deps.DBHealthDigestService != nil {
+		router.With(requireUser).Get("/ops/db-health-digest/preview", handlePreviewDBHealthDigest(deps.DBHealthDigestService))
+	}
 	if deps.StatusPageService != nil {
 		// Authenticated zero-trust company status page: accessible to ALL active
 		// authenticated users (admin, editor, viewer, global, and scoped).

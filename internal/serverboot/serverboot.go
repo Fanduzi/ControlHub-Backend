@@ -391,7 +391,8 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		}
 		webhookRepo = mysql.NewWebhookRepository(db)
 		webhookDispatcher = webhook.NewDispatcher(webhookRepo, webhookCipher, webhook.DispatcherOptions{
-			AllowPrivate: cfg.WebhookAllowPrivateURLs,
+			AllowPrivate:  cfg.WebhookAllowPrivateURLs,
+			ConsoleOrigin: cfg.ConsoleOrigin,
 		})
 		webhookSvc = service.NewWebhookService(webhookRepo, webhookCipher, webhookDispatcher, cfg.WebhookAllowPrivateURLs)
 		queryAccessSvc.WithWebhookEmitter(webhookDispatcher)
@@ -476,7 +477,8 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		accessResolver,
 		queryDisclosureRepo,
 		RealClock{},
-	).WithTargetPoolCache(targetPools)
+	).WithTargetPoolCache(targetPools).
+		WithCatalogNotesReader(dataDictRepo)
 	if metricsRegistry != nil {
 		schemaDiffSvc.WithMetricsObserver(metricsRegistry.RecordSchemaDiff)
 		disclosureDiscoverySvc.WithMetricsObserver(metricsRegistry.RecordDisclosureDiscovery)
@@ -554,6 +556,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			ComplianceService:              complianceSvc,
 			ScheduledJobService:            ops.scheduledJobSvc,
 			ExpiryRadarService:             ops.expiryRadarSvc,
+			DBHealthDigestService:          ops.dbHealthDigestSvc,
 			StatusPageService:              ops.statusPageSvc,
 			SQLPrecheckService:             phase3.sqlPrecheckSvc,
 			SQLAuditRuleService:            phase3.sqlAuditRuleSvc,

@@ -361,7 +361,9 @@ func writeIMCallbackError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusForbidden, "im_actor_forbidden", err.Error())
 	case errors.Is(err, service.ErrMFAEnrollmentRequired):
 		writeJSONError(w, http.StatusForbidden, "mfa_enrollment_required", err.Error())
-	case errors.Is(err, service.ErrSelfApprovalForbidden), errors.Is(err, service.ErrQueryAccessSelfApprovalForbidden):
+	case errors.Is(err, service.ErrSelfApprovalForbidden),
+		errors.Is(err, service.ErrQueryAccessSelfApprovalForbidden),
+		errors.Is(err, service.ErrDataExportSelfApprovalForbidden):
 		writeJSONError(w, http.StatusForbidden, "self_approval_forbidden", err.Error())
 	case errors.Is(err, service.ErrQueryCredentialForbidden), errors.Is(err, service.ErrQueryAccessForbidden):
 		writeJSONError(w, http.StatusForbidden, "forbidden", "operation not permitted for caller role or scope")
@@ -379,6 +381,8 @@ func writeIMCallbackError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusNotFound, "runbook_target_not_found", err.Error())
 	case errors.Is(err, service.ErrQueryAccessRequestNotFound):
 		writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
+	case errors.Is(err, service.ErrDataExportNotFound):
+		writeJSONError(w, http.StatusNotFound, "data_export_not_found", err.Error())
 	case errors.Is(err, service.ErrIMIdentityConflict):
 		writeJSONError(w, http.StatusConflict, "im_identity_conflict", err.Error())
 	case errors.Is(err, service.ErrIMCallbackVersionConflict):
@@ -397,6 +401,8 @@ func writeIMCallbackError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusConflict, "runbook_target_disabled", err.Error())
 	case errors.Is(err, service.ErrQueryAccessRequestConflict):
 		writeJSONError(w, http.StatusConflict, "conflict", err.Error())
+	case errors.Is(err, service.ErrDataExportConflict):
+		writeJSONError(w, http.StatusConflict, "data_export_conflict", err.Error())
 	case errors.Is(err, service.ErrValidationFailed):
 		writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 	default:

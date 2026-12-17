@@ -63,6 +63,13 @@ type SchedulerDBDiagnosticsSweeper interface {
 	RunSweepForJob(ctx context.Context, jobID uint64, lastRunSummaryJSON json.RawMessage, cfg model.DBDiagnosticsSweepJobConfig) (DBDiagSweepSummary, error)
 }
 
+// SchedulerDBHealthDigestRunner aggregates persisted database fleet health,
+// slow queries, open DB incidents, and pending approvals inside the scheduled
+// job's immutable AccessScope and commits a db.health_digest outbox event.
+type SchedulerDBHealthDigestRunner interface {
+	RunDigestForJob(ctx context.Context, job model.ScheduledJob, cfg model.DBHealthDigestJobConfig) (DBHealthDigestRunSummary, error)
+}
+
 // SchedulerExecutionResult captures the sanitized outcome of one scheduled run.
 type SchedulerExecutionResult struct {
 	Succeeded    bool
@@ -79,34 +86,36 @@ const maxReplicaSchedulerConcurrency = 8
 // It enforces one shared per-replica worker semaphore and one shared per-host
 // concurrency limiter across all active_health_probe and tls_cert_scan runs (ADR-3).
 type SchedulerExecutors struct {
-	probeStore       SchedulerProbeStore
-	scopeResolver    SchedulerScopeResolver
-	expirySvc        *ExpiryRadarService
-	runbookSvc       SchedulerRunbookDryRunner
-	dbDiagnosticsSvc SchedulerDBDiagnosticsSweeper
-	ssrfPolicy       netprobe.SSRFPolicy
-	concurrency      int
-	workerSem        chan struct{}
-	hostLimiter      *netprobe.HostLimiter
-	tlsRootCAs       *x509.CertPool
-	clock            Clock
-	onProbeResult    func(protocol, result string)
-	onTLSScan        func(result string)
+	probeStore        SchedulerProbeStore
+	scopeResolver     SchedulerScopeResolver
+	expirySvc         *ExpiryRadarService
+	runbookSvc        SchedulerRunbookDryRunner
+	dbDiagnosticsSvc  SchedulerDBDiagnosticsSweeper
+	dbHealthDigestSvc SchedulerDBHealthDigestRunner
+	ssrfPolicy        netprobe.SSRFPolicy
+	concurrency       int
+	workerSem         chan struct{}
+	hostLimiter       *netprobe.HostLimiter
+	tlsRootCAs        *x509.CertPool
+	clock             Clock
+	onProbeResult     func(protocol, result string)
+	onTLSScan         func(result string)
 }
 
 // SchedulerExecutorsOptions configures SchedulerExecutors.
 type SchedulerExecutorsOptions struct {
-	ProbeStore       SchedulerProbeStore
-	ScopeResolver    SchedulerScopeResolver
-	ExpiryService    *ExpiryRadarService
-	RunbookSvc       SchedulerRunbookDryRunner
-	DBDiagnosticsSvc SchedulerDBDiagnosticsSweeper
-	SSRFPolicy       netprobe.SSRFPolicy
-	Concurrency      int
-	TLSRootCAs       *x509.CertPool
-	Clock            Clock
-	OnProbeResult    func(protocol, result string)
-	OnTLSScan        func(result string)
+	ProbeStore        SchedulerProbeStore
+	ScopeResolver     SchedulerScopeResolver
+	ExpiryService     *ExpiryRadarService
+	RunbookSvc        SchedulerRunbookDryRunner
+	DBDiagnosticsSvc  SchedulerDBDiagnosticsSweeper
+	DBHealthDigestSvc SchedulerDBHealthDigestRunner
+	SSRFPolicy        netprobe.SSRFPolicy
+	Concurrency       int
+	TLSRootCAs        *x509.CertPool
+	Clock             Clock
+	OnProbeResult     func(protocol, result string)
+	OnTLSScan         func(result string)
 }
 
 // NewSchedulerExecutors constructs a SchedulerExecutors dispatcher.
@@ -123,19 +132,20 @@ func NewSchedulerExecutors(opts SchedulerExecutorsOptions) *SchedulerExecutors {
 		clk = realSystemClock{}
 	}
 	return &SchedulerExecutors{
-		probeStore:       opts.ProbeStore,
-		scopeResolver:    opts.ScopeResolver,
-		expirySvc:        opts.ExpiryService,
-		runbookSvc:       opts.RunbookSvc,
-		dbDiagnosticsSvc: opts.DBDiagnosticsSvc,
-		ssrfPolicy:       opts.SSRFPolicy,
-		concurrency:      conc,
-		workerSem:        make(chan struct{}, conc),
-		hostLimiter:      netprobe.NewHostLimiter(),
-		tlsRootCAs:       opts.TLSRootCAs,
-		clock:            clk,
-		onProbeResult:    opts.OnProbeResult,
-		onTLSScan:        opts.OnTLSScan,
+		probeStore:        opts.ProbeStore,
+		scopeResolver:     opts.ScopeResolver,
+		expirySvc:         opts.ExpiryService,
+		runbookSvc:        opts.RunbookSvc,
+		dbDiagnosticsSvc:  opts.DBDiagnosticsSvc,
+		dbHealthDigestSvc: opts.DBHealthDigestSvc,
+		ssrfPolicy:        opts.SSRFPolicy,
+		concurrency:       conc,
+		workerSem:         make(chan struct{}, conc),
+		hostLimiter:       netprobe.NewHostLimiter(),
+		tlsRootCAs:        opts.TLSRootCAs,
+		clock:             clk,
+		onProbeResult:     opts.OnProbeResult,
+		onTLSScan:         opts.OnTLSScan,
 	}
 }
 
@@ -177,6 +187,8 @@ func (e *SchedulerExecutors) Execute(ctx context.Context, job model.ScheduledJob
 		return e.runRunbookDryRun(execCtx, job)
 	case model.ScheduledJobKindDBDiagnosticsSweep:
 		return e.runDBDiagnosticsSweep(execCtx, job)
+	case model.ScheduledJobKindDBHealthDigest:
+		return e.runDBHealthDigest(execCtx, job)
 	default:
 		return failExec("unsupported_job_kind", "unsupported scheduled job kind")
 	}
@@ -223,7 +235,7 @@ func (e *SchedulerExecutors) runActiveHealthProbe(ctx context.Context, job model
 		Now:       func() time.Time { return e.clock.Now().UTC() },
 		RootCAs:   e.tlsRootCAs,
 		Limiter:   e.hostLimiter,
-		UserAgent: "ControlHub-Builtin-Scheduler/1.17.0",
+		UserAgent: "ControlHub-Builtin-Scheduler/1.18.0",
 	}
 
 	workers := e.concurrency
@@ -578,6 +590,23 @@ func (e *SchedulerExecutors) runDBDiagnosticsSweep(ctx context.Context, job mode
 	summary, err := e.dbDiagnosticsSvc.RunSweepForJob(ctx, job.ID, job.LastRunSummaryJSON, cfg)
 	if err != nil {
 		return failExecWithSummary("db_diagnostics_sweep_failed", sanitizeSchedulerError(err.Error()), summary)
+	}
+	return succeedExec(summary)
+}
+
+func (e *SchedulerExecutors) runDBHealthDigest(ctx context.Context, job model.ScheduledJob) SchedulerExecutionResult {
+	if e.dbHealthDigestSvc == nil {
+		return failExec("scheduler_unconfigured", "database health digest service is unavailable")
+	}
+	var cfg model.DBHealthDigestJobConfig
+	if len(job.ConfigJSON) > 0 {
+		if err := json.Unmarshal(job.ConfigJSON, &cfg); err != nil {
+			return failExec("invalid_job_config", "invalid db_health_digest configJson")
+		}
+	}
+	summary, err := e.dbHealthDigestSvc.RunDigestForJob(ctx, job, cfg)
+	if err != nil {
+		return failExecWithSummary("db_health_digest_failed", sanitizeSchedulerError(err.Error()), summary)
 	}
 	return succeedExec(summary)
 }

@@ -718,8 +718,8 @@ func TestV110Wave1_PostgreSQL16_SchemaDiff_And_TighteningDisclosureDiscovery(t *
 	for _, it := range disc.Items {
 		itemByCol[it.ColumnName] = it
 	}
-	if itemByCol["national_id"].PolicyState != model.DisclosureDiscoveryStateUnconfiguredBlocked || itemByCol["national_id"].Actionable {
-		t.Fatalf("national_id must remain non-actionable unconfigured_blocked: %+v", itemByCol["national_id"])
+	if itemByCol["national_id"].PolicyState != model.DisclosureDiscoveryStateUnconfiguredBlocked || !itemByCol["national_id"].Actionable || len(itemByCol["national_id"].AllowedActions) != 1 || itemByCol["national_id"].AllowedActions[0] != model.DisclosureTightenToMasked {
+		t.Fatalf("national_id must be actionable unconfigured_blocked with tighten_to_masked: %+v", itemByCol["national_id"])
 	}
 	if itemByCol["api_secret"].RecommendedAction != model.DisclosureTightenDeleteRow ||
 		itemByCol["email"].RecommendedAction != model.DisclosureTightenToMasked {
@@ -819,7 +819,7 @@ func TestV110Wave1_PostgreSQL16_SchemaDiff_And_TighteningDisclosureDiscovery(t *
 			"exposedRawCount": true, "unconfiguredBlockedCount": true, "alreadyMaskedCount": true, "truncated": true,
 		},
 		"query.disclosure.discovery.applied": {
-			"updatedToMaskedCount": true, "deletedPolicyCount": true, "totalTightenedCount": true,
+			"updatedToMaskedCount": true, "createdMaskedCount": true, "deletedPolicyCount": true, "totalTightenedCount": true,
 		},
 	}
 	seenTypes := map[string]int{}

@@ -26,7 +26,7 @@ const (
 	DefaultWorkerCount   = 4
 	DefaultAttemptTime   = 5 * time.Second
 	DefaultDrainTimeout  = 3 * time.Second
-	webhookUserAgent     = "ControlHub-Webhook/1.17.0"
+	webhookUserAgent     = "ControlHub-Webhook/1.18.0"
 	wecomBurstCapacity   = 20.0
 	wecomRefillPerSecond = 20.0 / 60.0 // 20 messages per minute per WeCom bot
 )
@@ -84,6 +84,7 @@ type DispatcherOptions struct {
 	AttemptTime   time.Duration
 	Backoffs      []time.Duration
 	AllowPrivate  bool
+	ConsoleOrigin string
 	HTTPClient    *http.Client
 	Now           func() time.Time
 }
@@ -105,12 +106,13 @@ type wecomTokenBucket struct {
 // Dispatcher asynchronously fans out governance events to matching active
 // webhooks using a fixed worker pool and bounded queue. Emit never blocks.
 type Dispatcher struct {
-	store        TargetStore
-	cipher       *SecretCipher
-	httpClient   *http.Client
-	allowPrivate bool
-	backoffs     []time.Duration
-	now          func() time.Time
+	store         TargetStore
+	cipher        *SecretCipher
+	httpClient    *http.Client
+	allowPrivate  bool
+	consoleOrigin string
+	backoffs      []time.Duration
+	now           func() time.Time
 
 	wecomMu      sync.Mutex
 	wecomBuckets map[uint64]*wecomTokenBucket
@@ -155,16 +157,17 @@ func NewDispatcher(store TargetStore, cipher *SecretCipher, opts DispatcherOptio
 
 	ctx, cancel := context.WithCancel(context.Background())
 	d := &Dispatcher{
-		store:        store,
-		cipher:       cipher,
-		httpClient:   httpClient,
-		allowPrivate: opts.AllowPrivate,
-		backoffs:     backoffs,
-		now:          nowFn,
-		wecomBuckets: make(map[uint64]*wecomTokenBucket),
-		queue:        make(chan model.GovernanceWebhookEvent, qCap),
-		ctx:          ctx,
-		cancel:       cancel,
+		store:         store,
+		cipher:        cipher,
+		httpClient:    httpClient,
+		allowPrivate:  opts.AllowPrivate,
+		consoleOrigin: normalizeConsoleOrigin(opts.ConsoleOrigin),
+		backoffs:      backoffs,
+		now:           nowFn,
+		wecomBuckets:  make(map[uint64]*wecomTokenBucket),
+		queue:         make(chan model.GovernanceWebhookEvent, qCap),
+		ctx:           ctx,
+		cancel:        cancel,
 	}
 	for range workers {
 		d.wg.Add(1)
@@ -255,7 +258,7 @@ func (d *Dispatcher) DeliverTest(ctx context.Context, webhookID uint64, targetUR
 		},
 	}
 
-	body, err := FormatPayload(format, deliveryID, ev)
+	body, err := FormatPayloadWithOptions(format, deliveryID, ev, FormatOptions{ConsoleOrigin: d.consoleOrigin})
 	var statusCode *int
 	var errCode string
 	if err != nil {
@@ -363,7 +366,7 @@ func (d *Dispatcher) DeliverOnce(
 		}
 		targetURL = decryptedURL
 	}
-	body, fmtErr := FormatPayload(format, deliveryID, ev)
+	body, fmtErr := FormatPayloadWithOptions(format, deliveryID, ev, FormatOptions{ConsoleOrigin: d.consoleOrigin})
 	if fmtErr != nil {
 		d.failed.Add(1)
 		return DeliverOnceOutcome{Retryable: false, ErrorCode: "encode_failed"}
@@ -516,7 +519,7 @@ func (d *Dispatcher) processEvent(ev model.GovernanceWebhookEvent) {
 			}
 			targetURL = decryptedURL
 		}
-		body, err := FormatPayload(format, deliveryID, ev)
+		body, err := FormatPayloadWithOptions(format, deliveryID, ev, FormatOptions{ConsoleOrigin: d.consoleOrigin})
 		if err != nil {
 			d.failed.Add(1)
 			continue

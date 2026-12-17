@@ -628,7 +628,10 @@ func finalizeParsedIMCallback(tenantID, extUser string, act imActionPayload, non
 	}
 	entityType := strings.ToLower(strings.TrimSpace(act.EntityType))
 	switch entityType {
-	case model.IMCallbackEntityChangeRequest, model.IMCallbackEntityRunbookExecution, model.IMCallbackEntityQueryAccessRequest:
+	case model.IMCallbackEntityChangeRequest,
+		model.IMCallbackEntityRunbookExecution,
+		model.IMCallbackEntityQueryAccessRequest,
+		model.IMCallbackEntityDataExportTicket:
 	default:
 		return ParsedIMCallback{}, fmt.Errorf("%w: unsupported entityType %q", ErrValidationFailed, act.EntityType)
 	}

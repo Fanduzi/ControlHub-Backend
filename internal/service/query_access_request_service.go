@@ -100,22 +100,69 @@ func (s *QueryAccessRequestService) WithWebhookEmitter(emitter GovernanceWebhook
 	return s
 }
 
-func (s *QueryAccessRequestService) emitWebhook(eventType string, actorID uint64, req model.QueryAccessRequest) {
+func (s *QueryAccessRequestService) emitWebhook(eventType string, actorID uint64, req model.QueryAccessRequest, envTier *string) {
 	if s == nil || s.webhooks == nil {
 		return
 	}
 	targetID := req.TargetResourceID
+	summary := map[string]any{
+		"entityType":               model.IMCallbackEntityQueryAccessRequest,
+		"entityId":                 req.ID,
+		"entityKey":                fmt.Sprintf("QAR-%06d", req.ID),
+		"requestId":                req.ID,
+		"kind":                     string(req.Kind),
+		"status":                   string(req.Status),
+		"requesterUserId":          req.RequesterUserID,
+		"requestedDurationMinutes": req.RequestedDurationMinutes,
+		"consolePath":              fmt.Sprintf("/query-access?requestId=%d", req.ID),
+	}
+	if req.TargetDisplayName != "" {
+		summary["targetName"] = req.TargetDisplayName
+	}
+	if req.DatabaseName != "" {
+		summary["databaseName"] = req.DatabaseName
+	}
+	if req.Kind == model.QueryAccessRequestKindDisclosureReveal {
+		if req.SchemaName != "" {
+			summary["schemaName"] = req.SchemaName
+		}
+		if req.ObjectName != "" {
+			summary["objectName"] = req.ObjectName
+		}
+		if req.ColumnName != "" {
+			summary["columnName"] = req.ColumnName
+		}
+		colParts := make([]string, 0, 3)
+		if req.SchemaName != "" {
+			colParts = append(colParts, req.SchemaName)
+		} else if req.DatabaseName != "" {
+			colParts = append(colParts, req.DatabaseName)
+		}
+		if req.ObjectName != "" {
+			colParts = append(colParts, req.ObjectName)
+		}
+		if req.ColumnName != "" {
+			colParts = append(colParts, req.ColumnName)
+		}
+		if len(colParts) > 0 {
+			summary["columnPath"] = strings.Join(colParts, ".")
+		}
+	}
+	if req.Reason != "" {
+		summary["reason"] = req.Reason
+	}
+	if eventType == model.WebhookEventQueryAccessSubmitted {
+		if envTier != nil && strings.TrimSpace(*envTier) != "" {
+			summary["environmentTier"] = strings.ToLower(strings.TrimSpace(*envTier))
+		}
+		summary["imApprovalEligible"] = model.IsNonProductionEnvironmentTier(envTier) && req.ActorMachinePrincipalID == nil
+	}
 	s.webhooks.Emit(model.GovernanceWebhookEvent{
 		EventType:        eventType,
 		OccurredAt:       s.now(),
 		ActorUserID:      &actorID,
 		TargetResourceID: &targetID,
-		Summary: map[string]any{
-			"requestId":       req.ID,
-			"kind":            string(req.Kind),
-			"status":          string(req.Status),
-			"requesterUserId": req.RequesterUserID,
-		},
+		Summary:          summary,
 	})
 }
 
@@ -172,10 +219,11 @@ func (s *QueryAccessRequestService) Submit(ctx context.Context, caller Authentic
 	}
 
 	var (
-		databaseName string
-		schemaName   string
-		objectName   string
-		columnName   string
+		databaseName    string
+		schemaName      string
+		objectName      string
+		columnName      string
+		resolvedEnvTier *string
 	)
 	if input.Kind == model.QueryAccessRequestKindDisclosureReveal {
 		if !model.IsAllowedDisclosureRevealDuration(input.RequestedDurationMinutes) {
@@ -198,13 +246,14 @@ func (s *QueryAccessRequestService) Submit(ctx context.Context, caller Authentic
 			return model.QueryAccessRequest{}, err
 		}
 
-		exists, targetEngine, _, err := s.resolveQueryTargetInfo(ctx, input.TargetResourceID)
+		exists, targetEngine, tier, err := s.resolveQueryTargetInfo(ctx, input.TargetResourceID)
 		if err != nil {
 			return model.QueryAccessRequest{}, err
 		}
 		if !exists {
 			return model.QueryAccessRequest{}, ErrQueryTargetNotFound
 		}
+		resolvedEnvTier = tier
 		eng := strings.ToLower(strings.TrimSpace(targetEngine))
 		if eng == "postgresql" {
 			if schemaName == "" {
@@ -261,6 +310,7 @@ func (s *QueryAccessRequestService) Submit(ctx context.Context, caller Authentic
 			if !exists {
 				return model.QueryAccessRequest{}, ErrQueryTargetNotFound
 			}
+			resolvedEnvTier = envTier
 			if IsPersonalMachineContext(ctx) {
 				if err := RequireMFAForProductionTier(ctx, envTier); err != nil {
 					return model.QueryAccessRequest{}, err
@@ -300,7 +350,7 @@ func (s *QueryAccessRequestService) Submit(ctx context.Context, caller Authentic
 			return model.QueryAccessRequest{}, err
 		}
 		created.EffectiveStatus = model.ComputeQueryAccessEffectiveStatus(created.Status, created.ExpiresAt, now)
-		s.emitWebhook(model.WebhookEventQueryAccessSubmitted, caller.ID, created)
+		s.emitWebhook(model.WebhookEventQueryAccessSubmitted, caller.ID, created, resolvedEnvTier)
 		return created, nil
 	}
 
@@ -314,7 +364,7 @@ func (s *QueryAccessRequestService) Submit(ctx context.Context, caller Authentic
 	if err := s.recordAudit(ctx, caller.ID, created.TargetResourceID, auditEventQueryAccessSubmitted, "submitted", changes); err != nil {
 		return model.QueryAccessRequest{}, err
 	}
-	s.emitWebhook(model.WebhookEventQueryAccessSubmitted, caller.ID, created)
+	s.emitWebhook(model.WebhookEventQueryAccessSubmitted, caller.ID, created, resolvedEnvTier)
 	return created, nil
 }
 
@@ -534,7 +584,7 @@ func (s *QueryAccessRequestService) Approve(ctx context.Context, caller Authenti
 			return model.QueryAccessRequest{}, err
 		}
 		updated.EffectiveStatus = model.ComputeQueryAccessEffectiveStatus(updated.Status, updated.ExpiresAt, approvedAt)
-		s.emitWebhook(model.WebhookEventQueryAccessApproved, caller.ID, updated)
+		s.emitWebhook(model.WebhookEventQueryAccessApproved, caller.ID, updated, nil)
 		return updated, nil
 	}
 
@@ -547,7 +597,7 @@ func (s *QueryAccessRequestService) Approve(ctx context.Context, caller Authenti
 	if err := s.recordAudit(ctx, caller.ID, updated.TargetResourceID, auditEventQueryAccessApproved, "approved", changes); err != nil {
 		return model.QueryAccessRequest{}, err
 	}
-	s.emitWebhook(model.WebhookEventQueryAccessApproved, caller.ID, updated)
+	s.emitWebhook(model.WebhookEventQueryAccessApproved, caller.ID, updated, nil)
 	return updated, nil
 }
 
@@ -593,7 +643,7 @@ func (s *QueryAccessRequestService) Reject(ctx context.Context, caller Authentic
 			return model.QueryAccessRequest{}, err
 		}
 		updated.EffectiveStatus = model.ComputeQueryAccessEffectiveStatus(updated.Status, updated.ExpiresAt, now)
-		s.emitWebhook(model.WebhookEventQueryAccessRejected, caller.ID, updated)
+		s.emitWebhook(model.WebhookEventQueryAccessRejected, caller.ID, updated, nil)
 		return updated, nil
 	}
 
@@ -606,7 +656,7 @@ func (s *QueryAccessRequestService) Reject(ctx context.Context, caller Authentic
 	if err := s.recordAudit(ctx, caller.ID, updated.TargetResourceID, auditEventQueryAccessRejected, "rejected", changes); err != nil {
 		return model.QueryAccessRequest{}, err
 	}
-	s.emitWebhook(model.WebhookEventQueryAccessRejected, caller.ID, updated)
+	s.emitWebhook(model.WebhookEventQueryAccessRejected, caller.ID, updated, nil)
 	return updated, nil
 }
 
@@ -650,7 +700,7 @@ func (s *QueryAccessRequestService) Revoke(ctx context.Context, caller Authentic
 			return model.QueryAccessRequest{}, err
 		}
 		updated.EffectiveStatus = model.ComputeQueryAccessEffectiveStatus(updated.Status, updated.ExpiresAt, now)
-		s.emitWebhook(model.WebhookEventQueryAccessRevoked, caller.ID, updated)
+		s.emitWebhook(model.WebhookEventQueryAccessRevoked, caller.ID, updated, nil)
 		return updated, nil
 	}
 
@@ -663,7 +713,7 @@ func (s *QueryAccessRequestService) Revoke(ctx context.Context, caller Authentic
 	if err := s.recordAudit(ctx, caller.ID, updated.TargetResourceID, auditEventQueryAccessRevoked, "revoked", changes); err != nil {
 		return model.QueryAccessRequest{}, err
 	}
-	s.emitWebhook(model.WebhookEventQueryAccessRevoked, caller.ID, updated)
+	s.emitWebhook(model.WebhookEventQueryAccessRevoked, caller.ID, updated, nil)
 	return updated, nil
 }
 

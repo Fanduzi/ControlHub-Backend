@@ -192,6 +192,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 	)
 	scheduledJobSvc := service.NewScheduledJobService(mysql.NewScheduledJobRepository(db), wallClock{})
 	expiryRadarSvc := service.NewExpiryRadarService(mysql.NewExpiryRadarRepository(db), wallClock{})
+	dbHealthDigestSvc := service.NewDBHealthDigestService(mysql.NewDBHealthDigestRepository(db), wallClock{})
 	statusPageSvc := service.NewStatusPageService(mysql.NewStatusPageRepository(db))
 	phase3Guard := service.NewQueryGuard(service.QueryGuardConfig{DefaultMaxRows: 100, HardMaxRows: 500})
 	sqlPrecheckInspector := service.NewSQLPrecheckInspector(
@@ -272,6 +273,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 		ComplianceService:              complianceSvc,
 		ScheduledJobService:            scheduledJobSvc,
 		ExpiryRadarService:             expiryRadarSvc,
+		DBHealthDigestService:          dbHealthDigestSvc,
 		StatusPageService:              statusPageSvc,
 		SQLPrecheckService:             sqlPrecheckSvc,
 		SQLAuditRuleService:            sqlAuditRuleSvc,
@@ -329,7 +331,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 			accessResolver,
 			queryDisclosureRepo,
 			wallClock{},
-		).WithTargetPoolCache(targetPools),
+		).WithTargetPoolCache(targetPools).WithCatalogNotesReader(dataDictRepo),
 		MCPGovernanceService: service.NewMCPGovernanceService(
 			accessResolver,
 			mysql.NewChangeRequestRepository(db),

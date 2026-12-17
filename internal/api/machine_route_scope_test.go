@@ -312,6 +312,8 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"scheduled job runs stays operator session only", http.MethodGet, "/ops/schedules/1/runs", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"scheduled job trigger stays operator session only", http.MethodPost, "/ops/schedules/1/trigger", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"expiry radar stays operator session only", http.MethodGet, "/ops/expiry-radar", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"db health digest preview stays operator session only", http.MethodGet, "/ops/db-health-digest/preview", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"db health digest preview rejects inventory:read machine token", http.MethodGet, "/ops/db-health-digest/preview", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"status overview stays operator session only", http.MethodGet, "/status/overview", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"incident status updates list stays operator session only", http.MethodGet, "/incidents/1/status-updates", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"incident status updates create stays operator session only", http.MethodPost, "/incidents/1/status-updates", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
@@ -451,6 +453,7 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.ComplianceService = &stubComplianceBoundaryAPI{}
 			server.deps.ScheduledJobService = &stubScheduledJobBoundaryAPI{}
 			server.deps.ExpiryRadarService = &stubExpiryRadarBoundaryAPI{}
+			server.deps.DBHealthDigestService = &stubDBHealthDigestBoundaryAPI{}
 			server.deps.StatusPageService = &stubStatusPageBoundaryAPI{}
 			server.deps.SQLPrecheckService = &stubSQLPrecheckBoundaryAPI{}
 			server.deps.SQLAuditRuleService = &stubSQLAuditRuleBoundaryAPI{}
@@ -632,6 +635,7 @@ func TestPersonalSRERouteScopeBudgetAndMFAMatrix(t *testing.T) {
 		server.deps.SchemaDiffService = &stubSchemaDiffBoundaryAPI{}
 		server.deps.DisclosureDiscoveryService = &stubDisclosureDiscoveryBoundaryAPI{}
 		server.deps.DBDiagnosticsService = &stubDBDiagnosticsBoundaryAPI{}
+		server.deps.DBHealthDigestService = &stubDBHealthDigestBoundaryAPI{}
 		server.deps.DBExecCredentialService = &stubDBExecCredentialBoundaryAPI{}
 		return NewRouter(server.deps)
 	}
@@ -760,6 +764,7 @@ func TestPersonalSRERouteScopeBudgetAndMFAMatrix(t *testing.T) {
 		{http.MethodGet, "/databases/22/remediations", model.MachineScopeOpsRead},
 		{http.MethodPost, "/databases/22/remediations", model.MachineScopeOpsRead},
 		{http.MethodGet, "/db-execution-credentials", model.MachineScopeOpsRead},
+		{http.MethodGet, "/ops/db-health-digest/preview", model.MachineScopeOpsRead},
 		{http.MethodPut, "/query-disclosure-policies/bulk", model.MachineScopeOpsRead},
 	}
 	for _, tc := range forbiddenCases {

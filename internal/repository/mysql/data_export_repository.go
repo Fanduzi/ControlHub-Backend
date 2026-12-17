@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/outbox"
 	"github.com/fan/controlhub/internal/service"
 )
 
@@ -100,6 +101,69 @@ func (r *DataExportRepository) CreateWithAudit(ctx context.Context, rec service.
 	if err := insertAuditEventWithChanges(ctx, tx, rec.RequesterUserID, rec.TargetResourceID, "data_export.submitted", "succeeded", auditChanges); err != nil {
 		return model.DataExportTicket{}, err
 	}
+
+	var (
+		targetDisplayName string
+		envTierNull       sql.NullString
+		owningTeamNull    sql.Null[uint64]
+		requesterName     string
+	)
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COALESCE(r.display_name, ''),
+		       env.tier,
+		       (SELECT tm.id FROM teams tm WHERE tm.owner_id = r.owner_id AND tm.archived_at IS NULL ORDER BY tm.id ASC LIMIT 1),
+		       COALESCE((SELECT u.display_name FROM users u WHERE u.id = ? LIMIT 1), '')
+		FROM resources r
+		LEFT JOIN environments env ON env.id = r.environment_id
+		WHERE r.id = ?
+	`, rec.RequesterUserID, rec.TargetResourceID).Scan(&targetDisplayName, &envTierNull, &owningTeamNull, &requesterName); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return model.DataExportTicket{}, fmt.Errorf("lookup data export outbox metadata: %w", err)
+	}
+	envTierPtr := nullStringToPtr(envTierNull)
+	envTierStr := ""
+	if envTierPtr != nil {
+		envTierStr = *envTierPtr
+	}
+	var owningTeamID *uint64
+	if owningTeamNull.Valid {
+		v := owningTeamNull.V
+		owningTeamID = &v
+	}
+	payloadJSON, err := outbox.MarshalSanitizedDataExportPayload(outbox.DataExportPayloadInput{
+		OccurredAt:         ts,
+		TicketID:           exportID,
+		TargetResourceID:   rec.TargetResourceID,
+		TargetName:         targetDisplayName,
+		Engine:             rec.Engine,
+		DatabaseName:       rec.DatabaseName,
+		SchemaName:         rec.SchemaName,
+		Format:             rec.Format,
+		MaxRows:            rec.MaxRows,
+		MaskingMode:        rec.MaskingMode,
+		Reason:             rec.Reason,
+		Status:             model.DataExportStatusPendingApproval,
+		RequesterUserID:    rec.RequesterUserID,
+		RequesterName:      requesterName,
+		EnvironmentTier:    envTierStr,
+		IMApprovalEligible: model.IsNonProductionEnvironmentTier(envTierPtr),
+	})
+	if err != nil {
+		return model.DataExportTicket{}, err
+	}
+	dedupeKey := fmt.Sprintf("data_export:%d:submitted:v1", exportID)
+	if err := insertOutboxEventWithTypeTx(
+		ctx, tx,
+		model.IMCallbackEntityDataExportTicket,
+		model.WebhookEventDataExportSubmitted,
+		exportID,
+		1,
+		dedupeKey,
+		owningTeamID,
+		payloadJSON,
+	); err != nil {
+		return model.DataExportTicket{}, err
+	}
+
 	if err := tx.Commit(); err != nil {
 		return model.DataExportTicket{}, fmt.Errorf("commit create data export tx: %w", err)
 	}

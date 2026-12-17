@@ -141,7 +141,7 @@ func TestFormatInteractiveCards_NonProdEligibleVsProductionInformational(t *test
 			},
 		},
 		{
-			name: "staging export_exception query access request (P2-1)",
+			name: "production export_exception query access request",
 			ev: model.GovernanceWebhookEvent{
 				EventType:  model.WebhookEventQueryAccessSubmitted,
 				OccurredAt: now,
@@ -149,9 +149,41 @@ func TestFormatInteractiveCards_NonProdEligibleVsProductionInformational(t *test
 					"entityType":         model.IMCallbackEntityQueryAccessRequest,
 					"entityId":           uint64(103),
 					"kind":               string(model.QueryAccessRequestKindExportException),
-					"environmentTier":    model.EnvironmentTierStaging,
+					"environmentTier":    model.EnvironmentTierProduction,
 					"imApprovalEligible": true,
-					"consolePath":        "/query-access-requests",
+					"consolePath":        "/query-access?requestId=103",
+				},
+			},
+		},
+		{
+			name: "production disclosure_reveal query access request",
+			ev: model.GovernanceWebhookEvent{
+				EventType:  model.WebhookEventQueryAccessSubmitted,
+				OccurredAt: now,
+				Summary: map[string]any{
+					"entityType":               model.IMCallbackEntityQueryAccessRequest,
+					"entityId":                 uint64(104),
+					"kind":                     string(model.QueryAccessRequestKindDisclosureReveal),
+					"environmentTier":          model.EnvironmentTierProduction,
+					"imApprovalEligible":       true,
+					"columnPath":               "shop.customers.email",
+					"requestedDurationMinutes": 30,
+					"consolePath":              "/query-access?requestId=104",
+				},
+			},
+		},
+		{
+			name: "production data_export_ticket even if flag spoofed true",
+			ev: model.GovernanceWebhookEvent{
+				EventType:  model.WebhookEventDataExportSubmitted,
+				OccurredAt: now,
+				Summary: map[string]any{
+					"entityType":         model.IMCallbackEntityDataExportTicket,
+					"entityId":           uint64(105),
+					"entityKey":          "EXP-000105",
+					"environmentTier":    model.EnvironmentTierProduction,
+					"imApprovalEligible": true,
+					"consolePath":        "/query/exports?ticketId=105",
 				},
 			},
 		},
@@ -172,6 +204,216 @@ func TestFormatInteractiveCards_NonProdEligibleVsProductionInformational(t *test
 			}
 			if !strings.Contains(text, "MFA") {
 				t.Fatalf("%s format %s missing Console MFA deep-link guidance: %s", tc.name, format, text)
+			}
+		}
+	}
+}
+
+func TestFormatInteractiveCards_V1180DataExportRevealAndConsoleURLs(t *testing.T) {
+	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	opts := FormatOptions{ConsoleOrigin: "https://console.controlhub.example/"}
+	formats := []string{
+		model.WebhookPayloadFormatSlack,
+		model.WebhookPayloadFormatFeishu,
+		model.WebhookPayloadFormatWeCom,
+		model.WebhookPayloadFormatDingTalk,
+	}
+
+	cases := []struct {
+		name            string
+		ev              model.GovernanceWebhookEvent
+		wantConsoleLink string
+		wantSnippets    []string
+	}{
+		{
+			name: "staging data_export_ticket",
+			ev: model.GovernanceWebhookEvent{
+				EventType:  model.WebhookEventDataExportSubmitted,
+				OccurredAt: now,
+				Summary: map[string]any{
+					"entityType":         model.IMCallbackEntityDataExportTicket,
+					"entityId":           uint64(55),
+					"entityKey":          "EXP-000055",
+					"requester":          "alice",
+					"targetName":         "orders-stg-mysql",
+					"databaseName":       "orders",
+					"maxRows":            uint64(5000),
+					"maskingMode":        "masked",
+					"reason":             "Monthly reconciliation export",
+					"environmentTier":    model.EnvironmentTierStaging,
+					"imApprovalEligible": true,
+					"consolePath":        "/query/exports?ticketId=55",
+				},
+			},
+			wantConsoleLink: "https://console.controlhub.example/query/exports?ticketId=55",
+			wantSnippets:    []string{"alice", "orders-stg-mysql", "5000", "masked", "data_export_ticket"},
+		},
+		{
+			name: "staging disclosure_reveal query_access_request",
+			ev: model.GovernanceWebhookEvent{
+				EventType:  model.WebhookEventQueryAccessSubmitted,
+				OccurredAt: now,
+				Summary: map[string]any{
+					"entityType":               model.IMCallbackEntityQueryAccessRequest,
+					"entityId":                 uint64(88),
+					"entityKey":                "QAR-000088",
+					"kind":                     string(model.QueryAccessRequestKindDisclosureReveal),
+					"targetName":               "crm-stg-pg",
+					"databaseName":             "crm",
+					"schemaName":               "app",
+					"objectName":               "customers",
+					"columnName":               "phone",
+					"columnPath":               "app.customers.phone",
+					"requestedDurationMinutes": 30,
+					"reason":                   "Investigate bounce issue",
+					"environmentTier":          model.EnvironmentTierStaging,
+					"imApprovalEligible":       true,
+					"consolePath":              "/query-access?requestId=88",
+				},
+			},
+			wantConsoleLink: "https://console.controlhub.example/query-access?requestId=88",
+			wantSnippets:    []string{"disclosure_reveal", "app.customers.phone", "30m", "query_access_request"},
+		},
+		{
+			name: "staging export_exception query_access_request",
+			ev: model.GovernanceWebhookEvent{
+				EventType:  model.WebhookEventQueryAccessSubmitted,
+				OccurredAt: now,
+				Summary: map[string]any{
+					"entityType":               model.IMCallbackEntityQueryAccessRequest,
+					"entityId":                 uint64(89),
+					"kind":                     string(model.QueryAccessRequestKindExportException),
+					"targetName":               "crm-stg-pg",
+					"databaseName":             "crm",
+					"requestedDurationMinutes": 60,
+					"environmentTier":          model.EnvironmentTierDevelopment,
+					"imApprovalEligible":       true,
+				},
+			},
+			wantConsoleLink: "https://console.controlhub.example/query-access?requestId=89",
+			wantSnippets:    []string{"export_exception", "60m", "query_access_request"},
+		},
+	}
+
+	for _, tc := range cases {
+		for _, format := range formats {
+			raw, err := FormatPayloadWithOptions(format, "dlv_v118_1", tc.ev, opts)
+			if err != nil {
+				t.Fatalf("%s format %s: %v", tc.name, format, err)
+			}
+			text := string(raw)
+			if strings.Contains(text, "controlhub://im-action") {
+				t.Fatalf("%s format %s leaked forbidden placeholder controlhub://im-action: %s", tc.name, format, text)
+			}
+			if !strings.Contains(text, "Approve") || !strings.Contains(text, "Reject") {
+				t.Fatalf("%s format %s missing Approve/Reject buttons: %s", tc.name, format, text)
+			}
+			if !strings.Contains(text, tc.wantConsoleLink) {
+				t.Fatalf("%s format %s missing console link %q: %s", tc.name, format, tc.wantConsoleLink, text)
+			}
+			for _, snip := range tc.wantSnippets {
+				// DingTalk renders summary key/values as markdown lines rather than formatted Slack/Feishu/WeCom highlights.
+				if format == model.WebhookPayloadFormatDingTalk && (snip == "data_export_ticket" || snip == "query_access_request" || snip == "30m" || snip == "60m") {
+					continue
+				}
+				if !strings.Contains(text, snip) {
+					t.Fatalf("%s format %s missing %q in payload: %s", tc.name, format, snip, text)
+				}
+			}
+			if format == model.WebhookPayloadFormatDingTalk {
+				if !strings.Contains(text, tc.wantConsoleLink+"#approve") || !strings.Contains(text, tc.wantConsoleLink+"#reject") {
+					t.Fatalf("%s dingtalk missing live actionURL fragments: %s", tc.name, text)
+				}
+			}
+		}
+
+		// Even when ConsoleOrigin is unset, DingTalk MUST NEVER emit controlhub://im-action/...
+		rawNoOrigin, err := FormatPayload(model.WebhookPayloadFormatDingTalk, "dlv_v118_no_origin", tc.ev)
+		if err != nil {
+			t.Fatalf("%s dingtalk without ConsoleOrigin: %v", tc.name, err)
+		}
+		if strings.Contains(string(rawNoOrigin), "controlhub://") {
+			t.Fatalf("%s dingtalk without ConsoleOrigin emitted controlhub:// URI: %s", tc.name, string(rawNoOrigin))
+		}
+	}
+}
+
+func TestFormatDBHealthDigestPayload_AllChannels(t *testing.T) {
+	now := time.Date(2026, 12, 17, 8, 0, 0, 0, time.UTC)
+	ev := model.GovernanceWebhookEvent{
+		EventType:  model.WebhookEventDBHealthDigest,
+		OccurredAt: now,
+		Summary: map[string]any{
+			"generatedAt":        now.Format(time.RFC3339),
+			"lookbackHours":      24,
+			"openIncidentsCount": 2,
+			"consolePath":        "/db-diagnostics",
+			"fleetHealth": map[string]any{
+				"totalTargets":     10,
+				"healthyCount":     7,
+				"warningCount":     2,
+				"criticalCount":    1,
+				"unreachableCount": 0,
+			},
+			"topDegradedTargets": []any{
+				map[string]any{
+					"resourceId":          77,
+					"displayName":         "orders-prod-replica",
+					"engine":              "mysql",
+					"environmentName":     "production",
+					"status":              "critical",
+					"replicationLagMs":    4200,
+					"maxLockWaitMs":       1500,
+					"pgXidFreezeRatioPct": 55.2,
+					"deadlockDelta":       2,
+				},
+			},
+			"topSlowQueries": []any{
+				map[string]any{
+					"resourceId":     77,
+					"displayName":    "orders-prod-replica",
+					"schemaName":     "orders",
+					"digest":         "a1b2c3d4e5f60718",
+					"totalLatencyMs": 196000.0,
+					"avgLatencyMs":   612.5,
+					"countStar":      320,
+				},
+			},
+			"pendingApprovals": map[string]any{
+				"pendingChanges":             3,
+				"pendingDataExports":         1,
+				"pendingQueryAccessRequests": 2,
+				"pendingDisclosureReveals":   1,
+				"totalPending":               6,
+			},
+			"markdownPreview": "### ControlHub Daily Database Health Digest\n- **Fleet Health:** 7 healthy / 2 warning / 1 critical / 0 unreachable (total 10)\n- `orders-prod-replica` (mysql, critical) lag=4200ms",
+		},
+	}
+
+	opts := FormatOptions{ConsoleOrigin: "https://console.controlhub.example"}
+	formats := []string{
+		model.WebhookPayloadFormatControlHub,
+		model.WebhookPayloadFormatSlack,
+		model.WebhookPayloadFormatFeishu,
+		model.WebhookPayloadFormatDingTalk,
+		model.WebhookPayloadFormatWeCom,
+	}
+	for _, format := range formats {
+		raw, err := FormatPayloadWithOptions(format, "dlv_digest_1", ev, opts)
+		if err != nil {
+			t.Fatalf("FormatPayloadWithOptions(%s): %v", format, err)
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			t.Fatalf("format %s invalid JSON: %v", format, err)
+		}
+		text := string(raw)
+		if !strings.Contains(text, "orders-prod-replica") {
+			t.Fatalf("format %s missing top degraded target: %s", format, text)
+		}
+		if format != model.WebhookPayloadFormatControlHub {
+			if !strings.Contains(text, "7") || !strings.Contains(text, "https://console.controlhub.example/db-diagnostics") {
+				t.Fatalf("format %s missing fleet counts or console link: %s", format, text)
 			}
 		}
 	}

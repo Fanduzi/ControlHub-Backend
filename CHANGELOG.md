@@ -4,6 +4,22 @@ All notable changes to ControlHub Backend are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.18.0] - 2026-12-17
+
+### Added
+- **IM Interactive Approval Cards Closed Loop (Slack / Feishu / WeCom / DingTalk)**:
+  - Added `data_export.submitted` and `db.health_digest` to `SupportedGovernanceWebhookEvents()` and durably enqueued sanitized `data_export.submitted` events into `ops_event_outbox` atomically inside `DataExportRepository.CreateWithAudit` (zero raw SQL statements or email addresses).
+  - Extended outbound interactive approval cards (`internal/webhook/format_interactive.go`) and signed inbound `/api/v1/im-callbacks/{callbackKey}` approval processing (`internal/service/im_callback_service.go`, `internal/repository/mysql/im_approval_repository.go`) to cover non-production `data_export_ticket` approvals and non-production `query_access_request` (`target_access`, `export_exception`, and `disclosure_reveal` with `schema.table.column` & duration highlights), strictly enforcing ADR-7 non-production boundaries, admin role, no self-approval, HMAC/timestamp/nonce anti-replay, and atomic audit evidence.
+  - Replaced DingTalk placeholder `controlhub://im-action/...` action URLs with real live Console deep-links derived from `CONTROLHUB_BFF_CONSOLE_ORIGIN` (`{consoleOrigin}/changes/{id}`, `{consoleOrigin}/query-access?requestId={id}`, `{consoleOrigin}/query/exports?ticketId={id}`, with safe relative fallback when unset).
+- **Scheduled Daily Database Health Digest (`db_health_digest` & `GET /ops/db-health-digest/preview`)**:
+  - Added schema migration `migrations/00071_im_approval_and_digest_extensions.sql` (`70 -> 71`, DeltaScope MySQL 8.0.40 `safety` audit: 0 blockers / 0 warnings / 0 notices) widening `ops_scheduled_jobs.chk_sched_jobs_kind` and `ops_scheduled_job_runs.chk_sched_runs_kind` to admit `db_health_digest`, with `guard_v118_down()` rollback protection.
+  - Implemented `DBHealthDigestService` (`internal/service/db_health_digest_service.go`) and `DBHealthDigestRepository` reading strictly persisted ControlHub tables (latest `db_diagnostic_snapshots`, top recent `db_slow_query_snapshots`, open DB incidents, and pending approvals backlog — zero live DB probes) with HA `db_health_digest` scheduler execution emitting `db.health_digest` outbox events rendered across Slack, Feishu, DingTalk, WeCom, and ControlHub JSON.
+  - Added human-operator-session-only `GET /ops/db-health-digest/preview` (`viewer`/`editor`/`admin`, live `AccessScope` isolation, machine tokens denied with `403 machine_scope_denied`).
+- **PII Auto-Discovery Enriched with Data Dictionary Notes + One-Click Masking**:
+  - Enriched `DisclosureDiscoveryService.Discover` with team `schema_catalog_notes` (`business_note` & `tags_json`) fed into `dataclassification.Classify` so cryptic columns annotated with Chinese/English PII descriptions or tags (e.g. `ext_1` -> `"用户手机号"`, `"身份证号"`, `"银行卡"`, or tag `"PII"`) are discovered with additive `matchSource`, `businessNote`, and `tags` metadata.
+  - Extended `DisclosureDiscoveryService.ApplySuggestions` to also bulk-create explicit `masked_no_copy` policies for `unconfigured_blocked` sensitive columns (supporting `tighten_to_masked` and `mask`, reporting `createdMaskedCount`, preserving strict `expectedScanSha256` optimistic concurrency `409 disclosure_discovery_stale`, row-level `FOR UPDATE` guards, and full audit trail).
+- **Release Packaging (`1.18.0`)**: Schema head advances `70 -> 71`; updated OpenAPI (`1.18.0`, zero new error codes; `214` total), Helm chart, Compose, systemd, `opscli`, `ddl-runner`, `webhook`/`scheduler`, `netprobe`, and `agentbridge` release pins to `1.18.0` with zero new `go.mod` dependencies.
+
 ## [1.17.0] - 2026-12-17
 
 ### Added

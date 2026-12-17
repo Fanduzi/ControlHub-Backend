@@ -18,6 +18,7 @@ const (
 	IMCallbackEntityChangeRequest      = "change_request"
 	IMCallbackEntityRunbookExecution   = "runbook_execution"
 	IMCallbackEntityQueryAccessRequest = "query_access_request"
+	IMCallbackEntityDataExportTicket   = "data_export_ticket"
 
 	IMCallbackActionApprove = "approve"
 	IMCallbackActionReject  = "reject"

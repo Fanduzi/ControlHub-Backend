@@ -527,16 +527,20 @@ func (s *stubDiscoveryStore) ApplyTighteningBatchWithAudit(_ context.Context, _,
 	}
 	var resp model.DisclosureDiscoveryApplyResponse
 	for _, it := range items {
-		switch it.Action {
-		case model.DisclosureTightenToMasked:
-			resp.UpdatedToMaskedCount++
-		case model.DisclosureTightenDeleteRow:
+		switch {
+		case model.IsDisclosureMaskAction(it.Action):
+			if it.PolicyID == 0 {
+				resp.CreatedMaskedCount++
+			} else {
+				resp.UpdatedToMaskedCount++
+			}
+		case it.Action == model.DisclosureTightenDeleteRow:
 			resp.DeletedPolicyCount++
 		default:
 			return model.DisclosureDiscoveryApplyResponse{}, ErrValidationFailed
 		}
 	}
-	resp.TotalTightenedCount = resp.UpdatedToMaskedCount + resp.DeletedPolicyCount
+	resp.TotalTightenedCount = resp.UpdatedToMaskedCount + resp.CreatedMaskedCount + resp.DeletedPolicyCount
 	return resp, nil
 }
 
@@ -609,18 +613,26 @@ func TestDisclosureDiscoveryService_TighteningOnlyAndStaleConflict(t *testing.T)
 		if it.ColumnName == "api_secret" && it.RecommendedAction != model.DisclosureTightenDeleteRow {
 			t.Fatalf("expected credential_secret recommendedAction=%q, got %+v", model.DisclosureTightenDeleteRow, it)
 		}
-		if it.ColumnName == "national_id" && (it.Actionable || len(it.AllowedActions) != 0) {
-			t.Fatalf("unconfigured_blocked must NEVER be actionable: %+v", it)
+		if it.ColumnName == "national_id" && (!it.Actionable || len(it.AllowedActions) != 1 || it.AllowedActions[0] != model.DisclosureTightenToMasked) {
+			t.Fatalf("unconfigured_blocked sensitive column must be actionable with tighten_to_masked: %+v", it)
 		}
 	}
 
-	// Attempting to apply on an unconfigured_blocked column (non-exposed_raw) is refused!
+	// Attempting to apply on an unconfigured_blocked column with a bogus non-zero policyId is refused!
 	if _, err := svc.ApplySuggestions(context.Background(), admin, model.DisclosureDiscoveryApplyRequest{
 		TargetResourceID: 22, DatabaseName: "orders", SchemaName: "app",
 		ExpectedScanSHA256: disc.ScanSHA256,
 		Items:              []model.DisclosureDiscoveryApplyItem{{PolicyID: 999, ObjectName: "users", ColumnName: "national_id", Action: model.DisclosureTightenToMasked}},
 	}); !errors.Is(err, ErrValidationFailed) {
-		t.Fatalf("apply on unconfigured_blocked returned %v, want ErrValidationFailed", err)
+		t.Fatalf("apply on unconfigured_blocked with bogus policyId returned %v, want ErrValidationFailed", err)
+	}
+	// Attempting delete_policy on an unconfigured_blocked column is also refused!
+	if _, err := svc.ApplySuggestions(context.Background(), admin, model.DisclosureDiscoveryApplyRequest{
+		TargetResourceID: 22, DatabaseName: "orders", SchemaName: "app",
+		ExpectedScanSHA256: disc.ScanSHA256,
+		Items:              []model.DisclosureDiscoveryApplyItem{{ObjectName: "users", ColumnName: "national_id", Action: model.DisclosureTightenDeleteRow}},
+	}); !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("delete_policy on unconfigured_blocked returned %v, want ErrValidationFailed", err)
 	}
 
 	// Stale expectedScanSha256 is refused with ErrDisclosureDiscoveryStale!
