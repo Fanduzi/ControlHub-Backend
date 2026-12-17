@@ -98,14 +98,17 @@ func NewServer(cfg Config) (*Server, error) {
 	mcpCfg := cfg.MCPConfig
 	mcpUnavailableReason := strings.TrimSpace(cfg.MCPUnavailableReason)
 	if !mcpCfg.Configured() && mcpUnavailableReason == "" && mcpEnvFile != "" {
-		if envVals, loadErr := LoadMCPEnvFile(mcpEnvFile); loadErr == nil {
-			if envVals.URL != "" || envVals.PersonalToken != "" {
-				if resolved, ok, resolveReason := ResolveMCPConfigWithEnv(mcpBin, envVals.URL, envVals.PersonalToken, envVals.AllowInsecureLoopback); ok {
-					mcpCfg = resolved
-				} else {
-					_, binOK := CheckMCPBinaryAvailable(mcpBin)
-					mcpUnavailableReason = ClassifyMCPUnavailableReason(envVals.URL, envVals.PersonalToken, binOK, resolveReason)
-				}
+		envVals, loadErr := LoadMCPEnvFile(mcpEnvFile)
+		if loadErr != nil {
+			auth.close()
+			return nil, loadErr
+		}
+		if envVals.URL != "" || envVals.PersonalToken != "" {
+			if resolved, ok, resolveReason := ResolveMCPConfigWithEnv(mcpBin, envVals.URL, envVals.PersonalToken, envVals.AllowInsecureLoopback); ok {
+				mcpCfg = resolved
+			} else {
+				_, binOK := CheckMCPBinaryAvailable(mcpBin)
+				mcpUnavailableReason = ClassifyMCPUnavailableReason(envVals.URL, envVals.PersonalToken, binOK, resolveReason)
 			}
 		}
 	}
@@ -176,21 +179,40 @@ func (s *Server) currentRedactor() secretRedactor {
 	return red
 }
 
-func (s *Server) mcpCapabilitySnapshot() (configured bool, toolCount int, binAvailable bool, unavailableReason string) {
-	s.mcpMu.RLock()
-	cfg := s.mcpConfig
-	startupReason := s.mcpUnavailableReason
-	s.mcpMu.RUnlock()
-
-	if cfg.Configured() {
-		return true, ControlHubMCPToolCount, true, ""
+func (s *Server) resolveEffectiveMCPCommand(cfg MCPConfig) (string, bool) {
+	if s.mcpBin != "" {
+		return CheckMCPBinaryAvailable(s.mcpBin)
 	}
+	if cfg.Command != "" {
+		if resolved, ok := CheckMCPBinaryAvailable(cfg.Command); ok {
+			return resolved, true
+		}
+	}
+	return CheckMCPBinaryAvailable("")
+}
+
+func (s *Server) syncEffectiveMCPState() (configured bool, toolCount int, binAvailable bool, unavailableReason string) {
+	s.mcpMu.Lock()
+	defer s.mcpMu.Unlock()
+
+	if s.mcpConfig.URL != "" && s.mcpConfig.PersonalToken != "" {
+		if resolvedBin, binOK := s.resolveEffectiveMCPCommand(s.mcpConfig); binOK {
+			if s.mcpConfig.Command != resolvedBin {
+				s.mcpConfig.Command = resolvedBin
+			}
+			s.sessions.SetMCPConfig(s.mcpConfig)
+			return true, ControlHubMCPToolCount, true, ""
+		}
+		s.sessions.SetMCPConfig(MCPConfig{})
+		return false, 0, false, "mcp_binary_not_found"
+	}
+
 	_, binOK := CheckMCPBinaryAvailable(s.mcpBin)
 	if !binOK {
 		return false, 0, false, "mcp_binary_not_found"
 	}
-	if startupReason != "" {
-		return false, 0, true, startupReason
+	if s.mcpUnavailableReason != "" && s.mcpUnavailableReason != "mcp_binary_not_found" {
+		return false, 0, true, s.mcpUnavailableReason
 	}
 	return false, 0, true, "missing_token"
 }
@@ -200,7 +222,7 @@ func (s *Server) PairingCode() string         { return s.auth.PairingCode() }
 func (s *Server) Workspaces() []WorkspaceInfo { return s.workspaces.List() }
 func (s *Server) AllowedOrigins() []string    { return append([]string(nil), s.allowedOriginsList...) }
 func (s *Server) Capabilities() BridgeCapabilities {
-	mcpConfigured, mcpToolCount, mcpBinAvail, mcpReason := s.mcpCapabilitySnapshot()
+	mcpConfigured, mcpToolCount, mcpBinAvail, mcpReason := s.syncEffectiveMCPState()
 	return BridgeCapabilities{
 		ProtocolVersion:      ProtocolVersion,
 		BridgeVersion:        BridgeVersion,
@@ -215,7 +237,7 @@ func (s *Server) Capabilities() BridgeCapabilities {
 
 func (s *Server) Rescan(ctx context.Context) BridgeCapabilities {
 	adapters := s.sessions.RescanAdapters(ctx)
-	mcpConfigured, mcpToolCount, mcpBinAvail, mcpReason := s.mcpCapabilitySnapshot()
+	mcpConfigured, mcpToolCount, mcpBinAvail, mcpReason := s.syncEffectiveMCPState()
 	return BridgeCapabilities{
 		ProtocolVersion:      ProtocolVersion,
 		BridgeVersion:        BridgeVersion,
@@ -537,6 +559,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request, aut
 		s.writeError(w, http.StatusBadRequest, "bad_request", "adapter is required")
 		return
 	}
+	s.syncEffectiveMCPState()
 	info, err := s.sessions.CreateSession(r.Context(), CreateSessionParams{
 		AuthSessionID: authSessionID,
 		AuthCtx:       s.auth.sessionContext(authSessionID),

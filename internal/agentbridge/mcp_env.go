@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"unicode/utf8"
 )
@@ -56,6 +57,7 @@ func ResolveMCPEnvFilePath(explicitPath string, persistentPairing bool, stateDir
 
 // LoadMCPEnvFile reads CONTROLHUB_MCP_URL, CONTROLHUB_PERSONAL_TOKEN, and
 // CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK from path. A missing file returns empty values and nil.
+// The target must be a regular file, and on Unix must not grant group or other permissions (0600).
 func LoadMCPEnvFile(path string) (MCPEnvValues, error) {
 	trimmedPath := strings.TrimSpace(path)
 	if trimmedPath == "" {
@@ -66,6 +68,17 @@ func LoadMCPEnvFile(path string) (MCPEnvValues, error) {
 		return MCPEnvValues{}, errors.New("mcp env file path is invalid")
 	}
 
+	preInfo, statErr := os.Stat(cleanPath)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return MCPEnvValues{}, nil
+		}
+		return MCPEnvValues{}, fmt.Errorf("stat mcp env file: %w", statErr)
+	}
+	if !preInfo.Mode().IsRegular() {
+		return MCPEnvValues{}, errors.New("mcp env file must be a regular file")
+	}
+
 	f, err := os.Open(cleanPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -73,8 +86,20 @@ func LoadMCPEnvFile(path string) (MCPEnvValues, error) {
 		}
 		return MCPEnvValues{}, fmt.Errorf("open mcp env file: %w", err)
 	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return MCPEnvValues{}, fmt.Errorf("stat mcp env file: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return MCPEnvValues{}, errors.New("mcp env file must be a regular file")
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+		return MCPEnvValues{}, fmt.Errorf("mcp env file permissions %04o are too permissive; expected owner-only access (0600)", info.Mode().Perm())
+	}
+
 	raw, readErr := io.ReadAll(io.LimitReader(f, maxMCPEnvBytes+1))
-	_ = f.Close()
 	if readErr != nil {
 		return MCPEnvValues{}, fmt.Errorf("read mcp env file: %w", readErr)
 	}

@@ -286,7 +286,7 @@ func BuildActionDeveloperInstructions(action Action, mcpServerName string) strin
 		case ActionIncidentTriage:
 			mcpNote = fmt.Sprintf("The governed '%s' MCP server is configured with read-only SRE operations, blast-radius, dry-run runbook, SLO, and private personal postmortem draft tools (zero approval, execution, incident mutation, or SQL execution tools).", server)
 		case ActionConsoleAssistant:
-			mcpNote = fmt.Sprintf("The governed '%s' MCP server is configured with %d read-only and draft tools (enforced by the operator's personal token scopes) to inspect real databases, tables, EXPLAIN plans, slow queries, schema diffs, disclosure masking, inventory, topology, incidents, and create change or investigation drafts (zero direct database write or approval execution tools).", server, ControlHubMCPToolCount)
+			mcpNote = fmt.Sprintf("The governed '%s' MCP server is configured with %d read-only and draft tools (enforced by the operator's personal token scopes) to inspect real databases, tables, EXPLAIN plans, lock evidence, schema diffs, disclosure masking, inventory, topology, incidents, and create change or investigation drafts (zero direct database write or approval execution tools); no dedicated slow-query digest MCP tool exists, so slow-query evidence must come from supplied page context.", server, ControlHubMCPToolCount)
 		default:
 			mcpNote = fmt.Sprintf("The governed '%s' MCP server is configured with action-scoped least-privilege tools.", server)
 		}

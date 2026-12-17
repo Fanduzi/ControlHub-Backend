@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -571,4 +572,93 @@ func TestRunMCPEnvFileStartupLoadingAndProcessEnvPrecedence(t *testing.T) {
 	if err := <-doneCh2; err != nil {
 		t.Fatalf("shutdown 2 error: %v", err)
 	}
+}
+
+func TestRunMCPEnvFileRejectsPermissiveAndNonRegularFiles(t *testing.T) {
+	const secret = "chmp_cli_perm_reject_secret_555"
+	envBody := []byte(
+		"CONTROLHUB_MCP_URL=http://127.0.0.1:18780\n" +
+			"CONTROLHUB_PERSONAL_TOKEN=" + secret + "\n" +
+			"CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK=1\n",
+	)
+
+	if runtime.GOOS != "windows" {
+		t.Run("rejects_0644_env_file", func(t *testing.T) {
+			envFile := filepath.Join(t.TempDir(), "mcp.env")
+			if err := os.WriteFile(envFile, envBody, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(envFile, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			var stderr lockedBuffer
+			err := run(
+				context.Background(),
+				[]string{"--listen", "127.0.0.1:0", "--mcp-env-file", envFile},
+				func(string) string { return "" },
+				&stderr,
+				[]agentbridge.Runtime{},
+				nil,
+			)
+			if err == nil {
+				t.Fatal("expected CLI run to fail for 0644 --mcp-env-file")
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("CLI error leaked secret: %v", err)
+			}
+			if !strings.Contains(err.Error(), "0600") {
+				t.Fatalf("unexpected error for 0644 mcp.env: %v", err)
+			}
+		})
+	}
+
+	t.Run("rejects_directory_env_file", func(t *testing.T) {
+		dirPath := filepath.Join(t.TempDir(), "mcp-dir")
+		if err := os.Mkdir(dirPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		var stderr lockedBuffer
+		err := run(
+			context.Background(),
+			[]string{"--listen", "127.0.0.1:0", "--mcp-env-file", dirPath},
+			func(string) string { return "" },
+			&stderr,
+			[]agentbridge.Runtime{},
+			nil,
+		)
+		if err == nil || !strings.Contains(err.Error(), "regular file") {
+			t.Fatalf("expected regular file error for directory --mcp-env-file, got %v", err)
+		}
+	})
+
+	t.Run("missing_env_file_starts_cleanly", func(t *testing.T) {
+		missingPath := filepath.Join(t.TempDir(), "missing-mcp.env")
+		ctx, cancel := context.WithCancel(context.Background())
+		var stderr lockedBuffer
+		readyCh := make(chan string, 1)
+		doneCh := make(chan error, 1)
+		go func() {
+			doneCh <- run(
+				ctx,
+				[]string{"--listen", "127.0.0.1:0", "--mcp-env-file", missingPath},
+				func(string) string { return "" },
+				&stderr,
+				[]agentbridge.Runtime{},
+				func(addr string) { readyCh <- addr },
+			)
+		}()
+		select {
+		case <-readyCh:
+			cancel()
+		case err := <-doneCh:
+			cancel()
+			t.Fatalf("bridge exited prematurely for ENOENT --mcp-env-file: %v", err)
+		case <-time.After(10 * time.Second):
+			cancel()
+			t.Fatal("timed out waiting for bridge startup")
+		}
+		if err := <-doneCh; err != nil {
+			t.Fatalf("shutdown error: %v", err)
+		}
+	})
 }

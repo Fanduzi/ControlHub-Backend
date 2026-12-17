@@ -125,7 +125,9 @@ type BridgeEvent struct {
 }
 
 // MCPConfig holds validated local controlhub-mcp launch parameters.
-// PersonalToken stays strictly inside process memory and is never serialized.
+// PersonalToken is omitted from JSON serialization and HTTP/SSE responses; when
+// persistent MCP configuration is enabled, SaveMCPEnvFile writes it only to the
+// local owner-only (0600) mcp.env file.
 type MCPConfig struct {
 	Command               string   `json:"-"`
 	Args                  []string `json:"-"`

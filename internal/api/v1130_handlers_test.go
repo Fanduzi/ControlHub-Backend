@@ -1,14 +1,18 @@
 package api
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -308,18 +312,41 @@ printf 'SYS=%s\n' "$(systemd_escape "${SP}")"
 		"$Origin = 'https://console.example.com'",
 		"$GitHubReleaseBaseUrl = 'https://github.com/Fanduzi/ControlHub-Backend/releases/download'",
 		`$DirectUrl = "$Origin/agent-bridge/binary/windows/$Arch"`,
-		`$McpDirectUrl = "$Origin/agent-bridge/binary/windows/$Arch?component=mcp"`,
+		`$McpDirectUrl = "$Origin/agent-bridge/binary/windows/${Arch}?component=mcp"`,
 		`$ArchiveUrl = "$GitHubReleaseBaseUrl/$Version/controlhub-agent-bridge_${Version}_windows_${Arch}.zip"`,
+		"function Invoke-DownloadToStaged",
+		"controlhub-agent-bridge.exe.part",
+		"controlhub-mcp.exe.part",
+		"bundle.zip.part",
 		"controlhub-mcp.exe",
-		"--mcp-bin",
-		"Expand-Archive -Path $ArchivePath -DestinationPath $TmpDir -Force",
+		"Expand-Archive -Path $ArchivePath -DestinationPath $ArchiveDir -Force",
+		"function Quote-WinArg",
+		`$TaskArgs = "--listen $ListenAddr --allow-origin $Origin --persistent-pairing --mcp-bin " + (Quote-WinArg $McpPath)`,
+		"$LaunchArgs = $TaskArgs",
+		`$LaunchArgs = $TaskArgs + " --bootstrap-pairing-code-file " + (Quote-WinArg $PairFile)`,
+		"Start-Process -FilePath $BinPath -ArgumentList $LaunchArgs -WindowStyle Hidden",
+		"New-ScheduledTaskAction -Execute $BinPath -Argument $TaskArgs",
 	} {
 		if !strings.Contains(psScript, needle) {
 			t.Fatalf("install.ps1 missing %q", needle)
 		}
 	}
-	if strings.Contains(psScript, "https://github.com/Fanduzi/ControlHub/releases/download") {
-		t.Fatalf("install.ps1 still references wrong repository URL")
+	for _, forbidden := range []string{
+		"$Arch?component=mcp",
+		"$ArgsList",
+		"Best-effort MCP extraction",
+		"https://github.com/Fanduzi/ControlHub/releases/download",
+		"%!(",
+	} {
+		if strings.Contains(psScript, forbidden) {
+			t.Fatalf("install.ps1 must not contain %q", forbidden)
+		}
+	}
+	gateIdx := strings.Index(psScript, "Both controlhub-agent-bridge.exe and controlhub-mcp.exe must be downloaded")
+	stopIdx := strings.Index(psScript, `Get-Process -Name "controlhub-agent-bridge"`)
+	moveIdx := strings.Index(psScript, "Move-Item -Force -Path $TmpBin -Destination $BinPath")
+	if gateIdx < 0 || stopIdx < 0 || moveIdx < 0 || !(gateIdx < stopIdx && stopIdx < moveIdx) {
+		t.Fatalf("install.ps1 must validate both staged binaries before stopping service or replacing binaries (gate=%d stop=%d move=%d)", gateIdx, stopIdx, moveIdx)
 	}
 
 	// 6. Binary download: bridge (default & explicit) and mcp components, symlink escape -> 404, missing -> 404, invalid os/arch/component -> 400.
@@ -367,6 +394,300 @@ printf 'SYS=%s\n' "$(systemd_escape "${SP}")"
 		router.ServeHTTP(badCompRec, httptest.NewRequest(http.MethodGet, "/agent-bridge/binary/darwin/arm64"+badQuery, nil))
 		assertAPIError(t, badCompRec, http.StatusBadRequest, "validation_failed")
 	}
+}
+
+func TestAgentBridgeShellInstallerStagingAndFailureSafety(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("POSIX shell installer execution test requires darwin or linux")
+	}
+	shBin, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not found in PATH")
+	}
+
+	writeTarGz := func(t *testing.T, dst string, files map[string][]byte) {
+		t.Helper()
+		f, err := os.Create(dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gz := gzip.NewWriter(f)
+		tw := tar.NewWriter(gz)
+		for name, content := range files {
+			if err := tw.WriteHeader(&tar.Header{
+				Name: name,
+				Mode: 0o755,
+				Size: int64(len(content)),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tw.Write(content); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	server := NewTestServer()
+	server.deps.AgentBridgeInstall = AgentBridgeInstallConfig{
+		Version:              "v1.13.1",
+		GitHubReleaseBaseURL: "https://releases.test.local/download",
+		DefaultListenAddr:    "127.0.0.1:4318",
+	}
+	router := NewRouter(server.deps)
+	shReq := httptest.NewRequest(http.MethodGet, "/agent-bridge/install.sh?origin=https://console.test.local", nil)
+	shRec := httptest.NewRecorder()
+	router.ServeHTTP(shRec, shReq)
+	if shRec.Code != http.StatusOK {
+		t.Fatalf("GET /agent-bridge/install.sh = %d %s", shRec.Code, shRec.Body.String())
+	}
+	script := shRec.Body.String()
+
+	runScenario := func(t *testing.T, curlScript string) (homeDir, serviceLog, curlLog string, runErr error, output string) {
+		t.Helper()
+		root := t.TempDir()
+		homeDir = filepath.Join(root, "home")
+		installDir := filepath.Join(homeDir, ".local", "bin")
+		stubBin := filepath.Join(root, "stubs")
+		if err := os.MkdirAll(installDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(stubBin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// Seed pre-existing working bridge + MCP binaries to verify failed runs never clobber them.
+		if err := os.WriteFile(filepath.Join(installDir, "controlhub-agent-bridge"), []byte("PREVIOUS_BRIDGE"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(installDir, "controlhub-mcp"), []byte("PREVIOUS_MCP"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		serviceLog = filepath.Join(root, "service.log")
+		curlLog = filepath.Join(root, "curl.log")
+
+		// Stub curl.
+		if err := os.WriteFile(filepath.Join(stubBin, "curl"), []byte("#!/bin/sh\nset -eu\n"+curlScript+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Stub service managers and xattr so installer never touches real host services.
+		for _, tool := range []string{"launchctl", "systemctl", "xattr"} {
+			body := fmt.Sprintf("#!/bin/sh\necho \"%s $*\" >> %q\nexit 0\n", tool, serviceLog)
+			if err := os.WriteFile(filepath.Join(stubBin, tool), []byte(body), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		scriptPath := filepath.Join(root, "install.sh")
+		if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(shBin, scriptPath)
+		cmd.Env = []string{
+			"HOME=" + homeDir,
+			"PATH=" + stubBin + ":/usr/bin:/bin",
+			"TMPDIR=" + filepath.Join(root, "tmp"),
+			"CURL_LOG=" + curlLog,
+		}
+		if err := os.MkdirAll(filepath.Join(root, "tmp"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		out, err := cmd.CombinedOutput()
+		return homeDir, serviceLog, curlLog, err, string(out)
+	}
+
+	// 1. Direct bridge + direct MCP success: zero archive fetches, both binaries replaced as 0755.
+	t.Run("direct_both_success", func(t *testing.T) {
+		curlBody := `
+OUT=""
+URL=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) OUT="$2"; shift 2 ;;
+    http://*|https://*) URL="$1"; shift 1 ;;
+    *) shift 1 ;;
+  esac
+done
+echo "${URL}" >> "${CURL_LOG}"
+case "${URL}" in
+  */v1/health) printf '{"ok":true,"adapters":[]}' ;;
+  *component=mcp) printf 'NEW_DIRECT_MCP' > "${OUT}" ;;
+  */agent-bridge/binary/*) printf 'NEW_DIRECT_BRIDGE' > "${OUT}" ;;
+  *) exit 22 ;;
+esac
+`
+		homeDir, serviceLog, curlLog, runErr, out := runScenario(t, curlBody)
+		if runErr != nil {
+			t.Fatalf("direct_both_success failed: %v\n%s", runErr, out)
+		}
+		gotBridge, _ := os.ReadFile(filepath.Join(homeDir, ".local", "bin", "controlhub-agent-bridge"))
+		gotMCP, _ := os.ReadFile(filepath.Join(homeDir, ".local", "bin", "controlhub-mcp"))
+		if string(gotBridge) != "NEW_DIRECT_BRIDGE" || string(gotMCP) != "NEW_DIRECT_MCP" {
+			t.Fatalf("installed binaries mismatch: bridge=%q mcp=%q", string(gotBridge), string(gotMCP))
+		}
+		if info, err := os.Stat(filepath.Join(homeDir, ".local", "bin", "controlhub-mcp")); err != nil || info.Mode().Perm() != 0o755 {
+			t.Fatalf("mcp perm = %v err=%v, want 0755", info.Mode().Perm(), err)
+		}
+		urls, _ := os.ReadFile(curlLog)
+		if strings.Contains(string(urls), "releases.test.local") {
+			t.Fatalf("unexpected archive request when both binaries hosted:\n%s", string(urls))
+		}
+		svc, _ := os.ReadFile(serviceLog)
+		if len(bytes.TrimSpace(svc)) == 0 {
+			t.Fatalf("expected service manager invocation on successful install")
+		}
+	})
+
+	// 2. Direct bridge succeeds, direct MCP leaves a partial fragment and fails, archive fallback supplies MCP -> succeeds.
+	t.Run("partial_direct_mcp_recovers_via_archive", func(t *testing.T) {
+		archivePath := filepath.Join(t.TempDir(), "bundle.tar.gz")
+		writeTarGz(t, archivePath, map[string][]byte{
+			"controlhub-agent-bridge": []byte("ARCHIVE_BRIDGE"),
+			"controlhub-mcp":          []byte("ARCHIVE_MCP"),
+		})
+		curlBody := fmt.Sprintf(`
+OUT=""
+URL=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) OUT="$2"; shift 2 ;;
+    http://*|https://*) URL="$1"; shift 1 ;;
+    *) shift 1 ;;
+  esac
+done
+case "${URL}" in
+  */v1/health) printf '{"ok":true,"adapters":[]}' ;;
+  *component=mcp) printf 'PARTIAL_CORRUPT_FRAGMENT' > "${OUT}"; exit 22 ;;
+  */agent-bridge/binary/*) printf 'DIRECT_BRIDGE' > "${OUT}" ;;
+  https://releases.test.local/*) cp %q "${OUT}" ;;
+  *) exit 22 ;;
+esac
+`, archivePath)
+		homeDir, _, _, runErr, out := runScenario(t, curlBody)
+		if runErr != nil {
+			t.Fatalf("archive fallback failed: %v\n%s", runErr, out)
+		}
+		gotBridge, _ := os.ReadFile(filepath.Join(homeDir, ".local", "bin", "controlhub-agent-bridge"))
+		gotMCP, _ := os.ReadFile(filepath.Join(homeDir, ".local", "bin", "controlhub-mcp"))
+		if string(gotBridge) != "DIRECT_BRIDGE" || string(gotMCP) != "ARCHIVE_MCP" {
+			t.Fatalf("installed binaries mismatch: bridge=%q mcp=%q", string(gotBridge), string(gotMCP))
+		}
+	})
+
+	// 3. Direct bridge succeeds, direct MCP writes partial fragment and fails, archive fails -> MUST exit non-zero without clobbering existing binaries or restarting service.
+	t.Run("partial_mcp_and_failed_archive_exits_nonzero_without_clobber", func(t *testing.T) {
+		curlBody := `
+OUT=""
+URL=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) OUT="$2"; shift 2 ;;
+    http://*|https://*) URL="$1"; shift 1 ;;
+    *) shift 1 ;;
+  esac
+done
+case "${URL}" in
+  *component=mcp) printf 'PARTIAL_CORRUPT_FRAGMENT' > "${OUT}"; exit 22 ;;
+  */agent-bridge/binary/*) printf 'NEW_DIRECT_BRIDGE' > "${OUT}" ;;
+  *) exit 22 ;;
+esac
+`
+		homeDir, serviceLog, _, runErr, out := runScenario(t, curlBody)
+		if runErr == nil {
+			t.Fatalf("expected non-zero exit when MCP download + archive fallback both fail; output:\n%s", out)
+		}
+		gotBridge, _ := os.ReadFile(filepath.Join(homeDir, ".local", "bin", "controlhub-agent-bridge"))
+		gotMCP, _ := os.ReadFile(filepath.Join(homeDir, ".local", "bin", "controlhub-mcp"))
+		if string(gotBridge) != "PREVIOUS_BRIDGE" || string(gotMCP) != "PREVIOUS_MCP" {
+			t.Fatalf("failed install clobbered pre-existing binaries: bridge=%q mcp=%q", string(gotBridge), string(gotMCP))
+		}
+		if entries, err := os.ReadDir(filepath.Join(homeDir, ".local", "bin")); err == nil {
+			for _, e := range entries {
+				if strings.HasSuffix(e.Name(), ".part") {
+					t.Fatalf("leftover .part file in install dir: %s", e.Name())
+				}
+			}
+		}
+		if svc, err := os.ReadFile(serviceLog); err == nil && len(bytes.TrimSpace(svc)) > 0 {
+			t.Fatalf("failed install must not restart/touch service manager: %s", string(svc))
+		}
+	})
+
+	// 4. Direct bridge succeeds, direct MCP produces no file and fails, archive fails -> exits non-zero without clobber.
+	t.Run("missing_mcp_and_failed_archive_exits_nonzero_without_clobber", func(t *testing.T) {
+		curlBody := `
+OUT=""
+URL=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) OUT="$2"; shift 2 ;;
+    http://*|https://*) URL="$1"; shift 1 ;;
+    *) shift 1 ;;
+  esac
+done
+case "${URL}" in
+  *component=mcp) exit 22 ;;
+  */agent-bridge/binary/*) printf 'NEW_DIRECT_BRIDGE' > "${OUT}" ;;
+  *) exit 22 ;;
+esac
+`
+		homeDir, serviceLog, _, runErr, out := runScenario(t, curlBody)
+		if runErr == nil {
+			t.Fatalf("expected non-zero exit when MCP binary is missing; output:\n%s", out)
+		}
+		gotBridge, _ := os.ReadFile(filepath.Join(homeDir, ".local", "bin", "controlhub-agent-bridge"))
+		gotMCP, _ := os.ReadFile(filepath.Join(homeDir, ".local", "bin", "controlhub-mcp"))
+		if string(gotBridge) != "PREVIOUS_BRIDGE" || string(gotMCP) != "PREVIOUS_MCP" {
+			t.Fatalf("failed install clobbered pre-existing binaries: bridge=%q mcp=%q", string(gotBridge), string(gotMCP))
+		}
+		if svc, err := os.ReadFile(serviceLog); err == nil && len(bytes.TrimSpace(svc)) > 0 {
+			t.Fatalf("failed install must not restart/touch service manager: %s", string(svc))
+		}
+	})
+
+	// 5. Archive fallback missing controlhub-mcp entry -> exits non-zero without clobber.
+	t.Run("archive_missing_mcp_entry_exits_nonzero_without_clobber", func(t *testing.T) {
+		archivePath := filepath.Join(t.TempDir(), "incomplete.tar.gz")
+		writeTarGz(t, archivePath, map[string][]byte{
+			"controlhub-agent-bridge": []byte("ARCHIVE_BRIDGE_ONLY"),
+		})
+		curlBody := fmt.Sprintf(`
+OUT=""
+URL=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) OUT="$2"; shift 2 ;;
+    http://*|https://*) URL="$1"; shift 1 ;;
+    *) shift 1 ;;
+  esac
+done
+case "${URL}" in
+  https://releases.test.local/*) cp %q "${OUT}" ;;
+  *) exit 22 ;;
+esac
+`, archivePath)
+		homeDir, serviceLog, _, runErr, out := runScenario(t, curlBody)
+		if runErr == nil {
+			t.Fatalf("expected non-zero exit when release archive omits controlhub-mcp; output:\n%s", out)
+		}
+		gotBridge, _ := os.ReadFile(filepath.Join(homeDir, ".local", "bin", "controlhub-agent-bridge"))
+		gotMCP, _ := os.ReadFile(filepath.Join(homeDir, ".local", "bin", "controlhub-mcp"))
+		if string(gotBridge) != "PREVIOUS_BRIDGE" || string(gotMCP) != "PREVIOUS_MCP" {
+			t.Fatalf("incomplete archive clobbered pre-existing binaries: bridge=%q mcp=%q", string(gotBridge), string(gotMCP))
+		}
+		if svc, err := os.ReadFile(serviceLog); err == nil && len(bytes.TrimSpace(svc)) > 0 {
+			t.Fatalf("incomplete archive must not restart/touch service manager: %s", string(svc))
+		}
+	})
 }
 
 func TestAIProxyHandlerErrorMappingAndPayloadLimits(t *testing.T) {

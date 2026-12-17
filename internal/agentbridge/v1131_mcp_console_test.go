@@ -65,6 +65,7 @@ func TestConsoleAssistantActionAndPageAssistantValidationAndInstructions(t *test
 		"console_assistant",
 		"controlhub_bridge_abc",
 		"36",
+		"slow-query evidence must come from supplied page context",
 		"[[WALKTHROUGH:<guideId>|<label>]]",
 		"[[NAVIGATE:<path>|<label>]]",
 		"[[SQL_DRAFT:<sql>]]",
@@ -417,4 +418,227 @@ func TestServerMCPConfigureDeleteHotReloadPersistenceAndConcurrency(t *testing.T
 	if lastReq.MCPConfig.Configured() {
 		t.Fatalf("expected unconfigured MCPConfig after DELETE, got %+v", lastReq.MCPConfig)
 	}
+}
+
+func TestLoadMCPEnvFilePermissionsTypeAndErrorPropagation(t *testing.T) {
+	const tok = "chmp_env_perm_test_secret_98765"
+	envBody := []byte(
+		"CONTROLHUB_MCP_URL=http://127.0.0.1:18780\n" +
+			"CONTROLHUB_PERSONAL_TOKEN=" + tok + "\n" +
+			"CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK=1\n",
+	)
+
+	// 1. Missing file (ENOENT) returns empty values and nil error.
+	missingPath := filepath.Join(t.TempDir(), "does-not-exist.env")
+	vals, err := LoadMCPEnvFile(missingPath)
+	if err != nil {
+		t.Fatalf("LoadMCPEnvFile(ENOENT) error = %v, want nil", err)
+	}
+	if vals.URL != "" || vals.PersonalToken != "" || vals.AllowInsecureLoopback || vals.HasAllowInsecureLoopback {
+		t.Fatalf("LoadMCPEnvFile(ENOENT) = %+v, want empty", vals)
+	}
+
+	// 2. Owner-only 0600 regular file loads cleanly.
+	okPath := filepath.Join(t.TempDir(), "mcp.env")
+	if err := os.WriteFile(okPath, envBody, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(okPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	vals, err = LoadMCPEnvFile(okPath)
+	if err != nil {
+		t.Fatalf("LoadMCPEnvFile(0600) error = %v", err)
+	}
+	if vals.URL != "http://127.0.0.1:18780" || vals.PersonalToken != tok || !vals.AllowInsecureLoopback || !vals.HasAllowInsecureLoopback {
+		t.Fatalf("LoadMCPEnvFile(0600) = %+v", vals)
+	}
+
+	// 3. Group/other-readable files rejected on Unix without leaking secrets.
+	if runtime.GOOS != "windows" {
+		for _, mode := range []os.FileMode{0o644, 0o640, 0o604} {
+			t.Run(fmt.Sprintf("mode_%04o", mode), func(t *testing.T) {
+				badPath := filepath.Join(t.TempDir(), "mcp.env")
+				if err := os.WriteFile(badPath, envBody, mode); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(badPath, mode); err != nil {
+					t.Fatal(err)
+				}
+				_, err := LoadMCPEnvFile(badPath)
+				if err == nil {
+					t.Fatalf("LoadMCPEnvFile(%04o) succeeded, want error", mode)
+				}
+				if strings.Contains(err.Error(), tok) {
+					t.Fatalf("LoadMCPEnvFile error leaked token: %v", err)
+				}
+				if !strings.Contains(err.Error(), "0600") {
+					t.Fatalf("LoadMCPEnvFile(%04o) error = %v, want 0600 guidance", mode, err)
+				}
+
+				// NewServer must propagate the load error instead of silently ignoring it.
+				srv, srvErr := NewServer(Config{
+					AllowedOrigins: []string{"http://localhost:3000"},
+					MCPEnvFile:     badPath,
+				})
+				if srvErr == nil {
+					_ = srv.Close(context.Background())
+					t.Fatalf("NewServer with %04o mcp.env succeeded, want error", mode)
+				}
+			})
+		}
+	}
+
+	// 4. Non-regular file (directory) rejected by both LoadMCPEnvFile and NewServer.
+	dirPath := filepath.Join(t.TempDir(), "not-a-regular-file")
+	if err := os.Mkdir(dirPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadMCPEnvFile(dirPath); err == nil || !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("LoadMCPEnvFile(dir) = %v, want regular file error", err)
+	}
+	if srv, srvErr := NewServer(Config{
+		AllowedOrigins: []string{"http://localhost:3000"},
+		MCPEnvFile:     dirPath,
+	}); srvErr == nil {
+		_ = srv.Close(context.Background())
+		t.Fatal("NewServer with directory MCPEnvFile succeeded, want error")
+	}
+
+	// 5. NewServer with ENOENT mcp.env succeeds cleanly.
+	srv, err := NewServer(Config{
+		AllowedOrigins: []string{"http://localhost:3000"},
+		MCPEnvFile:     missingPath,
+	})
+	if err != nil {
+		t.Fatalf("NewServer with ENOENT mcp.env error = %v, want nil", err)
+	}
+	_ = srv.Close(context.Background())
+}
+
+func TestServerMCPBinaryRemovalAndRestorationSyncedAcrossCapabilitiesRescanAndSessions(t *testing.T) {
+	binDir := t.TempDir()
+	backupDir := t.TempDir()
+	mcpBinName := "controlhub-mcp"
+	if runtime.GOOS == "windows" {
+		mcpBinName += ".exe"
+	}
+	mcpBinPath := filepath.Join(binDir, mcpBinName)
+	backupPath := filepath.Join(backupDir, mcpBinName)
+	if err := os.WriteFile(mcpBinPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var startedReqs []SessionStartRequest
+	rt := &fakeRuntime{
+		id:          "pi",
+		displayName: "Pi Coding Agent",
+		available:   true,
+		onStart: func(_ context.Context, req SessionStartRequest, cb SessionCallbacks) (*fakeHandle, error) {
+			mu.Lock()
+			startedReqs = append(startedReqs, req)
+			mu.Unlock()
+			return &fakeHandle{cb: cb, sessionID: req.SessionID}, nil
+		},
+	}
+
+	srv, err := NewServer(Config{
+		AllowedOrigins:     []string{"http://localhost:3000"},
+		Runtimes:           []Runtime{rt},
+		MCPBin:             mcpBinPath,
+		PairingCode:        "CHB-MCPRESCANREMOVE12345",
+		MaxSessionsPerAuth: 16,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer func() {
+		_ = srv.Close(context.Background())
+		ts.Close()
+	}()
+
+	tok := pairTestBridge(t, ts.URL, "CHB-MCPRESCANREMOVE12345")
+
+	// Configure MCP while binary is present.
+	rCfg := bridgeHTTPReq(t, ts.URL, http.MethodPost, "/v1/mcp/configure", tok,
+		`{"mcpUrl":"http://127.0.0.1:18780","personalToken":"chmp_rescan_sync_tok_12345","allowInsecureLoopback":true}`)
+	var cfgCaps BridgeCapabilities
+	_ = json.NewDecoder(rCfg.Body).Decode(&cfgCaps)
+	rCfg.Body.Close()
+	if rCfg.StatusCode != http.StatusOK || !cfgCaps.MCPConfigured || !cfgCaps.MCPBinaryAvailable || cfgCaps.MCPToolCount != ControlHubMCPToolCount {
+		t.Fatalf("configure = %d caps=%+v", rCfg.StatusCode, cfgCaps)
+	}
+
+	fetchCaps := func(method, path string) BridgeCapabilities {
+		t.Helper()
+		resp := bridgeHTTPReq(t, ts.URL, method, path, tok, "")
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s %s = %d", method, path, resp.StatusCode)
+		}
+		var caps BridgeCapabilities
+		if err := json.NewDecoder(resp.Body).Decode(&caps); err != nil {
+			t.Fatal(err)
+		}
+		return caps
+	}
+
+	createSessionAndCheckMCP := func(wantConfigured bool) {
+		t.Helper()
+		mu.Lock()
+		idx := len(startedReqs)
+		mu.Unlock()
+
+		resp := bridgeHTTPReq(t, ts.URL, http.MethodPost, "/v1/sessions", tok,
+			`{"adapter":"pi","action":"console_assistant","context":{"schema":"controlhub.agent-context/v1","kind":"page_assistant"}}`)
+		var out struct {
+			SessionID string `json:"sessionId"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("POST /v1/sessions = %d, want 201", resp.StatusCode)
+		}
+		mu.Lock()
+		req := startedReqs[idx]
+		mu.Unlock()
+		if req.MCPConfig.Configured() != wantConfigured {
+			t.Fatalf("session MCPConfig.Configured() = %v, want %v (%+v)", req.MCPConfig.Configured(), wantConfigured, req.MCPConfig)
+		}
+		dResp := bridgeHTTPReq(t, ts.URL, http.MethodDelete, "/v1/sessions/"+out.SessionID, tok, "")
+		dResp.Body.Close()
+	}
+
+	// 1. Before removal: session gets MCP.
+	createSessionAndCheckMCP(true)
+
+	// 2. Remove configured binary -> Rescan, Capabilities, and subsequent sessions all report unavailable.
+	if err := os.Rename(mcpBinPath, backupPath); err != nil {
+		t.Fatal(err)
+	}
+	rescanRemoved := fetchCaps(http.MethodPost, "/v1/rescan")
+	if rescanRemoved.MCPConfigured || rescanRemoved.MCPBinaryAvailable || rescanRemoved.MCPToolCount != 0 || rescanRemoved.MCPUnavailableReason != "mcp_binary_not_found" {
+		t.Fatalf("rescan after removal = %+v, want unconfigured mcp_binary_not_found", rescanRemoved)
+	}
+	capsRemoved := fetchCaps(http.MethodGet, "/v1/capabilities")
+	if capsRemoved.MCPConfigured || capsRemoved.MCPBinaryAvailable || capsRemoved.MCPToolCount != 0 || capsRemoved.MCPUnavailableReason != "mcp_binary_not_found" {
+		t.Fatalf("capabilities after removal = %+v, want unconfigured mcp_binary_not_found", capsRemoved)
+	}
+	createSessionAndCheckMCP(false)
+
+	// 3. Restore configured binary -> Rescan, Capabilities, and subsequent sessions recover MCP cleanly.
+	if err := os.Rename(backupPath, mcpBinPath); err != nil {
+		t.Fatal(err)
+	}
+	rescanRestored := fetchCaps(http.MethodPost, "/v1/rescan")
+	if !rescanRestored.MCPConfigured || !rescanRestored.MCPBinaryAvailable || rescanRestored.MCPToolCount != ControlHubMCPToolCount || rescanRestored.MCPUnavailableReason != "" {
+		t.Fatalf("rescan after restoration = %+v, want configured with %d tools", rescanRestored, ControlHubMCPToolCount)
+	}
+	capsRestored := fetchCaps(http.MethodGet, "/v1/capabilities")
+	if !capsRestored.MCPConfigured || !capsRestored.MCPBinaryAvailable || capsRestored.MCPToolCount != ControlHubMCPToolCount || capsRestored.MCPUnavailableReason != "" {
+		t.Fatalf("capabilities after restoration = %+v, want configured with %d tools", capsRestored, ControlHubMCPToolCount)
+	}
+	createSessionAndCheckMCP(true)
 }

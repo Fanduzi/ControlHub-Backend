@@ -45,6 +45,7 @@ type PiRPCAdapter struct {
 	probeTimeout     time.Duration
 	turnStartTimeout time.Duration
 	versionCache     versionProbeCache
+	symlinkFn        func(oldname, newname string) error
 }
 
 func NewPiRuntime(cfg PiRuntimeConfig) *PiRPCAdapter {
@@ -94,11 +95,97 @@ func (a *PiRPCAdapter) Rescan(ctx context.Context) {
 	a.versionCache.GetOrProbe(ctx, resolvedBin, a.extraArgs, a.extraEnv, a.probeTimeout, true)
 }
 
-var piSymlinkedUserConfigFiles = []string{
-	"auth.json",
+const (
+	piAuthUserConfigFile  = "auth.json"
+	maxPiProfileFileBytes = 16 << 20 // 16 MiB
+)
+
+// piCopiedUserConfigFiles are always materialized as private 0600 copies inside
+// the ephemeral Pi --agent-dir rather than symlinked, so Pi startup migrations
+// (such as migrating legacy settings.json apiKeys into auth.json) never mutate
+// or strip the operator's real profile files.
+var piCopiedUserConfigFiles = []string{
 	"settings.json",
 	"models.json",
 	"keybindings.json",
+}
+
+func copyPrivateRegularFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return fmt.Errorf("open pi profile file %s: %w", filepath.Base(src), err)
+	}
+	defer func() { _ = in.Close() }()
+
+	info, err := in.Stat()
+	if err != nil {
+		return fmt.Errorf("stat pi profile file %s: %w", filepath.Base(src), err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("pi profile file %s must be a regular file", filepath.Base(src))
+	}
+
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("create staged pi profile file %s: %w", filepath.Base(dst), err)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(dst)
+		}
+	}()
+	if err := out.Chmod(0o600); err != nil {
+		_ = out.Close()
+		return fmt.Errorf("chmod staged pi profile file %s: %w", filepath.Base(dst), err)
+	}
+
+	n, err := io.Copy(out, io.LimitReader(in, maxPiProfileFileBytes+1))
+	if err != nil {
+		_ = out.Close()
+		return fmt.Errorf("copy pi profile file %s: %w", filepath.Base(src), err)
+	}
+	if n > maxPiProfileFileBytes {
+		_ = out.Close()
+		return fmt.Errorf("pi profile file %s exceeds maximum allowed size", filepath.Base(src))
+	}
+	if err := out.Close(); err != nil {
+		return fmt.Errorf("close staged pi profile file %s: %w", filepath.Base(dst), err)
+	}
+	cleanup = false
+	return nil
+}
+
+func stagePiUserConfigFile(baseDir, dstDir, name string, preferSymlink bool, symlinkFn func(oldname, newname string) error) error {
+	src := filepath.Join(baseDir, name)
+	info, err := os.Stat(src)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("stat pi profile file %s: %w", name, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("pi profile file %s must be a regular file", name)
+	}
+
+	dst := filepath.Join(dstDir, name)
+	if preferSymlink {
+		absSrc, err := filepath.Abs(src)
+		if err != nil {
+			return fmt.Errorf("resolve pi profile file %s: %w", name, err)
+		}
+		if symlinkFn == nil {
+			symlinkFn = os.Symlink
+		}
+		if symErr := symlinkFn(absSrc, dst); symErr == nil {
+			return nil
+		}
+		_ = os.Remove(dst)
+		return copyPrivateRegularFile(absSrc, dst)
+	}
+
+	return copyPrivateRegularFile(src, dst)
 }
 
 func resolvePiBaseAgentDir(extraEnv []string) string {
@@ -122,6 +209,10 @@ func resolvePiBaseAgentDir(extraEnv []string) string {
 }
 
 func preparePiEphemeralAgentDir(baseDir string, mcpCfg MCPConfig, iso mcpIsolation) (string, error) {
+	return preparePiEphemeralAgentDirWith(baseDir, mcpCfg, iso, os.Symlink)
+}
+
+func preparePiEphemeralAgentDirWith(baseDir string, mcpCfg MCPConfig, iso mcpIsolation, symlinkFn func(oldname, newname string) error) (string, error) {
 	dir, err := os.MkdirTemp("", "controlhub-pi-agent-*")
 	if err != nil {
 		return "", fmt.Errorf("create ephemeral pi agent dir: %w", err)
@@ -137,17 +228,13 @@ func preparePiEphemeralAgentDir(baseDir string, mcpCfg MCPConfig, iso mcpIsolati
 	}
 
 	if baseDir != "" {
-		for _, name := range piSymlinkedUserConfigFiles {
-			src := filepath.Join(baseDir, name)
-			info, statErr := os.Stat(src)
-			if statErr != nil || info.IsDir() {
-				continue
+		if err := stagePiUserConfigFile(baseDir, dir, piAuthUserConfigFile, true, symlinkFn); err != nil {
+			return "", err
+		}
+		for _, name := range piCopiedUserConfigFiles {
+			if err := stagePiUserConfigFile(baseDir, dir, name, false, symlinkFn); err != nil {
+				return "", err
 			}
-			absSrc, absErr := filepath.Abs(src)
-			if absErr != nil {
-				continue
-			}
-			_ = os.Symlink(absSrc, filepath.Join(dir, name))
 		}
 	}
 
@@ -231,7 +318,7 @@ func (a *PiRPCAdapter) StartSession(ctx context.Context, req SessionStartRequest
 		if iso, err = newMCPIsolation(); err != nil {
 			return nil, errors.New("failed to initialize isolated pi mcp configuration")
 		}
-		if ephemeralAgentDir, err = preparePiEphemeralAgentDir(resolvePiBaseAgentDir(a.extraEnv), req.MCPConfig, iso); err != nil {
+		if ephemeralAgentDir, err = preparePiEphemeralAgentDirWith(resolvePiBaseAgentDir(a.extraEnv), req.MCPConfig, iso, a.symlinkFn); err != nil {
 			return nil, errors.New("failed to prepare ephemeral pi agent directory")
 		}
 	}
