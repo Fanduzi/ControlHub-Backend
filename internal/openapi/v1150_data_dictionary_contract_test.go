@@ -15,8 +15,8 @@ func TestOpenAPIV1150DataDictionaryContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse openapi.yaml: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.15.0" {
-		t.Fatalf("info.version = %v, want 1.15.0", doc.Info)
+	if doc.Info == nil || doc.Info.Version != "1.16.0" {
+		t.Fatalf("info.version = %v, want 1.16.0", doc.Info)
 	}
 
 	// Verify all 8 Data Dictionary routes are strictly human-operator-session-only.

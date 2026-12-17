@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ControlHub API
-  version: 1.15.0
+  version: 1.16.0
   description: >
     The Operator Access Boundary requires a Backend Bearer Credential for all
     operational APIs. Authenticated editors can read Inventory and use governed
@@ -17774,6 +17774,89 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /databases/{id}/pg-maintenance-advisor:
+    get:
+      operationId: getDatabasePGMaintenanceAdvisor
+      summary: Inspect PostgreSQL table bloat, autovacuum health, unused indexes, and sequential-scan hotspots
+      description: >
+        Fresh operator-session-only read-only PostgreSQL system-catalog advisor
+        querying pg_stat_user_tables, pg_stat_user_indexes, pg_index, and
+        pg_constraint (strictly zero user row data and zero pg_stat_activity.query
+        or pg_stat_statements.query SQL text). Returns top-30 table bloat and
+        autovacuum health items with deterministic severity and quoted
+        VACUUM (ANALYZE) suggestions, top-30 unused non-primary/non-unique/non-constraint
+        indexes with DROP INDEX CONCURRENTLY suggestions, and top-20
+        sequential-scan hotspots. Enforces live AccessScope (404 out-of-scope),
+        fail-closed production MFA (403 mfa_enrollment_required), PostgreSQL-only
+        engine validation (400 validation_failed for non-PostgreSQL engines),
+        endpoint drift refusal (409 db_diag_target_drift), and whole-instance
+        detail redaction for scoped operators.
+      tags: [Database Diagnostics]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Live PostgreSQL maintenance and index advisor report
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PGMaintenanceAdvisorResponse"
+        "400":
+          description: Invalid database id or non-PostgreSQL diagnostic target (validation_failed)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Production MFA enrollment required (mfa_enrollment_required) or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Target unbound, disabled, or outside caller live AccessScope (db_diag_target_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Target endpoint drifted from live CMDB profile (db_diag_target_drift)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          description: Production diagnostic credential exceeds least-privilege policy (db_diag_credential_overprivileged)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Concurrent diagnostics limit reached (query_rate_limited)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Target PostgreSQL database is unreachable (db_diag_unreachable)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /databases/{id}/remediations:
     get:
       operationId: listDatabaseRemediations
@@ -34584,6 +34667,218 @@ components:
           oneOf:
             - type: number
             - $ref: "#/components/schemas/QueryAccessNullableValue"
+    PGMaintenanceAdvisorSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - tablesAnalyzed
+        - bloatWarningCount
+        - bloatCriticalCount
+        - unusedIndexCount
+        - unusedIndexReclaimableBytes
+        - seqScanHotspotCount
+      properties:
+        tablesAnalyzed:
+          type: integer
+          minimum: 0
+        bloatWarningCount:
+          type: integer
+          minimum: 0
+        bloatCriticalCount:
+          type: integer
+          minimum: 0
+        unusedIndexCount:
+          type: integer
+          minimum: 0
+        unusedIndexReclaimableBytes:
+          type: integer
+          format: int64
+          minimum: 0
+        seqScanHotspotCount:
+          type: integer
+          minimum: 0
+    PGTableMaintenanceItem:
+      type: object
+      additionalProperties: false
+      required:
+        - schemaName
+        - tableName
+        - liveTuples
+        - deadTuples
+        - deadTupleRatioPct
+        - tableSizeBytes
+        - seqScan
+        - idxScan
+        - lastVacuumAt
+        - lastAutovacuumAt
+        - lastAnalyzeAt
+        - severity
+        - recommendedAction
+        - suggestedSql
+      properties:
+        schemaName:
+          type: string
+        tableName:
+          type: string
+        liveTuples:
+          type: integer
+          format: int64
+          minimum: 0
+        deadTuples:
+          type: integer
+          format: int64
+          minimum: 0
+        deadTupleRatioPct:
+          type: number
+          minimum: 0
+        tableSizeBytes:
+          type: integer
+          format: int64
+          minimum: 0
+        seqScan:
+          type: integer
+          format: int64
+          minimum: 0
+        idxScan:
+          type: integer
+          format: int64
+          minimum: 0
+        lastVacuumAt:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        lastAutovacuumAt:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        lastAnalyzeAt:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        severity:
+          type: string
+          enum: [healthy, warning, critical]
+        recommendedAction:
+          type: string
+          enum: ["", vacuum_analyze, review_index]
+        suggestedSql:
+          type: string
+    PGUnusedIndexItem:
+      type: object
+      additionalProperties: false
+      required:
+        - schemaName
+        - tableName
+        - indexName
+        - indexSizeBytes
+        - idxScan
+        - isUnique
+        - isPrimary
+        - suggestedSql
+      properties:
+        schemaName:
+          type: string
+        tableName:
+          type: string
+        indexName:
+          type: string
+        indexSizeBytes:
+          type: integer
+          format: int64
+          minimum: 0
+        idxScan:
+          type: integer
+          format: int64
+          minimum: 0
+        isUnique:
+          type: boolean
+        isPrimary:
+          type: boolean
+        suggestedSql:
+          type: string
+    PGSeqScanHotspotItem:
+      type: object
+      additionalProperties: false
+      required:
+        - schemaName
+        - tableName
+        - liveTuples
+        - seqScan
+        - idxScan
+        - seqScanPct
+        - tableSizeBytes
+        - guidance
+      properties:
+        schemaName:
+          type: string
+        tableName:
+          type: string
+        liveTuples:
+          type: integer
+          format: int64
+          minimum: 0
+        seqScan:
+          type: integer
+          format: int64
+          minimum: 0
+        idxScan:
+          type: integer
+          format: int64
+          minimum: 0
+        seqScanPct:
+          type: number
+          minimum: 0
+        tableSizeBytes:
+          type: integer
+          format: int64
+          minimum: 0
+        guidance:
+          type: string
+    PGMaintenanceAdvisorResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - databaseId
+        - databaseName
+        - engine
+        - collectedAt
+        - detailRedactedByScope
+        - summary
+        - tables
+        - unusedIndexes
+        - seqScanHotspots
+      properties:
+        databaseId:
+          type: integer
+          format: int64
+          minimum: 1
+        databaseName:
+          type: string
+        engine:
+          type: string
+          enum: [postgresql]
+        collectedAt:
+          type: string
+          format: date-time
+        detailRedactedByScope:
+          type: boolean
+        summary:
+          $ref: "#/components/schemas/PGMaintenanceAdvisorSummary"
+        tables:
+          type: array
+          items:
+            $ref: "#/components/schemas/PGTableMaintenanceItem"
+        unusedIndexes:
+          type: array
+          items:
+            $ref: "#/components/schemas/PGUnusedIndexItem"
+        seqScanHotspots:
+          type: array
+          items:
+            $ref: "#/components/schemas/PGSeqScanHotspotItem"
     DBDiagDeadlockEvent:
       type: object
       additionalProperties: false

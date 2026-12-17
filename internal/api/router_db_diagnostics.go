@@ -45,6 +45,7 @@ func registerDBDiagnosticsRoutes(
 		r.Get("/databases/{id}/slow-queries/top", handleGetDatabaseSlowQueriesTop(deps.DBDiagnosticsService))
 		r.Get("/databases/{id}/slow-queries/trends", handleGetDatabaseSlowQueriesTrends(deps.DBDiagnosticsService))
 		r.Post("/databases/{id}/slow-queries/draft-index-change", handleCreateDatabaseSlowQueryIndexDraft(deps.DBDiagnosticsService))
+		r.Get("/databases/{id}/pg-maintenance-advisor", handleGetDatabasePGMaintenanceAdvisor(deps.DBDiagnosticsService))
 		r.Get("/databases/{id}/remediations", handleListDatabaseRemediations(deps.DBDiagnosticsService))
 		r.Post("/databases/{id}/remediations", handleCreateDatabaseRemediation(deps.DBDiagnosticsService))
 	})

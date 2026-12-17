@@ -440,6 +440,7 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 		{http.MethodGet, "/query/team-snippets/1", ""},
 		{http.MethodGet, "/databases/22/diagnostics/overview", ""},
 		{http.MethodGet, "/databases/22/diagnostics/history", ""},
+		{http.MethodGet, "/databases/22/pg-maintenance-advisor", ""},
 		{http.MethodPost, "/query-targets/22/execute", `{"statement":"select 1 as value","maxRows":100}`},
 		{http.MethodPost, "/query-access-requests", `{"kind":"target_access","targetResourceId":22,"reason":"viewer read access","requestedDurationMinutes":60}`},
 		{http.MethodGet, "/gitops-sql-revisions", ""},
@@ -1947,6 +1948,17 @@ func (*stubDBDiagnosticsBoundaryAPI) GetSlowQueriesTrends(_ context.Context, _ s
 	return model.DBSlowQueryTrendsResponse{
 		ResourceID: resourceID, TargetGeneration: 1, Engine: model.DBDiagEngineMySQL,
 		Hours: hours, DigestFilter: digestFilter, SchemaFilter: schemaFilter, Points: []model.DBSlowQueryTrendPoint{},
+	}, nil
+}
+func (*stubDBDiagnosticsBoundaryAPI) GetPGMaintenanceAdvisor(_ context.Context, _ service.AuthenticatedUser, resourceID uint64) (model.PGMaintenanceAdvisorResponse, error) {
+	return model.PGMaintenanceAdvisorResponse{
+		DatabaseID:      resourceID,
+		DatabaseName:    "orders_pg",
+		Engine:          model.DBDiagEnginePostgreSQL,
+		CollectedAt:     time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC),
+		Tables:          []model.PGTableMaintenanceItem{},
+		UnusedIndexes:   []model.PGUnusedIndexItem{},
+		SeqScanHotspots: []model.PGSeqScanHotspotItem{},
 	}, nil
 }
 func (*stubDBDiagnosticsBoundaryAPI) CreateSlowQueryIndexDraft(_ context.Context, actor service.AuthenticatedUser, resourceID uint64, req model.DBSlowQueryDraftIndexRequest) (model.DBSlowQueryDraftIndexResponse, error) {

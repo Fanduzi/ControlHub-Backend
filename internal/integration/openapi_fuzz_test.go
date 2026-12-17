@@ -530,6 +530,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 		{http.MethodDelete, "/admin/db-diagnostic-targets/1"},
 		{http.MethodGet, "/databases/1/diagnostics/overview"},
 		{http.MethodGet, "/databases/1/diagnostics/history"},
+		{http.MethodGet, "/databases/1/pg-maintenance-advisor"},
 		{http.MethodGet, "/databases/1/remediations"},
 		{http.MethodPost, "/databases/1/remediations"},
 		{http.MethodGet, "/db-execution-credentials"},
