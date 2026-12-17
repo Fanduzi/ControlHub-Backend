@@ -1434,7 +1434,7 @@ func TestV110PureConsoleRoutesServeSPA(t *testing.T) {
 	})
 	h := NewHandler(api, testConsoleFS(), &cfg, WithNow(func() time.Time { return now }))
 
-	for _, path := range []string{"/databases/schema-diff", "/query/exports", "/changes/rollouts", "/changes/rollouts/42", "/settings/gitops-sql"} {
+	for _, path := range []string{"/databases/schema-diff", "/databases/dictionary", "/query/exports", "/changes/rollouts", "/changes/rollouts/42", "/settings/gitops-sql"} {
 		// Unauthenticated redirects to /login (Console gate, not API 401/404).
 		recAnon := httptest.NewRecorder()
 		h.ServeHTTP(recAnon, httptest.NewRequest(http.MethodGet, testLocalOrigin+path, nil))

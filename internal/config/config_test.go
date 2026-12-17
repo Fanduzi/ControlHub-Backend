@@ -539,7 +539,7 @@ func TestLoadV1130AgentBridgeAndAIProxyConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("default Load: %v", err)
 	}
-	if cfg.AgentBridgeReleaseVersion != "v1.14.0" || cfg.AgentBridgeBinDir != "" || len(cfg.AIProxyAllowlist) != 0 {
+	if cfg.AgentBridgeReleaseVersion != "v1.15.0" || cfg.AgentBridgeBinDir != "" || len(cfg.AIProxyAllowlist) != 0 {
 		t.Fatalf("unexpected defaults: version=%q binDir=%q allowlist=%v", cfg.AgentBridgeReleaseVersion, cfg.AgentBridgeBinDir, cfg.AIProxyAllowlist)
 	}
 

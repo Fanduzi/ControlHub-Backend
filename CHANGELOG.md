@@ -4,6 +4,17 @@ All notable changes to ControlHub Backend are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.15.0] - 2026-12-17
+
+### Added
+- **Global Data Dictionary, Team Business Notes, Favorite Tables & Database-Wide ER Diagram (`migrations/00069_data_dictionary_notes_and_favorites.sql`)**:
+  - Added schema migration `00069_data_dictionary_notes_and_favorites.sql` (schema `68 -> 69`, DeltaScope Up-only safety audit: 0 blockers / 0 warnings / 0 notices) creating `schema_catalog_notes` and `user_favorite_tables` with populated-data downgrade guard `guard_v115_down()`.
+  - Added human-operator-session-only team business notes API (`GET /schema-catalog/notes`, editor/admin `PUT /schema-catalog/notes` with strict 8 KiB JSON, 1..1000-rune notes, 0..8 tags, live `AccessScope` check, and atomic `schema_catalog.note.upserted` audit, plus editor/admin `DELETE /schema-catalog/notes/{id}` with live `AccessScope` check and atomic `schema_catalog.note.deleted` audit).
+  - Added human-operator-session-only personal starred tables API (`GET /me/favorite-tables`, `PUT /me/favorite-tables` with idempotent upsert, live `AccessScope` check, and 100-favorite per-user cap, and `DELETE /me/favorite-tables`).
+  - Enhanced global schema catalog search (`GET /query-schema-search` and alias `GET /schema-catalog/search`) with optional additive `comment`, `businessNote`, `tags`, and `isFavorite` fields on `SchemaCatalogMatch`, live SQL table/column comment matching, and live `AccessScope`-filtered `schema_catalog_notes` merging so Chinese/English business terms return exact tables and columns even when underlying DB comments are empty.
+  - Added human-operator-session-only `GET /query-targets/{id}/er-graph` (`database`, `schema`, `maxTables` 1..60 default 36) inspecting live MySQL/TiDB (`information_schema`) and PostgreSQL (`pg_catalog` / `pg_constraint`) tables, columns, primary keys, comments, and physical foreign keys, merging team business notes and caller favorite flags, running pure-Go deterministic `*_id` naming-convention edge inference (`InferEREdges`), and synthesizing dialect-quoted read-only `joinSqlSnippet` queries.
+  - **Release Packaging (`1.15.0`)**: Updated OpenAPI (`1.15.0`, zero new error codes; 214 total, schema version `69`), Helm chart, Compose, systemd, `opscli`, `ddl-runner`, `webhook`/`scheduler`, `netprobe`, and `agentbridge` release pins to `1.15.0` with zero new `go.mod` dependencies.
+
 ## [1.14.0] - 2026-12-17
 
 ### Added

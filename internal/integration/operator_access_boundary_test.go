@@ -82,6 +82,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		StatusPageService:            &boundaryStatusPageStub{},
 		SQLPrecheckService:           &boundarySQLPrecheckStub{},
 		SQLAuditRuleService:          &boundarySQLAuditRuleStub{},
+		DataDictionaryService:        &boundaryDataDictionaryStub{},
 		TeamSQLSnippetService:        &boundaryTeamSnippetStub{},
 		DBDiagnosticsService:         &boundaryDBDiagnosticsStub{},
 		DBExecCredentialService:      &boundaryDBExecCredentialStub{},
@@ -650,6 +651,10 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"environmentId":0,"rules":[{"ruleCode":"DDL_REQUIRE_PRIMARY_KEY","enabled":true,"severity":"high"}]}`
 	case "POST /admin/sql-audit-rules/reset":
 		return `{"environmentId":0,"preset":"default"}`
+	case "PUT /schema-catalog/notes":
+		return `{"resourceId":22,"database":"orders","schema":"","table":"users","column":"status","businessNote":"0=pending, 1=active","tags":["core"]}`
+	case "PUT /me/favorite-tables":
+		return `{"resourceId":22,"database":"orders","schema":"","table":"users"}`
 	case "POST /query/team-snippets":
 		return `{"name":"Boundary Snippet","engineType":"mysql","statement":"SELECT 1","owningTeamId":1}`
 	case "PATCH /query/team-snippets/{id}":
@@ -2261,5 +2266,68 @@ func (*boundarySQLAuditRuleStub) Reset(_ context.Context, _ service.Authenticate
 		EnvironmentName: "Global Default",
 		IsGlobalDefault: envID == 0,
 		Rules:           []model.SQLAuditRulePolicyItem{},
+	}, nil
+}
+
+type boundaryDataDictionaryStub struct{}
+
+func (*boundaryDataDictionaryStub) ListNotes(_ context.Context, _ model.SchemaCatalogNoteFilter) (model.SchemaCatalogNoteListResponse, error) {
+	return model.SchemaCatalogNoteListResponse{Items: []model.SchemaCatalogNote{}}, nil
+}
+
+func (*boundaryDataDictionaryStub) UpsertNote(_ context.Context, _ service.AuthenticatedUser, req model.SchemaCatalogNoteUpsertRequest) (model.SchemaCatalogNote, error) {
+	tags := req.Tags
+	if tags == nil {
+		tags = []string{}
+	}
+	return model.SchemaCatalogNote{
+		ID:           1,
+		ResourceID:   req.ResourceID,
+		Database:     req.Database,
+		Schema:       req.Schema,
+		Table:        req.Table,
+		Column:       req.Column,
+		BusinessNote: req.BusinessNote,
+		Tags:         tags,
+		CreatedAt:    time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC),
+		UpdatedAt:    time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC),
+	}, nil
+}
+
+func (*boundaryDataDictionaryStub) DeleteNote(_ context.Context, _ service.AuthenticatedUser, _ uint64) error {
+	return nil
+}
+
+func (*boundaryDataDictionaryStub) ListFavorites(_ context.Context, _ service.AuthenticatedUser) (model.FavoriteTableListResponse, error) {
+	return model.FavoriteTableListResponse{Items: []model.FavoriteTable{}}, nil
+}
+
+func (*boundaryDataDictionaryStub) UpsertFavorite(_ context.Context, _ service.AuthenticatedUser, req model.FavoriteTableUpsertRequest) (model.FavoriteTable, error) {
+	return model.FavoriteTable{
+		ResourceID:          req.ResourceID,
+		ResourceDisplayName: "Boundary MySQL",
+		Engine:              "mysql",
+		Environment:         "Staging",
+		Database:            req.Database,
+		Schema:              req.Schema,
+		Table:               req.Table,
+		CreatedAt:           time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC),
+	}, nil
+}
+
+func (*boundaryDataDictionaryStub) DeleteFavorite(_ context.Context, _ service.AuthenticatedUser, _ model.FavoriteTableDeleteKey) error {
+	return nil
+}
+
+func (*boundaryDataDictionaryStub) GetERGraph(_ context.Context, _ service.AuthenticatedUser, targetID uint64, database, schema string, _ int) (model.ERGraphResponse, error) {
+	return model.ERGraphResponse{
+		TargetID:    targetID,
+		Engine:      "mysql",
+		Database:    database,
+		Schema:      schema,
+		Truncated:   false,
+		TotalTables: 0,
+		Nodes:       []model.ERGraphNode{},
+		Edges:       []model.ERGraphEdge{},
 	}, nil
 }

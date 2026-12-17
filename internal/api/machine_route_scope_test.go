@@ -327,6 +327,14 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"sql audit rules read stays operator session only", http.MethodGet, "/sql-audit-rules", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"sql audit rules update stays operator session only", http.MethodPut, "/admin/sql-audit-rules", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"sql audit rules reset stays operator session only", http.MethodPost, "/admin/sql-audit-rules/reset", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"schema catalog search alias stays operator session only", http.MethodGet, "/schema-catalog/search?q=order_id", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
+		{"schema catalog notes list stays operator session only", http.MethodGet, "/schema-catalog/notes", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
+		{"schema catalog notes upsert stays operator session only", http.MethodPut, "/schema-catalog/notes", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
+		{"schema catalog notes delete stays operator session only", http.MethodDelete, "/schema-catalog/notes/1", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
+		{"favorite tables list stays operator session only", http.MethodGet, "/me/favorite-tables", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
+		{"favorite tables upsert stays operator session only", http.MethodPut, "/me/favorite-tables", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
+		{"favorite tables delete stays operator session only", http.MethodDelete, "/me/favorite-tables?resourceId=22&database=orders&table=users", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
+		{"query target er graph stays operator session only", http.MethodGet, "/query-targets/22/er-graph?database=orders", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"team sql snippets list stays operator session only", http.MethodGet, "/query/team-snippets", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"team sql snippets create stays operator session only", http.MethodPost, "/query/team-snippets", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"team sql snippet detail stays operator session only", http.MethodGet, "/query/team-snippets/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
@@ -445,6 +453,7 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.StatusPageService = &stubStatusPageBoundaryAPI{}
 			server.deps.SQLPrecheckService = &stubSQLPrecheckBoundaryAPI{}
 			server.deps.SQLAuditRuleService = &stubSQLAuditRuleBoundaryAPI{}
+			server.deps.DataDictionaryService = &stubDataDictionaryBoundaryAPI{}
 			server.deps.TeamSQLSnippetService = &stubTeamSnippetBoundaryAPI{}
 			server.deps.SchemaDiffService = &stubSchemaDiffBoundaryAPI{}
 			server.deps.DisclosureDiscoveryService = &stubDisclosureDiscoveryBoundaryAPI{}

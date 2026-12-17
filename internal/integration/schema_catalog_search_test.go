@@ -17,6 +17,9 @@ func TestSchemaCatalogSearchHTTP(t *testing.T) {
 	_, mysqlID, db := setupSchemaSandboxTarget(t)
 	mustExec(t, db, "CREATE TABLE IF NOT EXISTS query_e2e.catalog_orders (order_id BIGINT PRIMARY KEY, private_value VARCHAR(64))")
 	mustExec(t, db, "INSERT IGNORE INTO query_e2e.catalog_orders VALUES (763686, 'synthetic-not-catalog-metadata')")
+	mustExec(t, db, "DROP TABLE IF EXISTS query_e2e.comment_overlap_orders")
+	mustExec(t, db, "CREATE TABLE query_e2e.comment_overlap_orders (id BIGINT PRIMARY KEY, status VARCHAR(32) COMMENT '0=pending, 1=paid') COMMENT='Order status history'")
+	t.Cleanup(func() { _, _ = db.Exec("DROP TABLE IF EXISTS query_e2e.comment_overlap_orders") })
 	userID := insertAuthzTestUser(t, db, "catalog-editor@example.com", "editor")
 	t.Cleanup(func() { deleteAuthzTestUser(t, db, userID) })
 	pg := newPGDiscFixtureOn(t, "postgres:16-alpine")
@@ -33,6 +36,10 @@ func TestSchemaCatalogSearchHTTP(t *testing.T) {
 	admin := connectPG(t, pg.host, pg.port, pg.db, pgMetaAdminUser, pgMetaAdminPassword)
 	execPG(t, admin, "CREATE TABLE app.catalog_orders (order_id BIGINT PRIMARY KEY, private_value TEXT)")
 	execPG(t, admin, "GRANT SELECT (order_id) ON app.catalog_orders TO "+pgDiscRole)
+	execPG(t, admin, "CREATE TABLE app.comment_overlap_orders (id BIGINT PRIMARY KEY, status TEXT)")
+	execPG(t, admin, "COMMENT ON TABLE app.comment_overlap_orders IS 'Order status history'")
+	execPG(t, admin, "COMMENT ON COLUMN app.comment_overlap_orders.status IS '0=pending, 1=paid'")
+	execPG(t, admin, "GRANT SELECT (status) ON app.comment_overlap_orders TO "+pgDiscRole)
 
 	deps, _ := serverboot.Build(db, config.Config{JWTSecret: authzIntegrationSecret, PGHTTPEntries: true})
 	router := api.NewRouter(deps)
@@ -73,6 +80,30 @@ func TestSchemaCatalogSearchHTTP(t *testing.T) {
 	assertLocations(search(path), true, true)
 	if count := countWhere(t, db, "SELECT COUNT(*) FROM audit_events WHERE actor_user_id = ? AND target_resource_id = ? AND event_type = 'query.schema.catalog.searched' AND result = 'success'", userID, pgID); count != 4 {
 		t.Fatalf("expected one event per target and request, including cache hits, got %d", count)
+	}
+	// Regression (P1 #3): a matching table comment ("Order status history") must
+	// NEVER erase the matching column hit (`orders.status`) on either MySQL or PG.
+	for _, endpoint := range []string{"/query-schema-search?q=status", "/schema-catalog/search?q=status"} {
+		statusResp := search(endpoint)
+		var mysqlTableHit, mysqlColHit, pgTableHit, pgColHit bool
+		for _, item := range statusResp.Items {
+			if item.Object != "comment_overlap_orders" {
+				continue
+			}
+			switch {
+			case item.TargetID == mysqlID && item.Database == "query_e2e" && item.Column == "" && item.Comment == "Order status history":
+				mysqlTableHit = true
+			case item.TargetID == mysqlID && item.Database == "query_e2e" && item.Column == "status" && item.Comment == "0=pending, 1=paid":
+				mysqlColHit = true
+			case item.TargetID == pgID && item.Database == pg.db && item.Schema == "app" && item.Column == "" && item.Comment == "Order status history":
+				pgTableHit = true
+			case item.TargetID == pgID && item.Database == pg.db && item.Schema == "app" && item.Column == "status" && item.Comment == "0=pending, 1=paid":
+				pgColHit = true
+			}
+		}
+		if !mysqlTableHit || !mysqlColHit || !pgTableHit || !pgColHit {
+			t.Fatalf("%s lost table or column hit (mysqlTbl=%v mysqlCol=%v pgTbl=%v pgCol=%v): items=%+v", endpoint, mysqlTableHit, mysqlColHit, pgTableHit, pgColHit, statusResp.Items)
+		}
 	}
 	mustExec(t, db, "UPDATE query_target_credentials SET enabled = 0 WHERE resource_id = ?", pgID)
 	result := search(path)

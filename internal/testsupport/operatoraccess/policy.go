@@ -424,6 +424,15 @@ func All() []Operation {
 		{AuthenticatedRead, "GET", "/sql-audit-rules", "/sql-audit-rules"},
 		{RouterAdmin, "PUT", "/admin/sql-audit-rules", "/admin/sql-audit-rules"},
 		{RouterAdmin, "POST", "/admin/sql-audit-rules/reset", "/admin/sql-audit-rules/reset"},
+		// Phase 6 (v1.15.0): Global Data Dictionary, Business Notes, Favorite Tables & Database-Wide ER Diagram (human operator sessions only).
+		{FreshAnyRole, "GET", "/schema-catalog/search", "/schema-catalog/search?q=order_id"},
+		{AuthenticatedRead, "GET", "/schema-catalog/notes", "/schema-catalog/notes"},
+		{FreshAnyRole, "PUT", "/schema-catalog/notes", "/schema-catalog/notes"},
+		{FreshAnyRole, "DELETE", "/schema-catalog/notes/{id}", "/schema-catalog/notes/1"},
+		{AuthenticatedRead, "GET", "/me/favorite-tables", "/me/favorite-tables"},
+		{FreshAnyRole, "PUT", "/me/favorite-tables", "/me/favorite-tables"},
+		{FreshAnyRole, "DELETE", "/me/favorite-tables", "/me/favorite-tables?resourceId=22&database=orders&table=users"},
+		{FreshAnyRole, "GET", "/query-targets/{id}/er-graph", "/query-targets/22/er-graph?database=orders"},
 		// Conditional saved-statement mutations (38R, service-level scope/owner policy).
 		{ConditionalSavedStatementMutation, "POST", "/query-targets/{id}/saved-statements", "/query-targets/22/saved-statements"},
 		{ConditionalSavedStatementMutation, "PUT", "/query-targets/{id}/saved-statements/{statementId}", "/query-targets/22/saved-statements/1"},

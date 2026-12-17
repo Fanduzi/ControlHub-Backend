@@ -43,6 +43,16 @@ type catalogProbeJob struct {
 	database string
 }
 
+type readyPGDatabaseKey struct {
+	targetID uint64
+	database string
+}
+
+func isCatalogSQLEngine(engine string) bool {
+	e := strings.ToLower(strings.TrimSpace(engine))
+	return e == "mysql" || e == "tidb" || isPGEngine(e)
+}
+
 // SearchCatalog searches schema identifiers via the same credentials used by
 // target-local schema browsing. The target read model keeps PostgreSQL
 // connection discovery behind the normal assembly gate.
@@ -68,6 +78,23 @@ func (s *QuerySchemaService) SearchCatalog(ctx context.Context, actorID uint64, 
 		return out, nil
 	}
 
+	eligibleList := make([]model.QueryTarget, 0, len(list))
+	eligibleTargets := make(map[uint64]model.QueryTarget, len(list))
+	eligibleTargetIDs := make([]uint64, 0, len(list))
+	for _, target := range list {
+		if !isCatalogSQLEngine(target.ConnectionContext.Engine) || target.IsProductionEnvironment() {
+			continue
+		}
+		if _, exists := eligibleTargets[target.ResourceID]; !exists {
+			eligibleTargets[target.ResourceID] = target
+			eligibleTargetIDs = append(eligibleTargetIDs, target.ResourceID)
+			eligibleList = append(eligibleList, target)
+		}
+	}
+	if len(eligibleList) == 0 {
+		return out, nil
+	}
+
 	// Pre-fetch PostgreSQL connection metadata in one batched query when supported.
 	var (
 		batchPGCreds   map[uint64][]model.QueryCredentialMetadata
@@ -77,8 +104,8 @@ func (s *QuerySchemaService) SearchCatalog(ctx context.Context, actorID uint64, 
 	)
 	if targets.connections != nil {
 		if batchReader, ok := targets.connections.(QueryCredentialBatchReader); ok {
-			pgIDs := make([]uint64, 0, len(list))
-			for _, target := range list {
+			pgIDs := make([]uint64, 0, len(eligibleList))
+			for _, target := range eligibleList {
 				if isPGEngine(target.ConnectionContext.Engine) {
 					pgIDs = append(pgIDs, target.ResourceID)
 				}
@@ -90,11 +117,11 @@ func (s *QuerySchemaService) SearchCatalog(ctx context.Context, actorID uint64, 
 		}
 	}
 
-	plans := make([]catalogTargetPlan, 0, len(list))
-	jobs := make([]catalogProbeJob, 0, min(len(list), catalogConnectionLimit))
+	plans := make([]catalogTargetPlan, 0, len(eligibleList))
+	jobs := make([]catalogProbeJob, 0, min(len(eligibleList), catalogConnectionLimit))
 	connectionsPlanned := 0
 
-	for _, target := range list {
+	for _, target := range eligibleList {
 		if searchCtx.Err() != nil || connectionsPlanned >= catalogConnectionLimit {
 			out.Truncated = true
 			break
@@ -202,6 +229,8 @@ func (s *QuerySchemaService) SearchCatalog(ctx context.Context, actorID uint64, 
 		wg.Wait()
 	}
 
+	readyNonPGTargets := make(map[uint64]bool, len(plans))
+	readyPGDatabases := make(map[readyPGDatabaseKey]bool)
 	for _, plan := range plans {
 		out.TargetsChecked++
 		failed := len(plan.skips) > 0
@@ -216,6 +245,14 @@ func (s *QuerySchemaService) SearchCatalog(ctx context.Context, actorID uint64, 
 					Reason:      probe.skipReason,
 				})
 				continue
+			}
+			if isPGEngine(plan.target.ConnectionContext.Engine) {
+				readyPGDatabases[readyPGDatabaseKey{
+					targetID: plan.target.ResourceID,
+					database: probe.database,
+				}] = true
+			} else {
+				readyNonPGTargets[plan.target.ResourceID] = true
 			}
 			if len(probe.rows) == 0 {
 				continue
@@ -248,7 +285,164 @@ func (s *QuerySchemaService) SearchCatalog(ctx context.Context, actorID uint64, 
 			return model.SchemaCatalogSearchResponse{}, ErrSchemaBackendError
 		}
 	}
+	if err := s.enrichAndMergeCatalogNotes(requestCtx, actorID, environmentID, term, eligibleTargets, eligibleTargetIDs, readyNonPGTargets, readyPGDatabases, &out); err != nil {
+		return model.SchemaCatalogSearchResponse{}, ErrSchemaBackendError
+	}
 	return out, nil
+}
+
+func (s *QuerySchemaService) enrichAndMergeCatalogNotes(
+	ctx context.Context,
+	actorID uint64,
+	environmentID uint64,
+	term string,
+	eligibleTargets map[uint64]model.QueryTarget,
+	eligibleTargetIDs []uint64,
+	readyNonPGTargets map[uint64]bool,
+	readyPGDatabases map[readyPGDatabaseKey]bool,
+	out *model.SchemaCatalogSearchResponse,
+) error {
+	if s == nil || s.dataDict == nil || len(eligibleTargetIDs) == 0 {
+		return nil
+	}
+
+	favKeys, err := s.dataDict.ListFavoriteTableKeysForUser(ctx, actorID)
+	if err != nil {
+		return err
+	}
+
+	targetIDSet := make(map[uint64]struct{}, len(out.Items))
+	targetIDs := make([]uint64, 0, len(out.Items))
+	for _, it := range out.Items {
+		if _, seen := targetIDSet[it.TargetID]; !seen {
+			targetIDSet[it.TargetID] = struct{}{}
+			targetIDs = append(targetIDs, it.TargetID)
+		}
+	}
+
+	noteByKey := make(map[model.CatalogObjectKey]model.SchemaCatalogNote)
+	if len(targetIDs) > 0 {
+		targetNotes, err := s.dataDict.ListNotesForTargets(ctx, targetIDs)
+		if err != nil {
+			return err
+		}
+		for _, n := range targetNotes {
+			noteByKey[model.CatalogObjectKey{
+				ResourceID: n.ResourceID,
+				Database:   n.Database,
+				Schema:     n.Schema,
+				Table:      n.Table,
+				Column:     n.Column,
+			}] = n
+		}
+	}
+
+	itemIdxByKey := make(map[model.CatalogObjectKey]int, len(out.Items))
+	for i := range out.Items {
+		it := &out.Items[i]
+		objKey := model.CatalogObjectKey{
+			ResourceID: it.TargetID,
+			Database:   it.Database,
+			Schema:     it.Schema,
+			Table:      it.Object,
+			Column:     it.Column,
+		}
+		itemIdxByKey[objKey] = i
+		if n, ok := noteByKey[objKey]; ok {
+			it.BusinessNote = n.BusinessNote
+			if len(n.Tags) > 0 {
+				it.Tags = append([]string(nil), n.Tags...)
+			}
+		}
+		if favKeys[model.TableIdentityKey{
+			ResourceID: it.TargetID,
+			Database:   it.Database,
+			Schema:     it.Schema,
+			Table:      it.Object,
+		}] {
+			it.IsFavorite = true
+		}
+	}
+
+	matchedNotes, err := s.dataDict.SearchScopedNotes(ctx, environmentID, eligibleTargetIDs, term, catalogRowLimit+1)
+	if err != nil {
+		return err
+	}
+	for _, n := range matchedNotes {
+		target, eligible := eligibleTargets[n.ResourceID]
+		if !eligible {
+			continue
+		}
+		engine := strings.ToLower(strings.TrimSpace(target.ConnectionContext.Engine))
+		if engine == "" {
+			engine = strings.ToLower(strings.TrimSpace(n.Engine))
+		}
+		if !isCatalogSQLEngine(engine) {
+			continue
+		}
+		objKey := model.CatalogObjectKey{
+			ResourceID: n.ResourceID,
+			Database:   n.Database,
+			Schema:     n.Schema,
+			Table:      n.Table,
+			Column:     n.Column,
+		}
+		if idx, exists := itemIdxByKey[objKey]; exists {
+			if out.Items[idx].BusinessNote == "" {
+				out.Items[idx].BusinessNote = n.BusinessNote
+			}
+			if len(out.Items[idx].Tags) == 0 && len(n.Tags) > 0 {
+				out.Items[idx].Tags = append([]string(nil), n.Tags...)
+			}
+			continue
+		}
+		if len(out.Items) >= catalogRowLimit {
+			out.Truncated = true
+			break
+		}
+		readiness := "metadata_only"
+		if isPGEngine(engine) {
+			if readyPGDatabases[readyPGDatabaseKey{targetID: n.ResourceID, database: n.Database}] {
+				readiness = string(model.ReadinessReady)
+			}
+		} else if readyNonPGTargets[n.ResourceID] {
+			readiness = string(model.ReadinessReady)
+		}
+		var tagsCopy []string
+		if len(n.Tags) > 0 {
+			tagsCopy = append([]string(nil), n.Tags...)
+		}
+		displayName := target.DisplayName
+		if displayName == "" {
+			displayName = n.ResourceDisplayName
+		}
+		environment := target.ConnectionContext.Environment
+		if environment == "" {
+			environment = n.Environment
+		}
+		itemIdxByKey[objKey] = len(out.Items)
+		out.Items = append(out.Items, model.SchemaCatalogMatch{
+			TargetID:     n.ResourceID,
+			DisplayName:  displayName,
+			Engine:       engine,
+			Environment:  environment,
+			Readiness:    readiness,
+			Database:     n.Database,
+			Schema:       n.Schema,
+			Object:       n.Table,
+			Kind:         "table",
+			Column:       n.Column,
+			BusinessNote: n.BusinessNote,
+			Tags:         tagsCopy,
+			IsFavorite: favKeys[model.TableIdentityKey{
+				ResourceID: n.ResourceID,
+				Database:   n.Database,
+				Schema:     n.Schema,
+				Table:      n.Table,
+			}],
+		})
+	}
+	return nil
 }
 
 func (s *QuerySchemaService) searchCatalogConnection(ctx context.Context, actorID, targetID uint64, database, term string) ([]model.SchemaCatalogMatch, error) {
@@ -279,17 +473,47 @@ func (s *QuerySchemaService) searchCatalogConnection(ctx context.Context, actorI
 
 // The database's catalog limits MySQL and TiDB visibility to columns accessible
 // to the reader. SELECT privilege also excludes metadata visible via writes.
+// Table-level matches (table name or table comment, matched_column = ”) and
+// column-level matches (column name or column comment when table name does not
+// itself match) are emitted as disjoint UNION ALL branches so a matching table
+// comment never erases matching column rows on the same table.
 const mysqlCatalogSearchSQL = `
-SELECT DISTINCT c.TABLE_SCHEMA, c.TABLE_NAME,
-  CASE t.TABLE_TYPE WHEN 'VIEW' THEN 'view' ELSE 'table' END,
-  CASE WHEN LOCATE(LOWER(?), LOWER(c.TABLE_NAME)) > 0 THEN '' ELSE c.COLUMN_NAME END AS matched_column
-FROM information_schema.COLUMNS c
-JOIN information_schema.TABLES t ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
-WHERE c.TABLE_SCHEMA NOT IN (?, ?, ?, ?)
-  AND t.TABLE_TYPE IN ('BASE TABLE', 'VIEW')
-  AND FIND_IN_SET('select', c.PRIVILEGES) > 0
-  AND (LOCATE(LOWER(?), LOWER(c.TABLE_NAME)) > 0 OR LOCATE(LOWER(?), LOWER(c.COLUMN_NAME)) > 0)
-ORDER BY c.TABLE_SCHEMA, c.TABLE_NAME, matched_column
+SELECT matched_schema, matched_table, matched_kind, matched_column, matched_comment
+FROM (
+  SELECT DISTINCT
+    c.TABLE_SCHEMA AS matched_schema,
+    c.TABLE_NAME AS matched_table,
+    CASE t.TABLE_TYPE WHEN 'VIEW' THEN 'view' ELSE 'table' END AS matched_kind,
+    '' AS matched_column,
+    COALESCE(t.TABLE_COMMENT, '') AS matched_comment
+  FROM information_schema.COLUMNS c
+  JOIN information_schema.TABLES t ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
+  WHERE c.TABLE_SCHEMA NOT IN (?, ?, ?, ?)
+    AND t.TABLE_TYPE IN ('BASE TABLE', 'VIEW')
+    AND FIND_IN_SET('select', c.PRIVILEGES) > 0
+    AND (
+      LOCATE(LOWER(?), LOWER(c.TABLE_NAME)) > 0
+      OR LOCATE(LOWER(?), LOWER(COALESCE(t.TABLE_COMMENT, ''))) > 0
+    )
+  UNION ALL
+  SELECT
+    c.TABLE_SCHEMA AS matched_schema,
+    c.TABLE_NAME AS matched_table,
+    CASE t.TABLE_TYPE WHEN 'VIEW' THEN 'view' ELSE 'table' END AS matched_kind,
+    c.COLUMN_NAME AS matched_column,
+    COALESCE(c.COLUMN_COMMENT, '') AS matched_comment
+  FROM information_schema.COLUMNS c
+  JOIN information_schema.TABLES t ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
+  WHERE c.TABLE_SCHEMA NOT IN (?, ?, ?, ?)
+    AND t.TABLE_TYPE IN ('BASE TABLE', 'VIEW')
+    AND FIND_IN_SET('select', c.PRIVILEGES) > 0
+    AND LOCATE(LOWER(?), LOWER(c.TABLE_NAME)) = 0
+    AND (
+      LOCATE(LOWER(?), LOWER(c.COLUMN_NAME)) > 0
+      OR LOCATE(LOWER(?), LOWER(COALESCE(c.COLUMN_COMMENT, ''))) > 0
+    )
+) AS catalog_hits
+ORDER BY matched_schema, matched_table, matched_column
 LIMIT ?`
 
 func searchMySQLCatalog(ctx context.Context, poolCache *TargetPoolCache, dsn, term string) ([]model.SchemaCatalogMatch, error) {
@@ -315,7 +539,13 @@ func searchMySQLCatalog(ctx context.Context, poolCache *TargetPoolCache, dsn, te
 		return nil, ErrSchemaBackendError
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, mysqlCatalogSearchSQL, term, systemDatabases[0], systemDatabases[1], systemDatabases[2], systemDatabases[3], term, term, catalogRowLimit+1)
+	rows, err := tx.QueryContext(ctx, mysqlCatalogSearchSQL,
+		systemDatabases[0], systemDatabases[1], systemDatabases[2], systemDatabases[3],
+		term, term,
+		systemDatabases[0], systemDatabases[1], systemDatabases[2], systemDatabases[3],
+		term, term, term,
+		catalogRowLimit+1,
+	)
 	if err != nil {
 		return nil, ErrSchemaBackendError
 	}
@@ -323,7 +553,7 @@ func searchMySQLCatalog(ctx context.Context, poolCache *TargetPoolCache, dsn, te
 	var matches []model.SchemaCatalogMatch
 	for rows.Next() {
 		var match model.SchemaCatalogMatch
-		if err := rows.Scan(&match.Database, &match.Object, &match.Kind, &match.Column); err != nil {
+		if err := rows.Scan(&match.Database, &match.Object, &match.Kind, &match.Column, &match.Comment); err != nil {
 			return nil, ErrSchemaBackendError
 		}
 		matches = append(matches, match)
@@ -335,18 +565,46 @@ func searchMySQLCatalog(ctx context.Context, poolCache *TargetPoolCache, dsn, te
 }
 
 const pgCatalogSearchSQL = `
-SELECT DISTINCT n.nspname, c.relname,
-  CASE WHEN c.relkind IN ('v','m') THEN 'view' ELSE 'table' END,
-  CASE WHEN strpos(lower(c.relname), lower($1)) > 0 THEN '' ELSE a.attname END AS matched_column
-FROM pg_catalog.pg_class c
-JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
-WHERE n.nspname <> ALL($2::text[]) AND left(n.nspname, 3) <> 'pg_'
-  AND c.relkind IN ('r','p','v','m')
-  AND pg_catalog.has_schema_privilege(n.oid, 'USAGE')
-  AND pg_catalog.has_column_privilege(c.oid, a.attnum, 'SELECT')
-  AND (strpos(lower(c.relname), lower($1)) > 0 OR strpos(lower(a.attname), lower($1)) > 0)
-ORDER BY n.nspname, c.relname, matched_column
+SELECT matched_schema, matched_table, matched_kind, matched_column, matched_comment
+FROM (
+  SELECT DISTINCT
+    n.nspname AS matched_schema,
+    c.relname AS matched_table,
+    CASE WHEN c.relkind IN ('v','m') THEN 'view' ELSE 'table' END AS matched_kind,
+    ''::text AS matched_column,
+    coalesce(pg_catalog.obj_description(c.oid, 'pg_class'), '') AS matched_comment
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+  JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+  WHERE n.nspname <> ALL($2::text[]) AND left(n.nspname, 3) <> 'pg_'
+    AND c.relkind IN ('r','p','v','m')
+    AND pg_catalog.has_schema_privilege(n.oid, 'USAGE')
+    AND pg_catalog.has_column_privilege(c.oid, a.attnum, 'SELECT')
+    AND (
+      strpos(lower(c.relname), lower($1)) > 0
+      OR strpos(lower(coalesce(pg_catalog.obj_description(c.oid, 'pg_class'), '')), lower($1)) > 0
+    )
+  UNION ALL
+  SELECT
+    n.nspname AS matched_schema,
+    c.relname AS matched_table,
+    CASE WHEN c.relkind IN ('v','m') THEN 'view' ELSE 'table' END AS matched_kind,
+    a.attname::text AS matched_column,
+    coalesce(pg_catalog.col_description(c.oid, a.attnum), '') AS matched_comment
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+  JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+  WHERE n.nspname <> ALL($2::text[]) AND left(n.nspname, 3) <> 'pg_'
+    AND c.relkind IN ('r','p','v','m')
+    AND pg_catalog.has_schema_privilege(n.oid, 'USAGE')
+    AND pg_catalog.has_column_privilege(c.oid, a.attnum, 'SELECT')
+    AND strpos(lower(c.relname), lower($1)) = 0
+    AND (
+      strpos(lower(a.attname), lower($1)) > 0
+      OR strpos(lower(coalesce(pg_catalog.col_description(c.oid, a.attnum), '')), lower($1)) > 0
+    )
+) AS catalog_hits
+ORDER BY matched_schema, matched_table, matched_column
 LIMIT $3`
 
 func searchPGCatalog(ctx context.Context, poolCache *TargetPoolCache, bound BoundTargetAccess, term string) ([]model.SchemaCatalogMatch, error) {
@@ -359,7 +617,7 @@ func searchPGCatalog(ctx context.Context, poolCache *TargetPoolCache, bound Boun
 		defer rows.Close()
 		for rows.Next() {
 			match := model.SchemaCatalogMatch{Database: bound.Credential.DatabaseName}
-			if err := rows.Scan(&match.Schema, &match.Object, &match.Kind, &match.Column); err != nil {
+			if err := rows.Scan(&match.Schema, &match.Object, &match.Kind, &match.Column, &match.Comment); err != nil {
 				return err
 			}
 			matches = append(matches, match)
