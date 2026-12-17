@@ -93,6 +93,8 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		SQLRolloutService:            &boundarySQLRolloutStub{},
 		MCPGovernanceService:         &boundaryMCPGovernanceStub{},
 		DataExportService:            &boundaryDataExportStub{},
+		PresenceService:              &boundaryPresenceStub{},
+		AIProxyService:               &boundaryAIProxyStub{},
 		QueryCredentialSecretService: &boundaryQueryCredentialSecretStub{},
 		WorkbookEngineConfigService:  &boundaryWorkbookEngineConfigStub{},
 		EnvironmentService:           service.NewEnvironmentService(dictRepo),
@@ -527,6 +529,12 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"displayName":"Updated Boundary User"}`
 	case "POST /me/password":
 		return `{"currentPassword":"old-password-1","newPassword":"new-password-2"}`
+	case "PATCH /me/profile":
+		return `{"displayName":"Boundary Display","avatarKey":"corgi"}`
+	case "POST /presence/heartbeat":
+		return `{"clientId":"tab-boundary-0001","osLabel":"macOS"}`
+	case "POST /ai-assistant/proxy/chat":
+		return `{"provider":"openai","baseUrl":"https://api.openai.com/v1","apiKey":"sk-boundary","model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}`
 	case "POST /me/sessions/revoke-all":
 		return `{"currentPassword":"old-password-1"}`
 	case "POST /me/mfa/totp/verify":
@@ -771,6 +779,36 @@ func (*boundaryUserAdminStub) ChangeOwnPassword(context.Context, service.Authent
 
 func (*boundaryUserAdminStub) RevokeOwnSessions(context.Context, service.AuthenticatedUser, model.RevokeOwnSessionsRequest) (model.SessionMutationResponse, error) {
 	return model.SessionMutationResponse{Status: "revoked", SessionsRevoked: true}, nil
+}
+
+func (*boundaryUserAdminStub) GetOwnProfile(_ context.Context, actor service.AuthenticatedUser) (model.UserProfileResponse, error) {
+	return model.UserProfileResponse{
+		UserID:      actor.ID,
+		Email:       actor.Email,
+		DisplayName: "Boundary User",
+		AvatarKey:   "corgi",
+		Role:        actor.Role,
+		MFAEnabled:  actor.MFAEnrolled,
+	}, nil
+}
+
+func (*boundaryUserAdminStub) UpdateOwnProfile(_ context.Context, actor service.AuthenticatedUser, req model.UpdateOwnProfileRequest) (model.UserProfileResponse, error) {
+	name := "Boundary User"
+	if req.DisplayName != nil {
+		name = *req.DisplayName
+	}
+	avatar := ""
+	if req.AvatarKey != nil {
+		avatar = *req.AvatarKey
+	}
+	return model.UserProfileResponse{
+		UserID:      actor.ID,
+		Email:       actor.Email,
+		DisplayName: name,
+		AvatarKey:   avatar,
+		Role:        actor.Role,
+		MFAEnabled:  actor.MFAEnrolled,
+	}, nil
 }
 
 type boundaryUserMFAStub struct{}
@@ -2124,5 +2162,62 @@ func (*boundaryDataExportStub) Download(_ context.Context, actor service.Authent
 	t.ArtifactSHA256 = strings.Repeat("c", 64)
 	return model.DataExportDownloadPayload{
 		Ticket: t, Filename: "controlhub-export-1.zip", ZipBytes: []byte("PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"),
+	}, nil
+}
+
+type boundaryPresenceStub struct{}
+
+func (*boundaryPresenceStub) Heartbeat(_ context.Context, _ service.AuthenticatedUser, _ model.PresenceHeartbeatRequest) (model.PresenceHeartbeatResponse, error) {
+	return model.PresenceHeartbeatResponse{
+		OK:           true,
+		OnlineCount:  1,
+		TodayMinutes: 5,
+		ServerTime:   time.Now().UTC().Truncate(time.Second),
+	}, nil
+}
+
+func (*boundaryPresenceStub) GetPresence(_ context.Context, actor service.AuthenticatedUser, rangeParam string) (model.TeamPresenceResponse, error) {
+	if rangeParam == "" {
+		rangeParam = model.PresenceRangeToday
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	return model.TeamPresenceResponse{
+		Range:               rangeParam,
+		OnlineWindowSeconds: model.PresenceOnlineWindowSeconds,
+		OnlineCount:         1,
+		OnlineUsers: []model.OnlineUserPresence{{
+			UserID:        actor.ID,
+			DisplayName:   "Boundary User",
+			AvatarKey:     "corgi",
+			Role:          actor.Role,
+			OSLabel:       "macOS",
+			LastSeenAt:    now,
+			TodayMinutes:  5,
+			IsCurrentUser: true,
+		}},
+		DurationSummary: model.PresenceDurationSummary{
+			Range:           rangeParam,
+			ActiveUserCount: 1,
+			TotalMinutes:    5,
+			Items: []model.UserDurationStat{{
+				UserID:        actor.ID,
+				DisplayName:   "Boundary User",
+				AvatarKey:     "corgi",
+				Role:          actor.Role,
+				Minutes:       5,
+				IsOnline:      true,
+				IsCurrentUser: true,
+			}},
+		},
+	}, nil
+}
+
+type boundaryAIProxyStub struct{}
+
+func (*boundaryAIProxyStub) Chat(_ context.Context, req model.AIProxyChatRequest) (model.AIProxyChatResponse, error) {
+	return model.AIProxyChatResponse{
+		Content: "boundary ok",
+		Model:   req.Model,
+		Usage:   &model.AIProxyUsage{PromptTokens: 10, CompletionTokens: 5},
 	}, nil
 }

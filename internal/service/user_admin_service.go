@@ -59,6 +59,12 @@ type UserAdminRepository interface {
 	) (model.ManagedUser, error)
 	RevokeUserSessionsWithAudit(ctx context.Context, actorUserID, targetUserID uint64, eventType string) error
 	ChangeOwnPasswordWithAudit(ctx context.Context, userID uint64, newPasswordHash string) error
+	UpdateOwnProfileWithAudit(
+		ctx context.Context,
+		userID uint64,
+		displayName, avatarKey *string,
+		changes []model.AuditChange,
+	) (model.UserProfileResponse, error)
 }
 
 // UserAdminService implements operator account management and self-service
@@ -342,6 +348,101 @@ func (s *UserAdminService) RevokeOwnSessions(ctx context.Context, actor Authenti
 		return model.SessionMutationResponse{}, err
 	}
 	return model.SessionMutationResponse{Status: "revoked", SessionsRevoked: true}, nil
+}
+
+// GetOwnProfile returns the authenticated operator's current profile projection
+// including curated avatarKey and live MFA status.
+func (s *UserAdminService) GetOwnProfile(ctx context.Context, actor AuthenticatedUser) (model.UserProfileResponse, error) {
+	if actor.ID == 0 {
+		return model.UserProfileResponse{}, ErrUserNotFound
+	}
+	existing, _, err := s.repo.FindManagedUserByID(ctx, actor.ID)
+	if err != nil {
+		return model.UserProfileResponse{}, err
+	}
+	if existing == nil || !existing.IsActive {
+		return model.UserProfileResponse{}, ErrUserNotFound
+	}
+	return model.UserProfileResponse{
+		UserID:      existing.ID,
+		Email:       existing.Email,
+		DisplayName: existing.DisplayName,
+		AvatarKey:   existing.AvatarKey,
+		Role:        existing.Role,
+		MFAEnabled:  existing.MFAEnabled,
+	}, nil
+}
+
+// UpdateOwnProfile validates and updates the authenticated operator's own
+// displayName and/or curated allowlisted avatarKey without rotating sessions.
+func (s *UserAdminService) UpdateOwnProfile(ctx context.Context, actor AuthenticatedUser, req model.UpdateOwnProfileRequest) (model.UserProfileResponse, error) {
+	if actor.ID == 0 {
+		return model.UserProfileResponse{}, ErrUserNotFound
+	}
+	var nextDisplayName *string
+	if req.DisplayName != nil {
+		dn, err := validateDisplayName(*req.DisplayName)
+		if err != nil {
+			return model.UserProfileResponse{}, err
+		}
+		nextDisplayName = &dn
+	}
+	var nextAvatarKey *string
+	if req.AvatarKey != nil {
+		if !model.IsValidAvatarKey(*req.AvatarKey) {
+			return model.UserProfileResponse{}, fmt.Errorf("%w: avatarKey must be empty or one of the 40 curated avatar keys", ErrValidationFailed)
+		}
+		ak := *req.AvatarKey
+		nextAvatarKey = &ak
+	}
+
+	existing, _, err := s.repo.FindManagedUserByID(ctx, actor.ID)
+	if err != nil {
+		return model.UserProfileResponse{}, err
+	}
+	if existing == nil || !existing.IsActive {
+		return model.UserProfileResponse{}, ErrUserNotFound
+	}
+
+	if nextDisplayName == nil && nextAvatarKey == nil {
+		return model.UserProfileResponse{
+			UserID:      existing.ID,
+			Email:       existing.Email,
+			DisplayName: existing.DisplayName,
+			AvatarKey:   existing.AvatarKey,
+			Role:        existing.Role,
+			MFAEnabled:  existing.MFAEnabled,
+		}, nil
+	}
+
+	changes := make([]model.AuditChange, 0, 2)
+	if nextDisplayName != nil && *nextDisplayName != existing.DisplayName {
+		changes = append(changes, model.AuditChange{
+			Field:     "user.displayName",
+			Operation: model.AuditChangeUpdate,
+			Before:    existing.DisplayName,
+			After:     *nextDisplayName,
+		})
+	}
+	if nextAvatarKey != nil && *nextAvatarKey != existing.AvatarKey {
+		changes = append(changes, model.AuditChange{
+			Field:     "user.avatarKey",
+			Operation: model.AuditChangeUpdate,
+			Before:    existing.AvatarKey,
+			After:     *nextAvatarKey,
+		})
+	}
+	if len(changes) == 0 {
+		return model.UserProfileResponse{
+			UserID:      existing.ID,
+			Email:       existing.Email,
+			DisplayName: existing.DisplayName,
+			AvatarKey:   existing.AvatarKey,
+			Role:        existing.Role,
+			MFAEnabled:  existing.MFAEnabled,
+		}, nil
+	}
+	return s.repo.UpdateOwnProfileWithAudit(ctx, actor.ID, nextDisplayName, nextAvatarKey, changes)
 }
 
 func normalizeUserListFilter(filter model.ManagedUserListFilter) (model.ManagedUserListFilter, error) {

@@ -20,6 +20,15 @@ func TestHelperFakeCodexAppServer(t *testing.T) {
 	}
 	defer os.Exit(0)
 
+	for _, arg := range os.Args[1:] {
+		if arg == "--version" {
+			if ver := os.Getenv("FAKE_CODEX_VERSION"); ver != "" {
+				_, _ = fmt.Fprintln(os.Stdout, ver)
+			}
+			return
+		}
+	}
+
 	if dumpPath := os.Getenv("FAKE_CODEX_DUMP"); dumpPath != "" {
 		payload, _ := json.Marshal(struct {
 			Args []string `json:"args"`
@@ -42,22 +51,37 @@ func TestHelperFakeCodexAppServer(t *testing.T) {
 		case "initialized":
 		case "thread/start":
 			var p struct {
-				Cwd string `json:"cwd"`
+				Cwd       string          `json:"cwd"`
+				Ephemeral *bool           `json:"ephemeral"`
+				Model     string          `json:"model"`
+				Config    json.RawMessage `json:"config"`
 			}
 			_ = json.Unmarshal(msg.Params, &p)
 			cwd = p.Cwd
+			if reqDump := os.Getenv("FAKE_CODEX_THREAD_REQ"); reqDump != "" {
+				_ = os.WriteFile(reqDump, msg.Params, 0o600)
+			}
 			switch mode {
 			case "bad_sandbox":
 				_, _ = fmt.Fprintf(os.Stdout, `{"id":%s,"result":{"thread":{"id":"thr_1","ephemeral":true},"approvalsReviewer":"user","approvalPolicy":"on-request","sandbox":{"type":"workspaceWrite","networkAccess":true},"cwd":%q}}`+"\n", string(msg.ID), cwd)
 			case "bad_ephemeral":
 				_, _ = fmt.Fprintf(os.Stdout, `{"id":%s,"result":{"thread":{"id":"thr_1","ephemeral":false},"approvalsReviewer":"user","approvalPolicy":"on-request","sandbox":{"type":"readOnly","networkAccess":false},"cwd":%q}}`+"\n", string(msg.ID), cwd)
+			case "echo_ephemeral":
+				eph := true
+				if p.Ephemeral != nil {
+					eph = *p.Ephemeral
+				}
+				_, _ = fmt.Fprintf(os.Stdout, `{"id":%s,"result":{"thread":{"id":"thr_1","ephemeral":%t},"approvalsReviewer":"user","approvalPolicy":"on-request","sandbox":{"type":"readOnly","networkAccess":false},"cwd":%q}}`+"\n", string(msg.ID), eph, cwd)
 			default:
 				_, _ = fmt.Fprintf(os.Stdout, `{"id":%s,"result":{"thread":{"id":"thr_1","ephemeral":true},"approvalsReviewer":"user","approvalPolicy":"on-request","sandbox":{"type":"readOnly","networkAccess":false},"cwd":%q}}`+"\n", string(msg.ID), cwd)
 			}
 
 		case "turn/start":
+			if turnDump := os.Getenv("FAKE_CODEX_TURN_REQ"); turnDump != "" {
+				_ = os.WriteFile(turnDump, msg.Params, 0o600)
+			}
 			switch mode {
-			case "happy":
+			case "happy", "echo_ephemeral":
 				// Emit turn/started BEFORE turn/start response (tests pre-ack buffering!).
 				_, _ = fmt.Fprintln(os.Stdout, `{"method":"turn/started","params":{"threadId":"thr_1","turn":{"id":"ct_1"}}}`)
 				_, _ = fmt.Fprintf(os.Stdout, `{"id":%s,"result":{"turn":{"id":"ct_1"}}}`+"\n", string(msg.ID))
@@ -406,5 +430,94 @@ func TestCodexAdapterUnexpectedExitEmitsTurnFailed(t *testing.T) {
 	case <-closedCh:
 	case <-time.After(5 * time.Second):
 		t.Fatal("expected OnTransportClosed after crash")
+	}
+}
+
+func TestCodexAdapterModelEffortEphemeralFalseAndVersionProbe(t *testing.T) {
+	wsDir := canonicalTempDir(t)
+	threadReqPath := filepath.Join(t.TempDir(), "thread-start.json")
+	turnReqPath := filepath.Join(t.TempDir(), "turn-start.json")
+
+	rt := newFakeCodexRuntime(t, "echo_ephemeral",
+		"FAKE_CODEX_VERSION=codex-cli 0.177.3",
+		"FAKE_CODEX_THREAD_REQ="+threadReqPath,
+		"FAKE_CODEX_TURN_REQ="+turnReqPath,
+	)
+
+	info := rt.DescribeAdapter()
+	if !info.Available || info.CLIVersion != "codex-cli 0.177.3" {
+		t.Fatalf("unexpected Codex DescribeAdapter: %+v", info)
+	}
+	if !info.SupportsModelSelection || !info.SupportsEffort || !info.SupportsEphemeralToggle {
+		t.Fatalf("unexpected Codex capability flags: %+v", info)
+	}
+
+	ephemeralFalse := false
+	doneCh := make(chan struct{}, 1)
+	handle, err := rt.StartSession(context.Background(), SessionStartRequest{
+		SessionID:    "sess_codex_sidebar",
+		WorkspaceDir: wsDir,
+		Action:       ActionQueryAssist,
+		Model:        "gpt-5.4",
+		Effort:       "xhigh",
+		Ephemeral:    &ephemeralFalse,
+	}, CallbackFuncs{
+		EmitFunc: func(ev BridgeEvent) {
+			if ev.Type == EventTurnCompleted {
+				doneCh <- struct{}{}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartSession ephemeral=false: %v", err)
+	}
+	defer handle.Close(context.Background())
+
+	rawThread, err := os.ReadFile(threadReqPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var threadReq struct {
+		Ephemeral         *bool          `json:"ephemeral"`
+		Model             string         `json:"model"`
+		Sandbox           string         `json:"sandbox"`
+		ApprovalsReviewer string         `json:"approvalsReviewer"`
+		Config            map[string]any `json:"config"`
+	}
+	if err := json.Unmarshal(rawThread, &threadReq); err != nil {
+		t.Fatal(err)
+	}
+	if threadReq.Ephemeral == nil || *threadReq.Ephemeral != false {
+		t.Fatalf("thread/start ephemeral = %v, want false", threadReq.Ephemeral)
+	}
+	if threadReq.Model != "gpt-5.4" || threadReq.Sandbox != "read-only" || threadReq.ApprovalsReviewer != "user" {
+		t.Fatalf("unexpected thread/start params: %+v", threadReq)
+	}
+	if threadReq.Config["model_reasoning_effort"] != "xhigh" {
+		t.Fatalf("thread/start config.model_reasoning_effort = %v, want xhigh", threadReq.Config["model_reasoning_effort"])
+	}
+
+	if _, err := handle.StartTurn(context.Background(), TurnStartRequest{TurnID: "t_1", Prompt: "check"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for turn.completed")
+	}
+
+	rawTurn, err := os.ReadFile(turnReqPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var turnReq struct {
+		Model  string `json:"model"`
+		Effort string `json:"effort"`
+	}
+	if err := json.Unmarshal(rawTurn, &turnReq); err != nil {
+		t.Fatal(err)
+	}
+	if turnReq.Model != "gpt-5.4" || turnReq.Effort != "xhigh" {
+		t.Fatalf("turn/start params = %+v, want model=gpt-5.4 effort=xhigh", turnReq)
 	}
 }

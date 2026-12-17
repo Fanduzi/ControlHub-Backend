@@ -10,11 +10,31 @@ type ManagedUser struct {
 	ID          uint64    `json:"id"`
 	Email       string    `json:"email"`
 	DisplayName string    `json:"displayName"`
+	AvatarKey   string    `json:"avatarKey"`
 	Role        string    `json:"role"`
 	AccessMode  string    `json:"accessMode"`
 	IsActive    bool      `json:"isActive"`
 	MFAEnabled  bool      `json:"mfaEnabled"`
 	CreatedAt   time.Time `json:"createdAt"`
+}
+
+// UserProfileResponse is the self-service operator profile projection returned
+// by GET /me/profile and PATCH /me/profile.
+type UserProfileResponse struct {
+	UserID      uint64 `json:"userId"`
+	Email       string `json:"email"`
+	DisplayName string `json:"displayName"`
+	AvatarKey   string `json:"avatarKey"`
+	Role        string `json:"role"`
+	MFAEnabled  bool   `json:"mfaEnabled"`
+}
+
+// UpdateOwnProfileRequest is the partial self-service profile update payload
+// accepted by PATCH /me/profile. Nil pointer fields leave the stored attribute
+// unchanged.
+type UpdateOwnProfileRequest struct {
+	DisplayName *string `json:"displayName,omitempty"`
+	AvatarKey   *string `json:"avatarKey,omitempty"`
 }
 
 // ManagedUserListFilter holds optional query filters for GET /admin/users.

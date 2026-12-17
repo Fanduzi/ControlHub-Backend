@@ -6,6 +6,7 @@ package integration
 import (
 	"database/sql"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -218,6 +220,8 @@ func TestOpenAPIFuzz(t *testing.T) {
 		WithSSRFPolicy(sqlExecCfg.SSRFPolicy(), false)
 	sqlRolloutSvc := service.NewSQLRolloutService(mysql.NewSQLRolloutRepository(db, 0), sqlExecPlanSvc, sqlExecSvc, wallClock{})
 	personalBudget := mysql.NewPersonalQueryBudget(db, 30, 1000)
+	presenceSvc := service.NewPresenceService(mysql.NewPresenceRepository(db), wallClock{})
+	aiProxySvc := service.NewAIProxyService(nil).WithTransport(fuzzAIProxyTransport{})
 	alertIntakeSvc.WithMaintenanceWindowReader(govWindowRepo)
 	incidentSvc.WithRunbookSuggester(runbookRepo)
 	deps := api.Dependencies{
@@ -340,6 +344,8 @@ func TestOpenAPIFuzz(t *testing.T) {
 		MachinePrincipalService:   machinePrincipalSvc,
 		MachineCredentialService:  machinePrincipalSvc,
 		GitServiceCatalogService:  service.NewGitServiceCatalogService(resourceRepo, 1),
+		PresenceService:           presenceSvc,
+		AIProxyService:            aiProxySvc,
 		QueryExecutionAuth: api.QueryExecutionAuthConfig{
 			Clock: time.Now,
 		},
@@ -525,6 +531,14 @@ func TestOpenAPIFuzz(t *testing.T) {
 		{http.MethodPost, "/changes/1/execution/control"},
 		{http.MethodPost, "/changes/1/execution/rollback"},
 		{http.MethodPost, "/changes/1/execution/reconcile"},
+		{http.MethodGet, "/me/profile"},
+		{http.MethodPatch, "/me/profile"},
+		{http.MethodPost, "/presence/heartbeat"},
+		{http.MethodGet, "/presence"},
+		{http.MethodGet, "/agent-bridge/install-info"},
+		{http.MethodGet, "/agent-bridge/install.sh"},
+		{http.MethodGet, "/agent-bridge/install.ps1"},
+		{http.MethodPost, "/ai-assistant/proxy/chat"},
 	} {
 		recorder := httptest.NewRecorder()
 		router.ServeHTTP(recorder, httptest.NewRequest(route.method, route.path, nil))
@@ -615,6 +629,24 @@ func resolveScript(t *testing.T, name string) string {
 type wallClock struct{}
 
 func (wallClock) Now() time.Time { return time.Now() }
+
+// fuzzAIProxyTransport prevents OpenAPI fuzzing from dialing arbitrary
+// generated public hostnames (e.g. https://A.COM) on the live internet after
+// AIProxyService validation and SSRF policy checks have passed.
+type fuzzAIProxyTransport struct{}
+
+func (fuzzAIProxyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	body := `{"model":"gpt-fuzz","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`
+	if req.Header.Get("x-api-key") != "" {
+		body = `{"type":"message","model":"claude-fuzz","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1,"output_tokens":1}}`
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    req,
+	}, nil
+}
 
 // setupFuzzDB provisions a dedicated, fully-migrated database on the shared
 // Testcontainers MySQL instance for the OpenAPI fuzz server. It mirrors the

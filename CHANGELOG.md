@@ -4,6 +4,24 @@ All notable changes to ControlHub Backend are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.13.0] - 2026-12-17
+
+### Added
+- **Local BYOA Agent Bridge 2.0 (`controlhub-agent-bridge v1.13.0`)**:
+  - Added native **Pi Coding Agent RPC adapter** (`pi --mode rpc --no-session`) with strict LF-only JSONL framing, `get_state`/`prompt`/`abort` lifecycle, `agent_settled` turn ownership, fail-closed `extension_ui_request` cancellation, `--no-builtin-tools` safety on ephemeral workspaces, secret redaction, and live CLI version probing.
+  - Upgraded **Codex app-server adapter** with live CLI version probing plus optional per-session `model`, `effort` (`low|medium|high|xhigh`), and `ephemeral` sidebar toggle (`true` default = hide from Codex sidebar, `false` = retain in Codex sidebar) while preserving `sandbox: "read-only"` and `approvalsReviewer: "user"`.
+  - Added `--bootstrap-pairing-code-file` (read once, immediately unlinked, redacted from daemon stderr banner), opt-in `--persistent-pairing` + `--state-dir` (SHA-256 origin-bound `0600` token store with atomic writes and durable `DELETE /v1/auth/session` revocation), and authenticated `POST /v1/rescan`.
+- **One-Click Agent Bridge Installer & Self-Hosted Binary Distribution**:
+  - Added authenticated `GET /agent-bridge/install-info` plus public `GET /agent-bridge/install.sh`, `GET /agent-bridge/install.ps1`, and `GET /agent-bridge/binary/{os}/{arch}` (`CONTROLHUB_AGENT_BRIDGE_BIN_DIR`, falling back to `Fanduzi/ControlHub-Backend` GitHub Releases including Windows `amd64`/`arm64` archives).
+  - Generated macOS `launchd` and Linux `systemd --user` daemons automatically inject sanitized user `PATH` (including `~/.local/bin` and Homebrew paths) so local `codex`/`pi` CLIs are discovered immediately on boot.
+- **Operator Avatar Profile & Team Online Presence (`migrations/00067_user_avatar_and_presence.sql`)**:
+  - Added migration `00067` (DeltaScope Up-only safety audit: 0 blockers / 0 warnings / 0 notices; populated-data downgrade guard `guard_v113_down()`).
+  - Added human-operator-only `GET /me/profile` and `PATCH /me/profile` supporting `displayName` and 40 allowlisted free commercial animal avatar keys from `visualskills.dev/ip-as-logo` (plus `""` initials fallback), propagated through `LoginResponse`, `ManagedUser`, and Console BFF `/api/operator-session` (with window-preserving cookie reseal on profile update).
+  - Added human-operator-only `POST /presence/heartbeat` and `GET /presence?range=today|7d|30d` with atomic MySQL UTC minute-bucket deduplication across tabs/devices and a 2-minute online window.
+- **Optional Stateless SSRF-Guarded Custom AI Proxy (`POST /ai-assistant/proxy/chat`)**:
+  - Added human-operator-only CORS relay supporting OpenAI-compatible and Anthropic endpoints with `internal/netprobe` dial-time SSRF protection, optional `CONTROLHUB_AI_PROXY_ALLOWLIST` (keeping metadata/link-local blocked), zero key/prompt logging, strict HTTP 200 payload validation, and HTTP `502 ai_proxy_auth_failed` mapping on upstream 401/403 so Console BFF never invalidates the operator session.
+- **Release Packaging (`1.13.0`)**: Updated OpenAPI (`1.13.0`, 214 controlled error codes), Helm chart, Compose, systemd, `opscli`, `ddl-runner`, `webhook`/`scheduler`, and `.github/workflows/release.yml` (adding Windows `controlhub-agent-bridge.exe` release archives) with zero new `go.mod` dependencies.
+
 ## [1.12.1] - 2026-12-16
 
 ### Added

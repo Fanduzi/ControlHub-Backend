@@ -29,6 +29,9 @@ type Config struct {
 	MaxPairingFailures int
 	SessionTTL         time.Duration
 	SessionIdleTTL     time.Duration
+	PersistentPairing  bool
+	StateDir           string
+	PersistentIdleTTL  time.Duration
 	MaxSessionsPerAuth int
 	EventBufferSize    int
 	KeepaliveInterval  time.Duration
@@ -65,6 +68,9 @@ func NewServer(cfg Config) (*Server, error) {
 		MaxFailedAttempts: cfg.MaxPairingFailures,
 		SessionTTL:        cfg.SessionTTL,
 		SessionIdleTTL:    cfg.SessionIdleTTL,
+		PersistentPairing: cfg.PersistentPairing,
+		StateDir:          cfg.StateDir,
+		PersistentIdleTTL: cfg.PersistentIdleTTL,
 		Now:               cfg.Now,
 	})
 	if err != nil {
@@ -104,8 +110,9 @@ func NewServer(cfg Config) (*Server, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/health", s.handleHealth)
 	mux.HandleFunc("POST /v1/pair", s.handlePair)
-	mux.HandleFunc("DELETE /v1/auth/session", s.requireAuth(s.handleDeleteAuthSession))
+	mux.HandleFunc("DELETE /v1/auth/session", s.handleDeleteAuthSession)
 	mux.HandleFunc("GET /v1/capabilities", s.requireAuth(s.handleCapabilities))
+	mux.HandleFunc("POST /v1/rescan", s.requireAuth(s.handleRescan))
 	mux.HandleFunc("POST /v1/sessions", s.requireAuth(s.handleCreateSession))
 	mux.HandleFunc("POST /v1/sessions/{sessionId}/turns", s.requireAuth(s.handleStartTurn))
 	mux.HandleFunc("GET /v1/sessions/{sessionId}/events", s.requireAuth(s.handleSessionEvents))
@@ -133,6 +140,18 @@ func (s *Server) Capabilities() BridgeCapabilities {
 		Workspaces:      s.workspaces.List(),
 	}
 }
+
+func (s *Server) Rescan(ctx context.Context) BridgeCapabilities {
+	return BridgeCapabilities{
+		ProtocolVersion: ProtocolVersion,
+		BridgeVersion:   BridgeVersion,
+		MCPConfigured:   s.mcpConfigured,
+		Adapters:        s.sessions.RescanAdapters(ctx),
+		Workspaces:      s.workspaces.List(),
+	}
+}
+
+func (s *Server) PersistentPairing() bool { return s.auth.PersistentPairing() }
 
 func (s *Server) Close(ctx context.Context) error {
 	if ctx == nil {
@@ -238,7 +257,7 @@ func (s *Server) requireAuth(next authedHandler) http.HandlerFunc {
 			s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "bridge server is shutting down")
 			return
 		}
-		authCtx, authSessionID, ok := s.auth.authenticateRequest(r.Header.Get("Authorization"))
+		authCtx, authSessionID, ok := s.auth.authenticateRequest(r.Header.Get("Authorization"), r.Header.Get("Origin"))
 		if !ok {
 			s.writeError(w, http.StatusUnauthorized, "unauthorized", "missing, expired, or invalid session token")
 			return
@@ -254,12 +273,14 @@ func (s *Server) requireAuth(next authedHandler) http.HandlerFunc {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
-	s.writeJSON(w, http.StatusOK, struct {
-		OK               bool   `json:"ok"`
-		ProtocolVersion  string `json:"protocolVersion"`
-		BridgeVersion    string `json:"bridgeVersion"`
-		PairingAvailable bool   `json:"pairingAvailable"`
-	}{true, ProtocolVersion, BridgeVersion, !s.shuttingDown.Load() && s.auth.PairingAvailable()})
+	s.writeJSON(w, http.StatusOK, HealthResponse{
+		OK:                true,
+		ProtocolVersion:   ProtocolVersion,
+		BridgeVersion:     BridgeVersion,
+		PairingAvailable:  !s.shuttingDown.Load() && s.auth.PairingAvailable(),
+		PersistentPairing: s.auth.PersistentPairing(),
+		Adapters:          s.sessions.Adapters(),
+	})
 }
 
 func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
@@ -282,26 +303,48 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "bad_request", "pairingCode is required")
 		return
 	}
-	token, expiresAt, _, err := s.auth.Pair(req.PairingCode)
+	token, expiresAt, _, persistent, err := s.auth.PairWithOrigin(req.PairingCode, r.Header.Get("Origin"))
 	if err != nil {
 		if errors.Is(err, ErrPairingRateLimited) {
 			s.writeError(w, http.StatusTooManyRequests, "rate_limited", ErrPairingRateLimited.Error())
 		} else if errors.Is(err, ErrUnauthorized) {
 			s.writeError(w, http.StatusUnauthorized, "unauthorized", "invalid, expired, or already-used pairing code")
+		} else if errors.Is(err, ErrBadRequest) {
+			s.writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		} else {
 			s.writeError(w, http.StatusInternalServerError, "internal_error", "failed to complete pairing")
 		}
 		return
 	}
 	s.writeJSON(w, http.StatusOK, struct {
-		SessionToken string             `json:"sessionToken"`
-		ExpiresAt    string             `json:"expiresAt"`
-		Capabilities BridgeCapabilities `json:"capabilities"`
-	}{token, expiresAt.UTC().Format(time.RFC3339), s.Capabilities()})
+		SessionToken       string             `json:"sessionToken"`
+		ExpiresAt          string             `json:"expiresAt"`
+		IdleTimeoutSeconds int64              `json:"idleTimeoutSeconds"`
+		Persistent         bool               `json:"persistent"`
+		Capabilities       BridgeCapabilities `json:"capabilities"`
+	}{
+		SessionToken:       token,
+		ExpiresAt:          expiresAt.UTC().Format(time.RFC3339),
+		IdleTimeoutSeconds: int64(s.auth.EffectiveIdleTTL() / time.Second),
+		Persistent:         persistent,
+		Capabilities:       s.Capabilities(),
+	})
 }
 
-func (s *Server) handleDeleteAuthSession(w http.ResponseWriter, _ *http.Request, authSessionID string) {
-	s.auth.Revoke(authSessionID)
+func (s *Server) handleDeleteAuthSession(w http.ResponseWriter, r *http.Request) {
+	if s.shuttingDown.Load() {
+		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "bridge server is shutting down")
+		return
+	}
+	authSessionID, ok := s.auth.authenticateForRevoke(r.Header.Get("Authorization"), r.Header.Get("Origin"))
+	if !ok {
+		s.writeError(w, http.StatusUnauthorized, "unauthorized", "missing, expired, or invalid session token")
+		return
+	}
+	if err := s.auth.Revoke(authSessionID); err != nil {
+		s.writeError(w, http.StatusInternalServerError, "internal_error", "session revoked in memory, but failed to persist revocation; retry DELETE /v1/auth/session")
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -310,12 +353,30 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, _ *http.Request, _ st
 	s.writeJSON(w, http.StatusOK, s.Capabilities())
 }
 
+func (s *Server) handleRescan(w http.ResponseWriter, r *http.Request, _ string) {
+	if r.Body != nil && r.Body != http.NoBody {
+		if _, err := io.Copy(io.Discard, http.MaxBytesReader(w, r.Body, MaxPairBodyBytes)); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				s.writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds maximum allowed size")
+				return
+			}
+			s.writeError(w, http.StatusBadRequest, "bad_request", "failed to read request body")
+			return
+		}
+	}
+	s.writeJSON(w, http.StatusOK, s.Rescan(r.Context()))
+}
+
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request, authSessionID string) {
 	var req struct {
 		Adapter     string          `json:"adapter"`
 		WorkspaceID string          `json:"workspaceId"`
 		Action      Action          `json:"action"`
 		Context     json.RawMessage `json:"context"`
+		Model       string          `json:"model"`
+		Effort      string          `json:"effort"`
+		Ephemeral   *bool           `json:"ephemeral"`
 	}
 	if status, code, msg := decodeJSONBody(w, r, MaxSessionBodyBytes, &req); status != 0 {
 		s.writeError(w, status, code, msg)
@@ -332,6 +393,9 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request, aut
 		WorkspaceID:   req.WorkspaceID,
 		Action:        req.Action,
 		Context:       req.Context,
+		Model:         req.Model,
+		Effort:        req.Effort,
+		Ephemeral:     req.Ephemeral,
 	})
 	if err != nil {
 		s.writeDomainError(w, err)

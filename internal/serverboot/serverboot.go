@@ -499,6 +499,13 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		loginRateLimiter.WithStore(mysql.NewLoginRateLimitRepository(db))
 	}
 
+	presenceSvc := service.NewPresenceService(mysql.NewPresenceRepository(db), RealClock{})
+	aiProxySvc := service.NewAIProxyService(cfg.AIProxyAllowlist)
+	agentBridgeInstall := api.AgentBridgeInstallConfig{
+		Version: cfg.AgentBridgeReleaseVersion,
+		BinDir:  cfg.AgentBridgeBinDir,
+	}
+
 	return api.Dependencies{
 			RedisWorksheet:                 redisWorksheet,
 			MongoWorksheet:                 mongoWorksheet,
@@ -550,6 +557,9 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			SQLRolloutService:              sqlExec.rolloutSvc,
 			MCPGovernanceService:           mcpGovernanceSvc,
 			DataExportService:              dataExportSvc,
+			PresenceService:                presenceSvc,
+			AgentBridgeInstall:             agentBridgeInstall,
+			AIProxyService:                 aiProxySvc,
 			PersonalQueryBudget:            personalBudget,
 			ReadinessChecker:               readinessChecker,
 			MetricsRegistry:                metricsRegistry,

@@ -73,6 +73,21 @@ func (a *ACPAdapter) Available() (bool, string) {
 	return true, ""
 }
 
+func (a *ACPAdapter) DescribeAdapter() AdapterInfo {
+	avail, reason := a.Available()
+	info := AdapterInfo{
+		ID:          a.ID(),
+		DisplayName: a.DisplayName(),
+		Available:   avail,
+	}
+	if !avail {
+		info.UnavailableReason = reason
+	}
+	return info
+}
+
+func (a *ACPAdapter) Rescan(_ context.Context) {}
+
 type acpEnvVar struct {
 	Name  string `json:"name"`
 	Value string `json:"value"`

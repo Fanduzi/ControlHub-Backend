@@ -29,6 +29,8 @@ type fakeUserAdminHandlerSvc struct {
 	changeErr   error
 	selfRevResp model.SessionMutationResponse
 	selfRevErr  error
+	profileResp model.UserProfileResponse
+	profileErr  error
 	lastFilter  model.ManagedUserListFilter
 }
 
@@ -55,6 +57,25 @@ func (f *fakeUserAdminHandlerSvc) ChangeOwnPassword(context.Context, service.Aut
 
 func (f *fakeUserAdminHandlerSvc) RevokeOwnSessions(context.Context, service.AuthenticatedUser, model.RevokeOwnSessionsRequest) (model.SessionMutationResponse, error) {
 	return f.selfRevResp, f.selfRevErr
+}
+
+func (f *fakeUserAdminHandlerSvc) GetOwnProfile(context.Context, service.AuthenticatedUser) (model.UserProfileResponse, error) {
+	return f.profileResp, f.profileErr
+}
+
+func (f *fakeUserAdminHandlerSvc) UpdateOwnProfile(_ context.Context, _ service.AuthenticatedUser, req model.UpdateOwnProfileRequest) (model.UserProfileResponse, error) {
+	if f.profileErr != nil {
+		return model.UserProfileResponse{}, f.profileErr
+	}
+	resp := f.profileResp
+	if req.DisplayName != nil {
+		resp.DisplayName = *req.DisplayName
+	}
+	if req.AvatarKey != nil {
+		resp.AvatarKey = *req.AvatarKey
+	}
+	f.profileResp = resp
+	return resp, nil
 }
 
 type fakeReadinessChecker struct {

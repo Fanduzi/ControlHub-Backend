@@ -333,6 +333,10 @@ func (h *handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if beName, ok := backendResp["displayName"].(string); ok && beName != "" {
 		displayName = beName
 	}
+	var avatarKey string
+	if beAvatar, ok := backendResp["avatarKey"].(string); ok {
+		avatarKey = beAvatar
+	}
 
 	sealed, err := Seal(SessionPayload{
 		Token:       token,
@@ -340,6 +344,7 @@ func (h *handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		UserID:      userID,
 		Email:       respEmail,
 		DisplayName: displayName,
+		AvatarKey:   avatarKey,
 	}, cfg, h.now())
 	if err != nil {
 		writeBFFJSON(w, http.StatusServiceUnavailable, "service-unavailable")
@@ -351,6 +356,7 @@ func (h *handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		UserID:      userID,
 		Email:       respEmail,
 		DisplayName: displayName,
+		AvatarKey:   avatarKey,
 		Role:        role,
 		Features: consoleFeatures{
 			DeploymentInvestigation: h.deploymentInvestigation,
@@ -367,6 +373,7 @@ func (h *handler) handleReadIdentity(w http.ResponseWriter, r *http.Request) {
 		UserID:      payload.UserID,
 		Email:       payload.Email,
 		DisplayName: payload.DisplayName,
+		AvatarKey:   payload.AvatarKey,
 		Role:        payload.Role,
 		Features: consoleFeatures{
 			DeploymentInvestigation: h.deploymentInvestigation,
@@ -498,7 +505,11 @@ func (h *handler) handleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	upstreamCtx, cancel := context.WithTimeout(r.Context(), h.proxyTimeout)
+	proxyTimeout := h.proxyTimeout
+	if targetPath == "/ai-assistant/proxy/chat" && proxyTimeout == defaultProxyTimeout {
+		proxyTimeout = 65 * time.Second
+	}
+	upstreamCtx, cancel := context.WithTimeout(r.Context(), proxyTimeout)
 	defer cancel()
 
 	var bodyReader io.Reader = http.NoBody
@@ -578,6 +589,30 @@ func (h *handler) handleProxy(w http.ResponseWriter, r *http.Request) {
 
 	copyUpstreamResponseHeaders(w.Header(), rec.Header())
 	applySecurityHeaders(w.Header())
+
+	// Keep the sealed Operator Session cookie's DisplayName and AvatarKey
+	// synchronized immediately after a successful PATCH /me/profile without
+	// extending the original 8-hour session window.
+	if r.Method == http.MethodPatch && targetPath == "/me/profile" && status == http.StatusOK {
+		var prof struct {
+			DisplayName *string `json:"displayName"`
+			AvatarKey   *string `json:"avatarKey"`
+		}
+		if json.Unmarshal(rec.body.Bytes(), &prof) == nil && (prof.DisplayName != nil || prof.AvatarKey != nil) {
+			updated := payload
+			if prof.DisplayName != nil {
+				updated.DisplayName = *prof.DisplayName
+			}
+			if prof.AvatarKey != nil {
+				updated.AvatarKey = *prof.AvatarKey
+			}
+			if remaining := int(updated.EXP - h.now().Unix()); remaining > 0 {
+				if resealed, err := resealPreservingWindow(updated, cfg); err == nil {
+					setSessionCookie(w, resealed, cfg.SecureCookies, remaining)
+				}
+			}
+		}
+	}
 
 	if status == http.StatusNoContent || r.Method == http.MethodHead {
 		w.WriteHeader(status)

@@ -29,6 +29,7 @@ type CodexRuntimeConfig struct {
 	ExtraEnv      []string
 	InitTimeout   time.Duration
 	ShutdownGrace time.Duration
+	ProbeTimeout  time.Duration
 }
 
 type CodexAppServerAdapter struct {
@@ -37,6 +38,8 @@ type CodexAppServerAdapter struct {
 	extraEnv      []string
 	initTimeout   time.Duration
 	shutdownGrace time.Duration
+	probeTimeout  time.Duration
+	versionCache  versionProbeCache
 }
 
 func NewCodexRuntime(cfg CodexRuntimeConfig) *CodexAppServerAdapter {
@@ -46,6 +49,7 @@ func NewCodexRuntime(cfg CodexRuntimeConfig) *CodexAppServerAdapter {
 		extraEnv:      append([]string(nil), cfg.ExtraEnv...),
 		initTimeout:   cmp.Or(cfg.InitTimeout, defaultRPCInitTimeout),
 		shutdownGrace: cmp.Or(cfg.ShutdownGrace, defaultShutdownGrace),
+		probeTimeout:  cmp.Or(cfg.ProbeTimeout, defaultProbeTimeout),
 	}
 }
 
@@ -54,6 +58,34 @@ func (a *CodexAppServerAdapter) DisplayName() string { return "Codex app-server"
 func (a *CodexAppServerAdapter) Available() (bool, string) {
 	_, ok, reason := checkExecutableAvailable(a.binary)
 	return ok, reason
+}
+
+func (a *CodexAppServerAdapter) DescribeAdapter() AdapterInfo {
+	resolvedBin, ok, reason := checkExecutableAvailable(a.binary)
+	info := AdapterInfo{
+		ID:                      a.ID(),
+		DisplayName:             a.DisplayName(),
+		Available:               ok,
+		SupportsModelSelection:  true,
+		SupportsEffort:          true,
+		SupportsEphemeralToggle: true,
+	}
+	if !ok {
+		a.versionCache.Reset()
+		info.UnavailableReason = reason
+		return info
+	}
+	info.CLIVersion = a.versionCache.GetOrProbe(context.Background(), resolvedBin, a.extraArgs, a.extraEnv, a.probeTimeout, false)
+	return info
+}
+
+func (a *CodexAppServerAdapter) Rescan(ctx context.Context) {
+	a.versionCache.Reset()
+	resolvedBin, ok, _ := checkExecutableAvailable(a.binary)
+	if !ok {
+		return
+	}
+	a.versionCache.GetOrProbe(ctx, resolvedBin, a.extraArgs, a.extraEnv, a.probeTimeout, true)
 }
 
 type codexMCPIsolation struct{ ServerName, TokenEnv, URLEnv string }
@@ -91,6 +123,18 @@ func (a *CodexAppServerAdapter) StartSession(ctx context.Context, req SessionSta
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrAdapterUnavailable, reason)
 	}
+	model, err := ValidateModel(req.Model)
+	if err != nil {
+		return nil, err
+	}
+	effort, err := ValidateEffort(req.Effort)
+	if err != nil {
+		return nil, err
+	}
+	ephemeral := true
+	if req.Ephemeral != nil {
+		ephemeral = *req.Ephemeral
+	}
 	if callbacks == nil {
 		callbacks = CallbackFuncs{}
 	}
@@ -111,6 +155,7 @@ func (a *CodexAppServerAdapter) StartSession(ctx context.Context, req SessionSta
 	handle := &codexSessionHandle{
 		redactor: redactor, streams: newStreamRedactor(redactor), callbacks: callbacks,
 		sessionID: req.SessionID, workspaceDir: workspaceDir, action: req.Action,
+		model: model, effort: effort,
 		initialContext: append(json.RawMessage(nil), req.Context...),
 		sessionCtx:     sessionCtx, sessionCancel: sessionCancel,
 		fileChanges: make(map[string]codexFileChangePreview), streamedMessageItems: make(map[string]bool),
@@ -172,15 +217,26 @@ func (a *CodexAppServerAdapter) StartSession(ctx context.Context, req SessionSta
 		} `json:"sandbox"`
 		Cwd string `json:"cwd"`
 	}
-	if err := rpc.Call(initCtx, "thread/start", map[string]any{
-		"cwd": workspaceDir, "sandbox": "read-only", "approvalPolicy": "on-request",
-		"approvalsReviewer": "user", "ephemeral": true, "developerInstructions": devInstr,
-	}, &tr); err != nil {
+	threadParams := map[string]any{
+		"cwd":                   workspaceDir,
+		"sandbox":               "read-only",
+		"approvalPolicy":        "on-request",
+		"approvalsReviewer":     "user",
+		"ephemeral":             ephemeral,
+		"developerInstructions": devInstr,
+	}
+	if model != "" {
+		threadParams["model"] = model
+	}
+	if effort != "" {
+		threadParams["config"] = map[string]any{"model_reasoning_effort": effort}
+	}
+	if err := rpc.Call(initCtx, "thread/start", threadParams, &tr); err != nil {
 		cleanup()
 		return nil, errors.New("codex thread/start failed")
 	}
 	resolvedCwd, cwdErr := canonicalizeDir(tr.Cwd)
-	if strings.TrimSpace(tr.Thread.ID) == "" || tr.Thread.Ephemeral == nil || !*tr.Thread.Ephemeral ||
+	if strings.TrimSpace(tr.Thread.ID) == "" || tr.Thread.Ephemeral == nil || *tr.Thread.Ephemeral != ephemeral ||
 		tr.ApprovalsReviewer != "user" || (tr.ApprovalPolicy != "on-request" && tr.ApprovalPolicy != "untrusted") ||
 		tr.Sandbox.Type != "readOnly" || tr.Sandbox.NetworkAccess == nil || *tr.Sandbox.NetworkAccess ||
 		cwdErr != nil || resolvedCwd != workspaceDir {
@@ -227,6 +283,8 @@ type codexSessionHandle struct {
 	sessionID      string
 	workspaceDir   string
 	action         Action
+	model          string
+	effort         string
 	initialContext json.RawMessage
 	sessionCtx     context.Context
 	sessionCancel  context.CancelFunc
@@ -298,10 +356,17 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 			ID string `json:"id"`
 		} `json:"turn"`
 	}
-	err := h.rpc.Call(callCtx, "turn/start", map[string]any{
+	turnParams := map[string]any{
 		"threadId": threadID, "cwd": h.workspaceDir, "approvalPolicy": "on-request",
 		"input": []map[string]any{{"type": "text", "text": formatTurnPrompt("", h.action, effectiveCtx, req.Prompt)}},
-	}, &resp)
+	}
+	if h.model != "" {
+		turnParams["model"] = h.model
+	}
+	if h.effort != "" {
+		turnParams["effort"] = h.effort
+	}
+	err := h.rpc.Call(callCtx, "turn/start", turnParams, &resp)
 
 	h.notifMu.Lock()
 	defer h.notifMu.Unlock()

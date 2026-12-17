@@ -16,8 +16,8 @@ func TestOpenAPIV180Wave2RemediationAndMultiEngineContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load openapi.yaml: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.12.1" {
-		t.Fatalf("info.version = %v, want 1.12.1", doc.Info)
+	if doc.Info == nil || doc.Info.Version != "1.13.0" {
+		t.Fatalf("info.version = %v, want 1.13.0", doc.Info)
 	}
 
 	// Verify /databases/{id}/remediations GET and POST require single bearerAuth only.

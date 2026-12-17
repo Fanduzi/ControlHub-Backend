@@ -639,6 +639,9 @@ func TestOpenAPIErrorResponseErrorIsClosedControlledErrorCodeEnum(t *testing.T) 
 
 	want := []string{
 		"actor_mfa_enrollment_required",
+		"ai_proxy_auth_failed",
+		"ai_proxy_ssrf_blocked",
+		"ai_proxy_upstream_error",
 		"alert_ingest_rate_limited",
 		"alert_integration_key_conflict",
 		"alert_integration_not_found",

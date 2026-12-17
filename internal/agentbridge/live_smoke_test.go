@@ -131,3 +131,42 @@ func TestLiveOpenCodeACPHandshakeSmoke(t *testing.T) {
 		t.Fatalf("live opencode acp Close failed: %v", err)
 	}
 }
+
+// TestLivePiRPCHandshakeSmoke verifies a real local `pi --mode rpc --no-session`
+// version probe and `get_state` handshake + clean shutdown without issuing any LLM turn.
+// Opt-in via CONTROLHUB_BRIDGE_LIVE_SMOKE=1 so CI stays hermetic.
+func TestLivePiRPCHandshakeSmoke(t *testing.T) {
+	if os.Getenv("CONTROLHUB_BRIDGE_LIVE_SMOKE") != "1" {
+		t.Skip("set CONTROLHUB_BRIDGE_LIVE_SMOKE=1 to run live pi rpc handshake smoke test")
+	}
+
+	rt := NewPiRuntime(PiRuntimeConfig{
+		Binary:      "pi",
+		InitTimeout: 20 * time.Second,
+	})
+	info := rt.DescribeAdapter()
+	if !info.Available {
+		t.Skipf("pi unavailable: %s", info.UnavailableReason)
+	}
+	if info.CLIVersion == "" {
+		t.Fatal("expected non-empty cliVersion from live pi --version probe")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+
+	handle, err := rt.StartSession(ctx, SessionStartRequest{
+		SessionID:             "sess_live_pi_smoke",
+		WorkspaceDir:          liveCanonicalTempDir(t),
+		EphemeralWorkspace:    true,
+		Action:                ActionQueryAssist,
+		Context:               json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		DeveloperInstructions: DeveloperInstructionsForAction(ActionQueryAssist, false),
+	}, CallbackFuncs{})
+	if err != nil {
+		t.Fatalf("live pi StartSession handshake failed: %v", err)
+	}
+	if err := handle.Close(context.Background()); err != nil {
+		t.Fatalf("live pi Close failed: %v", err)
+	}
+}

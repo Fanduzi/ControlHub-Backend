@@ -36,7 +36,7 @@ func (r *UserRepository) FindByEmail(email string) (*model.UserCredential, error
 
 func (r *UserRepository) FindByEmailContext(ctx context.Context, email string) (*model.UserCredential, error) {
 	query := `
-	select users.id, users.email, roles.name, users.password_hash,
+	select users.id, users.email, users.display_name, users.avatar_key, roles.name, users.password_hash,
 	       users.is_active, users.authorization_version
 	from users
 	join roles on roles.id = users.role_id
@@ -47,6 +47,8 @@ func (r *UserRepository) FindByEmailContext(ctx context.Context, email string) (
 	err := r.db.QueryRowContext(ctx, query, email).Scan(
 		&item.ID,
 		&item.Email,
+		&item.DisplayName,
+		&item.AvatarKey,
 		&item.RoleName,
 		&item.PasswordHash,
 		&active,

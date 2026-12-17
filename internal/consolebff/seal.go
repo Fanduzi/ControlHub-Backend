@@ -40,6 +40,7 @@ type SessionPayload struct {
 	UserID      uint64 `json:"userId,omitempty"`
 	Email       string `json:"email,omitempty"`
 	DisplayName string `json:"displayName,omitempty"`
+	AvatarKey   string `json:"avatarKey,omitempty"`
 	IAT         int64  `json:"iat"`
 	EXP         int64  `json:"exp"`
 }
@@ -77,9 +78,30 @@ func Seal(session SessionPayload, cfg Config, now time.Time) (string, error) {
 		UserID:      session.UserID,
 		Email:       session.Email,
 		DisplayName: session.DisplayName,
+		AvatarKey:   session.AvatarKey,
 		IAT:         iat,
 		EXP:         iat + SessionMaxAgeSeconds,
 	}
+	return sealExactPayload(payload, cfg)
+}
+
+// resealPreservingWindow re-encrypts an existing verified SessionPayload with
+// updated non-security profile metadata (DisplayName/AvatarKey) while strictly
+// preserving its original IAT and EXP so profile updates never extend session TTL.
+func resealPreservingWindow(session SessionPayload, cfg Config) (string, error) {
+	if len(cfg.ActiveKey) != 32 {
+		return "", errors.New("invalid active session key")
+	}
+	if session.Token == "" {
+		return "", errors.New("missing session token")
+	}
+	if session.EXP-session.IAT != SessionMaxAgeSeconds {
+		return "", errors.New("invalid session window")
+	}
+	return sealExactPayload(session, cfg)
+}
+
+func sealExactPayload(payload SessionPayload, cfg Config) (string, error) {
 	plaintext, err := json.Marshal(payload)
 	if err != nil {
 		return "", err
@@ -204,6 +226,14 @@ func Unseal(value string, cfg Config, now time.Time) (SessionPayload, UnsealReas
 		}
 		displayName = s
 	}
+	var avatarKey string
+	if v, exists := raw["avatarKey"]; exists {
+		s, ok := v.(string)
+		if !ok {
+			return SessionPayload{}, UnsealMalformed
+		}
+		avatarKey = s
+	}
 	iat, ok := exactJSONInt64(raw["iat"])
 	if !ok {
 		return SessionPayload{}, UnsealMalformed
@@ -236,6 +266,7 @@ func Unseal(value string, cfg Config, now time.Time) (SessionPayload, UnsealReas
 		UserID:      userID,
 		Email:       email,
 		DisplayName: displayName,
+		AvatarKey:   avatarKey,
 		IAT:         iat,
 		EXP:         exp,
 	}, UnsealOK

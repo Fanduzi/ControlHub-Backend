@@ -349,9 +349,12 @@ func (s *AuthService) LoginWithMFARecoveryContext(ctx context.Context, email, pa
 	}
 
 	return &model.LoginResponse{
-		Token:  s.issueToken(user),
-		Role:   user.RoleName,
-		UserID: user.ID,
+		Token:       s.issueToken(user),
+		Role:        user.RoleName,
+		UserID:      user.ID,
+		Email:       user.Email,
+		DisplayName: user.DisplayName,
+		AvatarKey:   user.AvatarKey,
 	}, usedRecoveryCode, nil
 }
 
@@ -389,9 +392,12 @@ func (s *AuthService) LoginOIDCEmailContext(ctx context.Context, verifiedEmail s
 		return nil, "", ErrInvalidCredentials
 	}
 	return &model.LoginResponse{
-		Token:  s.issueToken(user),
-		Role:   user.RoleName,
-		UserID: user.ID,
+		Token:       s.issueToken(user),
+		Role:        user.RoleName,
+		UserID:      user.ID,
+		Email:       user.Email,
+		DisplayName: user.DisplayName,
+		AvatarKey:   user.AvatarKey,
 	}, user.Email, nil
 }
 

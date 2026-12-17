@@ -151,6 +151,12 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"update managed user stays operator session only", http.MethodPatch, "/admin/users/7", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"revoke managed user sessions stays operator session only", http.MethodPost, "/admin/users/7/revoke-sessions", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"change own password stays operator session only", http.MethodPost, "/me/password", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
+		{"get own profile stays operator session only", http.MethodGet, "/me/profile", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
+		{"patch own profile stays operator session only", http.MethodPatch, "/me/profile", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
+		{"presence heartbeat stays operator session only", http.MethodPost, "/presence/heartbeat", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
+		{"team presence read stays operator session only", http.MethodGet, "/presence", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"agent bridge install-info stays operator session only", http.MethodGet, "/agent-bridge/install-info", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"ai proxy chat stays operator session only", http.MethodPost, "/ai-assistant/proxy/chat", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"revoke own sessions stays operator session only", http.MethodPost, "/me/sessions/revoke-all", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"list governance webhooks stays operator session only", http.MethodGet, "/admin/webhooks", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"create governance webhook stays operator session only", http.MethodPost, "/admin/webhooks", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
@@ -447,6 +453,8 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.SQLRolloutService = &stubSQLRolloutBoundaryAPI{}
 			server.deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 			server.deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
+			server.deps.PresenceService = &stubPresenceBoundaryAPI{}
+			server.deps.AIProxyService = &stubAIProxyBoundaryAPI{}
 			req := httptest.NewRequest(tc.method, tc.path, nil)
 			req.Header.Set("Authorization", "Bearer chmp_route-test.secret")
 			rec := httptest.NewRecorder()

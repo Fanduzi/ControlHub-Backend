@@ -16,6 +16,9 @@ func TestBuild_DefaultClosedProductionGates(t *testing.T) {
 	if deps.ResourceService == nil || deps.AuthService == nil || deps.QueryExecutionService == nil || deps.QueryDisclosureService == nil || deps.QueryAccessRequestService == nil {
 		t.Fatal("expected core production services to be wired")
 	}
+	if deps.PresenceService == nil || deps.AIProxyService == nil {
+		t.Fatal("expected v1.13.0 PresenceService and AIProxyService to be wired")
+	}
 	if parts.QueryExecutionService == nil || parts.QueryTargetService == nil || parts.MachinePrincipals == nil {
 		t.Fatal("expected Parts concrete services to be populated")
 	}

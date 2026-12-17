@@ -2,6 +2,9 @@ package agentbridge
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -189,7 +192,9 @@ func TestAuthManagerRevokeAndActiveTimerExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	authCtx := am2.sessionContext(authID2)
-	am2.Revoke(authID2)
+	if err := am2.Revoke(authID2); err != nil {
+		t.Fatalf("Revoke failed: %v", err)
+	}
 
 	if authCtx.Err() == nil {
 		t.Fatal("expected auth context canceled on Revoke")
@@ -204,5 +209,173 @@ func TestAuthManagerRevokeAndActiveTimerExpiry(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("expected onInvalidate on Revoke")
+	}
+}
+
+func TestConsumeBootstrapPairingCodeFileDeletesImmediately(t *testing.T) {
+	tmp := t.TempDir()
+
+	// Missing file is tolerated cleanly (e.g. subsequent daemon restarts).
+	code, err := ConsumeBootstrapPairingCodeFile(filepath.Join(tmp, "does-not-exist"))
+	if err != nil || code != "" {
+		t.Fatalf("missing bootstrap file = (%q, %v), want (\"\", nil)", code, err)
+	}
+
+	// Valid code is read, trimmed, and immediately unlinked.
+	validPath := filepath.Join(tmp, "bootstrap.code")
+	if err := os.WriteFile(validPath, []byte("  CHB-BOOTSTRAPCODE1234567890 \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, err = ConsumeBootstrapPairingCodeFile(validPath)
+	if err != nil || code != "CHB-BOOTSTRAPCODE1234567890" {
+		t.Fatalf("valid bootstrap file = (%q, %v)", code, err)
+	}
+	if _, statErr := os.Stat(validPath); !os.IsNotExist(statErr) {
+		t.Fatalf("bootstrap file was NOT deleted after read: stat err=%v", statErr)
+	}
+
+	// Too-short code returns error AND STILL unlinks the file.
+	shortPath := filepath.Join(tmp, "short.code")
+	if err := os.WriteFile(shortPath, []byte("CHB-SHORT\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ConsumeBootstrapPairingCodeFile(shortPath); err == nil {
+		t.Fatal("expected short bootstrap pairing code rejected")
+	}
+	if _, statErr := os.Stat(shortPath); !os.IsNotExist(statErr) {
+		t.Fatalf("invalid bootstrap file was NOT deleted: stat err=%v", statErr)
+	}
+}
+
+func TestAuthManagerPersistentOriginBoundTokensSurviveRestartAndRevokeFromDisk(t *testing.T) {
+	var mu sync.Mutex
+	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	stateDir := filepath.Join(t.TempDir(), "state")
+
+	// Memory-only default never writes paired-tokens.json even if StateDir is set.
+	memAM, err := NewAuthManager(AuthConfig{
+		PersistentPairing: false,
+		StateDir:          stateDir,
+		Now:               getNow,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, persistent, err := memAM.PairWithOrigin(memAM.PairingCode(), "http://localhost:3000"); err != nil || persistent {
+		t.Fatalf("memory-only PairWithOrigin = (persistent=%v, err=%v)", persistent, err)
+	}
+	memAM.close()
+	if _, err := os.Stat(filepath.Join(stateDir, pairedTokensFilename)); !os.IsNotExist(err) {
+		t.Fatalf("memory-only mode must not write %s", pairedTokensFilename)
+	}
+
+	// Persistent mode writes SHA-256 hash + origin with 0700/0600 perms and survives restart.
+	am1, err := NewAuthManager(AuthConfig{
+		PersistentPairing: true,
+		StateDir:          stateDir,
+		Now:               getNow,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, exp, authID, persistent, err := am1.PairWithOrigin(am1.PairingCode(), "http://localhost:3000")
+	if err != nil || !persistent {
+		t.Fatalf("persistent PairWithOrigin = (persistent=%v, err=%v)", persistent, err)
+	}
+	if !exp.Equal(now.Add(DefaultPersistentIdleTTL)) {
+		t.Fatalf("persistent expiry = %v, want %v", exp, now.Add(DefaultPersistentIdleTTL))
+	}
+
+	storePath := filepath.Join(stateDir, pairedTokensFilename)
+	rawStore, err := os.ReadFile(storePath)
+	if err != nil {
+		t.Fatalf("read paired-tokens.json: %v", err)
+	}
+	if strings.Contains(string(rawStore), tok) {
+		t.Fatalf("paired-tokens.json leaked plaintext bearer token!")
+	}
+	if !strings.Contains(string(rawStore), `"origin": "http://localhost:3000"`) {
+		t.Fatalf("paired-tokens.json missing bound origin: %s", string(rawStore))
+	}
+	if runtime.GOOS != "windows" {
+		dirInfo, err := os.Stat(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+			t.Errorf("state dir perm = %#o, want 0700", perm)
+		}
+		fileInfo, err := os.Stat(storePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := fileInfo.Mode().Perm(); perm != 0o600 {
+			t.Errorf("paired-tokens.json perm = %#o, want 0600", perm)
+		}
+	}
+
+	// Graceful shutdown must keep persisted token intact on disk.
+	am1.close()
+
+	// Restart 10 days later -> token still valid for exact Origin, rejected for wrong/empty Origin.
+	advance(10 * 24 * time.Hour)
+	am2, err := NewAuthManager(AuthConfig{
+		PersistentPairing: true,
+		StateDir:          stateDir,
+		Now:               getNow,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotID, ok := am2.AuthenticateWithOrigin("Bearer "+tok, "http://localhost:3000"); !ok || gotID != authID {
+		t.Fatalf("reloaded AuthenticateWithOrigin failed: ok=%v id=%q want=%q", ok, gotID, authID)
+	}
+	if _, ok := am2.AuthenticateWithOrigin("Bearer "+tok, "https://other.example"); ok {
+		t.Fatal("wrong Origin must be rejected for origin-bound persistent token")
+	}
+	if _, ok := am2.Authenticate("Bearer " + tok); ok {
+		t.Fatal("empty Origin must be rejected for origin-bound persistent token")
+	}
+
+	// Revoke removes token from memory AND disk.
+	if err := am2.Revoke(authID); err != nil {
+		t.Fatalf("Revoke failed: %v", err)
+	}
+	if _, ok := am2.AuthenticateWithOrigin("Bearer "+tok, "http://localhost:3000"); ok {
+		t.Fatal("revoked token still accepted in memory")
+	}
+	am2.close()
+
+	rawAfterRevoke, err := os.ReadFile(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawAfterRevoke), authID) {
+		t.Fatalf("revoked token still present on disk: %s", string(rawAfterRevoke))
+	}
+
+	// Restart again -> revoked token stays rejected!
+	am3, err := NewAuthManager(AuthConfig{
+		PersistentPairing: true,
+		StateDir:          stateDir,
+		Now:               getNow,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer am3.close()
+	if _, ok := am3.AuthenticateWithOrigin("Bearer "+tok, "http://localhost:3000"); ok {
+		t.Fatal("revoked token resurrected after restart")
 	}
 }

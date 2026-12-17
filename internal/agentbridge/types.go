@@ -13,7 +13,7 @@ import (
 
 const (
 	ProtocolVersion = "controlhub.agent-bridge/v1"
-	BridgeVersion   = "1.12.1"
+	BridgeVersion   = "v1.13.0"
 	ContextSchemaV1 = "controlhub.agent-context/v1"
 
 	DefaultListenAddr         = "127.0.0.1:4318"
@@ -21,6 +21,7 @@ const (
 	DefaultMaxPairingFailures = 10
 	DefaultSessionTTL         = 8 * time.Hour
 	DefaultSessionIdleTTL     = 2 * time.Hour
+	DefaultPersistentIdleTTL  = 30 * 24 * time.Hour
 	DefaultMaxSessionsPerAuth = 4
 	DefaultEventBufferSize    = 512
 	DefaultKeepaliveInterval  = 15 * time.Second
@@ -197,10 +198,14 @@ func (c MCPConfig) String() string {
 type SessionStartRequest struct {
 	SessionID             string
 	WorkspaceDir          string
+	EphemeralWorkspace    bool
 	Action                Action
 	Context               json.RawMessage
 	DeveloperInstructions string
 	MCPConfig             MCPConfig
+	Model                 string
+	Effort                string
+	Ephemeral             *bool
 }
 
 type TurnStartRequest struct {
@@ -273,10 +278,25 @@ type Runtime interface {
 }
 
 type AdapterInfo struct {
-	ID                string `json:"id"`
-	DisplayName       string `json:"displayName"`
-	Available         bool   `json:"available"`
-	UnavailableReason string `json:"unavailableReason,omitempty"`
+	ID                      string   `json:"id"`
+	DisplayName             string   `json:"displayName"`
+	Available               bool     `json:"available"`
+	UnavailableReason       string   `json:"unavailableReason,omitempty"`
+	CLIVersion              string   `json:"cliVersion,omitempty"`
+	SupportsModelSelection  bool     `json:"supportsModelSelection,omitempty"`
+	SupportsEffort          bool     `json:"supportsEffort,omitempty"`
+	SupportsEphemeralToggle bool     `json:"supportsEphemeralToggle,omitempty"`
+	DefaultModel            string   `json:"defaultModel,omitempty"`
+	AvailableModels         []string `json:"availableModels,omitempty"`
+}
+
+type HealthResponse struct {
+	OK                bool          `json:"ok"`
+	ProtocolVersion   string        `json:"protocolVersion"`
+	BridgeVersion     string        `json:"bridgeVersion"`
+	PairingAvailable  bool          `json:"pairingAvailable"`
+	PersistentPairing bool          `json:"persistentPairing"`
+	Adapters          []AdapterInfo `json:"adapters"`
 }
 
 type WorkspaceInfo struct {
