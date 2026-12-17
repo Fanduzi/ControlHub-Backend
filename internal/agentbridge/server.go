@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime"
 	"net"
 	"net/http"
@@ -41,6 +42,7 @@ type Config struct {
 	KeepaliveInterval    time.Duration
 	ApprovalTimeout      time.Duration
 	Now                  func() time.Time
+	Logf                 func(format string, args ...any)
 }
 
 type Server struct {
@@ -51,6 +53,8 @@ type Server struct {
 	sessions           *SessionManager
 	mcpBin             string
 	mcpEnvFile         string
+	logFn              func(format string, args ...any)
+	pairingRedactor    secretRedactor
 
 	mcpMu                sync.RWMutex
 	mcpConfig            MCPConfig
@@ -113,6 +117,16 @@ func NewServer(cfg Config) (*Server, error) {
 		}
 	}
 
+	logFn := cfg.Logf
+	if logFn == nil {
+		logFn = log.Printf
+	}
+	pairingRedactor := newSecretRedactor(auth.PairingCode())
+	sessionLogFn := func(format string, args ...any) {
+		msg := pairingRedactor.scrubString(fmt.Sprintf(format, args...))
+		logFn("%s", sanitizeLogValue(msg, 512))
+	}
+
 	sessions, err := NewSessionManager(SessionManagerConfig{
 		Runtimes:           cfg.Runtimes,
 		Workspaces:         workspaces,
@@ -121,6 +135,7 @@ func NewServer(cfg Config) (*Server, error) {
 		EventBufferSize:    cfg.EventBufferSize,
 		ApprovalTimeout:    cfg.ApprovalTimeout,
 		Now:                cfg.Now,
+		Logf:               sessionLogFn,
 		isAuthValid:        auth.IsValid,
 	})
 	if err != nil {
@@ -142,6 +157,8 @@ func NewServer(cfg Config) (*Server, error) {
 		sessions:             sessions,
 		mcpBin:               mcpBin,
 		mcpEnvFile:           mcpEnvFile,
+		logFn:                logFn,
+		pairingRedactor:      pairingRedactor,
 		mcpConfig:            mcpCfg,
 		mcpUnavailableReason: mcpUnavailableReason,
 		redactor:             newSecretRedactor(initialSecrets...),
@@ -177,6 +194,15 @@ func (s *Server) currentRedactor() secretRedactor {
 	red := s.redactor
 	s.mcpMu.RUnlock()
 	return red
+}
+
+func (s *Server) logf(format string, args ...any) {
+	if s == nil || s.logFn == nil {
+		return
+	}
+	msg := s.currentRedactor().scrubString(fmt.Sprintf(format, args...))
+	msg = s.pairingRedactor.scrubString(msg)
+	s.logFn("agentbridge: %s", sanitizeLogValue(msg, 512))
 }
 
 func (s *Server) resolveEffectiveMCPCommand(cfg MCPConfig) (string, bool) {
@@ -474,12 +500,16 @@ func (s *Server) handleConfigureMCP(w http.ResponseWriter, r *http.Request, _ st
 		AllowInsecureLoopback bool   `json:"allowInsecureLoopback"`
 	}
 	if status, code, msg := decodeJSONBody(w, r, MaxPairBodyBytes, &req); status != 0 {
+		s.logf("mcp configure rejected: status=%d code=%s", status, code)
 		s.writeError(w, status, code, msg)
 		return
 	}
 	reqRedactor := newSecretRedactor(req.PersonalToken, req.MCPURL)
 	resolved, ok, reason := ResolveMCPConfigWithEnv(s.mcpBin, req.MCPURL, req.PersonalToken, req.AllowInsecureLoopback)
 	if !ok {
+		_, binOK := CheckMCPBinaryAvailable(s.mcpBin)
+		reasonCode := ClassifyMCPUnavailableReason(req.MCPURL, req.PersonalToken, binOK, reason)
+		s.logf("mcp configure rejected: code=bad_request reason=%s", reasonCode)
 		s.writeError(w, http.StatusBadRequest, "bad_request", reqRedactor.scrubString(reason))
 		return
 	}
@@ -488,6 +518,7 @@ func (s *Server) handleConfigureMCP(w http.ResponseWriter, r *http.Request, _ st
 	if s.saveMCPEnvHook != nil {
 		if err := s.saveMCPEnvHook(); err != nil {
 			s.mcpMu.Unlock()
+			s.logf("mcp configure persistence failed: code=internal_error reason=%s", classifyRuntimeLogReason(err))
 			s.writeError(w, http.StatusInternalServerError, "internal_error", "failed to persist MCP configuration")
 			return
 		}
@@ -495,6 +526,7 @@ func (s *Server) handleConfigureMCP(w http.ResponseWriter, r *http.Request, _ st
 	if s.mcpEnvFile != "" {
 		if err := SaveMCPEnvFile(s.mcpEnvFile, resolved); err != nil {
 			s.mcpMu.Unlock()
+			s.logf("mcp configure persistence failed: code=internal_error reason=%s", classifyRuntimeLogReason(err))
 			s.writeError(w, http.StatusInternalServerError, "internal_error", "failed to persist MCP configuration")
 			return
 		}
@@ -506,6 +538,7 @@ func (s *Server) handleConfigureMCP(w http.ResponseWriter, r *http.Request, _ st
 	s.sessions.SetMCPConfig(resolved)
 	s.mcpMu.Unlock()
 
+	s.logf("mcp configured: tools=%d persisted=%t insecureLoopback=%t", ControlHubMCPToolCount, s.mcpEnvFile != "", resolved.AllowInsecureLoopback)
 	s.writeJSON(w, http.StatusOK, s.Capabilities())
 }
 
@@ -514,9 +547,11 @@ func (s *Server) handleDeleteMCP(w http.ResponseWriter, r *http.Request, _ strin
 		if _, err := io.Copy(io.Discard, http.MaxBytesReader(w, r.Body, MaxPairBodyBytes)); err != nil {
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {
+				s.logf("mcp delete rejected: status=%d code=payload_too_large", http.StatusRequestEntityTooLarge)
 				s.writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds maximum allowed size")
 				return
 			}
+			s.logf("mcp delete rejected: status=%d code=bad_request", http.StatusBadRequest)
 			s.writeError(w, http.StatusBadRequest, "bad_request", "failed to read request body")
 			return
 		}
@@ -535,9 +570,11 @@ func (s *Server) handleDeleteMCP(w http.ResponseWriter, r *http.Request, _ strin
 	s.mcpMu.Unlock()
 
 	if removeErr != nil {
+		s.logf("mcp cleared in memory; failed to remove persisted mcp.env: code=internal_error reason=%s", classifyRuntimeLogReason(removeErr))
 		s.writeError(w, http.StatusInternalServerError, "internal_error", "cleared MCP configuration in memory, but failed to remove persisted mcp.env; retry DELETE /v1/mcp/configure")
 		return
 	}
+	s.logf("mcp cleared: persistedRemoved=%t", s.mcpEnvFile != "")
 	s.writeJSON(w, http.StatusOK, s.Capabilities())
 }
 

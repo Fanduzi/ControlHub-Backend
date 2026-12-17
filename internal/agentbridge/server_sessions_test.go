@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -30,7 +31,11 @@ func (r *fakeRuntime) Available() (bool, string) {
 }
 func (r *fakeRuntime) StartSession(ctx context.Context, req SessionStartRequest, cb SessionCallbacks) (SessionHandle, error) {
 	if r.onStart != nil {
-		return r.onStart(ctx, req, cb)
+		h, err := r.onStart(ctx, req, cb)
+		if h == nil {
+			return nil, err
+		}
+		return h, err
 	}
 	return &fakeHandle{cb: cb, sessionID: req.SessionID}, nil
 }
@@ -932,7 +937,7 @@ func TestServerHealthRescanSessionOptionsAndPersistentPairingHTTP(t *testing.T) 
 
 	srv1, ts1 := makeServer("CHB-RESCANPERSISTTEST12345")
 
-	// 1. GET /v1/health exposes v1.16.0, persistentPairing=true, and adapters metadata.
+	// 1. GET /v1/health exposes v1.16.1, persistentPairing=true, and adapters metadata.
 	hResp, err := http.Get(ts1.URL + "/v1/health")
 	if err != nil {
 		t.Fatal(err)
@@ -942,7 +947,7 @@ func TestServerHealthRescanSessionOptionsAndPersistentPairingHTTP(t *testing.T) 
 		t.Fatal(err)
 	}
 	hResp.Body.Close()
-	if !health.OK || health.BridgeVersion != "v1.16.0" || !health.PersistentPairing || len(health.Adapters) != 1 || health.Adapters[0].Available {
+	if !health.OK || health.BridgeVersion != "v1.16.1" || !health.PersistentPairing || len(health.Adapters) != 1 || health.Adapters[0].Available {
 		t.Fatalf("unexpected /v1/health response: %+v", health)
 	}
 
@@ -1157,5 +1162,334 @@ func TestDeleteAuthSessionPersistentStoreFailureAndRecovery(t *testing.T) {
 	rRestart.Body.Close()
 	if rRestart.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("revoked token after restart = %d, want 401", rRestart.StatusCode)
+	}
+}
+
+func TestClassifyRuntimeLogReasonClosedSet(t *testing.T) {
+	var syntaxErr error
+	syntaxErr = json.Unmarshal([]byte("{"), &struct{}{})
+	var typeErr error
+	typeErr = json.Unmarshal([]byte(`{"id":123}`), &struct {
+		ID string `json:"id"`
+	}{})
+
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "deadline_exceeded", err: fmt.Errorf("wrapped: %w", context.DeadlineExceeded), want: "timeout"},
+		{name: "os_deadline_exceeded", err: fmt.Errorf("wrapped: %w", os.ErrDeadlineExceeded), want: "timeout"},
+		{name: "canceled", err: fmt.Errorf("wrapped: %w", context.Canceled), want: "canceled"},
+		{name: "transport_closed", err: fmt.Errorf("wrapped: %w", errTransportClosed), want: "transport_closed"},
+		{name: "session_closed", err: fmt.Errorf("wrapped: %w", ErrSessionClosed), want: "transport_closed"},
+		{name: "adapter_unavailable", err: fmt.Errorf("wrapped: %w", ErrAdapterUnavailable), want: "adapter_unavailable"},
+		{name: "rpc_protocol", err: fmt.Errorf("wrapped: %w", errRPCProtocol), want: "protocol_error"},
+		{name: "rpc_line_too_long", err: fmt.Errorf("wrapped: %w", errRPCLineTooLong), want: "protocol_error"},
+		{name: "json_syntax_error", err: fmt.Errorf("decode result: %w", syntaxErr), want: "protocol_error"},
+		{name: "json_type_error", err: fmt.Errorf("decode result: %w", typeErr), want: "protocol_error"},
+		{name: "bad_request", err: fmt.Errorf("wrapped: %w", ErrBadRequest), want: "invalid_request"},
+		{name: "runtime_rejected", err: fmt.Errorf("pi prompt failed: %w", errRuntimeRejected), want: "runtime_rejected"},
+		{name: "jsonrpc_error", err: fmt.Errorf("codex turn/start failed: %w", &rpcError{Code: -32603, Message: "echoed prompt text"}), want: "runtime_rejected"},
+		{name: "free_form_error", err: errors.New("arbitrary uncategorized runtime error"), want: "internal_error"},
+		{name: "nil_error", err: nil, want: "internal_error"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := classifyRuntimeLogReason(tc.err); got != tc.want {
+				t.Fatalf("classifyRuntimeLogReason(%v) = %q, want %q", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestServerDiagnosticLoggingRedactsSecretsPromptsAndCoversLifecycle(t *testing.T) {
+	fakeMCP, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		pairingCode     = "CHB-DIAGLOGSECRETPAIRCODE12"
+		secretToken     = "chmp_diag_log_secret_token_888777"
+		secretURL       = "https://secret-controlhub.internal:9443"
+		unknownAdapter  = "bearer-unknown-adapter-xyz"
+		shortPrompt     = "z!q"
+		partialPrompt   = "SELECT * FROM payroll_secrets WHERE ssn = '123-45-6789'"
+		tokenPromptTail = "prod_ledger_tail_99"
+		tokenPrompt     = "inspect " + secretToken + " on " + tokenPromptTail
+		timeoutPrompt   = "timeout_prompt_secret_marker"
+	)
+
+	var logMu sync.Mutex
+	var logLines []string
+	captureLog := func(format string, args ...any) {
+		logMu.Lock()
+		logLines = append(logLines, fmt.Sprintf(format, args...))
+		logMu.Unlock()
+	}
+	snapshotLogs := func() string {
+		logMu.Lock()
+		defer logMu.Unlock()
+		return strings.Join(logLines, "\n")
+	}
+
+	var mu sync.Mutex
+	failNextStart := true
+	turnAttempt := 0
+	var activeHandle *fakeHandle
+	rt := &fakeRuntime{
+		id:          "pi",
+		displayName: "Pi Coding Agent",
+		available:   true,
+		onStart: func(_ context.Context, req SessionStartRequest, cb SessionCallbacks) (*fakeHandle, error) {
+			mu.Lock()
+			shouldFail := failNextStart
+			failNextStart = false
+			mu.Unlock()
+			if shouldFail {
+				return nil, fmt.Errorf("pi get_state handshake failed: %w: raw_handshake_detail url=%s token=%s pair=%s",
+					errRuntimeRejected, secretURL, secretToken, pairingCode)
+			}
+			h := &fakeHandle{
+				cb:        cb,
+				sessionID: req.SessionID,
+				startTurnFn: func(_ context.Context, treq TurnStartRequest) (string, error) {
+					mu.Lock()
+					turnAttempt++
+					attempt := turnAttempt
+					mu.Unlock()
+					switch attempt {
+					case 1:
+						// Short 3-byte prompt echoed verbatim.
+						return "", fmt.Errorf("runtime echoed short prompt %s", treq.Prompt)
+					case 2:
+						// Partial prompt substring echoed.
+						return "", errors.New("rejected near payroll_secrets")
+					case 3:
+						// Token-bearing prompt echoed via JSON-RPC error (where token redaction would break full-prompt matching).
+						return "", fmt.Errorf("codex turn/start failed: %w", &rpcError{Code: -32000, Message: "echoed: " + treq.Prompt})
+					default:
+						// Timeout wrapping prompt text.
+						return "", fmt.Errorf("timed out on %s: %w", treq.Prompt, context.DeadlineExceeded)
+					}
+				},
+			}
+			mu.Lock()
+			activeHandle = h
+			mu.Unlock()
+			return h, nil
+		},
+	}
+
+	srv, err := NewServer(Config{
+		AllowedOrigins:    []string{"http://localhost:3000"},
+		Runtimes:          []Runtime{rt},
+		MCPBin:            fakeMCP,
+		PairingCode:       pairingCode,
+		PersistentPairing: true,
+		StateDir:          t.TempDir(),
+		Logf:              captureLog,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer func() {
+		_ = srv.Close(context.Background())
+		ts.Close()
+	}()
+
+	tok := pairTestBridge(t, ts.URL, pairingCode)
+
+	// 1. Unknown adapter logs adapter=unknown + bounded reason=invalid_request and never logs raw request adapter string.
+	rUnknown := bridgeHTTPReq(t, ts.URL, http.MethodPost, "/v1/sessions", tok,
+		`{"adapter":"`+unknownAdapter+`","action":"console_assistant","context":{"schema":"controlhub.agent-context/v1","kind":"page_assistant"}}`)
+	rUnknown.Body.Close()
+	if rUnknown.StatusCode != http.StatusBadRequest {
+		t.Fatalf("unknown adapter = %d, want 400", rUnknown.StatusCode)
+	}
+
+	// 2. Invalid MCP configure logs rejection with bounded reason without leaking secret token/URL.
+	rBadMCP := bridgeHTTPReq(t, ts.URL, http.MethodPost, "/v1/mcp/configure", tok,
+		`{"mcpUrl":"http://evil.example","personalToken":"`+secretToken+`","allowInsecureLoopback":true}`)
+	rBadMCP.Body.Close()
+	if rBadMCP.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bad mcp configure = %d, want 400", rBadMCP.StatusCode)
+	}
+
+	// 3. Valid MCP configure logs event without leaking secret token/URL.
+	rOKMCP := bridgeHTTPReq(t, ts.URL, http.MethodPost, "/v1/mcp/configure", tok,
+		`{"mcpUrl":"`+secretURL+`","personalToken":"`+secretToken+`","allowInsecureLoopback":false}`)
+	rOKMCP.Body.Close()
+	if rOKMCP.StatusCode != http.StatusOK {
+		t.Fatalf("valid mcp configure = %d, want 200", rOKMCP.StatusCode)
+	}
+
+	// 4. Session start failure logs known adapter + bounded reason without raw runtime error detail.
+	rFailSess := bridgeHTTPReq(t, ts.URL, http.MethodPost, "/v1/sessions", tok,
+		`{"adapter":"pi","action":"console_assistant","context":{"schema":"controlhub.agent-context/v1","kind":"page_assistant"}}`)
+	rFailSess.Body.Close()
+	if rFailSess.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("failing session start = %d, want 500", rFailSess.StatusCode)
+	}
+
+	// 5. Next session succeeds -> turn start fails for short (3-byte), partial, token-bearing, and timeout prompts.
+	rOKSess := bridgeHTTPReq(t, ts.URL, http.MethodPost, "/v1/sessions", tok,
+		`{"adapter":"pi","action":"console_assistant","context":{"schema":"controlhub.agent-context/v1","kind":"page_assistant"}}`)
+	var sessOut struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.NewDecoder(rOKSess.Body).Decode(&sessOut)
+	rOKSess.Body.Close()
+	if rOKSess.StatusCode != http.StatusCreated || sessOut.SessionID == "" {
+		t.Fatalf("session create = %d (%+v)", rOKSess.StatusCode, sessOut)
+	}
+
+	for _, prompt := range []string{shortPrompt, partialPrompt, tokenPrompt, timeoutPrompt} {
+		rFailTurn := bridgeHTTPReq(t, ts.URL, http.MethodPost, "/v1/sessions/"+sessOut.SessionID+"/turns", tok,
+			fmt.Sprintf(`{"prompt":%q}`, prompt))
+		rFailTurn.Body.Close()
+		if rFailTurn.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("failing turn start for %q = %d, want 500", prompt, rFailTurn.StatusCode)
+		}
+	}
+
+	// 6. Unexpected runtime exit logs session + adapter + reason=transport_closed.
+	mu.Lock()
+	h := activeHandle
+	mu.Unlock()
+	h.TriggerCrash()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(snapshotLogs(), "runtime process exited unexpectedly") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// 7. DELETE /v1/mcp/configure logs cleared event.
+	rDelMCP := bridgeHTTPReq(t, ts.URL, http.MethodDelete, "/v1/mcp/configure", tok, "")
+	rDelMCP.Body.Close()
+	if rDelMCP.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE /v1/mcp/configure = %d, want 200", rDelMCP.StatusCode)
+	}
+
+	logs := snapshotLogs()
+	for _, want := range []string{
+		"session start failed: adapter=unknown action=console_assistant code=bad_request reason=invalid_request",
+		"mcp configure rejected: code=bad_request reason=invalid_mcp_url",
+		"mcp configured: tools=36",
+		"session start failed: session=",
+		"adapter=pi action=console_assistant mcp=true code=internal_error reason=runtime_rejected",
+		"turn start failed: session=",
+		"adapter=pi turn=",
+		"reason=internal_error",
+		"reason=runtime_rejected",
+		"reason=timeout",
+		"runtime process exited unexpectedly: session=",
+		"reason=transport_closed",
+		"mcp cleared: persistedRemoved=true",
+	} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("diagnostic logs missing %q:\n%s", want, logs)
+		}
+	}
+	for _, forbidden := range []string{
+		pairingCode,
+		secretToken,
+		secretURL,
+		tok,
+		unknownAdapter,
+		"raw_handshake_detail",
+		"pi get_state handshake failed",
+		shortPrompt,
+		partialPrompt,
+		"payroll_secrets",
+		"123-45-6789",
+		tokenPrompt,
+		tokenPromptTail,
+		timeoutPrompt,
+	} {
+		if strings.Contains(logs, forbidden) {
+			t.Fatalf("diagnostic logs leaked sensitive/raw value %q:\n%s", forbidden, logs)
+		}
+	}
+}
+
+func TestServerRejectsDuplicateSubjectKeysOnSessionAndTurnContext(t *testing.T) {
+	rt := &fakeRuntime{id: "pi", displayName: "Pi Coding Agent", available: true}
+	srv, err := NewServer(Config{
+		AllowedOrigins: []string{"http://localhost:3000"},
+		Runtimes:       []Runtime{rt},
+		PairingCode:    "CHB-DUPSUBJECTTESTCODE1234",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer func() {
+		_ = srv.Close(context.Background())
+		ts.Close()
+	}()
+
+	tok := pairTestBridge(t, ts.URL, "CHB-DUPSUBJECTTESTCODE1234")
+
+	dupContexts := []struct {
+		name string
+		raw  string
+	}{
+		{name: "null_then_object", raw: `{"schema":"controlhub.agent-context/v1","kind":"page_assistant","subject":null,"subject":{}}`},
+		{name: "object_then_null", raw: `{"schema":"controlhub.agent-context/v1","kind":"page_assistant","subject":{},"subject":null}`},
+		{name: "case_folded_null_then_object", raw: `{"schema":"controlhub.agent-context/v1","kind":"page_assistant","Subject":null,"subject":{}}`},
+		{name: "secret_then_empty_object", raw: `{"schema":"controlhub.agent-context/v1","kind":"page_assistant","subject":{"password":"secret"},"subject":{}}`},
+	}
+
+	// 1. Session creation rejects duplicate top-level subject in both orders.
+	for _, tc := range dupContexts {
+		t.Run("session_create_"+tc.name, func(t *testing.T) {
+			resp := bridgeHTTPReq(t, ts.URL, http.MethodPost, "/v1/sessions", tok,
+				`{"adapter":"pi","action":"console_assistant","context":`+tc.raw+`}`)
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("POST /v1/sessions (%s) = %d body=%s, want 400", tc.name, resp.StatusCode, string(body))
+			}
+		})
+	}
+
+	// 2. Session creation accepts omitted subject.
+	rCreate := bridgeHTTPReq(t, ts.URL, http.MethodPost, "/v1/sessions", tok,
+		`{"adapter":"pi","action":"console_assistant","context":{"schema":"controlhub.agent-context/v1","kind":"page_assistant"}}`)
+	var created struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.NewDecoder(rCreate.Body).Decode(&created)
+	rCreate.Body.Close()
+	if rCreate.StatusCode != http.StatusCreated || created.SessionID == "" {
+		t.Fatalf("POST /v1/sessions omitted subject = %d (%+v), want 201", rCreate.StatusCode, created)
+	}
+
+	// 3. Turn context updates reject duplicate top-level subject in both orders.
+	for _, tc := range dupContexts {
+		t.Run("turn_update_"+tc.name, func(t *testing.T) {
+			resp := bridgeHTTPReq(t, ts.URL, http.MethodPost, "/v1/sessions/"+created.SessionID+"/turns", tok,
+				`{"prompt":"explain page","context":`+tc.raw+`}`)
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("POST /v1/sessions/{id}/turns (%s) = %d body=%s, want 400", tc.name, resp.StatusCode, string(body))
+			}
+		})
+	}
+
+	// 4. Turn context update accepts omitted subject.
+	rTurnOK := bridgeHTTPReq(t, ts.URL, http.MethodPost, "/v1/sessions/"+created.SessionID+"/turns", tok,
+		`{"prompt":"explain page","context":{"schema":"controlhub.agent-context/v1","kind":"page_assistant"}}`)
+	turnBody, _ := io.ReadAll(rTurnOK.Body)
+	rTurnOK.Body.Close()
+	if rTurnOK.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST /v1/sessions/{id}/turns omitted subject = %d body=%s, want 202", rTurnOK.StatusCode, string(turnBody))
 	}
 }

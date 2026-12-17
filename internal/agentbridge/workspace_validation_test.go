@@ -112,6 +112,13 @@ func TestValidateActionAndContextEnvelope(t *testing.T) {
 		{ActionTopologyQA, `{"schema":"controlhub.agent-context/v1","kind":"topology","subject":{"displayName":"orders-api"}}`},
 		{ActionTopologyQA, `{"schema":"controlhub.agent-context/v1","kind":"topology","rootResourceId":0}`},
 		{ActionTopologyQA, `{"schema":"controlhub.agent-context/v1","kind":"topology","subject":{"rootResourceId":-5}}`},
+		{ActionTopologyQA, `{"schema":"controlhub.agent-context/v1","kind":"topology","subject":null}`},
+		{ActionTopologyQA, `{"schema":"controlhub.agent-context/v1","kind":"topology","subject":null,"subject":{"rootResourceId":42}}`},
+		{ActionTopologyQA, `{"schema":"controlhub.agent-context/v1","kind":"topology","subject":{"rootResourceId":42},"subject":null}`},
+		{ActionIncidentTriage, `{"schema":"controlhub.agent-context/v1","kind":"incident","subject":null}`},
+		{ActionIncidentTriage, `{"schema":"controlhub.agent-context/v1","kind":"incident","subject":null,"subject":{"incidentId":9}}`},
+		{ActionQueryAssist, `{"schema":"controlhub.agent-context/v1","kind":"query_error","subject":null}`},
+		{ActionQueryAssist, `{"schema":"controlhub.agent-context/v1","kind":"query_error","subject":null,"subject":{}}`},
 		{ActionInvestigationDraft, `[]`},
 	}
 	for _, tc := range invalidCases {

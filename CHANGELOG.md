@@ -4,6 +4,18 @@ All notable changes to ControlHub Backend are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.16.1] - 2026-12-17
+
+### Fixed
+- **Pi Coding Agent + MCP Live Startup Timeout & Stdout Isolation (`controlhub-agent-bridge v1.16.1`)**:
+  - Sanitized ephemeral `settings.json` staging (`stagePiSanitizedSettingsFile`) when preparing `controlhub-pi-agent-*` `--agent-dir` workspaces, stripping resource-package loading fields (`packages`, `extensions`, `skills`, `prompts`, `themes`) while preserving provider/model/thinking/theme/API-key settings under strict `0600` (`O_CREATE|O_EXCL|O_WRONLY`, bounded size) permissions so `pi --mode rpc --no-session --agent-dir <tmp>` no longer runs `npm install` or `git clone` (~19s startup timeout + stdout JSON-RPC corruption) on session start.
+  - Updated `PiRPCAdapter.buildSpawnArgs` to pass `--no-extensions` (with `--extension builtin:mcp` whenever `--agent-dir` is active so Pi's built-in `mcp.json` support stays 100% enabled), `--no-skills`, `--no-prompt-templates`, and `--no-themes` in ephemeral `--agent-dir` and ephemeral workspace sessions (never passing `--no-mcp`), bringing live `pi 1.10.0` `get_state` startup down to ~0.16s with zero stdout pollution.
+- **Secret-Redacted Diagnostic Logging in `controlhub-agent-bridge`**:
+  - Added concise, secret-redacted stderr diagnostic logging (wired via optional `agentbridge.Config.Logf` / `SessionManagerConfig.Logf`, defaulting to `log.Printf`, and bound to `stderr` in `cmd/controlhub-agent-bridge`) for session start failures, turn start/execution failures, unexpected runtime exits, and MCP configure/delete events while scrubbing tokens, secret URLs, pairing codes, and user prompts.
+- **Strict Null-Subject Rejection in Agent Context Validation (`v1.13.1` P2 #8)**:
+  - Rejected explicit JSON `"subject": null` in `ValidateContextEnvelope` (including `page_assistant`, matching `topology` and `incident`) while preserving optional omitted `subject`.
+- **Release Packaging (`1.16.1`)**: Zero new database migrations (schema stays at `69`); updated OpenAPI (`1.16.1`, zero new error codes; 214 total), Helm chart, Compose, systemd, `opscli`, `ddl-runner`, `webhook`/`scheduler`, `netprobe`, and `agentbridge` release pins to `1.16.1` with zero new `go.mod` dependencies.
+
 ## [1.16.0] - 2026-12-17
 
 ### Added

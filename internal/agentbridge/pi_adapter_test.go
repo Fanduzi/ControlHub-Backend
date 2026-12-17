@@ -224,6 +224,16 @@ func TestHelperFakePiRPC(t *testing.T) {
 							_, _ = fmt.Fprintln(os.Stdout, `{"type":"agent_settled","aborted":false}`)
 						}
 
+					case "reject_prompt":
+						rawResp, _ := json.Marshal(map[string]any{
+							"id":      cmd.ID,
+							"type":    "response",
+							"command": "prompt",
+							"success": false,
+							"error":   "echoed prompt: " + cmd.Message,
+						})
+						_, _ = os.Stdout.Write(append(rawResp, '\n'))
+
 					case "delayed_ack":
 						// Do not immediately acknowledge prompt (simulates slow preflight/compaction);
 						// keep reading stdin so abort can still be observed and logged.
@@ -964,6 +974,16 @@ func TestPiAdapterNativeMCPIsolatedAgentDirAndCleanup(t *testing.T) {
 		_ = handle.Close(context.Background())
 		t.Fatalf("ephemeral workspace with MCP must keep --no-builtin-tools: %v", dump.Args)
 	}
+	for _, want := range []string{"--no-extensions", "--extension", "builtin:mcp", "--no-skills", "--no-prompt-templates", "--no-themes"} {
+		if !slices.Contains(dump.Args, want) {
+			_ = handle.Close(context.Background())
+			t.Fatalf("ephemeral agent-dir spawn args missing %q: %v", want, dump.Args)
+		}
+	}
+	if slices.Contains(dump.Args, "--no-mcp") {
+		_ = handle.Close(context.Background())
+		t.Fatalf("spawn args must never disable native MCP with --no-mcp: %v", dump.Args)
+	}
 	if runtime.GOOS != "windows" && dump.AgentDirPerm != 0o700 {
 		_ = handle.Close(context.Background())
 		t.Fatalf("ephemeral --agent-dir perm = %o, want 0700", dump.AgentDirPerm)
@@ -1350,6 +1370,193 @@ func TestPiAdapterEphemeralAgentDirSymlinkFallbackAndErrorCleanup(t *testing.T) 
 					t.Fatalf("temp dir leaked after I/O error: %v", entries)
 				}
 			})
+		}
+	})
+}
+
+func TestPiAdapterSanitizesSettingsAndBuildSpawnArgs(t *testing.T) {
+	t.Run("strips_resource_package_keys_while_preserving_provider_model_and_auth_defaults", func(t *testing.T) {
+		baseDir := t.TempDir()
+		origSettings := []byte(`{
+  "packages": ["npm:foo", "git:bar"],
+  "extensions": ["/tmp/custom-ext.ts"],
+  "skills": ["/tmp/skills"],
+  "prompts": ["/tmp/prompts"],
+  "themes": ["/tmp/custom-theme.json"],
+  "defaultProvider": "openai",
+  "defaultModel": "gpt-5",
+  "defaultThinkingLevel": "high",
+  "thinking": "medium",
+  "theme": "dark",
+  "apiKeys": {
+    "openai": "sk-preserve-test"
+  }
+}
+`)
+		baseSettingsPath := filepath.Join(baseDir, "settings.json")
+		if err := os.WriteFile(baseSettingsPath, origSettings, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		iso, err := newMCPIsolation()
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir, err := preparePiEphemeralAgentDirWith(baseDir, MCPConfig{
+			Command:               "/usr/local/bin/controlhub-mcp",
+			URL:                   "http://127.0.0.1:18780",
+			PersonalToken:         "chmp_pi_sanitize_settings_test",
+			AllowInsecureLoopback: true,
+		}, iso, os.Symlink)
+		if err != nil {
+			t.Fatalf("preparePiEphemeralAgentDirWith: %v", err)
+		}
+		defer func() { _ = os.RemoveAll(dir) }()
+
+		stagedPath := filepath.Join(dir, "settings.json")
+		info, err := os.Lstat(stagedPath)
+		if err != nil {
+			t.Fatalf("lstat staged settings.json: %v", err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			t.Fatalf("staged settings.json must be a regular file, got mode=%v", info.Mode())
+		}
+		if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+			t.Fatalf("staged settings.json perm = %o, want 0600", info.Mode().Perm())
+		}
+
+		stagedRaw, err := os.ReadFile(stagedPath)
+		if err != nil {
+			t.Fatalf("read staged settings.json: %v", err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(stagedRaw, &doc); err != nil {
+			t.Fatalf("unmarshal staged settings.json: %v\n%s", err, string(stagedRaw))
+		}
+		for _, strippedKey := range []string{"packages", "extensions", "skills", "prompts", "themes"} {
+			if _, exists := doc[strippedKey]; exists {
+				t.Errorf("staged settings.json must strip %q, got:\n%s", strippedKey, string(stagedRaw))
+			}
+		}
+		if doc["defaultProvider"] != "openai" || doc["defaultModel"] != "gpt-5" || doc["defaultThinkingLevel"] != "high" || doc["thinking"] != "medium" || doc["theme"] != "dark" {
+			t.Fatalf("staged settings.json lost preserved defaults: %+v", doc)
+		}
+		apiKeys, ok := doc["apiKeys"].(map[string]any)
+		if !ok || apiKeys["openai"] != "sk-preserve-test" {
+			t.Fatalf("staged settings.json lost apiKeys: %+v", doc["apiKeys"])
+		}
+
+		// Base settings.json must stay byte-for-byte untouched.
+		baseAfter, err := os.ReadFile(baseSettingsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(baseAfter, origSettings) {
+			t.Fatal("base settings.json was mutated during staging")
+		}
+	})
+
+	t.Run("bom_and_non_object_or_invalid_settings_fallbacks", func(t *testing.T) {
+		bomInput := append([]byte{0xef, 0xbb, 0xbf}, []byte(`{"packages":["npm:foo"],"defaultModel":"gpt-5"}`)...)
+		bomOut := sanitizePiSettingsJSON(bomInput)
+		var bomDoc map[string]any
+		if err := json.Unmarshal(bomOut, &bomDoc); err != nil {
+			t.Fatalf("BOM-prefixed settings sanitize failed: %v (%q)", err, string(bomOut))
+		}
+		if _, exists := bomDoc["packages"]; exists || bomDoc["defaultModel"] != "gpt-5" {
+			t.Fatalf("unexpected BOM-prefixed sanitized doc: %+v", bomDoc)
+		}
+
+		for name, raw := range map[string][]byte{
+			"invalid_json": []byte(`{not valid json`),
+			"json_array":   []byte(`["a","b"]`),
+			"json_null":    []byte(`null`),
+		} {
+			if got := sanitizePiSettingsJSON(raw); !bytes.Equal(got, raw) {
+				t.Errorf("%s: got %q, want original fallback %q", name, string(got), string(raw))
+			}
+		}
+	})
+
+	t.Run("bad_init_and_prompt_rejection_use_bounded_sentinel_without_raw_error_text", func(t *testing.T) {
+		wsDir := canonicalTempDir(t)
+		rtBadInit := newFakePiRuntime(t, "bad_init")
+		_, err := rtBadInit.StartSession(context.Background(), SessionStartRequest{
+			SessionID:          "sess_pi_bad_init",
+			WorkspaceDir:       wsDir,
+			EphemeralWorkspace: true,
+			Action:             ActionConsoleAssistant,
+		}, CallbackFuncs{})
+		if !errors.Is(err, errRuntimeRejected) {
+			t.Fatalf("bad_init StartSession err = %v, want errRuntimeRejected", err)
+		}
+		if strings.Contains(err.Error(), "init failed") {
+			t.Fatalf("bad_init StartSession err leaked raw runtime error text: %v", err)
+		}
+
+		rtRejectPrompt := newFakePiRuntime(t, "reject_prompt")
+		handle, err := rtRejectPrompt.StartSession(context.Background(), SessionStartRequest{
+			SessionID:          "sess_pi_reject_prompt",
+			WorkspaceDir:       wsDir,
+			EphemeralWorkspace: true,
+			Action:             ActionConsoleAssistant,
+		}, CallbackFuncs{})
+		if err != nil {
+			t.Fatalf("reject_prompt StartSession: %v", err)
+		}
+		defer handle.Close(context.Background())
+
+		_, err = handle.StartTurn(context.Background(), TurnStartRequest{TurnID: "turn_reject_1", Prompt: "z!q"})
+		if !errors.Is(err, errRuntimeRejected) {
+			t.Fatalf("reject_prompt StartTurn err = %v, want errRuntimeRejected", err)
+		}
+		if strings.Contains(err.Error(), "z!q") || strings.Contains(err.Error(), "echoed prompt") {
+			t.Fatalf("reject_prompt StartTurn err leaked raw runtime prompt echo: %v", err)
+		}
+	})
+
+	t.Run("buildSpawnArgs_disables_resource_discovery_while_keeping_mcp_enabled", func(t *testing.T) {
+		rt := NewPiRuntime(PiRuntimeConfig{Binary: "pi"})
+
+		// 1. Ephemeral workspace + MCP agent-dir: disables extensions/skills/prompts/themes, re-enables builtin:mcp, keeps --no-builtin-tools, never passes --no-mcp.
+		argsEphMCP := rt.buildSpawnArgs(true, "/tmp/controlhub-pi-agent-123", "openai/gpt-5", "high")
+		for _, want := range []string{"--mode", "rpc", "--no-session", "--agent-dir", "/tmp/controlhub-pi-agent-123", "--no-extensions", "--extension", "builtin:mcp", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-builtin-tools", "--model", "openai/gpt-5", "--thinking", "high"} {
+			if !slices.Contains(argsEphMCP, want) {
+				t.Errorf("argsEphMCP missing %q: %v", want, argsEphMCP)
+			}
+		}
+		if slices.Contains(argsEphMCP, "--no-mcp") {
+			t.Errorf("argsEphMCP must not contain --no-mcp: %v", argsEphMCP)
+		}
+
+		// 2. Authorized workspace + MCP agent-dir: disables extensions/skills/prompts/themes + re-enables builtin:mcp, omits --no-builtin-tools and --no-mcp.
+		argsWsMCP := rt.buildSpawnArgs(false, "/tmp/controlhub-pi-agent-456", "", "")
+		for _, want := range []string{"--agent-dir", "/tmp/controlhub-pi-agent-456", "--no-extensions", "--extension", "builtin:mcp", "--no-skills", "--no-prompt-templates", "--no-themes"} {
+			if !slices.Contains(argsWsMCP, want) {
+				t.Errorf("argsWsMCP missing %q: %v", want, argsWsMCP)
+			}
+		}
+		if slices.Contains(argsWsMCP, "--no-builtin-tools") || slices.Contains(argsWsMCP, "--no-mcp") {
+			t.Errorf("argsWsMCP must not contain --no-builtin-tools or --no-mcp: %v", argsWsMCP)
+		}
+
+		// 3. Ephemeral workspace without MCP: disables extensions/skills/prompts/themes + --no-builtin-tools, omits --extension and --no-mcp.
+		argsEphNoMCP := rt.buildSpawnArgs(true, "", "", "")
+		for _, want := range []string{"--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-builtin-tools"} {
+			if !slices.Contains(argsEphNoMCP, want) {
+				t.Errorf("argsEphNoMCP missing %q: %v", want, argsEphNoMCP)
+			}
+		}
+		if slices.Contains(argsEphNoMCP, "--extension") || slices.Contains(argsEphNoMCP, "--no-mcp") {
+			t.Errorf("argsEphNoMCP must not contain --extension or --no-mcp: %v", argsEphNoMCP)
+		}
+
+		// 4. Authorized workspace without MCP: preserves normal Pi args.
+		argsWsNoMCP := rt.buildSpawnArgs(false, "", "", "")
+		for _, forbid := range []string{"--no-extensions", "--extension", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-builtin-tools", "--no-mcp"} {
+			if slices.Contains(argsWsNoMCP, forbid) {
+				t.Errorf("argsWsNoMCP must not contain %q: %v", forbid, argsWsNoMCP)
+			}
 		}
 	})
 }

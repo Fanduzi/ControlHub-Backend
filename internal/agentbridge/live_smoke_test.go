@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -169,4 +170,51 @@ func TestLivePiRPCHandshakeSmoke(t *testing.T) {
 	if err := handle.Close(context.Background()); err != nil {
 		t.Fatalf("live pi Close failed: %v", err)
 	}
+
+	// Verify ephemeral --agent-dir with sanitized ~/.pi/agent/settings.json + mcp.json
+	// completes get_state cleanly in < 3s with zero npm/git package-install noise.
+	fakeMCP := filepath.Join(t.TempDir(), "noop-mcp.sh")
+	if err := os.WriteFile(fakeMCP, []byte("#!/bin/sh\nexec cat >/dev/null\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mcpStart := time.Now()
+	mcpCtx, mcpCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer mcpCancel()
+	mcpHandle, err := rt.StartSession(mcpCtx, SessionStartRequest{
+		SessionID:          "sess_live_pi_mcp_smoke",
+		WorkspaceDir:       liveCanonicalTempDir(t),
+		EphemeralWorkspace: true,
+		Action:             ActionConsoleAssistant,
+		Context:            json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"page_assistant"}`),
+		MCPConfig: MCPConfig{
+			Command:               fakeMCP,
+			URL:                   "http://127.0.0.1:18780",
+			PersonalToken:         "chmp_live_pi_smoke_test_token",
+			AllowInsecureLoopback: true,
+		},
+	}, CallbackFuncs{})
+	elapsed := time.Since(mcpStart)
+	if err != nil {
+		t.Fatalf("live pi MCP StartSession failed after %s: %v", elapsed, err)
+	}
+	piH := mcpHandle.(*piSessionHandle)
+	if err := mcpHandle.Close(context.Background()); err != nil {
+		t.Fatalf("live pi MCP Close failed: %v", err)
+	}
+	if elapsed >= 3*time.Second {
+		t.Fatalf("live pi MCP get_state took %s, want < 3s", elapsed)
+	}
+	if stderr := piH.Stderr(); containsPackageInstallNoise(stderr) {
+		t.Fatalf("live pi MCP stderr contained unexpected package install noise: %q", stderr)
+	}
+	t.Logf("live pi MCP get_state handshake completed cleanly in %s", elapsed)
+}
+
+func containsPackageInstallNoise(s string) bool {
+	for _, needle := range []string{"added ", "packages in", "Cloning into"} {
+		if strings.Contains(s, needle) {
+			return true
+		}
+	}
+	return false
 }

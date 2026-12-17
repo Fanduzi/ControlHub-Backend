@@ -27,6 +27,7 @@ func TestConsoleAssistantActionAndPageAssistantValidationAndInstructions(t *test
 	validEnvs := []string{
 		`{"schema":"controlhub.agent-context/v1","kind":"page_assistant"}`,
 		`{"schema":"controlhub.agent-context/v1","kind":"page_assistant","path":"/query","environment":{"id":1},"subject":{"pageTitle":"Query Workbench","environmentName":"staging","summary":"Inspecting slow SQL"}}`,
+		`{"schema":"controlhub.agent-context/v1","kind":"page_assistant","subject":{"subject":"nested-ok"}}`,
 	}
 	for _, raw := range validEnvs {
 		if err := ValidateContextEnvelope(ActionConsoleAssistant, json.RawMessage(raw)); err != nil {
@@ -42,6 +43,15 @@ func TestConsoleAssistantActionAndPageAssistantValidationAndInstructions(t *test
 		{"wrong action for page_assistant", ActionQueryAssist, `{"schema":"controlhub.agent-context/v1","kind":"page_assistant"}`},
 		{"wrong kind for console_assistant", ActionConsoleAssistant, `{"schema":"controlhub.agent-context/v1","kind":"topology","rootResourceId":1}`},
 		{"non-object subject", ActionConsoleAssistant, `{"schema":"controlhub.agent-context/v1","kind":"page_assistant","subject":["a"]}`},
+		{"explicit null subject", ActionConsoleAssistant, `{"schema":"controlhub.agent-context/v1","kind":"page_assistant","subject":null}`},
+		{"duplicate key null last", ActionConsoleAssistant, `{"schema":"controlhub.agent-context/v1","kind":"page_assistant","subject":{},"subject":null}`},
+		{"duplicate key null first", ActionConsoleAssistant, `{"schema":"controlhub.agent-context/v1","kind":"page_assistant","subject":null,"subject":{}}`},
+		{"duplicate key secret before null", ActionConsoleAssistant, `{"schema":"controlhub.agent-context/v1","kind":"page_assistant","subject":{"password":"secret"},"subject":null}`},
+		{"duplicate key secret before empty object", ActionConsoleAssistant, `{"schema":"controlhub.agent-context/v1","kind":"page_assistant","subject":{"password":"secret"},"subject":{}}`},
+		{"duplicate key case-folded Subject before subject", ActionConsoleAssistant, `{"schema":"controlhub.agent-context/v1","kind":"page_assistant","Subject":null,"subject":{}}`},
+		{"duplicate key case-folded SUBJECT after subject", ActionConsoleAssistant, `{"schema":"controlhub.agent-context/v1","kind":"page_assistant","subject":{},"SUBJECT":null}`},
+		{"duplicate key unicode escaped subject", ActionConsoleAssistant, `{"schema":"controlhub.agent-context/v1","kind":"page_assistant","\u0073ubject":null,"subject":{}}`},
+		{"duplicate key unicode folded long-s subject", ActionConsoleAssistant, `{"schema":"controlhub.agent-context/v1","kind":"page_assistant","\u017fubject":null,"subject":{}}`},
 		{"password field in subject", ActionConsoleAssistant, `{"schema":"controlhub.agent-context/v1","kind":"page_assistant","subject":{"password":"secret"}}`},
 		{"dsn field in subject", ActionConsoleAssistant, `{"schema":"controlhub.agent-context/v1","kind":"page_assistant","subject":{"dsn":"mysql://root:pw@host/db"}}`},
 		{"nested personalToken in subject", ActionConsoleAssistant, `{"schema":"controlhub.agent-context/v1","kind":"page_assistant","subject":{"meta":{"personal_token":"chmp_abc"}}}`},
@@ -49,8 +59,9 @@ func TestConsoleAssistantActionAndPageAssistantValidationAndInstructions(t *test
 	}
 	for _, tc := range invalidCases {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := ValidateContextEnvelope(tc.action, json.RawMessage(tc.raw)); err == nil {
-				t.Fatalf("expected error for %s", tc.name)
+			err := ValidateContextEnvelope(tc.action, json.RawMessage(tc.raw))
+			if !errors.Is(err, ErrBadRequest) {
+				t.Fatalf("expected ErrBadRequest for %s, got %v", tc.name, err)
 			}
 		})
 	}
