@@ -15,16 +15,27 @@ import (
 // RawPGTableMaintenance holds raw read-only statistics from pg_stat_user_tables
 // before deterministic severity classification and SQL generation.
 type RawPGTableMaintenance struct {
-	SchemaName       string
-	TableName        string
-	LiveTuples       uint64
-	DeadTuples       uint64
-	TableSizeBytes   uint64
-	SeqScan          uint64
-	IdxScan          uint64
-	LastVacuumAt     *time.Time
-	LastAutovacuumAt *time.Time
-	LastAnalyzeAt    *time.Time
+	SchemaName            string
+	TableName             string
+	LiveTuples            uint64
+	DeadTuples            uint64
+	TableSizeBytes        uint64
+	SeqScan               uint64
+	IdxScan               uint64
+	LastVacuumAt          *time.Time
+	LastAutovacuumAt      *time.Time
+	LastAnalyzeAt         *time.Time
+	HasPrimaryOrUniqueKey bool
+}
+
+// RawPGXIDHealth holds raw read-only cluster-wide XID/MultiXact age metrics and
+// top per-table freeze-age rows before deterministic classification.
+type RawPGXIDHealth struct {
+	XIDAge             uint64
+	XIDFreezeMaxAge    uint64
+	MXIDAge            uint64
+	MXIDFreezeMaxAge   uint64
+	TopFreezeAgeTables []model.DBDiagPGFreezeAgeTableItem
 }
 
 // RawPGUnusedIndex holds raw read-only statistics from pg_stat_user_indexes
@@ -59,6 +70,8 @@ type PGMaintenanceAdvisorResult struct {
 	Tables              []RawPGTableMaintenance
 	UnusedIndexes       []RawPGUnusedIndex
 	SeqScanHotspots     []RawPGSeqScanHotspot
+	XIDHealth           *RawPGXIDHealth
+	IdleInTx            *model.PGIdleInTxSummary
 }
 
 const (
@@ -74,7 +87,30 @@ const (
 		       GREATEST(COALESCE(s.idx_scan, 0), 0)::bigint,
 		       s.last_vacuum,
 		       s.last_autovacuum,
-		       GREATEST(s.last_analyze, s.last_autoanalyze)
+		       GREATEST(s.last_analyze, s.last_autoanalyze),
+		       EXISTS (
+		           SELECT 1
+		           FROM pg_catalog.pg_index i
+		           WHERE i.indrelid = s.relid
+		             AND i.indisvalid
+		             AND i.indisready
+		             AND i.indpred IS NULL
+		             AND (
+		                 i.indisprimary
+		                 OR (
+		                     i.indisunique
+		                     AND i.indnatts > 0
+		                     AND NOT EXISTS (
+		                         SELECT 1
+		                         FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
+		                         LEFT JOIN pg_catalog.pg_attribute a
+		                           ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+		                         WHERE k.ord <= i.indnkeyatts
+		                           AND (k.attnum <= 0 OR a.attnum IS NULL OR NOT a.attnotnull OR a.attisdropped)
+		                     )
+		                 )
+		             )
+		       )
 		FROM pg_catalog.pg_stat_user_tables s
 		WHERE COALESCE(s.schemaname::text, '') NOT IN ('pg_catalog', 'information_schema')
 		  AND NOT pg_catalog.starts_with(COALESCE(s.schemaname::text, ''), 'pg_toast')
@@ -223,12 +259,24 @@ func (c *PGCollector) CollectPGMaintenanceAdvisor(
 		}
 	}
 
+	xidHealth, err := collectPGXIDHealthTx(ctx, tx)
+	if err != nil || ctx.Err() != nil {
+		return PGMaintenanceAdvisorResult{}, ErrTargetUnreachable
+	}
+
+	idleInTx, err := collectPGIdleInTxTx(ctx, tx)
+	if err != nil || ctx.Err() != nil {
+		return PGMaintenanceAdvisorResult{}, ErrTargetUnreachable
+	}
+
 	return PGMaintenanceAdvisorResult{
 		CollectedAt:         now,
 		TrackCountsDisabled: !trackCountsOn,
 		Tables:              tables,
 		UnusedIndexes:       unusedIndexes,
 		SeqScanHotspots:     seqScanHotspots,
+		XIDHealth:           xidHealth,
+		IdleInTx:            idleInTx,
 	}, nil
 }
 
@@ -280,22 +328,25 @@ func collectPGTableMaintenanceTx(ctx context.Context, tx pgx.Tx) ([]RawPGTableMa
 			schemaName, tableName                string
 			live, dead, sizeBytes, seqSc, idxSc  int64
 			lastVac, lastAutoVac, lastAnalyzeVal sql.NullTime
+			hasPKOrUnique                        bool
 		)
 		if scanErr := rows.Scan(
 			&schemaName, &tableName,
 			&live, &dead, &sizeBytes, &seqSc, &idxSc,
 			&lastVac, &lastAutoVac, &lastAnalyzeVal,
+			&hasPKOrUnique,
 		); scanErr != nil {
 			return nil, scanErr
 		}
 		item := RawPGTableMaintenance{
-			SchemaName:     clampPGIdentLen(schemaName),
-			TableName:      clampPGIdentLen(tableName),
-			LiveTuples:     nonNegUint64(live),
-			DeadTuples:     nonNegUint64(dead),
-			TableSizeBytes: nonNegUint64(sizeBytes),
-			SeqScan:        nonNegUint64(seqSc),
-			IdxScan:        nonNegUint64(idxSc),
+			SchemaName:            clampPGIdentLen(schemaName),
+			TableName:             clampPGIdentLen(tableName),
+			LiveTuples:            nonNegUint64(live),
+			DeadTuples:            nonNegUint64(dead),
+			TableSizeBytes:        nonNegUint64(sizeBytes),
+			SeqScan:               nonNegUint64(seqSc),
+			IdxScan:               nonNegUint64(idxSc),
+			HasPrimaryOrUniqueKey: hasPKOrUnique,
 		}
 		if lastVac.Valid {
 			ts := lastVac.Time.UTC()
@@ -421,6 +472,83 @@ func collectPGSeqScanHotspotsTx(ctx context.Context, tx pgx.Tx) ([]RawPGSeqScanH
 	return out, nil
 }
 
+func collectPGXIDHealthTx(ctx context.Context, tx pgx.Tx) (*RawPGXIDHealth, error) {
+	sub, err := tx.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = sub.Rollback(context.Background()) }()
+
+	out := &RawPGXIDHealth{
+		XIDFreezeMaxAge:    200000000,
+		MXIDFreezeMaxAge:   400000000,
+		TopFreezeAgeTables: []model.DBDiagPGFreezeAgeTableItem{},
+	}
+
+	var xidAge, xidFreezeMax, mxidAge, mxidFreezeMax int64
+	if qErr := sub.QueryRow(ctx, `
+		SELECT COALESCE(MAX(CASE WHEN datfrozenxid::text <> '0' THEN GREATEST(pg_catalog.age(datfrozenxid)::bigint, 0) ELSE 0 END), 0)::bigint,
+		       pg_catalog.current_setting('autovacuum_freeze_max_age')::bigint,
+		       COALESCE(MAX(CASE WHEN datminmxid::text <> '0' THEN GREATEST(pg_catalog.mxid_age(datminmxid)::bigint, 0) ELSE 0 END), 0)::bigint,
+		       pg_catalog.current_setting('autovacuum_multixact_freeze_max_age')::bigint
+		FROM pg_catalog.pg_database
+		WHERE datallowconn
+	`).Scan(&xidAge, &xidFreezeMax, &mxidAge, &mxidFreezeMax); qErr != nil {
+		if ctx.Err() != nil || isPGTransportOrTimeoutError(qErr) {
+			return nil, qErr
+		}
+		if isPGPermissionDenied(qErr) {
+			return out, nil
+		}
+		return out, nil
+	}
+	out.XIDAge = nonNegUint64(xidAge)
+	if xidFreezeMax > 0 {
+		out.XIDFreezeMaxAge = uint64(xidFreezeMax)
+	}
+	out.MXIDAge = nonNegUint64(mxidAge)
+	if mxidFreezeMax > 0 {
+		out.MXIDFreezeMaxAge = uint64(mxidFreezeMax)
+	}
+
+	tbls, tErr := collectPGTopFreezeAgeTables(ctx, sub)
+	if tErr != nil {
+		if ctx.Err() != nil || isPGTransportOrTimeoutError(tErr) {
+			return nil, tErr
+		}
+	} else if tbls != nil {
+		out.TopFreezeAgeTables = tbls
+	}
+
+	if err := sub.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func collectPGIdleInTxTx(ctx context.Context, tx pgx.Tx) (*model.PGIdleInTxSummary, error) {
+	sub, err := tx.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = sub.Rollback(context.Background()) }()
+
+	summary, qErr := CollectPGIdleInTx(ctx, sub, true)
+	if qErr != nil {
+		if ctx.Err() != nil || isPGTransportOrTimeoutError(qErr) {
+			return nil, qErr
+		}
+		return &model.PGIdleInTxSummary{
+			Status:   model.DBDiagStatusHealthy,
+			Sessions: []model.PGIdleInTxSessionItem{},
+		}, nil
+	}
+	if err := sub.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return summary, nil
+}
+
 // EvaluatePGMaintenanceAdvisor deterministically classifies table bloat and
 // autovacuum health, filters/quotes unused indexes and sequential-scan
 // hotspots, enforces top-N caps, and aggregates summary counts.
@@ -458,21 +586,32 @@ func EvaluatePGMaintenanceAdvisor(
 				raw.LastAnalyzeAt,
 			)
 		}
+		repackEligible := false
+		repackTarget := ""
+		if !res.TrackCountsDisabled && model.IsPGRepackEligible(raw.HasPrimaryOrUniqueKey, raw.DeadTuples, ratioPct, raw.TableSizeBytes) {
+			if target, ok := model.FormatPGRepackTarget(raw.SchemaName, raw.TableName); ok {
+				repackEligible = true
+				repackTarget = target
+			}
+		}
 		tables = append(tables, model.PGTableMaintenanceItem{
-			SchemaName:        raw.SchemaName,
-			TableName:         raw.TableName,
-			LiveTuples:        raw.LiveTuples,
-			DeadTuples:        raw.DeadTuples,
-			DeadTupleRatioPct: ratioPct,
-			TableSizeBytes:    raw.TableSizeBytes,
-			SeqScan:           raw.SeqScan,
-			IdxScan:           raw.IdxScan,
-			LastVacuumAt:      cloneTimePtrUTC(raw.LastVacuumAt),
-			LastAutovacuumAt:  cloneTimePtrUTC(raw.LastAutovacuumAt),
-			LastAnalyzeAt:     cloneTimePtrUTC(raw.LastAnalyzeAt),
-			Severity:          severity,
-			RecommendedAction: action,
-			SuggestedSQL:      suggestedSQL,
+			SchemaName:            raw.SchemaName,
+			TableName:             raw.TableName,
+			LiveTuples:            raw.LiveTuples,
+			DeadTuples:            raw.DeadTuples,
+			DeadTupleRatioPct:     ratioPct,
+			TableSizeBytes:        raw.TableSizeBytes,
+			SeqScan:               raw.SeqScan,
+			IdxScan:               raw.IdxScan,
+			LastVacuumAt:          cloneTimePtrUTC(raw.LastVacuumAt),
+			LastAutovacuumAt:      cloneTimePtrUTC(raw.LastAutovacuumAt),
+			LastAnalyzeAt:         cloneTimePtrUTC(raw.LastAnalyzeAt),
+			Severity:              severity,
+			RecommendedAction:     action,
+			SuggestedSQL:          suggestedSQL,
+			HasPrimaryOrUniqueKey: raw.HasPrimaryOrUniqueKey,
+			RepackEligible:        repackEligible,
+			RepackTarget:          repackTarget,
 		})
 	}
 	sort.Slice(tables, func(i, j int) bool {
@@ -603,6 +742,9 @@ func EvaluatePGMaintenanceAdvisor(
 		summary.UnusedIndexReclaimableBytes += idx.IndexSizeBytes
 	}
 
+	xidHealth := evaluatePGXIDHealth(res.XIDHealth)
+	idleSummary := evaluatePGIdleInTxSummary(res.IdleInTx)
+
 	return model.PGMaintenanceAdvisorResponse{
 		DatabaseID:      databaseID,
 		DatabaseName:    databaseName,
@@ -612,7 +754,104 @@ func EvaluatePGMaintenanceAdvisor(
 		Tables:          tables,
 		UnusedIndexes:   unused,
 		SeqScanHotspots: hotspots,
+		XIDHealth:       xidHealth,
+		IdleInTxSummary: idleSummary,
 	}
+}
+
+func evaluatePGXIDHealth(raw *RawPGXIDHealth) *model.PGXIDHealthSummary {
+	out := &model.PGXIDHealthSummary{
+		XIDFreezeMaxAge:    200000000,
+		MXIDFreezeMaxAge:   400000000,
+		Status:             model.DBDiagStatusHealthy,
+		TopFreezeAgeTables: []model.DBDiagPGFreezeAgeTableItem{},
+	}
+	if raw == nil {
+		return out
+	}
+	out.XIDAge = raw.XIDAge
+	if raw.XIDFreezeMaxAge > 0 {
+		out.XIDFreezeMaxAge = raw.XIDFreezeMaxAge
+	}
+	out.MXIDAge = raw.MXIDAge
+	if raw.MXIDFreezeMaxAge > 0 {
+		out.MXIDFreezeMaxAge = raw.MXIDFreezeMaxAge
+	}
+	out.XIDWraparoundPct = roundPct(float64(out.XIDAge) / pgMaxXIDWraparound * 100.0)
+	xidFreezePct := roundPct(float64(out.XIDAge) / float64(out.XIDFreezeMaxAge) * 100.0)
+	out.MXIDWraparoundPct = roundPct(float64(out.MXIDAge) / pgMaxXIDWraparound * 100.0)
+	out.Status = EvaluatePGXIDHealthStatus(out.XIDWraparoundPct, xidFreezePct, out.MXIDWraparoundPct)
+
+	tbls := make([]model.DBDiagPGFreezeAgeTableItem, 0, len(raw.TopFreezeAgeTables))
+	for _, it := range raw.TopFreezeAgeTables {
+		if isPGSystemSchemaName(it.SchemaName) {
+			continue
+		}
+		sqlText := it.SuggestedSQL
+		if sqlText == "" {
+			sqlText = model.FormatPGVacuumFreezeAnalyzeSQL(it.SchemaName, it.TableName)
+		}
+		tbls = append(tbls, model.DBDiagPGFreezeAgeTableItem{
+			SchemaName:     clampPGIdentLen(it.SchemaName),
+			TableName:      clampPGIdentLen(it.TableName),
+			XIDAge:         it.XIDAge,
+			MXIDAge:        it.MXIDAge,
+			TableSizeBytes: it.TableSizeBytes,
+			SuggestedSQL:   sqlText,
+		})
+	}
+	sort.Slice(tbls, func(i, j int) bool {
+		iMax := max(tbls[i].XIDAge, tbls[i].MXIDAge)
+		jMax := max(tbls[j].XIDAge, tbls[j].MXIDAge)
+		if iMax != jMax {
+			return iMax > jMax
+		}
+		if tbls[i].TableSizeBytes != tbls[j].TableSizeBytes {
+			return tbls[i].TableSizeBytes > tbls[j].TableSizeBytes
+		}
+		if tbls[i].SchemaName != tbls[j].SchemaName {
+			return tbls[i].SchemaName < tbls[j].SchemaName
+		}
+		return tbls[i].TableName < tbls[j].TableName
+	})
+	if len(tbls) > model.PGAdvisorMaxFreezeAgeTables {
+		tbls = tbls[:model.PGAdvisorMaxFreezeAgeTables]
+	}
+	out.TopFreezeAgeTables = tbls
+	return out
+}
+
+func evaluatePGIdleInTxSummary(raw *model.PGIdleInTxSummary) *model.PGIdleInTxSummary {
+	out := &model.PGIdleInTxSummary{
+		Status:   model.DBDiagStatusHealthy,
+		Sessions: []model.PGIdleInTxSessionItem{},
+	}
+	if raw == nil {
+		return out
+	}
+	out.IdleInTxCount = raw.IdleInTxCount
+	out.MaxIdleInTxSec = raw.MaxIdleInTxSec
+	out.OldestXminAgeSec = raw.OldestXminAgeSec
+	out.HasHoldingBackendXmin = raw.HasHoldingBackendXmin
+	out.MaxIdleHoldingXminSec = raw.MaxIdleHoldingXminSec
+
+	sessions := make([]model.PGIdleInTxSessionItem, 0, len(raw.Sessions))
+	for _, s := range raw.Sessions {
+		s.QueryPreview = RedactPGQueryPreview(s.QueryPreview)
+		sessions = append(sessions, s)
+	}
+	sort.Slice(sessions, func(i, j int) bool {
+		if sessions[i].IdleDurationSec != sessions[j].IdleDurationSec {
+			return sessions[i].IdleDurationSec > sessions[j].IdleDurationSec
+		}
+		return sessions[i].PID < sessions[j].PID
+	})
+	if len(sessions) > model.PGAdvisorMaxIdleInTxSessions {
+		sessions = sessions[:model.PGAdvisorMaxIdleInTxSessions]
+	}
+	out.Sessions = sessions
+	out.Status = EvaluatePGIdleInTxStatus(out)
+	return out
 }
 
 func isPGSystemSchemaName(schema string) bool {

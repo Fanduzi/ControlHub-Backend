@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	defaultRunnerVersion      = "v1.18.0"
+	defaultRunnerVersion      = "v1.19.0"
 	defaultPollInterval       = 3 * time.Second
 	defaultHeartbeatInterval  = 25 * time.Second
 	defaultLeaseRenewInterval = 20 * time.Second
@@ -28,6 +28,7 @@ type RunnerConfig struct {
 	GhOstBinary           string
 	BinlogvizBinary       string
 	MySQLBinary           string
+	PGRepackBinary        string
 	WorkDir               string
 	SSLCAFile             string
 	PollInterval          time.Duration
@@ -37,6 +38,7 @@ type RunnerConfig struct {
 	SocketPollInterval    time.Duration
 	AllowInsecureLocalDev bool
 	GhostPrecheck         GhostPrecheckFunc
+	PGRepackPrecheck      PGRepackPrecheckFunc
 	Logger                *log.Logger
 }
 
@@ -62,6 +64,9 @@ func NewRunner(client ControlHubClient, cfg RunnerConfig) *Runner {
 	}
 	if strings.TrimSpace(cfg.MySQLBinary) == "" {
 		cfg.MySQLBinary = "mysql"
+	}
+	if strings.TrimSpace(cfg.PGRepackBinary) == "" {
+		cfg.PGRepackBinary = "pg_repack"
 	}
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = defaultPollInterval
@@ -92,6 +97,7 @@ func NewRunner(client ControlHubClient, cfg RunnerConfig) *Runner {
 		RunnerVersion:    sanitizeVersionToken(cfg.RunnerVersion),
 		GhOstVersion:     probeBinaryVersion(cfg.GhOstBinary, "--version"),
 		BinlogVizVersion: probeBinaryVersion(cfg.BinlogvizBinary, "--version"),
+		PgRepackVersion:  probeBinaryVersion(cfg.PGRepackBinary, "--version"),
 		ImageDigest:      strings.TrimSpace(cfg.ImageDigest),
 	}
 	return r
@@ -255,6 +261,23 @@ func (r *Runner) executeClaimedJob(ctx context.Context, job model.DDLRunnerClaim
 		})
 		completeReq.Outcome = res.Outcome
 		completeReq.RollbackTelemetry = res.Telemetry
+		completeReq.ErrorCode = res.ErrorCode
+		completeReq.ErrorSummary = res.ErrorSummary
+
+	case model.DDLRunnerJobKindPGRepack:
+		res := RunPGRepackJob(runCtx, job, PGRepackRunOptions{
+			PGRepackBinary:        r.cfg.PGRepackBinary,
+			WorkDir:               r.cfg.WorkDir,
+			SSLCAFile:             r.cfg.SSLCAFile,
+			SignalPollInterval:    r.cfg.SocketPollInterval,
+			AllowInsecureLocalDev: r.cfg.AllowInsecureLocalDev,
+			Precheck:              r.cfg.PGRepackPrecheck,
+			LeaseState:            leaseState,
+		})
+		completeReq.Outcome = res.Outcome
+		completeReq.ProgressPercent = res.ProgressPercent
+		completeReq.ExternalJobRef = res.ExternalJobRef
+		completeReq.AckedSignalSeq = res.AckedSignalSeq
 		completeReq.ErrorCode = res.ErrorCode
 		completeReq.ErrorSummary = res.ErrorSummary
 

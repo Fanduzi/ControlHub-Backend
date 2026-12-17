@@ -109,6 +109,8 @@ type TableSafetyMetadata struct {
 	SuperReadOnly           bool
 	ReadOnlyProbeError      string
 	HasReplica              bool
+	PGRepackExtVersion      string
+	PGRecoveryProbeError    string
 }
 
 // ParsedDDLTarget identifies the single target table (and optional object name)

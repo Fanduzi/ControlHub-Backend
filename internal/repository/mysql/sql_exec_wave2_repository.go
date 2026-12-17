@@ -93,7 +93,8 @@ func (r *SQLExecRepository) ControlExecutionWithAudit(
 	}
 	isRunnerFlashback := existingParams.RunnerJob != nil &&
 		(existingParams.RunnerJob.JobKind == model.DDLRunnerJobKindFlashbackPlan || existingParams.RunnerJob.JobKind == model.DDLRunnerJobKindFlashbackApply)
-	if isRunnerFlashback && (req.Action == model.SQLExecSignalPause || req.Action == model.SQLExecSignalResume || req.Action == model.SQLExecSignalThrottleUpdate) {
+	if (isRunnerFlashback || curExec.ExecutionMode == model.SQLExecModePGRepack) &&
+		(req.Action == model.SQLExecSignalPause || req.Action == model.SQLExecSignalResume || req.Action == model.SQLExecSignalThrottleUpdate) {
 		return model.ChangeSQLExecution{}, service.ErrSQLExecInvalidState
 	}
 

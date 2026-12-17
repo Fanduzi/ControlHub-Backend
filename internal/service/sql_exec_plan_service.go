@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -240,79 +242,6 @@ func (s *SQLExecPlanService) CompileAndAttach(
 		schemaName = ""
 	}
 
-	// Resolve source SQL + precheck provenance.
-	var (
-		sqlText        string
-		originalSQLSHA string
-		precheckID     uint64
-		autoPrecheck   *AttachSQLPrecheckInput
-	)
-	lintDialect := sqlLintDialectForExecEngine(cred.Engine)
-	if strings.TrimSpace(req.SQL) != "" {
-		var (
-			lintRes sqllint.Result
-			lErr    error
-		)
-		if s.auditRules != nil {
-			envID := uint64(0)
-			if parent.ScopeEnvironmentID != nil {
-				envID = *parent.ScopeEnvironmentID
-			}
-			policy, pErr := s.auditRules.ResolveEffectivePolicy(ctx, envID)
-			if pErr != nil {
-				return model.ChangeSQLExecutionPlan{}, pErr
-			}
-			lintRes, lErr = sqllint.LintWithPolicy(lintDialect, req.SQL, policy)
-		} else {
-			lintRes, lErr = sqllint.Lint(lintDialect, req.SQL)
-		}
-		if lErr != nil {
-			if errors.Is(lErr, sqllint.ErrInvalidInput) {
-				return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: %v", ErrValidationFailed, lErr)
-			}
-			return model.ChangeSQLExecutionPlan{}, lErr
-		}
-		findingsBytes, mErr := json.Marshal(toModelFindings(lintRes.Findings))
-		if mErr != nil {
-			return model.ChangeSQLExecutionPlan{}, fmt.Errorf("marshal auto precheck findings: %w", mErr)
-		}
-		resID := cred.ResourceID
-		tierCopy := targetTier
-		autoPrecheck = &AttachSQLPrecheckInput{
-			Engine:                lintRes.Engine,
-			TargetResourceID:      &resID,
-			TargetEnvironmentTier: &tierCopy,
-			DatabaseName:          dbName,
-			SchemaName:            schemaName,
-			SQLText:               req.SQL,
-			SQLSHA256:             lintRes.SQLSHA256,
-			StatementCount:        lintRes.StatementCount,
-			RiskLevel:             lintRes.RiskLevel,
-			HasCriticalFindings:   lintRes.HasCriticalFindings,
-			FindingsTruncated:     lintRes.FindingsTruncated,
-			FindingsJSON:          findingsBytes,
-			LiveCheckStatus:       model.LiveCheckStatusNotRequested,
-		}
-		sqlText = req.SQL
-		originalSQLSHA = lintRes.SQLSHA256
-	} else {
-		if parent.Precheck == nil {
-			return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: sql or an attached precheckId is required", ErrValidationFailed)
-		}
-		if parent.Precheck.ChangeSpecSHA256 != parent.ChangeSpecSHA256 {
-			return model.ChangeSQLExecutionPlan{}, ErrChangeSpecChanged
-		}
-		if !strings.EqualFold(parent.Precheck.Engine, lintDialect) {
-			return model.ChangeSQLExecutionPlan{}, ErrSQLExecPlanMismatch
-		}
-		if parent.Precheck.TargetResourceID != nil && *parent.Precheck.TargetResourceID != cred.ResourceID {
-			return model.ChangeSQLExecutionPlan{}, ErrSQLExecPlanMismatch
-		}
-		sqlText = parent.Precheck.SQLText
-		originalSQLSHA = parent.Precheck.SQLSHA256
-		precheckID = parent.Precheck.ID
-	}
-
 	// Resolve bounded execution caps strictly within credential ceiling.
 	isProd := isProductionOrUnknownTier(parent.EnvironmentTier, targetTier)
 	bounds, err := resolveSQLExecPlanBounds(cred, mode, req, isProd)
@@ -320,30 +249,217 @@ func (s *SQLExecPlanService) CompileAndAttach(
 		return model.ChangeSQLExecutionPlan{}, err
 	}
 
-	// Closed-grammar AST parsing BEFORE touching the target database.
-	var targetTable string
-	if model.IsSQLExecDMLMode(mode) {
-		parsed, pErr := sqlexec.ParseDMLTarget(cred.Engine, dbName, schemaName, sqlText)
-		if pErr != nil {
-			return model.ChangeSQLExecutionPlan{}, mapSQLExecCompileError(pErr)
+	// Resolve source SQL + precheck provenance.
+	var (
+		sqlText        string
+		originalSQLSHA string
+		precheckID     uint64
+		autoPrecheck   *AttachSQLPrecheckInput
+		targetTable    string
+	)
+	lintDialect := sqlLintDialectForExecEngine(cred.Engine)
+	if mode == model.SQLExecModePGRepack {
+		var explicitTarget string
+		if req.PGRepackOptions != nil {
+			explicitTarget = strings.TrimSpace(req.PGRepackOptions.TargetTable)
 		}
-		targetTable = parsed.TableName
-		if cred.Engine == model.DBExecEnginePostgreSQL && parsed.SchemaName != "" {
+		if req.PrecheckID != nil || (strings.TrimSpace(req.SQL) == "" && explicitTarget == "" && parent.Precheck != nil) {
+			if parent.Precheck == nil {
+				return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: precheckId not found on change request", ErrValidationFailed)
+			}
+			if parent.Precheck.ChangeSpecSHA256 != parent.ChangeSpecSHA256 {
+				return model.ChangeSQLExecutionPlan{}, ErrChangeSpecChanged
+			}
+			if !strings.EqualFold(parent.Precheck.Engine, lintDialect) {
+				return model.ChangeSQLExecutionPlan{}, ErrSQLExecPlanMismatch
+			}
+			if parent.Precheck.TargetResourceID != nil && *parent.Precheck.TargetResourceID != cred.ResourceID {
+				return model.ChangeSQLExecutionPlan{}, ErrSQLExecPlanMismatch
+			}
+			parsed, pErr := sqlexec.ParsePGRepackTarget(dbName, schemaName, parent.Precheck.SQLText, explicitTarget)
+			if pErr != nil {
+				return model.ChangeSQLExecutionPlan{}, mapSQLExecCompileError(pErr)
+			}
 			schemaName = parsed.SchemaName
-			if autoPrecheck != nil {
-				autoPrecheck.SchemaName = schemaName
+			targetTable = parsed.TableName
+			sqlText = parent.Precheck.SQLText
+			originalSQLSHA = parent.Precheck.SQLSHA256
+			precheckID = parent.Precheck.ID
+		} else {
+			parsed, pErr := sqlexec.ParsePGRepackTarget(dbName, schemaName, req.SQL, explicitTarget)
+			if pErr != nil {
+				return model.ChangeSQLExecutionPlan{}, mapSQLExecCompileError(pErr)
+			}
+			schemaName = parsed.SchemaName
+			targetTable = parsed.TableName
+
+			effectiveSQL := strings.TrimSpace(req.SQL)
+			if effectiveSQL == "" {
+				if bounds.PGRepackOptions != nil && bounds.PGRepackOptions.OnlyIndexes {
+					effectiveSQL = fmt.Sprintf("REINDEX TABLE CONCURRENTLY %s;", parsed.ObjectName)
+				} else {
+					effectiveSQL = fmt.Sprintf("VACUUM (ANALYZE) %s;", parsed.ObjectName)
+				}
+			}
+			resID := cred.ResourceID
+			tierCopy := targetTier
+			if sqlexec.IsPGRepackDirectiveText(effectiveSQL) {
+				sum := sha256.Sum256([]byte(effectiveSQL))
+				shaHex := hex.EncodeToString(sum[:])
+				autoPrecheck = &AttachSQLPrecheckInput{
+					Engine:                lintDialect,
+					TargetResourceID:      &resID,
+					TargetEnvironmentTier: &tierCopy,
+					DatabaseName:          dbName,
+					SchemaName:            schemaName,
+					SQLText:               effectiveSQL,
+					SQLSHA256:             shaHex,
+					StatementCount:        1,
+					RiskLevel:             sqllint.SeverityLow,
+					HasCriticalFindings:   false,
+					FindingsTruncated:     false,
+					FindingsJSON:          []byte("[]"),
+					LiveCheckStatus:       model.LiveCheckStatusNotRequested,
+				}
+				sqlText = effectiveSQL
+				originalSQLSHA = shaHex
+			} else {
+				var (
+					lintRes sqllint.Result
+					lErr    error
+				)
+				if s.auditRules != nil {
+					envID := uint64(0)
+					if parent.ScopeEnvironmentID != nil {
+						envID = *parent.ScopeEnvironmentID
+					}
+					policy, pErr := s.auditRules.ResolveEffectivePolicy(ctx, envID)
+					if pErr != nil {
+						return model.ChangeSQLExecutionPlan{}, pErr
+					}
+					lintRes, lErr = sqllint.LintWithPolicy(lintDialect, effectiveSQL, policy)
+				} else {
+					lintRes, lErr = sqllint.Lint(lintDialect, effectiveSQL)
+				}
+				if lErr != nil {
+					if errors.Is(lErr, sqllint.ErrInvalidInput) {
+						return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: %v", ErrValidationFailed, lErr)
+					}
+					return model.ChangeSQLExecutionPlan{}, lErr
+				}
+				findingsBytes, mErr := json.Marshal(toModelFindings(lintRes.Findings))
+				if mErr != nil {
+					return model.ChangeSQLExecutionPlan{}, fmt.Errorf("marshal auto precheck findings: %w", mErr)
+				}
+				autoPrecheck = &AttachSQLPrecheckInput{
+					Engine:                lintRes.Engine,
+					TargetResourceID:      &resID,
+					TargetEnvironmentTier: &tierCopy,
+					DatabaseName:          dbName,
+					SchemaName:            schemaName,
+					SQLText:               effectiveSQL,
+					SQLSHA256:             lintRes.SQLSHA256,
+					StatementCount:        lintRes.StatementCount,
+					RiskLevel:             lintRes.RiskLevel,
+					HasCriticalFindings:   lintRes.HasCriticalFindings,
+					FindingsTruncated:     lintRes.FindingsTruncated,
+					FindingsJSON:          findingsBytes,
+					LiveCheckStatus:       model.LiveCheckStatusNotRequested,
+				}
+				sqlText = effectiveSQL
+				originalSQLSHA = lintRes.SQLSHA256
 			}
 		}
 	} else {
-		parsed, pErr := sqlexec.ParseDDLTarget(cred.Engine, mode, dbName, schemaName, sqlText)
-		if pErr != nil {
-			return model.ChangeSQLExecutionPlan{}, mapSQLExecCompileError(pErr)
+		if strings.TrimSpace(req.SQL) != "" {
+			var (
+				lintRes sqllint.Result
+				lErr    error
+			)
+			if s.auditRules != nil {
+				envID := uint64(0)
+				if parent.ScopeEnvironmentID != nil {
+					envID = *parent.ScopeEnvironmentID
+				}
+				policy, pErr := s.auditRules.ResolveEffectivePolicy(ctx, envID)
+				if pErr != nil {
+					return model.ChangeSQLExecutionPlan{}, pErr
+				}
+				lintRes, lErr = sqllint.LintWithPolicy(lintDialect, req.SQL, policy)
+			} else {
+				lintRes, lErr = sqllint.Lint(lintDialect, req.SQL)
+			}
+			if lErr != nil {
+				if errors.Is(lErr, sqllint.ErrInvalidInput) {
+					return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: %v", ErrValidationFailed, lErr)
+				}
+				return model.ChangeSQLExecutionPlan{}, lErr
+			}
+			findingsBytes, mErr := json.Marshal(toModelFindings(lintRes.Findings))
+			if mErr != nil {
+				return model.ChangeSQLExecutionPlan{}, fmt.Errorf("marshal auto precheck findings: %w", mErr)
+			}
+			resID := cred.ResourceID
+			tierCopy := targetTier
+			autoPrecheck = &AttachSQLPrecheckInput{
+				Engine:                lintRes.Engine,
+				TargetResourceID:      &resID,
+				TargetEnvironmentTier: &tierCopy,
+				DatabaseName:          dbName,
+				SchemaName:            schemaName,
+				SQLText:               req.SQL,
+				SQLSHA256:             lintRes.SQLSHA256,
+				StatementCount:        lintRes.StatementCount,
+				RiskLevel:             lintRes.RiskLevel,
+				HasCriticalFindings:   lintRes.HasCriticalFindings,
+				FindingsTruncated:     lintRes.FindingsTruncated,
+				FindingsJSON:          findingsBytes,
+				LiveCheckStatus:       model.LiveCheckStatusNotRequested,
+			}
+			sqlText = req.SQL
+			originalSQLSHA = lintRes.SQLSHA256
+		} else {
+			if parent.Precheck == nil {
+				return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: sql or an attached precheckId is required", ErrValidationFailed)
+			}
+			if parent.Precheck.ChangeSpecSHA256 != parent.ChangeSpecSHA256 {
+				return model.ChangeSQLExecutionPlan{}, ErrChangeSpecChanged
+			}
+			if !strings.EqualFold(parent.Precheck.Engine, lintDialect) {
+				return model.ChangeSQLExecutionPlan{}, ErrSQLExecPlanMismatch
+			}
+			if parent.Precheck.TargetResourceID != nil && *parent.Precheck.TargetResourceID != cred.ResourceID {
+				return model.ChangeSQLExecutionPlan{}, ErrSQLExecPlanMismatch
+			}
+			sqlText = parent.Precheck.SQLText
+			originalSQLSHA = parent.Precheck.SQLSHA256
+			precheckID = parent.Precheck.ID
 		}
-		targetTable = parsed.TableName
-		if cred.Engine == model.DBExecEnginePostgreSQL && parsed.SchemaName != "" {
-			schemaName = parsed.SchemaName
-			if autoPrecheck != nil {
-				autoPrecheck.SchemaName = schemaName
+
+		// Closed-grammar AST parsing BEFORE touching the target database.
+		if model.IsSQLExecDMLMode(mode) {
+			parsed, pErr := sqlexec.ParseDMLTarget(cred.Engine, dbName, schemaName, sqlText)
+			if pErr != nil {
+				return model.ChangeSQLExecutionPlan{}, mapSQLExecCompileError(pErr)
+			}
+			targetTable = parsed.TableName
+			if cred.Engine == model.DBExecEnginePostgreSQL && parsed.SchemaName != "" {
+				schemaName = parsed.SchemaName
+				if autoPrecheck != nil {
+					autoPrecheck.SchemaName = schemaName
+				}
+			}
+		} else {
+			parsed, pErr := sqlexec.ParseDDLTarget(cred.Engine, mode, dbName, schemaName, sqlText)
+			if pErr != nil {
+				return model.ChangeSQLExecutionPlan{}, mapSQLExecCompileError(pErr)
+			}
+			targetTable = parsed.TableName
+			if cred.Engine == model.DBExecEnginePostgreSQL && parsed.SchemaName != "" {
+				schemaName = parsed.SchemaName
+				if autoPrecheck != nil {
+					autoPrecheck.SchemaName = schemaName
+				}
 			}
 		}
 	}
@@ -372,9 +488,10 @@ func (s *SQLExecPlanService) CompileAndAttach(
 		return model.ChangeSQLExecutionPlan{}, mapSQLExecCompileError(err)
 	}
 
-	// Optional DeltaScope Server HTTP audit on the compiled rendered statement(s).
+	// Optional DeltaScope Server HTTP audit on the compiled rendered statement(s)
+	// (skipped for physical pg_repack runner commands which are not schema SQL).
 	var extAudit *model.SQLExecExternalAudit
-	if s.deltaScope != nil && len(steps) > 0 {
+	if s.deltaScope != nil && len(steps) > 0 && mode != model.SQLExecModePGRepack {
 		auditSQLParts := make([]string, len(steps))
 		for i, st := range steps {
 			auditSQLParts[i] = st.RenderedSQL
@@ -638,6 +755,37 @@ func resolveSQLExecPlanBounds(
 		bounds.CutoverRequired = cutoverRequired
 		bounds.AllowOnMaster = req.AllowOnMaster != nil && *req.AllowOnMaster
 		bounds.CriticalLoad = critLoad
+		return bounds, nil
+
+	case model.SQLExecModePGRepack:
+		if req.EnableLocalRollback != nil && *req.EnableLocalRollback {
+			return model.SQLExecPlanBounds{}, fmt.Errorf("%w: enableLocalRollback is only supported for PostgreSQL dml_batched", ErrSQLExecPlanRejected)
+		}
+		waitTimeout := uint32(model.DefaultPGRepackWaitTimeoutSec)
+		jobs := uint32(model.DefaultPGRepackJobs)
+		onlyIndexes := false
+		if req.PGRepackOptions != nil {
+			onlyIndexes = req.PGRepackOptions.OnlyIndexes
+			if req.PGRepackOptions.WaitTimeoutSec != nil {
+				if *req.PGRepackOptions.WaitTimeoutSec < model.MinPGRepackWaitTimeoutSec || *req.PGRepackOptions.WaitTimeoutSec > model.MaxPGRepackWaitTimeoutSec {
+					return model.SQLExecPlanBounds{}, fmt.Errorf("%w: pgRepackOptions.waitTimeoutSec must be between %d and %d", ErrValidationFailed, model.MinPGRepackWaitTimeoutSec, model.MaxPGRepackWaitTimeoutSec)
+				}
+				waitTimeout = *req.PGRepackOptions.WaitTimeoutSec
+			}
+			if req.PGRepackOptions.Jobs != nil {
+				if *req.PGRepackOptions.Jobs < model.MinPGRepackJobs || *req.PGRepackOptions.Jobs > model.MaxPGRepackJobs {
+					return model.SQLExecPlanBounds{}, fmt.Errorf("%w: pgRepackOptions.jobs must be between %d and %d", ErrValidationFailed, model.MinPGRepackJobs, model.MaxPGRepackJobs)
+				}
+				jobs = *req.PGRepackOptions.Jobs
+			}
+		}
+		// ALWAYS server-forced true so pg_repack never terminates live application backends!
+		bounds.PGRepackOptions = &model.SQLExecPGRepackBounds{
+			OnlyIndexes:    onlyIndexes,
+			WaitTimeoutSec: waitTimeout,
+			Jobs:           jobs,
+			NoKillBackend:  true,
+		}
 		return bounds, nil
 
 	case model.SQLExecModeTiDBNative:

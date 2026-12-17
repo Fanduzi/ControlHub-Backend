@@ -190,6 +190,14 @@ func CollectPGLocks(
 		out.RootBlockerCount = nil
 		out.MaxLockWaitMs = nil
 	}
+
+	idleSummary, idleErr := CollectPGIdleInTx(ctx, conn, hasStatsRole)
+	if idleErr != nil && (ctx.Err() != nil || isPGTransportOrTimeoutError(idleErr)) {
+		return out, model.DBDiagCapAvailable, idleErr
+	}
+	if idleSummary != nil {
+		out.PGIdleInTx = idleSummary
+	}
 	return out, model.DBDiagCapAvailable, nil
 }
 
@@ -653,4 +661,259 @@ func applyPGLockFields(item *model.DBDiagSessionItem, lr pgLockSummaryRow) {
 		v := lr.objectName
 		item.ObjectName = &v
 	}
+}
+
+const (
+	maxIdleInTxQueryPreviewRunes = 160
+
+	pgIdleInTxAggQuery = `
+		SELECT COALESCE(COUNT(*), 0)::bigint,
+		       COALESCE(MAX(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - COALESCE(state_change, xact_start, backend_start))))::bigint)), 0)::bigint,
+		       COALESCE(MAX(CASE
+		           WHEN backend_xmin IS NOT NULL THEN GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - COALESCE(xact_start, state_change, backend_start))))::bigint)
+		           ELSE 0
+		       END), 0)::bigint,
+		       COALESCE(BOOL_OR(backend_xmin IS NOT NULL), false),
+		       COALESCE(MAX(CASE
+		           WHEN backend_xmin IS NOT NULL THEN GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - COALESCE(state_change, xact_start, backend_start))))::bigint)
+		           ELSE 0
+		       END), 0)::bigint
+		FROM pg_catalog.pg_stat_activity
+		WHERE pid <> pg_backend_pid()
+		  AND state IN ('idle in transaction', 'idle in transaction (aborted)')
+	`
+
+	pgIdleInTxSessionsQuery = `
+		SELECT a.pid,
+		       a.backend_start,
+		       COALESCE(a.usename, ''),
+		       COALESCE(a.application_name, ''),
+		       COALESCE(a.state, ''),
+		       CASE
+		           WHEN a.xact_start IS NOT NULL THEN GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - a.xact_start)))::bigint)
+		           ELSE 0
+		       END AS xact_duration_sec,
+		       GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - COALESCE(a.state_change, a.xact_start, a.backend_start))))::bigint) AS idle_duration_sec,
+		       (a.backend_xmin IS NOT NULL) AS holding_backend_xmin,
+		       COALESCE(LEFT(a.query, 512), ''),
+		       COALESCE(a.datid, 0)::bigint,
+		       COALESCE(a.usesysid, 0)::bigint,
+		       COALESCE(a.backend_type, ''),
+		       a.xact_start,
+		       a.query_start
+		FROM pg_catalog.pg_stat_activity a
+		WHERE a.pid <> pg_backend_pid()
+		  AND a.state IN ('idle in transaction', 'idle in transaction (aborted)')
+		ORDER BY idle_duration_sec DESC, a.pid ASC
+		LIMIT $1
+	`
+)
+
+type pgIdleQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+// CollectPGIdleInTx gathers aggregate idle-in-transaction counts, oldest xmin
+// horizon age, and up to 15 longest-idle sessions with literal-redacted query
+// previews and exact (pid, backendStart) identity.
+func CollectPGIdleInTx(ctx context.Context, q pgIdleQuerier, hasStatsRole bool) (*model.PGIdleInTxSummary, error) {
+	out := &model.PGIdleInTxSummary{
+		Status:   model.DBDiagStatusHealthy,
+		Sessions: []model.PGIdleInTxSessionItem{},
+	}
+	if !hasStatsRole {
+		return out, nil
+	}
+
+	var (
+		countVal, maxIdleVal, oldestXminVal, maxIdleHoldingXminVal int64
+		hasHoldingXmin                                             bool
+	)
+	if err := q.QueryRow(ctx, pgIdleInTxAggQuery).Scan(
+		&countVal, &maxIdleVal, &oldestXminVal, &hasHoldingXmin, &maxIdleHoldingXminVal,
+	); err != nil {
+		if ctx.Err() != nil || isPGTransportOrTimeoutError(err) {
+			return nil, err
+		}
+		if isPGPermissionDenied(err) {
+			return out, nil
+		}
+		return out, nil
+	}
+
+	out.IdleInTxCount = nonNegUint64(countVal)
+	out.MaxIdleInTxSec = nonNegUint64(maxIdleVal)
+	out.OldestXminAgeSec = nonNegUint64(oldestXminVal)
+	out.HasHoldingBackendXmin = hasHoldingXmin
+	out.MaxIdleHoldingXminSec = nonNegUint64(maxIdleHoldingXminVal)
+
+	rows, err := q.Query(ctx, pgIdleInTxSessionsQuery, model.PGAdvisorMaxIdleInTxSessions)
+	if err != nil {
+		if ctx.Err() != nil || isPGTransportOrTimeoutError(err) {
+			return nil, err
+		}
+		out.Status = EvaluatePGIdleInTxStatus(out)
+		return out, nil
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			pid                     int32
+			backendStart            sql.NullTime
+			usename, appName, state string
+			xactDur, idleDur        int64
+			holdingXmin             bool
+			rawQuery                string
+			datID64, useSysID64     int64
+			backendType             string
+			xactStart, queryStart   sql.NullTime
+		)
+		if scanErr := rows.Scan(
+			&pid, &backendStart, &usename, &appName, &state,
+			&xactDur, &idleDur, &holdingXmin, &rawQuery,
+			&datID64, &useSysID64, &backendType, &xactStart, &queryStart,
+		); scanErr != nil {
+			return nil, scanErr
+		}
+		item := model.PGIdleInTxSessionItem{
+			PID:                pid,
+			Usename:            sanitizeBoundedText(usename, maxSanitizedFieldLength),
+			ApplicationName:    sanitizeBoundedText(appName, maxSanitizedFieldLength),
+			State:              sanitizeBoundedText(state, 64),
+			XactDurationSec:    nonNegUint64(xactDur),
+			IdleDurationSec:    nonNegUint64(idleDur),
+			HoldingBackendXmin: holdingXmin,
+			QueryPreview:       RedactPGQueryPreview(rawQuery),
+			BackendType:        sanitizeBoundedText(backendType, 64),
+		}
+		if backendStart.Valid {
+			ts := backendStart.Time.UTC()
+			item.BackendStart = ts.Format(time.RFC3339Nano)
+			item.BackendStartTime = &ts
+		}
+		if datID64 > 0 {
+			v := uint32(datID64)
+			item.DatID = &v
+		}
+		if useSysID64 > 0 {
+			v := uint32(useSysID64)
+			item.UseSysID = &v
+		}
+		if xactStart.Valid {
+			ts := xactStart.Time.UTC()
+			item.XactStart = &ts
+		}
+		if queryStart.Valid {
+			ts := queryStart.Time.UTC()
+			item.QueryStart = &ts
+		}
+		out.Sessions = append(out.Sessions, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out.Status = EvaluatePGIdleInTxStatus(out)
+	return out, nil
+}
+
+// RedactPGQueryPreview strips string, dollar-quoted, and numeric literals from
+// a pg_stat_activity.query preview, drops PostgreSQL privilege placeholders,
+// collapses whitespace, and enforces a strict rune cap so no raw PII/literals
+// leave the diagnostic boundary.
+func RedactPGQueryPreview(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.HasPrefix(strings.ToLower(trimmed), "<insufficient privilege>") {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(trimmed), maxIdleInTxQueryPreviewRunes+8))
+	n := len(trimmed)
+	lastSpace := false
+	writeSpace := func() {
+		if b.Len() > 0 && !lastSpace {
+			b.WriteByte(' ')
+			lastSpace = true
+		}
+	}
+	for i := 0; i < n; {
+		ch := trimmed[i]
+		// Collapse whitespace & control characters.
+		if ch <= 0x20 || ch == 0x7f {
+			writeSpace()
+			i++
+			continue
+		}
+		// Single-quoted string literal -> '?'
+		if ch == '\'' {
+			i++
+			for i < n {
+				if trimmed[i] == '\'' {
+					if i+1 < n && trimmed[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			b.WriteString("'?'")
+			lastSpace = false
+			continue
+		}
+		// Dollar-quoted literal $tag$...$tag$ -> '?'
+		if ch == '$' {
+			j := i + 1
+			for j < n && ((trimmed[j] >= 'a' && trimmed[j] <= 'z') || (trimmed[j] >= 'A' && trimmed[j] <= 'Z') || (trimmed[j] >= '0' && trimmed[j] <= '9') || trimmed[j] == '_') {
+				j++
+			}
+			if j < n && trimmed[j] == '$' {
+				tag := trimmed[i : j+1]
+				if endIdx := strings.Index(trimmed[j+1:], tag); endIdx >= 0 {
+					i = j + 1 + endIdx + len(tag)
+				} else {
+					i = n
+				}
+				b.WriteString("'?'")
+				lastSpace = false
+				continue
+			}
+		}
+		// Standalone numeric literal -> ? (preserve identifiers like tbl_2 or v1).
+		if ch >= '0' && ch <= '9' {
+			prevIsIdent := false
+			if i > 0 {
+				p := trimmed[i-1]
+				prevIsIdent = (p >= 'a' && p <= 'z') || (p >= 'A' && p <= 'Z') || p == '_' || p == '$'
+			}
+			if !prevIsIdent {
+				j := i + 1
+				if ch == '0' && j < n && (trimmed[j] == 'x' || trimmed[j] == 'X') {
+					j++
+					for j < n && ((trimmed[j] >= '0' && trimmed[j] <= '9') || (trimmed[j] >= 'a' && trimmed[j] <= 'f') || (trimmed[j] >= 'A' && trimmed[j] <= 'F')) {
+						j++
+					}
+				} else {
+					for j < n && ((trimmed[j] >= '0' && trimmed[j] <= '9') || trimmed[j] == '.') {
+						j++
+					}
+				}
+				b.WriteByte('?')
+				lastSpace = false
+				i = j
+				continue
+			}
+		}
+		b.WriteByte(ch)
+		lastSpace = false
+		i++
+	}
+	res := strings.TrimSpace(b.String())
+	runes := []rune(res)
+	if len(runes) > maxIdleInTxQueryPreviewRunes {
+		return string(runes[:maxIdleInTxQueryPreviewRunes-3]) + "..."
+	}
+	return res
 }

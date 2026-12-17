@@ -389,6 +389,7 @@ type DBDiagLockSummary struct {
 	Sessions          []DBDiagSessionItem      `json:"sessions"`
 	BlockingWaits     []DBDiagLockWaitEdge     `json:"blockingWaits"`
 	MetadataLockWaits []DBDiagMetadataLockItem `json:"metadataLockWaits"`
+	PGIdleInTx        *PGIdleInTxSummary       `json:"pgIdleInTx,omitempty"`
 }
 
 // DBDiagReplicaChannel summarizes one MySQL/MariaDB replication channel.

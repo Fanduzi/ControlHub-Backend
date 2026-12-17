@@ -63,25 +63,45 @@ type DBDiagPGTableBloatItem struct {
 	LastVacuum     *time.Time `json:"lastVacuum"`
 }
 
-// DBDiagPGDatabaseXIDItem reports dual-denominator transaction ID age metrics
-// against both autovacuum_freeze_max_age and the hard 2^31 wraparound ceiling.
+// DBDiagPGDatabaseXIDItem reports dual-denominator transaction ID and MultiXact
+// age metrics against autovacuum freeze limits and the hard 2^31 wraparound ceiling.
 type DBDiagPGDatabaseXIDItem struct {
 	Datname                string  `json:"datname"`
 	XIDAge                 uint64  `json:"xidAge"`
 	AutovacuumFreezeMaxAge uint64  `json:"autovacuumFreezeMaxAge"`
 	XIDFreezeRatioPct      float64 `json:"xidFreezeRatioPct"`
 	XIDWraparoundPct       float64 `json:"xidWraparoundPct"`
+	MXIDAge                uint64  `json:"mxidAge"`
+	MXIDFreezeMaxAge       uint64  `json:"mxidFreezeMaxAge"`
+	MXIDFreezeRatioPct     float64 `json:"mxidFreezeRatioPct"`
+	MXIDWraparoundPct      float64 `json:"mxidWraparoundPct"`
 }
 
-// DBDiagPGBloatXIDSummary aggregates estimated dead-tuple bloat and dual-denominator
-// XID wraparound headroom for PostgreSQL targets.
+// DBDiagPGFreezeAgeTableItem reports one PostgreSQL table/materialized view
+// ranked by transaction ID / MultiXact freeze age with a quoted VACUUM FREEZE suggestion.
+type DBDiagPGFreezeAgeTableItem struct {
+	SchemaName     string `json:"schemaName"`
+	TableName      string `json:"tableName"`
+	XIDAge         uint64 `json:"xidAge"`
+	MXIDAge        uint64 `json:"mxidAge"`
+	TableSizeBytes uint64 `json:"tableSizeBytes"`
+	SuggestedSQL   string `json:"suggestedSql"`
+}
+
+// DBDiagPGBloatXIDSummary aggregates estimated dead-tuple bloat, dual-denominator
+// XID/MultiXact wraparound headroom, and top freeze-age tables for PostgreSQL targets.
 type DBDiagPGBloatXIDSummary struct {
-	Status               string                    `json:"status"`
-	DeadTuplesEstimated  bool                      `json:"deadTuplesEstimated"`
-	TopDeadTupleTables   []DBDiagPGTableBloatItem  `json:"topDeadTupleTables"`
-	Databases            []DBDiagPGDatabaseXIDItem `json:"databases"`
-	MaxXIDFreezeRatioPct *float64                  `json:"maxXidFreezeRatioPct"`
-	MaxXIDWraparoundPct  *float64                  `json:"maxXidWraparoundPct"`
+	Status               string                       `json:"status"`
+	DeadTuplesEstimated  bool                         `json:"deadTuplesEstimated"`
+	TopDeadTupleTables   []DBDiagPGTableBloatItem     `json:"topDeadTupleTables"`
+	Databases            []DBDiagPGDatabaseXIDItem    `json:"databases"`
+	MaxXIDFreezeRatioPct *float64                     `json:"maxXidFreezeRatioPct"`
+	MaxXIDWraparoundPct  *float64                     `json:"maxXidWraparoundPct"`
+	MXIDAge              *uint64                      `json:"mxidAge,omitempty"`
+	MXIDWraparoundPct    *float64                     `json:"mxidWraparoundPct,omitempty"`
+	MXIDFreezeMaxAge     *uint64                      `json:"mxidFreezeMaxAge,omitempty"`
+	MXIDStatus           string                       `json:"mxidStatus,omitempty"`
+	TopFreezeAgeTables   []DBDiagPGFreezeAgeTableItem `json:"topFreezeAgeTables,omitempty"`
 }
 
 // DBDiagDeadlockEvent captures one grouped bounded deadlock observation from

@@ -174,7 +174,7 @@ func EvaluateOverviewStatusAndBreaches(
 		}
 	}
 
-	// 5. PostgreSQL XID wraparound headroom (aligned thresholds across overview & incidents).
+	// 5. PostgreSQL XID & MultiXact wraparound headroom (aligned thresholds across overview & incidents).
 	if pgBloat != nil && pgBloat.Status == model.DBDiagCapAvailable {
 		if pgBloat.MaxXIDWraparoundPct != nil {
 			if *pgBloat.MaxXIDWraparoundPct >= 75.0 {
@@ -189,6 +189,27 @@ func EvaluateOverviewStatusAndBreaches(
 			} else if *pgBloat.MaxXIDFreezeRatioPct >= 80.0 {
 				promoteWarning()
 			}
+		}
+		if pgBloat.MXIDWraparoundPct != nil {
+			if *pgBloat.MXIDWraparoundPct >= 75.0 {
+				addCritical("pg_mxid_wraparound", fmt.Sprintf("Measured PostgreSQL MultiXact wraparound ratio %.2f%% exceeded critical threshold 75.00%%", *pgBloat.MXIDWraparoundPct))
+			} else if *pgBloat.MXIDWraparoundPct >= 50.0 {
+				promoteWarning()
+			}
+		}
+	}
+
+	// 5b. PostgreSQL idle-in-transaction & vacuum-horizon blocker health.
+	if locks.PGIdleInTx != nil {
+		idleStatus := EvaluatePGIdleInTxStatus(locks.PGIdleInTx)
+		switch idleStatus {
+		case model.DBDiagStatusCritical:
+			addCritical("pg_idle_in_tx", fmt.Sprintf(
+				"PostgreSQL idle-in-transaction sessions reached critical state (count=%d, maxIdleSec=%d, oldestXminAgeSec=%d)",
+				locks.PGIdleInTx.IdleInTxCount, locks.PGIdleInTx.MaxIdleInTxSec, locks.PGIdleInTx.OldestXminAgeSec,
+			))
+		case model.DBDiagStatusWarning:
+			promoteWarning()
 		}
 	}
 
@@ -209,4 +230,59 @@ func EvaluateOverviewStatusAndBreaches(
 	}
 
 	return status, breaches
+}
+
+// EvaluatePGMXIDStatus evaluates MultiXact wraparound health status
+// (warn >= 50%, critical >= 75%).
+func EvaluatePGMXIDStatus(mxidWraparoundPct *float64) string {
+	if mxidWraparoundPct == nil {
+		return model.DBDiagStatusHealthy
+	}
+	if *mxidWraparoundPct >= 75.0 {
+		return model.DBDiagStatusCritical
+	}
+	if *mxidWraparoundPct >= 50.0 {
+		return model.DBDiagStatusWarning
+	}
+	return model.DBDiagStatusHealthy
+}
+
+// EvaluatePGXIDHealthStatus computes combined PostgreSQL XID + MultiXact
+// wraparound health status for PGMaintenanceAdvisorResponse.xidHealth.
+func EvaluatePGXIDHealthStatus(xidWrapPct, xidFreezePct, mxidWrapPct float64) string {
+	if xidWrapPct >= 75.0 || xidFreezePct >= 95.0 || mxidWrapPct >= 75.0 {
+		return model.DBDiagStatusCritical
+	}
+	if xidWrapPct >= 50.0 || xidFreezePct >= 80.0 || mxidWrapPct >= 50.0 {
+		return model.DBDiagStatusWarning
+	}
+	return model.DBDiagStatusHealthy
+}
+
+// EvaluatePGIdleInTxStatus evaluates PostgreSQL idle-in-transaction health:
+// warning when maxIdleInTxSec >= 300s (5m) or idleInTxCount >= 10;
+// critical when maxIdleInTxSec >= 1800s (30m) or (holdingBackendXmin && maxIdleInTxSec >= 600s).
+func EvaluatePGIdleInTxStatus(summary *model.PGIdleInTxSummary) string {
+	if summary == nil {
+		return model.DBDiagStatusHealthy
+	}
+	if summary.MaxIdleInTxSec >= 1800 {
+		return model.DBDiagStatusCritical
+	}
+	holdingXmin := summary.HasHoldingBackendXmin || summary.OldestXminAgeSec > 0
+	if !holdingXmin {
+		for _, s := range summary.Sessions {
+			if s.HoldingBackendXmin {
+				holdingXmin = true
+				break
+			}
+		}
+	}
+	if holdingXmin && (summary.MaxIdleInTxSec >= 600 || summary.MaxIdleHoldingXminSec >= 600) {
+		return model.DBDiagStatusCritical
+	}
+	if summary.MaxIdleInTxSec >= 300 || summary.IdleInTxCount >= 10 {
+		return model.DBDiagStatusWarning
+	}
+	return model.DBDiagStatusHealthy
 }

@@ -23,7 +23,7 @@ var (
 	sqlExecEngines       = []string{"mysql", "postgresql", "tidb"}
 	sqlExecModesByEngine = map[string][]string{
 		"mysql":      {"dml_batched", "dml_single_tx", "mysql_ghost", "mysql_inplace", "mysql_instant"},
-		"postgresql": {"dml_batched", "dml_single_tx", "pg_safe_ddl"},
+		"postgresql": {"dml_batched", "dml_single_tx", "pg_repack", "pg_safe_ddl"},
 		"tidb":       {"dml_batched", "dml_single_tx", "tidb_native_ddl"},
 	}
 	sqlExecEnvironmentTiers  = []string{"development", "production", "staging", "test"}
@@ -32,7 +32,7 @@ var (
 	sqlExecRollbackOutcomes  = []string{"failed", "rejected", "succeeded", "unknown"}
 	sqlExecReconcileOutcomes = []string{"failed", "rolled_back", "succeeded"}
 	ddlRunnerHeartbeatStates = []string{"error", "ok", "rejected"}
-	ddlRunnerClaimJobKinds   = []string{"binlogviz_flashback_apply", "binlogviz_flashback_plan", "mysql_ghost", "none"}
+	ddlRunnerClaimJobKinds   = []string{"binlogviz_flashback_apply", "binlogviz_flashback_plan", "mysql_ghost", "none", "pg_repack"}
 	ddlRunnerClaimOutcomes   = []string{"claimed", "empty", "rejected"}
 )
 

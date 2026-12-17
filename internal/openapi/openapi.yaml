@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ControlHub API
-  version: 1.18.0
+  version: 1.19.0
   description: >
     The Operator Access Boundary requires a Backend Bearer Credential for all
     operational APIs. Authenticated editors can read Inventory and use governed
@@ -34120,6 +34120,8 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/DBDiagMetadataLockItem"
+        pgIdleInTx:
+          $ref: "#/components/schemas/PGIdleInTxSummary"
     DBDiagReplicaChannel:
       type: object
       additionalProperties: false
@@ -35019,6 +35021,41 @@ components:
           type: number
         xidWraparoundPct:
           type: number
+        mxidAge:
+          type: integer
+          format: int64
+          minimum: 0
+        mxidFreezeMaxAge:
+          type: integer
+          format: int64
+          minimum: 1
+        mxidFreezeRatioPct:
+          type: number
+        mxidWraparoundPct:
+          type: number
+    DBDiagPGFreezeAgeTableItem:
+      type: object
+      additionalProperties: false
+      required: [schemaName, tableName, xidAge, mxidAge, tableSizeBytes, suggestedSql]
+      properties:
+        schemaName:
+          type: string
+        tableName:
+          type: string
+        xidAge:
+          type: integer
+          format: int64
+          minimum: 0
+        mxidAge:
+          type: integer
+          format: int64
+          minimum: 0
+        tableSizeBytes:
+          type: integer
+          format: int64
+          minimum: 0
+        suggestedSql:
+          type: string
     DBDiagPGBloatXIDSummary:
       type: object
       additionalProperties: false
@@ -35044,6 +35081,29 @@ components:
           oneOf:
             - type: number
             - $ref: "#/components/schemas/QueryAccessNullableValue"
+        mxidAge:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        mxidWraparoundPct:
+          oneOf:
+            - type: number
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        mxidFreezeMaxAge:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        mxidStatus:
+          type: string
+          enum: [healthy, warning, critical]
+        topFreezeAgeTables:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBDiagPGFreezeAgeTableItem"
     PGMaintenanceAdvisorSummary:
       type: object
       additionalProperties: false
@@ -35143,6 +35203,124 @@ components:
           enum: ["", vacuum_analyze, review_index]
         suggestedSql:
           type: string
+        hasPrimaryOrUniqueKey:
+          type: boolean
+        repackEligible:
+          type: boolean
+        repackTarget:
+          type: string
+    PGXIDHealthSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - xidAge
+        - xidWraparoundPct
+        - xidFreezeMaxAge
+        - mxidAge
+        - mxidWraparoundPct
+        - mxidFreezeMaxAge
+        - status
+        - topFreezeAgeTables
+      properties:
+        xidAge:
+          type: integer
+          format: int64
+          minimum: 0
+        xidWraparoundPct:
+          type: number
+          minimum: 0
+        xidFreezeMaxAge:
+          type: integer
+          format: int64
+          minimum: 1
+        mxidAge:
+          type: integer
+          format: int64
+          minimum: 0
+        mxidWraparoundPct:
+          type: number
+          minimum: 0
+        mxidFreezeMaxAge:
+          type: integer
+          format: int64
+          minimum: 1
+        status:
+          type: string
+          enum: [healthy, warning, critical]
+        topFreezeAgeTables:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBDiagPGFreezeAgeTableItem"
+    PGIdleInTxSessionItem:
+      type: object
+      additionalProperties: false
+      required:
+        - pid
+        - backendStart
+        - usename
+        - applicationName
+        - state
+        - xactDurationSec
+        - idleDurationSec
+        - holdingBackendXmin
+        - queryPreview
+      properties:
+        pid:
+          type: integer
+          format: int32
+          minimum: 1
+        backendStart:
+          type: string
+          format: date-time
+        usename:
+          type: string
+        applicationName:
+          type: string
+        state:
+          type: string
+        xactDurationSec:
+          type: integer
+          format: int64
+          minimum: 0
+        idleDurationSec:
+          type: integer
+          format: int64
+          minimum: 0
+        holdingBackendXmin:
+          type: boolean
+        queryPreview:
+          type: string
+        observationHandle:
+          type: string
+    PGIdleInTxSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - idleInTxCount
+        - maxIdleInTxSec
+        - oldestXminAgeSec
+        - status
+        - sessions
+      properties:
+        idleInTxCount:
+          type: integer
+          format: int64
+          minimum: 0
+        maxIdleInTxSec:
+          type: integer
+          format: int64
+          minimum: 0
+        oldestXminAgeSec:
+          type: integer
+          format: int64
+          minimum: 0
+        status:
+          type: string
+          enum: [healthy, warning, critical]
+        sessions:
+          type: array
+          items:
+            $ref: "#/components/schemas/PGIdleInTxSessionItem"
     PGUnusedIndexItem:
       type: object
       additionalProperties: false
@@ -35256,6 +35434,10 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/PGSeqScanHotspotItem"
+        xidHealth:
+          $ref: "#/components/schemas/PGXIDHealthSummary"
+        idleInTxSummary:
+          $ref: "#/components/schemas/PGIdleInTxSummary"
     DBDiagDeadlockEvent:
       type: object
       additionalProperties: false
@@ -35617,7 +35799,7 @@ components:
       enum: [mysql, tidb, postgresql]
     SQLExecMode:
       type: string
-      enum: [dml_single_tx, dml_batched, mysql_instant, mysql_inplace, mysql_ghost, tidb_native_ddl, pg_safe_ddl]
+      enum: [dml_single_tx, dml_batched, mysql_instant, mysql_inplace, mysql_ghost, tidb_native_ddl, pg_safe_ddl, pg_repack]
     SQLExecStatus:
       type: string
       enum: [queued, running, paused, awaiting_cutover, succeeded, failed, cancelled, unknown, rolled_back]
@@ -35902,6 +36084,47 @@ components:
           type: integer
           minimum: 1
           maximum: 168
+        pgRepackOptions:
+          $ref: "#/components/schemas/SQLExecPGRepackBounds"
+    SQLExecPGRepackOptions:
+      type: object
+      additionalProperties: false
+      properties:
+        targetTable:
+          type: string
+          minLength: 1
+          maxLength: 260
+        onlyIndexes:
+          type: boolean
+        waitTimeoutSec:
+          type: integer
+          minimum: 10
+          maximum: 300
+        jobs:
+          type: integer
+          minimum: 1
+          maximum: 4
+        noKillBackend:
+          type: boolean
+          description: Server ALWAYS forces true so pg_repack never kills live application queries.
+    SQLExecPGRepackBounds:
+      type: object
+      additionalProperties: false
+      required: [onlyIndexes, waitTimeoutSec, jobs, noKillBackend]
+      properties:
+        onlyIndexes:
+          type: boolean
+        waitTimeoutSec:
+          type: integer
+          minimum: 10
+          maximum: 300
+        jobs:
+          type: integer
+          minimum: 1
+          maximum: 4
+        noKillBackend:
+          type: boolean
+          enum: [true]
     SQLExecPlanStep:
       type: object
       additionalProperties: false
@@ -36155,6 +36378,8 @@ components:
         criticalLoad:
           type: string
           maxLength: 128
+        pgRepackOptions:
+          $ref: "#/components/schemas/SQLExecPGRepackOptions"
     ChangeSQLExecutionPlanListResponse:
       type: object
       additionalProperties: false
@@ -36591,7 +36816,7 @@ components:
       enum: [active, draining, revoked]
     DDLRunnerMode:
       type: string
-      enum: [mysql_ghost, binlogviz_flashback]
+      enum: [mysql_ghost, binlogviz_flashback, pg_repack]
     DBDDLRunnerToolVersions:
       type: object
       additionalProperties: false
@@ -36601,6 +36826,8 @@ components:
         ghOstVersion:
           type: string
         binlogvizVersion:
+          type: string
+        pgRepackVersion:
           type: string
         imageDigest:
           type: string
@@ -36905,6 +37132,9 @@ components:
         binlogvizVersion:
           type: string
           maxLength: 64
+        pgRepackVersion:
+          type: string
+          maxLength: 64
         imageDigest:
           type: string
           maxLength: 128
@@ -36952,7 +37182,7 @@ components:
           type: boolean
         jobKind:
           type: string
-          enum: [mysql_ghost, binlogviz_flashback_plan, binlogviz_flashback_apply]
+          enum: [mysql_ghost, binlogviz_flashback_plan, binlogviz_flashback_apply, pg_repack]
         executionId:
           type: integer
           format: int64
@@ -36983,6 +37213,8 @@ components:
         serverFlavor:
           type: string
         databaseName:
+          type: string
+        schemaName:
           type: string
         tableName:
           type: string
@@ -37084,7 +37316,7 @@ components:
           minimum: 1
         jobKind:
           type: string
-          enum: [mysql_ghost, binlogviz_flashback_plan, binlogviz_flashback_apply]
+          enum: [mysql_ghost, binlogviz_flashback_plan, binlogviz_flashback_apply, pg_repack]
         outcome:
           type: string
           enum: [succeeded, failed, cancelled, unknown, rolled_back]
@@ -37881,7 +38113,7 @@ components:
         execCredentialId: {type: integer, format: int64, minimum: 1}
         executionMode:
           type: string
-          enum: [dml_single_tx, dml_batched, mysql_instant, mysql_inplace, mysql_ghost, tidb_native_ddl, pg_safe_ddl]
+          enum: [dml_single_tx, dml_batched, mysql_instant, mysql_inplace, mysql_ghost, tidb_native_ddl, pg_safe_ddl, pg_repack]
     SQLRolloutPipelineStage:
       type: object
       additionalProperties: false

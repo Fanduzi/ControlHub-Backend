@@ -19,10 +19,19 @@ const (
 
 	DDLRunnerModeMySQLGhost         = "mysql_ghost"
 	DDLRunnerModeBinlogVizFlashback = "binlogviz_flashback"
+	DDLRunnerModePGRepack           = "pg_repack"
 
 	DDLRunnerJobKindMySQLGhost     = "mysql_ghost"
 	DDLRunnerJobKindFlashbackPlan  = "binlogviz_flashback_plan"
 	DDLRunnerJobKindFlashbackApply = "binlogviz_flashback_apply"
+	DDLRunnerJobKindPGRepack       = "pg_repack"
+
+	MinPGRepackWaitTimeoutSec     = 10
+	DefaultPGRepackWaitTimeoutSec = 60
+	MaxPGRepackWaitTimeoutSec     = 300
+	MinPGRepackJobs               = 1
+	DefaultPGRepackJobs           = 1
+	MaxPGRepackJobs               = 4
 
 	DDLRunnerTokenPrefix = "chdr_"
 	DDLRunnerTokenHexLen = 64
@@ -75,9 +84,9 @@ func ValidateDDLRunnerAllowedModes(raw []string) ([]string, error) {
 	for _, entry := range raw {
 		mode := strings.ToLower(strings.TrimSpace(entry))
 		switch mode {
-		case DDLRunnerModeMySQLGhost, DDLRunnerModeBinlogVizFlashback:
+		case DDLRunnerModeMySQLGhost, DDLRunnerModeBinlogVizFlashback, DDLRunnerModePGRepack:
 		default:
-			return nil, fmt.Errorf("allowedModes entry %q must be one of mysql_ghost, binlogviz_flashback", entry)
+			return nil, fmt.Errorf("allowedModes entry %q must be one of mysql_ghost, binlogviz_flashback, pg_repack", entry)
 		}
 		if _, dup := seen[mode]; dup {
 			continue
@@ -142,11 +151,31 @@ func IsValidDDLRunnerToken(raw string) bool {
 	return IsValidLowerHex64(strings.TrimPrefix(raw, DDLRunnerTokenPrefix))
 }
 
+// SQLExecPGRepackOptions carries caller-supplied bounded parameters for a
+// controlled pg_repack execution plan. NoKillBackend is ALWAYS server-forced true.
+type SQLExecPGRepackOptions struct {
+	TargetTable    string  `json:"targetTable,omitempty"`
+	OnlyIndexes    bool    `json:"onlyIndexes,omitempty"`
+	WaitTimeoutSec *uint32 `json:"waitTimeoutSec,omitempty"`
+	Jobs           *uint32 `json:"jobs,omitempty"`
+	NoKillBackend  *bool   `json:"noKillBackend,omitempty"`
+}
+
+// SQLExecPGRepackBounds stores immutable server-validated pg_repack bounds
+// pinned into change_sql_execution_plans.bounds_json.
+type SQLExecPGRepackBounds struct {
+	OnlyIndexes    bool   `json:"onlyIndexes"`
+	WaitTimeoutSec uint32 `json:"waitTimeoutSec"`
+	Jobs           uint32 `json:"jobs"`
+	NoKillBackend  bool   `json:"noKillBackend"`
+}
+
 // DBDDLRunnerToolVersions stores sanitized runner/tool version metadata reported via heartbeat.
 type DBDDLRunnerToolVersions struct {
 	RunnerVersion    string `json:"runnerVersion,omitempty"`
 	GhOstVersion     string `json:"ghOstVersion,omitempty"`
 	BinlogVizVersion string `json:"binlogvizVersion,omitempty"`
+	PgRepackVersion  string `json:"pgRepackVersion,omitempty"`
 	ImageDigest      string `json:"imageDigest,omitempty"`
 }
 
@@ -354,6 +383,7 @@ type DDLRunnerHeartbeatRequest struct {
 	RunnerVersion    string `json:"runnerVersion,omitempty"`
 	GhOstVersion     string `json:"ghOstVersion,omitempty"`
 	BinlogVizVersion string `json:"binlogvizVersion,omitempty"`
+	PgRepackVersion  string `json:"pgRepackVersion,omitempty"`
 	ImageDigest      string `json:"imageDigest,omitempty"`
 }
 
@@ -392,6 +422,7 @@ type DDLRunnerClaimedJob struct {
 	Engine                      string                       `json:"engine,omitempty"`
 	ServerFlavor                string                       `json:"serverFlavor,omitempty"`
 	DatabaseName                string                       `json:"databaseName,omitempty"`
+	SchemaName                  string                       `json:"schemaName,omitempty"`
 	TableName                   string                       `json:"tableName,omitempty"`
 	TargetHost                  string                       `json:"targetHost,omitempty"`
 	TargetPort                  int                          `json:"targetPort,omitempty"`

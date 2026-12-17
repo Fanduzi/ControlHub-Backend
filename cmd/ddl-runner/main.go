@@ -15,7 +15,7 @@ import (
 	"github.com/fan/controlhub/internal/ddlrunner"
 )
 
-var runnerVersion = "v1.18.0"
+var runnerVersion = "v1.19.0"
 
 func main() {
 	var (
@@ -25,6 +25,7 @@ func main() {
 		ghOstBinary           string
 		binlogvizBinary       string
 		mysqlBinary           string
+		pgRepackBinary        string
 		workDir               string
 		sslCAFile             string
 		pollInterval          time.Duration
@@ -40,6 +41,7 @@ func main() {
 	flag.StringVar(&ghOstBinary, "gh-ost-binary", envOrDefault("CONTROLHUB_GHOST_BINARY", "gh-ost"), "Path to gh-ost v1.1.11 binary")
 	flag.StringVar(&binlogvizBinary, "binlogviz-binary", envOrDefault("CONTROLHUB_BINLOGVIZ_BINARY", "binlogviz"), "Path to binlogviz binary")
 	flag.StringVar(&mysqlBinary, "mysql-binary", envOrDefault("CONTROLHUB_MYSQL_BINARY", "mysql"), "Path to stock mysql client binary")
+	flag.StringVar(&pgRepackBinary, "pg-repack-binary", envOrDefault("CONTROLHUB_PG_REPACK_BINARY", "pg_repack"), "Path to pg_repack binary")
 	flag.StringVar(&workDir, "work-dir", envOrDefault("CONTROLHUB_DDL_RUNNER_WORK_DIR", ""), "Private 0700 working directory for per-job flag/socket/config files")
 	flag.StringVar(&sslCAFile, "ssl-ca", envOrDefault("CONTROLHUB_DDL_RUNNER_SSL_CA", ""), "Optional CA PEM file path for verified TLS connections to MySQL")
 	flag.DurationVar(&pollInterval, "poll-interval", 3*time.Second, "Claim polling interval")
@@ -71,6 +73,7 @@ func main() {
 		GhOstBinary:           ghOstBinary,
 		BinlogvizBinary:       binlogvizBinary,
 		MySQLBinary:           mysqlBinary,
+		PGRepackBinary:        pgRepackBinary,
 		WorkDir:               workDir,
 		SSLCAFile:             sslCAFile,
 		PollInterval:          pollInterval,

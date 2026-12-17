@@ -316,6 +316,7 @@ func (s *DBDDLRunnerService) RecordHeartbeat(
 		RunnerVersion:    sanitizeRunnerShortASCII(req.RunnerVersion, 64),
 		GhOstVersion:     sanitizeRunnerShortASCII(req.GhOstVersion, 64),
 		BinlogVizVersion: sanitizeRunnerShortASCII(req.BinlogVizVersion, 64),
+		PgRepackVersion:  sanitizeRunnerShortASCII(req.PgRepackVersion, 64),
 		ImageDigest:      sanitizeRunnerShortASCII(req.ImageDigest, model.MaxDDLRunnerImageDigestLen),
 	}
 	raw, err := json.Marshal(tv)
@@ -394,6 +395,7 @@ func (s *DBDDLRunnerService) ClaimJob(ctx context.Context, runner model.DBDDLRun
 		Engine:                      claimed.Engine,
 		ServerFlavor:                claimed.ServerFlavor,
 		DatabaseName:                claimed.DatabaseName,
+		SchemaName:                  claimed.SchemaName,
 		TableName:                   claimed.TableName,
 		TargetHost:                  claimed.TargetHost,
 		TargetPort:                  claimed.TargetPort,
@@ -507,11 +509,20 @@ func (s *DBDDLRunnerService) CompleteJob(
 		}
 		eng := resp.Engine
 		if eng == "" {
-			eng = model.DBExecEngineMySQL
+			if jobKind == model.DDLRunnerJobKindPGRepack {
+				eng = model.DBExecEnginePostgreSQL
+			} else {
+				eng = model.DBExecEngineMySQL
+			}
 		}
 		mode := resp.ExecutionMode
-		if mode == "" && jobKind == model.DDLRunnerJobKindMySQLGhost {
-			mode = model.SQLExecModeMySQLGhost
+		if mode == "" {
+			switch jobKind {
+			case model.DDLRunnerJobKindMySQLGhost:
+				mode = model.SQLExecModeMySQLGhost
+			case model.DDLRunnerJobKindPGRepack:
+				mode = model.SQLExecModePGRepack
+			}
 		}
 		switch jobKind {
 		case model.DDLRunnerJobKindFlashbackPlan:

@@ -55,7 +55,7 @@ func (r *DBDDLRunnerRepository) ClaimNextRunnerJob(
 		where e.target_resource_id in (%s)
 		  and (
 		      (e.status = 'queued' and (
-		          e.execution_mode = 'mysql_ghost'
+		          e.execution_mode in ('mysql_ghost', 'pg_repack')
 		          or json_unquote(json_extract(coalesce(e.control_params_json, json_object()), '$.runnerJob.jobKind')) = 'binlogviz_flashback_apply'
 		      ))
 		      or (
@@ -189,6 +189,9 @@ func (r *DBDDLRunnerRepository) tryClaimRunnerCandidateTx(
 	case mode == model.SQLExecModeMySQLGhost && status == model.SQLExecStatusQueued:
 		jobKind = model.DDLRunnerJobKindMySQLGhost
 		requiredMode = model.DDLRunnerModeMySQLGhost
+	case mode == model.SQLExecModePGRepack && status == model.SQLExecStatusQueued:
+		jobKind = model.DDLRunnerJobKindPGRepack
+		requiredMode = model.DDLRunnerModePGRepack
 	default:
 		return nil, nil
 	}
@@ -226,7 +229,7 @@ func (r *DBDDLRunnerRepository) tryClaimRunnerCandidateTx(
 		return nil, nil
 	}
 
-	if jobKind == model.DDLRunnerJobKindMySQLGhost {
+	if jobKind == model.DDLRunnerJobKindMySQLGhost || jobKind == model.DDLRunnerJobKindPGRepack {
 		if changeItem.Status != model.ChangeStatusExecuting || !verifyChangeSpecHash(changeItem, storedHash) {
 			return nil, nil
 		}
@@ -384,6 +387,7 @@ func (r *DBDDLRunnerRepository) tryClaimRunnerCandidateTx(
 		Engine:                      engine,
 		ServerFlavor:                plan.ServerFlavor,
 		DatabaseName:                plan.DatabaseName,
+		SchemaName:                  plan.SchemaName,
 		TableName:                   plan.RenderedSteps[0].TableName,
 		TargetHost:                  cred.BoundHost,
 		TargetPort:                  cred.BoundPort,
@@ -544,9 +548,9 @@ func (r *DBDDLRunnerRepository) RenewRunnerLeaseAndPoll(
 	}
 
 	// P1 #4 & #6: Fail closed on governance_windows, change_requests, or target
-	// resource read errors. For mysql_ghost cut-over and flashback_apply, require
-	// ZERO active freezes without exempting an earlier admission override!
-	strictZeroFreeze := isFlashbackApply || execMode == model.SQLExecModeMySQLGhost
+	// resource read errors. For mysql_ghost cut-over, pg_repack, and flashback_apply,
+	// require ZERO active freezes without exempting an earlier admission override!
+	strictZeroFreeze := isFlashbackApply || execMode == model.SQLExecModeMySQLGhost || execMode == model.SQLExecModePGRepack
 	freezeActive, err := computeLiveFreezeActiveTx(ctx, tx, dbNow, changeID, targetResID, isFlashbackPlan, strictZeroFreeze)
 	if err != nil {
 		return model.DDLRunnerLeaseResponse{}, err
