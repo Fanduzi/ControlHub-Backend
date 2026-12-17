@@ -83,8 +83,10 @@ type SessionManager struct {
 	runtimes           map[string]Runtime
 	runtimeOrder       []string
 	workspaces         *WorkspaceRegistry
+	mcpMu              sync.RWMutex
 	mcpConfig          MCPConfig
 	redactor           secretRedactor
+	redactedSecrets    []string
 	maxSessionsPerAuth int
 	eventBufferSize    int
 	approvalTimeout    time.Duration
@@ -98,6 +100,58 @@ type SessionManager struct {
 	sessions       map[string]*managedSession
 	reservedByAuth map[string]int
 	wg             sync.WaitGroup
+}
+
+func appendUniqueSecrets(existing []string, secrets ...string) []string {
+	out := append([]string(nil), existing...)
+	for _, s := range secrets {
+		if s == "" {
+			continue
+		}
+		dup := false
+		for _, cur := range out {
+			if cur == s {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, s)
+		}
+	}
+	const maxRetainedSecrets = 64
+	if len(out) > maxRetainedSecrets {
+		out = append([]string(nil), out[len(out)-maxRetainedSecrets:]...)
+	}
+	return out
+}
+
+func (m *SessionManager) currentMCP() (MCPConfig, secretRedactor) {
+	m.mcpMu.RLock()
+	cfg := m.mcpConfig
+	red := m.redactor
+	m.mcpMu.RUnlock()
+	return cfg, red
+}
+
+func (m *SessionManager) currentRedactor() secretRedactor {
+	m.mcpMu.RLock()
+	red := m.redactor
+	m.mcpMu.RUnlock()
+	return red
+}
+
+// SetMCPConfig atomically updates the live MCPConfig used by subsequent sessions
+// while retaining previously configured secrets in the redactor so in-flight
+// sessions never leak rotated or cleared credentials.
+func (m *SessionManager) SetMCPConfig(cfg MCPConfig) {
+	m.mcpMu.Lock()
+	m.mcpConfig = cfg
+	if cfg.PersonalToken != "" || cfg.URL != "" {
+		m.redactedSecrets = appendUniqueSecrets(m.redactedSecrets, cfg.PersonalToken, cfg.URL)
+		m.redactor = newSecretRedactor(m.redactedSecrets...)
+	}
+	m.mcpMu.Unlock()
 }
 
 func NewSessionManager(cfg SessionManagerConfig) (*SessionManager, error) {
@@ -122,12 +176,14 @@ func NewSessionManager(cfg SessionManagerConfig) (*SessionManager, error) {
 		order = append(order, id)
 	}
 	managerCtx, managerCancel := context.WithCancel(context.Background())
+	initialSecrets := appendUniqueSecrets(nil, cfg.MCPConfig.PersonalToken, cfg.MCPConfig.URL)
 	return &SessionManager{
 		runtimes:           runtimes,
 		runtimeOrder:       order,
 		workspaces:         cfg.Workspaces,
 		mcpConfig:          cfg.MCPConfig,
-		redactor:           newSecretRedactor(cfg.MCPConfig.PersonalToken, cfg.MCPConfig.URL),
+		redactor:           newSecretRedactor(initialSecrets...),
+		redactedSecrets:    initialSecrets,
 		maxSessionsPerAuth: cmp.Or(cfg.MaxSessionsPerAuth, DefaultMaxSessionsPerAuth),
 		eventBufferSize:    cmp.Or(cfg.EventBufferSize, DefaultEventBufferSize),
 		approvalTimeout:    cmp.Or(cfg.ApprovalTimeout, DefaultApprovalTimeout),
@@ -141,6 +197,7 @@ func NewSessionManager(cfg SessionManagerConfig) (*SessionManager, error) {
 }
 
 func (m *SessionManager) Adapters() []AdapterInfo {
+	redactor := m.currentRedactor()
 	out := make([]AdapterInfo, 0, len(m.runtimeOrder))
 	for _, id := range m.runtimeOrder {
 		rt := m.runtimes[id]
@@ -159,14 +216,14 @@ func (m *SessionManager) Adapters() []AdapterInfo {
 		if info.Available {
 			info.UnavailableReason = ""
 		} else {
-			info.UnavailableReason = m.redactor.scrubString(info.UnavailableReason)
+			info.UnavailableReason = redactor.scrubString(info.UnavailableReason)
 		}
-		info.CLIVersion = m.redactor.scrubString(info.CLIVersion)
-		info.DefaultModel = m.redactor.scrubString(info.DefaultModel)
+		info.CLIVersion = redactor.scrubString(info.CLIVersion)
+		info.DefaultModel = redactor.scrubString(info.DefaultModel)
 		if len(info.AvailableModels) > 0 {
 			scrubbed := make([]string, len(info.AvailableModels))
 			for i, mod := range info.AvailableModels {
-				scrubbed[i] = m.redactor.scrubString(mod)
+				scrubbed[i] = redactor.scrubString(mod)
 			}
 			info.AvailableModels = scrubbed
 		}
@@ -212,7 +269,7 @@ func (m *SessionManager) removeEphemeralWorkspace(dir string) {
 		return
 	}
 	if err := os.RemoveAll(dir); err != nil {
-		log.Printf("agentbridge: warning: failed to remove ephemeral workspace: %s", m.redactor.scrubString(err.Error()))
+		log.Printf("agentbridge: warning: failed to remove ephemeral workspace: %s", m.currentRedactor().scrubString(err.Error()))
 	}
 }
 
@@ -240,7 +297,7 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 		return SessionInfo{}, fmt.Errorf("%w: unknown adapter %q", ErrBadRequest, params.AdapterID)
 	}
 	if avail, reason := rt.Available(); !avail {
-		msg := cmp.Or(m.redactor.scrubString(strings.TrimSpace(reason)), "adapter is not available")
+		msg := cmp.Or(m.currentRedactor().scrubString(strings.TrimSpace(reason)), "adapter is not available")
 		return SessionInfo{}, fmt.Errorf("%w: %s", ErrAdapterUnavailable, msg)
 	}
 	authCtx := params.AuthCtx
@@ -303,13 +360,14 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 		return SessionInfo{}, fmt.Errorf("mint session id: %w", err)
 	}
 
+	mcpCfg, redactor := m.currentMCP()
 	now := m.now().UTC()
 	sess = &managedSession{
 		authCtx: authCtx, id: sessionID, ownerAuthSessionID: params.AuthSessionID,
 		adapterID: params.AdapterID, action: params.Action, workspaceID: params.WorkspaceID,
 		workspaceDir: wsDir, ephemeralWorkspace: ephemeral, createdAt: now,
 		hub: NewEventHub(m.eventBufferSize), manager: m,
-		streams: newStreamRedactor(m.redactor), approvals: make(map[string]*pendingApproval),
+		streams: newStreamRedactor(redactor), approvals: make(map[string]*pendingApproval),
 	}
 
 	startCtx, cancelStart := context.WithCancel(authCtx)
@@ -321,8 +379,8 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 		EphemeralWorkspace:    ephemeral,
 		Action:                params.Action,
 		Context:               append(json.RawMessage(nil), params.Context...),
-		DeveloperInstructions: DeveloperInstructionsForAction(params.Action, m.mcpConfig.Configured()),
-		MCPConfig:             m.mcpConfig.WithAllowedTools(MCPToolsForAction(params.Action)),
+		DeveloperInstructions: DeveloperInstructionsForAction(params.Action, mcpCfg.Configured()),
+		MCPConfig:             mcpCfg.WithAllowedTools(MCPToolsForAction(params.Action)),
 		Model:                 model,
 		Effort:                effort,
 		Ephemeral:             params.Ephemeral,
@@ -364,9 +422,10 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 	sess.emitInternal(BridgeEvent{
 		Timestamp: now, SessionID: sess.id, Type: EventSessionReady,
 		Payload: mustMarshalPayload(struct {
-			Adapter     string `json:"adapter"`
-			WorkspaceID string `json:"workspaceId,omitempty"`
-		}{Adapter: sess.adapterID, WorkspaceID: sess.workspaceID}),
+			Adapter      string `json:"adapter"`
+			WorkspaceID  string `json:"workspaceId,omitempty"`
+			MCPAvailable bool   `json:"mcpAvailable"`
+		}{Adapter: sess.adapterID, WorkspaceID: sess.workspaceID, MCPAvailable: mcpCfg.Configured()}),
 	})
 	m.sessions[sessionID] = sess
 	committed = true

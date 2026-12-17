@@ -124,9 +124,13 @@ func TestAgentBridgeInstallerEndpointsAndOriginInjectionDefense(t *testing.T) {
 	binDir := t.TempDir()
 	outsideDir := t.TempDir()
 
-	// Seed one valid hosted binary and one escaping symlink.
+	// Seed valid hosted bridge + MCP binaries and escaping symlinks for both components.
 	hostedPayload := []byte("#!/bin/sh\necho fake-bridge-darwin-arm64\n")
 	if err := os.WriteFile(filepath.Join(binDir, "controlhub-agent-bridge-darwin-arm64"), hostedPayload, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hostedMCPPayload := []byte("#!/bin/sh\necho fake-mcp-darwin-arm64\n")
+	if err := os.WriteFile(filepath.Join(binDir, "controlhub-mcp-darwin-arm64"), hostedMCPPayload, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	outsideFile := filepath.Join(outsideDir, "secret")
@@ -136,11 +140,14 @@ func TestAgentBridgeInstallerEndpointsAndOriginInjectionDefense(t *testing.T) {
 	if err := os.Symlink(outsideFile, filepath.Join(binDir, "controlhub-agent-bridge-linux-amd64")); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Symlink(outsideFile, filepath.Join(binDir, "controlhub-mcp-linux-amd64")); err != nil {
+		t.Fatal(err)
+	}
 
 	server := NewTestServer()
 	server.deps.AuthService = newMiddlewareAuthService("test-secret")
 	server.deps.AgentBridgeInstall = AgentBridgeInstallConfig{
-		Version: "v1.13.0",
+		Version: "v1.13.1",
 		BinDir:  binDir,
 	}
 	router := NewRouter(server.deps)
@@ -158,7 +165,7 @@ func TestAgentBridgeInstallerEndpointsAndOriginInjectionDefense(t *testing.T) {
 	if err := json.Unmarshal(infoRec.Body.Bytes(), &info); err != nil {
 		t.Fatalf("decode install-info: %v", err)
 	}
-	if info.Version != "v1.13.0" || info.DefaultListenAddr != "127.0.0.1:4318" || info.GitHubReleaseBaseURL != "https://github.com/Fanduzi/ControlHub-Backend/releases/download" || info.InstallScriptPath != "/agent-bridge/install.sh" || info.InstallPs1Path != "/agent-bridge/install.ps1" {
+	if info.Version != "v1.13.1" || info.DefaultListenAddr != "127.0.0.1:4318" || info.GitHubReleaseBaseURL != "https://github.com/Fanduzi/ControlHub-Backend/releases/download" || info.InstallScriptPath != "/agent-bridge/install.sh" || info.InstallPs1Path != "/agent-bridge/install.ps1" {
 		t.Fatalf("unexpected install-info: %+v", info)
 	}
 	if len(info.HostedPlatforms) != 1 || info.HostedPlatforms[0] != "darwin/arm64" {
@@ -178,9 +185,12 @@ func TestAgentBridgeInstallerEndpointsAndOriginInjectionDefense(t *testing.T) {
 	script := shRec.Body.String()
 	for _, needle := range []string{
 		"ORIGIN='https://console.example.com:8443'",
-		"VERSION='v1.13.0'",
+		"VERSION='v1.13.1'",
 		"GITHUB_RELEASE_BASE_URL='https://github.com/Fanduzi/ControlHub-Backend/releases/download'",
+		"MCP_DIRECT_URL=\"${ORIGIN}/agent-bridge/binary/${OS}/${ARCH}?component=mcp\"",
 		"ARCHIVE_URL=\"${GITHUB_RELEASE_BASE_URL}/${VERSION}/controlhub_${VERSION}_${OS}_${ARCH}.tar.gz\"",
+		"controlhub-mcp",
+		"--mcp-bin",
 		"--persistent-pairing",
 		"--bootstrap-pairing-code-file",
 		"dev.controlhub.agent-bridge.plist",
@@ -298,7 +308,10 @@ printf 'SYS=%s\n' "$(systemd_escape "${SP}")"
 		"$Origin = 'https://console.example.com'",
 		"$GitHubReleaseBaseUrl = 'https://github.com/Fanduzi/ControlHub-Backend/releases/download'",
 		`$DirectUrl = "$Origin/agent-bridge/binary/windows/$Arch"`,
+		`$McpDirectUrl = "$Origin/agent-bridge/binary/windows/$Arch?component=mcp"`,
 		`$ArchiveUrl = "$GitHubReleaseBaseUrl/$Version/controlhub-agent-bridge_${Version}_windows_${Arch}.zip"`,
+		"controlhub-mcp.exe",
+		"--mcp-bin",
 		"Expand-Archive -Path $ArchivePath -DestinationPath $TmpDir -Force",
 	} {
 		if !strings.Contains(psScript, needle) {
@@ -309,16 +322,32 @@ printf 'SYS=%s\n' "$(systemd_escape "${SP}")"
 		t.Fatalf("install.ps1 still references wrong repository URL")
 	}
 
-	// 6. Binary download: hosted succeeds, symlink escape -> 404, missing -> 404, invalid os/arch -> 400.
+	// 6. Binary download: bridge (default & explicit) and mcp components, symlink escape -> 404, missing -> 404, invalid os/arch/component -> 400.
 	dlRec := httptest.NewRecorder()
 	router.ServeHTTP(dlRec, httptest.NewRequest(http.MethodGet, "/agent-bridge/binary/darwin/arm64", nil))
-	if dlRec.Code != http.StatusOK || !bytes.Equal(dlRec.Body.Bytes(), hostedPayload) || dlRec.Header().Get("Content-Type") != "application/octet-stream" {
-		t.Fatalf("binary download failed: code=%d ct=%q len=%d", dlRec.Code, dlRec.Header().Get("Content-Type"), dlRec.Body.Len())
+	if dlRec.Code != http.StatusOK || !bytes.Equal(dlRec.Body.Bytes(), hostedPayload) || dlRec.Header().Get("Content-Type") != "application/octet-stream" || !strings.Contains(dlRec.Header().Get("Content-Disposition"), `filename="controlhub-agent-bridge"`) {
+		t.Fatalf("binary download failed: code=%d ct=%q cd=%q len=%d", dlRec.Code, dlRec.Header().Get("Content-Type"), dlRec.Header().Get("Content-Disposition"), dlRec.Body.Len())
+	}
+
+	dlBridgeExplicitRec := httptest.NewRecorder()
+	router.ServeHTTP(dlBridgeExplicitRec, httptest.NewRequest(http.MethodGet, "/agent-bridge/binary/darwin/arm64?component=bridge", nil))
+	if dlBridgeExplicitRec.Code != http.StatusOK || !bytes.Equal(dlBridgeExplicitRec.Body.Bytes(), hostedPayload) {
+		t.Fatalf("explicit bridge component download failed: code=%d len=%d", dlBridgeExplicitRec.Code, dlBridgeExplicitRec.Body.Len())
+	}
+
+	dlMCPRec := httptest.NewRecorder()
+	router.ServeHTTP(dlMCPRec, httptest.NewRequest(http.MethodGet, "/agent-bridge/binary/darwin/arm64?component=mcp", nil))
+	if dlMCPRec.Code != http.StatusOK || !bytes.Equal(dlMCPRec.Body.Bytes(), hostedMCPPayload) || dlMCPRec.Header().Get("Content-Type") != "application/octet-stream" || !strings.Contains(dlMCPRec.Header().Get("Content-Disposition"), `filename="controlhub-mcp"`) {
+		t.Fatalf("mcp binary download failed: code=%d ct=%q cd=%q len=%d", dlMCPRec.Code, dlMCPRec.Header().Get("Content-Type"), dlMCPRec.Header().Get("Content-Disposition"), dlMCPRec.Body.Len())
 	}
 
 	escapeRec := httptest.NewRecorder()
 	router.ServeHTTP(escapeRec, httptest.NewRequest(http.MethodGet, "/agent-bridge/binary/linux/amd64", nil))
 	assertAPIError(t, escapeRec, http.StatusNotFound, "not_found")
+
+	escapeMCPRec := httptest.NewRecorder()
+	router.ServeHTTP(escapeMCPRec, httptest.NewRequest(http.MethodGet, "/agent-bridge/binary/linux/amd64?component=mcp", nil))
+	assertAPIError(t, escapeMCPRec, http.StatusNotFound, "not_found")
 
 	missingRec := httptest.NewRecorder()
 	router.ServeHTTP(missingRec, httptest.NewRequest(http.MethodGet, "/agent-bridge/binary/windows/amd64", nil))
@@ -327,6 +356,17 @@ printf 'SYS=%s\n' "$(systemd_escape "${SP}")"
 	badOSRec := httptest.NewRecorder()
 	router.ServeHTTP(badOSRec, httptest.NewRequest(http.MethodGet, "/agent-bridge/binary/freebsd/amd64", nil))
 	assertAPIError(t, badOSRec, http.StatusBadRequest, "validation_failed")
+
+	for _, badQuery := range []string{
+		"?component=invalid",
+		"?component=",
+		"?component=bridge&component=mcp",
+		"?component=mcp;id",
+	} {
+		badCompRec := httptest.NewRecorder()
+		router.ServeHTTP(badCompRec, httptest.NewRequest(http.MethodGet, "/agent-bridge/binary/darwin/arm64"+badQuery, nil))
+		assertAPIError(t, badCompRec, http.StatusBadRequest, "validation_failed")
+	}
 }
 
 func TestAIProxyHandlerErrorMappingAndPayloadLimits(t *testing.T) {

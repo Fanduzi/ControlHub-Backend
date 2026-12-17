@@ -932,7 +932,7 @@ func TestServerHealthRescanSessionOptionsAndPersistentPairingHTTP(t *testing.T) 
 
 	srv1, ts1 := makeServer("CHB-RESCANPERSISTTEST12345")
 
-	// 1. GET /v1/health exposes v1.13.0, persistentPairing=true, and adapters metadata.
+	// 1. GET /v1/health exposes v1.13.1, persistentPairing=true, and adapters metadata.
 	hResp, err := http.Get(ts1.URL + "/v1/health")
 	if err != nil {
 		t.Fatal(err)
@@ -942,7 +942,7 @@ func TestServerHealthRescanSessionOptionsAndPersistentPairingHTTP(t *testing.T) 
 		t.Fatal(err)
 	}
 	hResp.Body.Close()
-	if !health.OK || health.BridgeVersion != "v1.13.0" || !health.PersistentPairing || len(health.Adapters) != 1 || health.Adapters[0].Available {
+	if !health.OK || health.BridgeVersion != "v1.13.1" || !health.PersistentPairing || len(health.Adapters) != 1 || health.Adapters[0].Available {
 		t.Fatalf("unexpected /v1/health response: %+v", health)
 	}
 

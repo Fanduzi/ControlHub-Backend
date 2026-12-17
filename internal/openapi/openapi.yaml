@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ControlHub API
-  version: 1.13.0
+  version: 1.13.1
   description: >
     The Operator Access Boundary requires a Backend Bearer Credential for all
     operational APIs. Authenticated editors can read Inventory and use governed
@@ -21203,12 +21203,12 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
   /agent-bridge/binary/{os}/{arch}:
     get:
-      summary: Download self-hosted controlhub-agent-bridge binary
+      summary: Download self-hosted agent bridge or MCP binary
       description: >
         Public endpoint serving an optional operator-hosted controlhub-agent-bridge
-        binary from CONTROLHUB_AGENT_BRIDGE_BIN_DIR for allowlisted os and arch
-        combinations. Returns 404 when not hosted so installers fall back to
-        GitHub Releases.
+        (component=bridge, default) or controlhub-mcp (component=mcp) binary from
+        CONTROLHUB_AGENT_BRIDGE_BIN_DIR for allowlisted os and arch combinations.
+        Returns 404 when not hosted so installers fall back to GitHub Releases.
       operationId: downloadAgentBridgeBinary
       security: []
       parameters:
@@ -21224,16 +21224,24 @@ paths:
           schema:
             type: string
             enum: [amd64, arm64]
+        - in: query
+          name: component
+          required: false
+          description: Optional binary component to download (bridge for controlhub-agent-bridge, mcp for controlhub-mcp; defaults to bridge)
+          schema:
+            type: string
+            enum: [bridge, mcp]
+            default: bridge
       responses:
         "200":
-          description: Executable agent bridge binary stream
+          description: Executable agent bridge or MCP binary stream
           content:
             application/octet-stream:
               schema:
                 type: string
                 format: binary
         "400":
-          description: Unsupported os or arch parameter
+          description: Unsupported os, arch, or component parameter
           content:
             application/json:
               schema:

@@ -35,10 +35,51 @@ func TestHelperFakePiRPC(t *testing.T) {
 	}
 
 	if dumpPath := os.Getenv("FAKE_PI_DUMP"); dumpPath != "" {
+		var agentDir string
+		for i := 0; i < len(os.Args)-1; i++ {
+			if os.Args[i] == "--agent-dir" {
+				agentDir = os.Args[i+1]
+				break
+			}
+		}
+		var mcpJSON string
+		var agentDirPerm uint32
+		var mcpJSONPerm uint32
+		symlinks := map[string]string{}
+		if agentDir != "" {
+			if info, err := os.Stat(agentDir); err == nil {
+				agentDirPerm = uint32(info.Mode().Perm())
+			}
+			mcpFile := filepath.Join(agentDir, "mcp.json")
+			if raw, err := os.ReadFile(mcpFile); err == nil {
+				mcpJSON = string(raw)
+			}
+			if info, err := os.Stat(mcpFile); err == nil {
+				mcpJSONPerm = uint32(info.Mode().Perm())
+			}
+			for _, name := range piSymlinkedUserConfigFiles {
+				if target, err := os.Readlink(filepath.Join(agentDir, name)); err == nil {
+					symlinks[name] = target
+				}
+			}
+		}
 		payload, _ := json.Marshal(struct {
-			Args []string `json:"args"`
-			Env  []string `json:"env"`
-		}{Args: os.Args[1:], Env: os.Environ()})
+			Args         []string          `json:"args"`
+			Env          []string          `json:"env"`
+			AgentDir     string            `json:"agentDir,omitempty"`
+			AgentDirPerm uint32            `json:"agentDirPerm,omitempty"`
+			MCPJSON      string            `json:"mcpJson,omitempty"`
+			MCPJSONPerm  uint32            `json:"mcpJsonPerm,omitempty"`
+			Symlinks     map[string]string `json:"symlinks,omitempty"`
+		}{
+			Args:         os.Args[1:],
+			Env:          os.Environ(),
+			AgentDir:     agentDir,
+			AgentDirPerm: agentDirPerm,
+			MCPJSON:      mcpJSON,
+			MCPJSONPerm:  mcpJSONPerm,
+			Symlinks:     symlinks,
+		})
 		_ = os.WriteFile(dumpPath, payload, 0o600)
 	}
 
@@ -790,4 +831,194 @@ func TestPiAdapterDispositionHandledAndFallbacksAndAbortAndExtensionUI(t *testin
 			t.Fatal("expected OnTransportClosed on unexpected Pi crash")
 		}
 	})
+}
+
+func TestPiAdapterNativeMCPIsolatedAgentDirAndCleanup(t *testing.T) {
+	wsDir := canonicalTempDir(t)
+	baseAgentDir := t.TempDir()
+	for name, content := range map[string]string{
+		"auth.json":        `{"provider":"openai"}`,
+		"settings.json":    `{"theme":"dark"}`,
+		"models.json":      `{"default":"gpt-5.4"}`,
+		"keybindings.json": `{}`,
+		"mcp.json":         `{"mcpServers":{"user_existing":{"command":"echo"}}}`,
+	} {
+		if err := os.WriteFile(filepath.Join(baseAgentDir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	dumpPath := filepath.Join(t.TempDir(), "pi-mcp-spawn.json")
+	promptsPath := filepath.Join(t.TempDir(), "pi-mcp-prompts.txt")
+	const secretTok = "chmp_pi_native_mcp_secret_987654321"
+	const mcpURL = "http://127.0.0.1:18780"
+
+	t.Setenv("PI_CODING_AGENT_DIR", baseAgentDir)
+	t.Setenv("CONTROLHUB_PERSONAL_TOKEN", secretTok)
+
+	rt := newFakePiRuntime(t, "handled",
+		"FAKE_PI_DUMP="+dumpPath,
+		"FAKE_PI_PROMPTS="+promptsPath,
+	)
+
+	handle, err := rt.StartSession(context.Background(), SessionStartRequest{
+		SessionID:          "sess_pi_mcp_1",
+		WorkspaceDir:       wsDir,
+		EphemeralWorkspace: true,
+		Action:             ActionConsoleAssistant,
+		Context:            json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"page_assistant","subject":{"pageTitle":"Query Workbench"}}`),
+		MCPConfig: MCPConfig{
+			Command:               "/usr/local/bin/controlhub-mcp",
+			URL:                   mcpURL,
+			PersonalToken:         secretTok,
+			AllowInsecureLoopback: true,
+		}.WithAllowedTools(MCPToolsForAction(ActionConsoleAssistant)),
+	}, CallbackFuncs{})
+	if err != nil {
+		t.Fatalf("StartSession with MCP: %v", err)
+	}
+
+	// Execute one turn so we can also assert the isolated MCP server name in developer instructions.
+	if _, err := handle.StartTurn(context.Background(), TurnStartRequest{TurnID: "t1", Prompt: "inspect tables"}); err != nil {
+		_ = handle.Close(context.Background())
+		t.Fatalf("StartTurn: %v", err)
+	}
+
+	rawDump, err := os.ReadFile(dumpPath)
+	if err != nil {
+		_ = handle.Close(context.Background())
+		t.Fatalf("read spawn dump: %v", err)
+	}
+	var dump struct {
+		Args         []string          `json:"args"`
+		Env          []string          `json:"env"`
+		AgentDir     string            `json:"agentDir"`
+		AgentDirPerm uint32            `json:"agentDirPerm"`
+		MCPJSON      string            `json:"mcpJson"`
+		MCPJSONPerm  uint32            `json:"mcpJsonPerm"`
+		Symlinks     map[string]string `json:"symlinks"`
+	}
+	if err := json.Unmarshal(rawDump, &dump); err != nil {
+		_ = handle.Close(context.Background())
+		t.Fatal(err)
+	}
+
+	if dump.AgentDir == "" || dump.AgentDir == baseAgentDir || !strings.Contains(filepath.Base(dump.AgentDir), "controlhub-pi-agent-") {
+		_ = handle.Close(context.Background())
+		t.Fatalf("expected ephemeral controlhub-pi-agent-* --agent-dir, got %q", dump.AgentDir)
+	}
+	if !slices.Contains(dump.Args, "--no-builtin-tools") {
+		_ = handle.Close(context.Background())
+		t.Fatalf("ephemeral workspace with MCP must keep --no-builtin-tools: %v", dump.Args)
+	}
+	if dump.AgentDirPerm != 0o700 {
+		_ = handle.Close(context.Background())
+		t.Fatalf("ephemeral --agent-dir perm = %o, want 0700", dump.AgentDirPerm)
+	}
+	if dump.MCPJSONPerm != 0o600 {
+		_ = handle.Close(context.Background())
+		t.Fatalf("ephemeral mcp.json perm = %o, want 0600", dump.MCPJSONPerm)
+	}
+
+	// Verify symlinks for read-only user config files exist and point to baseAgentDir.
+	for _, name := range piSymlinkedUserConfigFiles {
+		wantTarget, _ := filepath.Abs(filepath.Join(baseAgentDir, name))
+		if dump.Symlinks[name] != wantTarget {
+			_ = handle.Close(context.Background())
+			t.Fatalf("symlink %s = %q, want %q", name, dump.Symlinks[name], wantTarget)
+		}
+	}
+
+	// ZERO raw secrets or URLs written to mcp.json!
+	if strings.Contains(dump.MCPJSON, secretTok) || strings.Contains(dump.MCPJSON, mcpURL) {
+		_ = handle.Close(context.Background())
+		t.Fatalf("mcp.json leaked raw token or URL:\n%s", dump.MCPJSON)
+	}
+	var parsedMCP struct {
+		MCPServers map[string]struct {
+			Command  string            `json:"command"`
+			Args     []string          `json:"args"`
+			Env      map[string]string `json:"env"`
+			Exposure string            `json:"exposure"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal([]byte(dump.MCPJSON), &parsedMCP); err != nil {
+		_ = handle.Close(context.Background())
+		t.Fatalf("parse mcp.json: %v\n%s", err, dump.MCPJSON)
+	}
+	if len(parsedMCP.MCPServers) != 1 {
+		_ = handle.Close(context.Background())
+		t.Fatalf("expected exactly 1 MCP server entry, got %+v", parsedMCP.MCPServers)
+	}
+	var serverName, tokenEnvName, urlEnvName string
+	for name, srv := range parsedMCP.MCPServers {
+		serverName = name
+		if !strings.HasPrefix(name, "controlhub_bridge_") {
+			t.Fatalf("unexpected MCP server name %q", name)
+		}
+		if srv.Command != "/usr/local/bin/controlhub-mcp" || srv.Exposure != "direct" {
+			t.Fatalf("unexpected MCP server config: %+v", srv)
+		}
+		if !slices.Contains(srv.Args, "--allow-insecure-loopback") {
+			t.Fatalf("expected --allow-insecure-loopback in args: %v", srv.Args)
+		}
+		for _, a := range srv.Args {
+			if strings.HasPrefix(a, "--allowed-tools") {
+				t.Fatalf("console_assistant must not restrict --allowed-tools: %v", srv.Args)
+			}
+			if strings.HasPrefix(a, "--token-env=") {
+				tokenEnvName = strings.TrimPrefix(a, "--token-env=")
+			}
+			if strings.HasPrefix(a, "--url-env=") {
+				urlEnvName = strings.TrimPrefix(a, "--url-env=")
+			}
+		}
+		if tokenEnvName == "" || urlEnvName == "" {
+			t.Fatalf("missing --token-env/--url-env in args: %v", srv.Args)
+		}
+		if srv.Env[tokenEnvName] != "${"+tokenEnvName+"}" || srv.Env[urlEnvName] != "${"+urlEnvName+"}" {
+			t.Fatalf("expected ${ENV} interpolation in mcp.json env, got %+v", srv.Env)
+		}
+	}
+
+	// Real secret values passed ONLY through isolated child env vars.
+	var sawTokenEnv, sawURLEnv bool
+	for _, e := range dump.Env {
+		if strings.HasPrefix(e, "CONTROLHUB_PERSONAL_TOKEN=") {
+			t.Fatalf("raw CONTROLHUB_PERSONAL_TOKEN leaked into Pi env: %s", e)
+		}
+		if e == tokenEnvName+"="+secretTok {
+			sawTokenEnv = true
+		}
+		if e == urlEnvName+"="+mcpURL {
+			sawURLEnv = true
+		}
+	}
+	if !sawTokenEnv || !sawURLEnv {
+		t.Fatalf("missing isolated env vars in child env: token=%v url=%v", sawTokenEnv, sawURLEnv)
+	}
+
+	// Developer instructions on first turn reference the exact isolated server name.
+	rawPrompts, err := os.ReadFile(promptsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawPrompts), serverName) || !strings.Contains(string(rawPrompts), "console_assistant") {
+		t.Fatalf("expected developer instructions with %q and console_assistant, got:\n%s", serverName, string(rawPrompts))
+	}
+
+	// Close() must clean up the ephemeral --agent-dir while leaving baseAgentDir untouched.
+	if err := handle.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := os.Stat(dump.AgentDir); !os.IsNotExist(err) {
+		t.Fatalf("ephemeral --agent-dir %q was not cleaned up on Close(), stat err=%v", dump.AgentDir, err)
+	}
+	origMCP, err := os.ReadFile(filepath.Join(baseAgentDir, "mcp.json"))
+	if err != nil || !strings.Contains(string(origMCP), "user_existing") {
+		t.Fatalf("base Pi agent dir mcp.json was mutated or removed: err=%v content=%q", err, string(origMCP))
+	}
+	if _, err := os.Stat(filepath.Join(baseAgentDir, "auth.json")); err != nil {
+		t.Fatalf("base Pi agent dir auth.json missing after cleanup: %v", err)
+	}
 }

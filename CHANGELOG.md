@@ -4,6 +4,24 @@ All notable changes to ControlHub Backend are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.13.1] - 2026-12-17
+
+### Added
+- **AI Assistant 2.1 — Unrestricted Page-Aware Local Chat (`controlhub-agent-bridge v1.13.1`)**:
+  - Added `console_assistant` action and `page_assistant` context kind (`controlhub.agent-context/v1`) with bounded subject validation rejecting sensitive credential fields, exposing all 36 governed read-only/draft `controlhub-mcp` tools (enforced server-side by the operator's personal token scopes) and guiding structured action chips (`[[WALKTHROUGH:...]]`, `[[NAVIGATE:...]]`, `[[SQL_DRAFT:...]]`).
+- **Native `controlhub-mcp` Wiring for Pi Coding Agent (`PiRPCAdapter`)**:
+  - When MCP is configured, `PiRPCAdapter` creates an ephemeral `0700` `--agent-dir` directory (`controlhub-pi-agent-*`), symlinks existing read-only user config files (`auth.json`, `settings.json`, `models.json`, `keybindings.json`) from `PI_CODING_AGENT_DIR` / `~/.pi/agent` without mutating user config, writes a `0600` `mcp.json` using `${CONTROLHUB_BRIDGE_TOKEN_<rand>}` and `${CONTROLHUB_BRIDGE_SECRET_URL_<rand>}` environment interpolation (zero raw secrets written to disk), passes real credentials solely through the redacted child process environment, and removes the ephemeral `--agent-dir` on `Close()` or subprocess exit.
+  - Emits `mcpAvailable` truthfully in `session.ready` across Codex, Pi, and ACP runtimes.
+- **Hot-Reloadable Live MCP Configuration (`POST /v1/mcp/configure`, `DELETE /v1/mcp/configure`, `--mcp-env-file`)**:
+  - Added `--mcp-env-file` (defaulting to `<state-dir>/mcp.env` under `--persistent-pairing`), loading `CONTROLHUB_MCP_URL`, `CONTROLHUB_PERSONAL_TOKEN`, and `CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK` on startup when process environment variables are unset.
+  - Added authenticated, thread-safe `POST /v1/mcp/configure` (strict 4 KiB JSON body, `DisallowUnknownFields`, `ResolveMCPConfigWithEnv` validation, atomic `0600` `mcp.env` persistence returning `500` on write failure, live mutex-guarded hot-reload) and `DELETE /v1/mcp/configure` (clearing live config and removing `mcp.env`), plus `mcpToolCount`, `mcpBinaryAvailable`, and `mcpUnavailableReason` on `BridgeCapabilities`.
+  - Updated `controlhub-mcp` binary discovery to prefer `--mcp-bin`, then a sibling binary next to `controlhub-agent-bridge`, then `PATH`.
+- **Dual-Binary Installer & Windows Release Bundling**:
+  - Extended public `GET /agent-bridge/binary/{os}/{arch}` with optional `?component=bridge|mcp` (default `bridge`; invalid values return `400 validation_failed`) to serve `controlhub-mcp-<os>-<arch>[.exe]` safely from `CONTROLHUB_AGENT_BRIDGE_BIN_DIR`.
+  - Updated `GET /agent-bridge/install.sh` and `GET /agent-bridge/install.ps1` to co-install `controlhub-mcp` alongside `controlhub-agent-bridge` and pass `--mcp-bin` to the background daemon (`launchd`, `systemd --user`, `nohup`, and Windows Scheduled Task).
+  - Updated `.github/workflows/release.yml` to build and bundle `controlhub-mcp.exe` inside Windows `amd64`/`arm64` `controlhub-agent-bridge` release ZIP archives.
+- **Zero-Migration Patch Packaging (`1.13.1`)**: Updated OpenAPI (`1.13.1`, 214 controlled error codes, schema version unchanged at 67), Helm chart, Compose, systemd, `opscli`, `ddl-runner`, `webhook`/`scheduler`, and `agentbridge` release pins to `1.13.1` with zero new `go.mod` dependencies.
+
 ## [1.13.0] - 2026-12-17
 
 ### Added

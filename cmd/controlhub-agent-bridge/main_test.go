@@ -46,7 +46,7 @@ func TestParseFlagsDefaultsAndValidation(t *testing.T) {
 	if len(opts.allowedOrigins) != 2 || opts.allowedOrigins[0] != "http://localhost:3000" || opts.allowedOrigins[1] != "http://localhost:3100" {
 		t.Errorf("allowedOrigins = %v", opts.allowedOrigins)
 	}
-	if opts.codexBin != "codex" || opts.piBin != "pi" || opts.pairingTTL != 10*time.Minute || opts.acpAllowUnsandboxed || opts.persistentPairing || opts.stateDir != "" || opts.bootstrapPairingCodeFile != "" {
+	if opts.codexBin != "codex" || opts.piBin != "pi" || opts.pairingTTL != 10*time.Minute || opts.acpAllowUnsandboxed || opts.persistentPairing || opts.stateDir != "" || opts.bootstrapPairingCodeFile != "" || opts.mcpEnvFile != "" {
 		t.Errorf("unexpected defaults: %+v", opts)
 	}
 
@@ -55,6 +55,7 @@ func TestParseFlagsDefaultsAndValidation(t *testing.T) {
 		"--allow-origin", "http://localhost:3000,https://console.example",
 		"--allow-origin", "http://localhost:3100",
 		"--workspace", "/tmp",
+		"--mcp-env-file", "/tmp/custom-mcp.env",
 		"--pi-bin", "/usr/local/bin/pi",
 		"--acp-cmd", "opencode",
 		"--acp-arg", "acp",
@@ -69,7 +70,7 @@ func TestParseFlagsDefaultsAndValidation(t *testing.T) {
 		t.Fatalf("parseFlags custom: %v", err)
 	}
 	if len(opts.allowedOrigins) != 3 || len(opts.acpArgs) != 2 || opts.pairingTTL != 5*time.Minute || !opts.acpAllowUnsandboxed ||
-		opts.piBin != "/usr/local/bin/pi" || !opts.persistentPairing || opts.stateDir != "/tmp/bridge-state" || opts.bootstrapPairingCodeFile != "/tmp/pair.code" {
+		opts.piBin != "/usr/local/bin/pi" || !opts.persistentPairing || opts.stateDir != "/tmp/bridge-state" || opts.bootstrapPairingCodeFile != "/tmp/pair.code" || opts.mcpEnvFile != "/tmp/custom-mcp.env" {
 		t.Fatalf("unexpected custom opts: %+v", opts)
 	}
 
@@ -438,4 +439,136 @@ func TestRunHelpExitsZeroAndUnknownFlagErrors(t *testing.T) {
 			t.Fatal("run(--does-not-exist) returned nil, want non-nil error")
 		}
 	})
+}
+
+func TestRunMCPEnvFileStartupLoadingAndProcessEnvPrecedence(t *testing.T) {
+	tmp := t.TempDir()
+	envFile := filepath.Join(tmp, "mcp.env")
+	fakeMCP, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const fileSecret = "chmp_from_env_file_secret_12345"
+	if err := os.WriteFile(envFile, []byte(
+		"CONTROLHUB_MCP_URL=http://127.0.0.1:18780\n"+
+			"CONTROLHUB_PERSONAL_TOKEN="+fileSecret+"\n"+
+			"CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK=1\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Empty process env loads MCP settings from --mcp-env-file without leaking secret to banner.
+	ctx, cancel := context.WithCancel(context.Background())
+	var stderr lockedBuffer
+	readyCh := make(chan string, 1)
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- run(
+			ctx,
+			[]string{
+				"--listen", "127.0.0.1:0",
+				"--allow-origin", "http://localhost:3000",
+				"--mcp-bin", fakeMCP,
+				"--mcp-env-file", envFile,
+			},
+			func(string) string { return "" },
+			&stderr,
+			[]agentbridge.Runtime{},
+			func(addr string) { readyCh <- addr },
+		)
+	}()
+
+	var boundAddr string
+	select {
+	case boundAddr = <-readyCh:
+	case err := <-doneCh:
+		cancel()
+		t.Fatalf("bridge exited prematurely: %v (stderr=%s)", err, stderr.String())
+	case <-time.After(10 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for bridge startup")
+	}
+
+	banner := stderr.String()
+	if strings.Contains(banner, fileSecret) {
+		cancel()
+		t.Fatalf("startup banner leaked file secret:\n%s", banner)
+	}
+	if !strings.Contains(banner, "ControlHub MCP:  configured") {
+		cancel()
+		t.Fatalf("expected MCP configured from --mcp-env-file, banner:\n%s", banner)
+	}
+	reCode := regexp.MustCompile(`CHB-[A-Z2-7]{24,}`)
+	pairingCode := reCode.FindString(banner)
+	if pairingCode == "" {
+		cancel()
+		t.Fatalf("missing pairing code in banner:\n%s", banner)
+	}
+
+	pairReq, _ := http.NewRequest(http.MethodPost, "http://"+boundAddr+"/v1/pair", strings.NewReader(`{"pairingCode":"`+pairingCode+`"}`))
+	pairReq.Header.Set("Origin", "http://localhost:3000")
+	pairReq.Header.Set("Content-Type", "application/json")
+	pairResp, err := http.DefaultClient.Do(pairReq)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	var paired struct {
+		Capabilities agentbridge.BridgeCapabilities `json:"capabilities"`
+	}
+	_ = json.NewDecoder(pairResp.Body).Decode(&paired)
+	pairResp.Body.Close()
+	if !paired.Capabilities.MCPConfigured || paired.Capabilities.MCPToolCount != 36 || !paired.Capabilities.MCPBinaryAvailable {
+		cancel()
+		t.Fatalf("unexpected capabilities from --mcp-env-file: %+v", paired.Capabilities)
+	}
+	cancel()
+	if err := <-doneCh; err != nil {
+		t.Fatalf("shutdown error: %v", err)
+	}
+
+	// 2. Process env overrides --mcp-env-file (invalid process token does NOT silently fall back to file).
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	var stderr2 lockedBuffer
+	readyCh2 := make(chan string, 1)
+	doneCh2 := make(chan error, 1)
+	go func() {
+		doneCh2 <- run(
+			ctx2,
+			[]string{
+				"--listen", "127.0.0.1:0",
+				"--allow-origin", "http://localhost:3000",
+				"--mcp-bin", fakeMCP,
+				"--mcp-env-file", envFile,
+			},
+			func(k string) string {
+				if k == "CONTROLHUB_PERSONAL_TOKEN" {
+					return "invalid_process_override"
+				}
+				return ""
+			},
+			&stderr2,
+			[]agentbridge.Runtime{},
+			func(addr string) { readyCh2 <- addr },
+		)
+	}()
+
+	select {
+	case <-readyCh2:
+	case err := <-doneCh2:
+		cancel2()
+		t.Fatalf("bridge 2 exited prematurely: %v", err)
+	case <-time.After(10 * time.Second):
+		cancel2()
+		t.Fatal("timed out waiting for bridge 2 startup")
+	}
+	if !strings.Contains(stderr2.String(), "ControlHub MCP:  not configured") {
+		cancel2()
+		t.Fatalf("expected process env invalid token to override mcp.env, banner:\n%s", stderr2.String())
+	}
+	cancel2()
+	if err := <-doneCh2; err != nil {
+		t.Fatalf("shutdown 2 error: %v", err)
+	}
 }

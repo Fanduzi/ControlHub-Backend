@@ -15,8 +15,8 @@ func TestV1130OpenAPIContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse openapi.yaml: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.13.0" {
-		t.Fatalf("info.version = %v, want 1.13.0", doc.Info)
+	if doc.Info == nil || doc.Info.Version != "1.13.1" {
+		t.Fatalf("info.version = %v, want 1.13.1", doc.Info)
 	}
 
 	// Protected human-operator-session-only endpoints (no machineCredential).
@@ -62,6 +62,28 @@ func TestV1130OpenAPIContract(t *testing.T) {
 		if item.Get.Security == nil || len(*item.Get.Security) != 0 {
 			t.Fatalf("GET %s must declare public security: []", pubPath)
 		}
+	}
+
+	// v1.13.1: GET /agent-bridge/binary/{os}/{arch} declares optional ?component=bridge|mcp.
+	binOp := doc.Paths.Find("/agent-bridge/binary/{os}/{arch}").Get
+	var compParam *openapi3.Parameter
+	for _, p := range binOp.Parameters {
+		if p != nil && p.Value != nil && p.Value.In == "query" && p.Value.Name == "component" {
+			compParam = p.Value
+			break
+		}
+	}
+	if compParam == nil || compParam.Required || compParam.Schema == nil || compParam.Schema.Value == nil {
+		t.Fatal("GET /agent-bridge/binary/{os}/{arch} missing optional query parameter component")
+	}
+	gotCompEnum := make([]string, 0, len(compParam.Schema.Value.Enum))
+	for _, raw := range compParam.Schema.Value.Enum {
+		if s, ok := raw.(string); ok {
+			gotCompEnum = append(gotCompEnum, s)
+		}
+	}
+	if !slices.Equal(gotCompEnum, []string{"bridge", "mcp"}) {
+		t.Fatalf("component enum = %v, want [bridge mcp]", gotCompEnum)
 	}
 
 	// AvatarKey enum must match "" + all 40 curated keys in model.AllowedAvatarKeys().

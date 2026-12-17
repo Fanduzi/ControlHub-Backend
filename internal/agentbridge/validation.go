@@ -18,7 +18,7 @@ import (
 
 func ValidateAction(action Action) error {
 	switch action {
-	case ActionQueryAssist, ActionInvestigationDraft, ActionTopologyQA, ActionIncidentTriage:
+	case ActionQueryAssist, ActionInvestigationDraft, ActionTopologyQA, ActionIncidentTriage, ActionConsoleAssistant:
 		return nil
 	default:
 		return fmt.Errorf("%w: unsupported action %q", ErrBadRequest, string(action))
@@ -63,7 +63,8 @@ func ValidateModel(raw string) (string, error) {
 func ValidateContextKind(kind ContextKind) error {
 	switch kind {
 	case ContextKindQueryError, ContextKindQueryExplain, ContextKindQueryExecution,
-		ContextKindServiceInvestigation, ContextKindSavedInvestigation, ContextKindTopology, ContextKindIncident:
+		ContextKindServiceInvestigation, ContextKindSavedInvestigation, ContextKindTopology,
+		ContextKindIncident, ContextKindPageAssistant:
 		return nil
 	default:
 		return fmt.Errorf("%w: unsupported context kind %q", ErrBadRequest, string(kind))
@@ -97,6 +98,7 @@ func ValidateContextEnvelope(action Action, raw json.RawMessage) error {
 			ActionInvestigationDraft: {ContextKindServiceInvestigation, ContextKindSavedInvestigation},
 			ActionTopologyQA:         {ContextKindTopology},
 			ActionIncidentTriage:     {ContextKindIncident},
+			ActionConsoleAssistant:   {ContextKindPageAssistant},
 		}[action]
 		if !slices.Contains(allowed, env.Kind) {
 			return fmt.Errorf("%w: context.kind %q is not allowed for action %q", ErrBadRequest, string(env.Kind), string(action))
@@ -122,6 +124,88 @@ func ValidateContextEnvelope(action Action, raw json.RawMessage) error {
 		}
 		if len(bytes.TrimSpace(env.IncidentID)) > 0 {
 			if err := validatePositiveIntJSON(env.IncidentID, "context.incidentId"); err != nil {
+				return err
+			}
+		}
+	}
+	if env.Kind == ContextKindPageAssistant {
+		if trimmedSub := bytes.TrimSpace(env.Subject); len(trimmedSub) > 0 && !bytes.Equal(trimmedSub, []byte("null")) {
+			if err := validatePageAssistantSubject(trimmedSub); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+var forbiddenPageAssistantSubjectKeys = map[string]struct{}{
+	"password":                {},
+	"passwd":                  {},
+	"dsn":                     {},
+	"apikey":                  {},
+	"personaltoken":           {},
+	"accesstoken":             {},
+	"refreshtoken":            {},
+	"sessiontoken":            {},
+	"bearertoken":             {},
+	"token":                   {},
+	"secret":                  {},
+	"secretkey":               {},
+	"privatekey":              {},
+	"authorization":           {},
+	"cookie":                  {},
+	"setcookie":               {},
+	"controlhubpersonaltoken": {},
+}
+
+func normalizeSubjectKey(k string) string {
+	var b strings.Builder
+	b.Grow(len(k))
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		if c == '_' || c == '-' || c == ' ' {
+			continue
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func validatePageAssistantSubject(raw json.RawMessage) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return fmt.Errorf("%w: page_assistant context.subject must be a JSON object", ErrBadRequest)
+	}
+	if len(trimmed) > 32<<10 {
+		return fmt.Errorf("%w: page_assistant context.subject exceeds maximum allowed size", ErrBadRequest)
+	}
+	var subject map[string]any
+	if err := json.Unmarshal(trimmed, &subject); err != nil {
+		return fmt.Errorf("%w: page_assistant context.subject must be a JSON object", ErrBadRequest)
+	}
+	return rejectForbiddenSubjectKeys(subject, 0)
+}
+
+func rejectForbiddenSubjectKeys(v any, depth int) error {
+	if depth > 8 {
+		return fmt.Errorf("%w: page_assistant context.subject exceeds maximum nesting depth", ErrBadRequest)
+	}
+	switch typed := v.(type) {
+	case map[string]any:
+		for k, child := range typed {
+			if _, forbidden := forbiddenPageAssistantSubjectKeys[normalizeSubjectKey(k)]; forbidden {
+				return fmt.Errorf("%w: page_assistant context.subject must not include sensitive field %q", ErrBadRequest, k)
+			}
+			if err := rejectForbiddenSubjectKeys(child, depth+1); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, item := range typed {
+			if err := rejectForbiddenSubjectKeys(item, depth+1); err != nil {
 				return err
 			}
 		}
@@ -201,6 +285,8 @@ func BuildActionDeveloperInstructions(action Action, mcpServerName string) strin
 			mcpNote = fmt.Sprintf("The governed '%s' MCP server is configured with strictly read-only inventory, topology, blast-radius, and investigation lookup tools.", server)
 		case ActionIncidentTriage:
 			mcpNote = fmt.Sprintf("The governed '%s' MCP server is configured with read-only SRE operations, blast-radius, dry-run runbook, SLO, and private personal postmortem draft tools (zero approval, execution, incident mutation, or SQL execution tools).", server)
+		case ActionConsoleAssistant:
+			mcpNote = fmt.Sprintf("The governed '%s' MCP server is configured with %d read-only and draft tools (enforced by the operator's personal token scopes) to inspect real databases, tables, EXPLAIN plans, slow queries, schema diffs, disclosure masking, inventory, topology, incidents, and create change or investigation drafts (zero direct database write or approval execution tools).", server, ControlHubMCPToolCount)
 		default:
 			mcpNote = fmt.Sprintf("The governed '%s' MCP server is configured with action-scoped least-privilege tools.", server)
 		}
@@ -215,9 +301,16 @@ func BuildActionDeveloperInstructions(action Action, mcpServerName string) strin
 		return "You are assisting an operator with ControlHub topology and blast-radius analysis (action: topology_qa). Reason over canonical numeric resource IDs and dependency edges from the provided AgentContextEnvelopeV1 context without fabricating unverified edges. " + mcpNote + " " + baseGuard
 	case ActionIncidentTriage:
 		return "You are assisting an operator with ControlHub SRE incident triage and root-cause analysis (action: incident_triage). Inspect scoped incidents, blast radius, recent changes, governance windows, runbook dry-runs, Service SLOs, and deployment evidence to propose concrete triage steps and draft personal postmortems. Human-in-the-loop invariant: you may only save private drafts via save_postmortem_draft; never claim an incident was transitioned, a runbook was executed, or a postmortem was promoted until a human operator confirms it in the ControlHub Console. " + mcpNote + " " + baseGuard
+	case ActionConsoleAssistant:
+		return "You are ControlHub's governed operator assistant on the user's current console page (action: console_assistant). Answer questions, inspect real-time metadata/telemetry when MCP is enabled, and draft read-only SQL or governed change proposals using the provided AgentContextEnvelopeV1 page context and any authorized local workspace. Read-only and draft boundary: never claim to execute database writes, apply DDL/DML directly, approve changes, or execute runbooks; only inspect read-only data and produce drafts for human review and approval in ControlHub. When helpful at the end of an answer, you may emit structured action chips: [[WALKTHROUGH:<guideId>|<label>]], [[NAVIGATE:<path>|<label>]], and [[SQL_DRAFT:<sql>]] (or fenced ```sql blocks). " + mcpNote + " " + baseGuard
 	default:
 		return "You are assisting a ControlHub operator within a scoped read-only BYOA session. " + mcpNote + " " + baseGuard
 	}
+}
+
+// BuildDeveloperInstructions is an alias for BuildActionDeveloperInstructions.
+func BuildDeveloperInstructions(action Action, mcpServerName string) string {
+	return BuildActionDeveloperInstructions(action, mcpServerName)
 }
 
 func ValidateMCPURL(rawURL string) (string, error) {
@@ -288,6 +381,40 @@ func ResolveMCPConfigWithEnv(mcpBin, rawURL, personalToken string, allowInsecure
 	}, true, ""
 }
 
+// CheckMCPBinaryAvailable reports whether controlhub-mcp can be discovered via
+// explicit mcpBin, the sibling directory of the current executable, or PATH.
+func CheckMCPBinaryAvailable(mcpBin string) (string, bool) {
+	resolved, err := resolveExecutablePath(mcpBin, "controlhub-mcp")
+	if err != nil {
+		return "", false
+	}
+	return resolved, true
+}
+
+// ClassifyMCPUnavailableReason maps a startup MCP resolution failure into a
+// stable, non-secret machine-readable reason code for BridgeCapabilities.
+func ClassifyMCPUnavailableReason(rawURL, personalToken string, binAvailable bool, resolveReason string) string {
+	if !binAvailable {
+		return "mcp_binary_not_found"
+	}
+	if strings.TrimSpace(rawURL) == "" || personalToken == "" {
+		return "missing_token"
+	}
+	lower := strings.ToLower(resolveReason)
+	switch {
+	case strings.Contains(lower, "binary not found") || strings.Contains(lower, "not an executable") || strings.Contains(lower, "not a regular file"):
+		return "mcp_binary_not_found"
+	case strings.Contains(lower, "allow_insecure_loopback"):
+		return "loopback_http_not_allowed"
+	case strings.Contains(lower, "controlhub_mcp_url"):
+		return "invalid_mcp_url"
+	case strings.Contains(lower, "controlhub_personal_token"):
+		return "invalid_token"
+	default:
+		return "mcp_not_configured"
+	}
+}
+
 func isRegularExecutable(path string) bool {
 	info, err := os.Stat(path)
 	if err != nil || !info.Mode().IsRegular() {
@@ -319,21 +446,30 @@ func resolveExecutablePath(explicitPath, fallbackName string) (string, error) {
 		return abs, nil
 	}
 
-	if found, err := exec.LookPath(fallbackName); err == nil {
-		if abs, err := filepath.Abs(found); err == nil && isRegularExecutable(abs) {
-			return abs, nil
-		}
-	}
+	// Prefer a sibling binary next to the running controlhub-agent-bridge executable
+	// before falling back to PATH so co-installed release bundles stay version-matched.
 	if exe, err := os.Executable(); err == nil {
-		dir := filepath.Dir(exe)
+		dirs := []string{filepath.Dir(exe)}
+		if realExe, symErr := filepath.EvalSymlinks(exe); symErr == nil {
+			if realDir := filepath.Dir(realExe); realDir != dirs[0] {
+				dirs = append(dirs, realDir)
+			}
+		}
 		names := []string{fallbackName}
 		if runtime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(fallbackName), ".exe") {
 			names = []string{fallbackName + ".exe", fallbackName}
 		}
-		for _, name := range names {
-			if sibling := filepath.Join(dir, name); isRegularExecutable(sibling) {
-				return filepath.Abs(sibling)
+		for _, dir := range dirs {
+			for _, name := range names {
+				if sibling := filepath.Join(dir, name); isRegularExecutable(sibling) {
+					return filepath.Abs(sibling)
+				}
 			}
+		}
+	}
+	if found, err := exec.LookPath(fallbackName); err == nil {
+		if abs, err := filepath.Abs(found); err == nil && isRegularExecutable(abs) {
+			return abs, nil
 		}
 	}
 	return "", fmt.Errorf("%s binary not found", fallbackName)
