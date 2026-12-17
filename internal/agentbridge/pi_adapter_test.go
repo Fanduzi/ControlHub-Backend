@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -53,6 +54,7 @@ func TestHelperFakePiRPC(t *testing.T) {
 	br := bufio.NewReader(os.Stdin)
 	var prompts []string
 	var uiReplies []string
+	var aborts []string
 
 	recordFile := func(path string, lines []string) {
 		if path != "" {
@@ -112,6 +114,31 @@ func TestHelperFakePiRPC(t *testing.T) {
 						_, _ = fmt.Fprintf(os.Stdout, `{"id":%q,"type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}`+"\n", cmd.ID)
 						_, _ = fmt.Fprintln(os.Stdout, `{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"fallback ok"}}`)
 						_, _ = fmt.Fprintln(os.Stdout, `{"type":"agent_end","messages":[{"role":"assistant","stopReason":"stop"}],"willRetry":false}`)
+						return
+
+					case "delayed_continuation":
+						_, _ = fmt.Fprintf(os.Stdout, `{"id":%q,"type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}`+"\n", cmd.ID)
+						if len(prompts) == 1 {
+							_, _ = fmt.Fprintln(os.Stdout, `{"type":"agent_start"}`)
+							_, _ = fmt.Fprintln(os.Stdout, `{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"part1 "}}`)
+							_, _ = fmt.Fprintln(os.Stdout, `{"type":"agent_end","messages":[{"role":"assistant","stopReason":"stop"}],"willRetry":false}`)
+							// Simulate slow agent_before_settle extension hook continuing run well past 150ms.
+							time.Sleep(260 * time.Millisecond)
+							_, _ = fmt.Fprintln(os.Stdout, `{"type":"agent_start"}`)
+							_, _ = fmt.Fprintln(os.Stdout, `{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"part2-after-hook"}}`)
+							_, _ = fmt.Fprintln(os.Stdout, `{"type":"agent_end","messages":[{"role":"assistant","stopReason":"stop"}],"willRetry":false}`)
+							_, _ = fmt.Fprintln(os.Stdout, `{"type":"agent_settled","aborted":false}`)
+						} else {
+							_, _ = fmt.Fprintln(os.Stdout, `{"type":"agent_start"}`)
+							_, _ = fmt.Fprintln(os.Stdout, `{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"turn2-only"}}`)
+							_, _ = fmt.Fprintln(os.Stdout, `{"type":"agent_end","messages":[{"role":"assistant","stopReason":"stop"}],"willRetry":false}`)
+							_, _ = fmt.Fprintln(os.Stdout, `{"type":"agent_settled","aborted":false}`)
+						}
+
+					case "delayed_ack":
+						// Do not immediately acknowledge prompt (simulates slow preflight/compaction);
+						// keep reading stdin so abort can still be observed and logged.
+						_, _ = fmt.Fprintln(os.Stdout, `{"type":"compaction_start"}`)
 
 					case "retry_then_settled":
 						_, _ = fmt.Fprintf(os.Stdout, `{"id":%q,"type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}`+"\n", cmd.ID)
@@ -149,6 +176,8 @@ func TestHelperFakePiRPC(t *testing.T) {
 					}
 
 				case "abort":
+					aborts = append(aborts, cmd.ID)
+					recordFile(os.Getenv("FAKE_PI_ABORTS"), aborts)
 					_, _ = fmt.Fprintf(os.Stdout, `{"id":%q,"type":"response","command":"abort","success":true}`+"\n", cmd.ID)
 					_, _ = fmt.Fprintln(os.Stdout, `{"type":"agent_settled","aborted":true}`)
 				}
@@ -170,10 +199,9 @@ func newFakePiRuntime(t *testing.T, mode string, extraEnv ...string) *PiRPCAdapt
 		t.Fatal(err)
 	}
 	return NewPiRuntime(PiRuntimeConfig{
-		Binary:                exe,
-		ExtraArgs:             []string{"-test.run=^TestHelperFakePiRPC$", "--"},
-		ExtraEnv:              append([]string{"GO_WANT_FAKE_PI=" + mode}, extraEnv...),
-		AgentEndFallbackDelay: 40 * time.Millisecond,
+		Binary:    exe,
+		ExtraArgs: []string{"-test.run=^TestHelperFakePiRPC$", "--"},
+		ExtraEnv:  append([]string{"GO_WANT_FAKE_PI=" + mode}, extraEnv...),
 	})
 }
 
@@ -405,7 +433,7 @@ func TestPiAdapterDispositionHandledAndFallbacksAndAbortAndExtensionUI(t *testin
 		}
 	})
 
-	t.Run("agent_end_fallback_when_settled_missing", func(t *testing.T) {
+	t.Run("agent_end_then_clean_eof_completes_without_settled", func(t *testing.T) {
 		rt := newFakePiRuntime(t, "agent_end_only")
 		doneCh := make(chan BridgeEvent, 1)
 		handle, err := rt.StartSession(context.Background(), SessionStartRequest{
@@ -428,10 +456,185 @@ func TestPiAdapterDispositionHandledAndFallbacksAndAbortAndExtensionUI(t *testin
 		select {
 		case ev := <-doneCh:
 			if !strings.Contains(string(ev.Payload), `"stopReason":"completed"`) {
-				t.Fatalf("unexpected fallback payload: %s", string(ev.Payload))
+				t.Fatalf("unexpected EOF completion payload: %s", string(ev.Payload))
 			}
 		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for agent_end fallback completion")
+			t.Fatal("timed out waiting for agent_end clean EOF completion")
+		}
+	})
+
+	t.Run("delayed_continuation_between_agent_end_and_settled_keeps_turn_ownership", func(t *testing.T) {
+		rt := newFakePiRuntime(t, "delayed_continuation")
+		var mu sync.Mutex
+		var events []BridgeEvent
+		turn1Done := make(chan BridgeEvent, 4)
+		turn2Done := make(chan BridgeEvent, 4)
+		handle, err := rt.StartSession(context.Background(), SessionStartRequest{
+			SessionID: "sess_pi_cont", WorkspaceDir: wsDir, Action: ActionQueryAssist,
+		}, CallbackFuncs{
+			EmitFunc: func(ev BridgeEvent) {
+				mu.Lock()
+				events = append(events, ev)
+				mu.Unlock()
+				if ev.Type == EventTurnCompleted || ev.Type == EventTurnFailed {
+					switch ev.TurnID {
+					case "t_cont_1":
+						turn1Done <- ev
+					case "t_cont_2":
+						turn2Done <- ev
+					}
+				}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer handle.Close(context.Background())
+
+		if _, err := handle.StartTurn(context.Background(), TurnStartRequest{TurnID: "t_cont_1", Prompt: "run hook"}); err != nil {
+			t.Fatalf("StartTurn 1: %v", err)
+		}
+		// After 180ms (past the old 150ms agent_end fallback timer), turn 1 MUST still own the session.
+		time.Sleep(180 * time.Millisecond)
+		if _, err := handle.StartTurn(context.Background(), TurnStartRequest{TurnID: "t_early", Prompt: "too early"}); !errors.Is(err, ErrTurnInProgress) {
+			t.Fatalf("StartTurn during delayed continuation err = %v, want ErrTurnInProgress", err)
+		}
+
+		select {
+		case ev := <-turn1Done:
+			if ev.Type != EventTurnCompleted {
+				t.Fatalf("turn 1 terminal event = %s, want turn.completed", ev.Type)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for delayed continuation turn 1 settlement")
+		}
+
+		// Turn 2 now starts cleanly and gets its own attributed output.
+		if _, err := handle.StartTurn(context.Background(), TurnStartRequest{TurnID: "t_cont_2", Prompt: "second turn"}); err != nil {
+			t.Fatalf("StartTurn 2: %v", err)
+		}
+		select {
+		case ev := <-turn2Done:
+			if ev.Type != EventTurnCompleted {
+				t.Fatalf("turn 2 terminal event = %s, want turn.completed", ev.Type)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for turn 2 settlement")
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		var t1Msg, t2Msg strings.Builder
+		var t1Terminals, t2Terminals int
+		for _, ev := range events {
+			switch ev.Type {
+			case EventMessageDelta:
+				var dp deltaPayload
+				_ = json.Unmarshal(ev.Payload, &dp)
+				switch ev.TurnID {
+				case "t_cont_1":
+					t1Msg.WriteString(dp.Delta)
+				case "t_cont_2":
+					t2Msg.WriteString(dp.Delta)
+				}
+			case EventTurnCompleted, EventTurnFailed:
+				switch ev.TurnID {
+				case "t_cont_1":
+					t1Terminals++
+				case "t_cont_2":
+					t2Terminals++
+				}
+			}
+		}
+		if got := t1Msg.String(); got != "part1 part2-after-hook" {
+			t.Fatalf("turn 1 message = %q, want %q", got, "part1 part2-after-hook")
+		}
+		if got := t2Msg.String(); got != "turn2-only" {
+			t.Fatalf("turn 2 message = %q, want %q", got, "turn2-only")
+		}
+		if t1Terminals != 1 || t2Terminals != 1 {
+			t.Fatalf("terminal event counts: turn1=%d turn2=%d, want 1 and 1", t1Terminals, t2Terminals)
+		}
+	})
+
+	t.Run("delayed_ack_cancel_and_timeout_abort_and_close_desync_session", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			useTimeout  bool
+			wantErrType error
+		}{
+			{name: "context_canceled", useTimeout: false, wantErrType: context.Canceled},
+			{name: "ack_timeout", useTimeout: true, wantErrType: context.DeadlineExceeded},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				abortsPath := filepath.Join(t.TempDir(), "pi-aborts.txt")
+				exe, err := os.Executable()
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg := PiRuntimeConfig{
+					Binary:    exe,
+					ExtraArgs: []string{"-test.run=^TestHelperFakePiRPC$", "--"},
+					ExtraEnv:  []string{"GO_WANT_FAKE_PI=delayed_ack", "FAKE_PI_ABORTS=" + abortsPath},
+				}
+				if tc.useTimeout {
+					cfg.TurnStartTimeout = 100 * time.Millisecond
+				}
+				rt := NewPiRuntime(cfg)
+
+				var mu sync.Mutex
+				var emitted []BridgeEvent
+				closedCh := make(chan struct{}, 1)
+				handle, err := rt.StartSession(context.Background(), SessionStartRequest{
+					SessionID: "sess_pi_desync_" + tc.name, WorkspaceDir: wsDir, Action: ActionQueryAssist,
+				}, CallbackFuncs{
+					EmitFunc: func(ev BridgeEvent) {
+						mu.Lock()
+						emitted = append(emitted, ev)
+						mu.Unlock()
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer handle.Close(context.Background())
+				handle.(transportExitNotifier).OnTransportClosed(func() { closedCh <- struct{}{} })
+
+				startCtx := context.Background()
+				if !tc.useTimeout {
+					var cancel context.CancelFunc
+					startCtx, cancel = context.WithCancel(context.Background())
+					time.AfterFunc(80*time.Millisecond, cancel)
+				}
+
+				_, err = handle.StartTurn(startCtx, TurnStartRequest{TurnID: "t_desync", Prompt: "slow preflight"})
+				if !errors.Is(err, tc.wantErrType) {
+					t.Fatalf("StartTurn err = %v, want %v", err, tc.wantErrType)
+				}
+
+				// Desynchronized session must notify transport closed and refuse reuse.
+				select {
+				case <-closedCh:
+				case <-time.After(3 * time.Second):
+					t.Fatal("expected OnTransportClosed after desynchronized StartTurn failure")
+				}
+				if _, err := handle.StartTurn(context.Background(), TurnStartRequest{TurnID: "t_reuse", Prompt: "reuse"}); !errors.Is(err, ErrSessionClosed) {
+					t.Fatalf("StartTurn on desynced session err = %v, want ErrSessionClosed", err)
+				}
+
+				// Best-effort abort command must have been delivered to Pi before termination.
+				rawAborts, readErr := os.ReadFile(abortsPath)
+				if readErr != nil || !strings.Contains(string(rawAborts), "abort-") {
+					t.Fatalf("expected abort RPC written to Pi before teardown, err=%v content=%q", readErr, string(rawAborts))
+				}
+
+				mu.Lock()
+				evCount := len(emitted)
+				mu.Unlock()
+				if evCount != 0 {
+					t.Fatalf("expected 0 emitted turn events for unacknowledged aborted turn, got %d", evCount)
+				}
+			})
 		}
 	})
 

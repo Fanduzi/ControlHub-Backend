@@ -168,6 +168,23 @@ jobs:
             rm -rf "${stage}"
             ls -lh "${archive}"
           done
+          windows_arches=(
+            "amd64"
+            "arm64"
+          )
+          for goarch in "${windows_arches[@]}"; do
+            stage="$(mktemp -d)"
+            echo "Building controlhub-agent-bridge for windows/${goarch}..."
+            CGO_ENABLED=0 GOOS=windows GOARCH="${goarch}" \
+              go build -trimpath -ldflags="-s -w" \
+              -o "${stage}/controlhub-agent-bridge.exe" ./cmd/controlhub-agent-bridge
+            cp LICENSE README.md "${stage}/"
+            archive="dist-release/controlhub-agent-bridge_${tag}_windows_${goarch}.zip"
+            archive_abs="$(pwd)/${archive}"
+            (cd "${stage}" && zip -q "${archive_abs}" controlhub-agent-bridge.exe LICENSE README.md)
+            rm -rf "${stage}"
+            ls -lh "${archive}"
+          done
 
       - name: Generate SPDX JSON SBOM
         uses: anchore/sbom-action@v0
@@ -205,7 +222,7 @@ jobs:
           set -euo pipefail
           (
             cd dist-release
-            sha256sum controlhub_*.tar.gz controlhub-*.tgz controlhub_*.spdx.json > SHA256SUMS.txt
+            sha256sum controlhub_*.tar.gz controlhub-agent-bridge_*.zip controlhub-*.tgz controlhub_*.spdx.json > SHA256SUMS.txt
             cat SHA256SUMS.txt
           )
 
@@ -309,6 +326,7 @@ jobs:
         with:
           subject-path: |
             dist-release/controlhub_*.tar.gz
+            dist-release/controlhub-agent-bridge_*.zip
             dist-release/controlhub-*.tgz
             dist-release/SHA256SUMS.txt
 
@@ -320,6 +338,7 @@ jobs:
         with:
           subject-path: |
             dist-release/controlhub_*.tar.gz
+            dist-release/controlhub-agent-bridge_*.zip
             dist-release/controlhub-*.tgz
             dist-release/SHA256SUMS.txt
 
@@ -331,6 +350,7 @@ jobs:
         with:
           subject-path: |
             dist-release/controlhub_*.tar.gz
+            dist-release/controlhub-agent-bridge_*.zip
             dist-release/controlhub-*.tgz
             dist-release/SHA256SUMS.txt
 
@@ -342,6 +362,7 @@ jobs:
         with:
           subject-path: |
             dist-release/controlhub_*.tar.gz
+            dist-release/controlhub-agent-bridge_*.zip
             dist-release/controlhub-*.tgz
             dist-release/SHA256SUMS.txt
 
@@ -353,6 +374,7 @@ jobs:
         with:
           subject-path: |
             dist-release/controlhub_*.tar.gz
+            dist-release/controlhub-agent-bridge_*.zip
             dist-release/controlhub-*.tgz
             dist-release/SHA256SUMS.txt
 
@@ -362,6 +384,7 @@ jobs:
         with:
           subject-path: |
             dist-release/controlhub_*.tar.gz
+            dist-release/controlhub-agent-bridge_*.zip
             dist-release/controlhub-*.tgz
             dist-release/SHA256SUMS.txt
 
@@ -371,7 +394,9 @@ jobs:
         continue-on-error: true
         uses: actions/attest@v4
         with:
-          subject-path: 'dist-release/controlhub_*.tar.gz'
+          subject-path: |
+            dist-release/controlhub_*.tar.gz
+            dist-release/controlhub-agent-bridge_*.zip
           sbom-path: 'dist-release/controlhub_${{ steps.meta.outputs.tag }}.spdx.json'
 
       - name: Attest binary release SPDX SBOM (attempt 2)
@@ -380,7 +405,9 @@ jobs:
         continue-on-error: true
         uses: actions/attest@v4
         with:
-          subject-path: 'dist-release/controlhub_*.tar.gz'
+          subject-path: |
+            dist-release/controlhub_*.tar.gz
+            dist-release/controlhub-agent-bridge_*.zip
           sbom-path: 'dist-release/controlhub_${{ steps.meta.outputs.tag }}.spdx.json'
 
       - name: Attest binary release SPDX SBOM (attempt 3)
@@ -389,7 +416,9 @@ jobs:
         continue-on-error: true
         uses: actions/attest@v4
         with:
-          subject-path: 'dist-release/controlhub_*.tar.gz'
+          subject-path: |
+            dist-release/controlhub_*.tar.gz
+            dist-release/controlhub-agent-bridge_*.zip
           sbom-path: 'dist-release/controlhub_${{ steps.meta.outputs.tag }}.spdx.json'
 
       - name: Attest binary release SPDX SBOM (attempt 4)
@@ -398,7 +427,9 @@ jobs:
         continue-on-error: true
         uses: actions/attest@v4
         with:
-          subject-path: 'dist-release/controlhub_*.tar.gz'
+          subject-path: |
+            dist-release/controlhub_*.tar.gz
+            dist-release/controlhub-agent-bridge_*.zip
           sbom-path: 'dist-release/controlhub_${{ steps.meta.outputs.tag }}.spdx.json'
 
       - name: Attest binary release SPDX SBOM (attempt 5)
@@ -407,14 +438,18 @@ jobs:
         continue-on-error: true
         uses: actions/attest@v4
         with:
-          subject-path: 'dist-release/controlhub_*.tar.gz'
+          subject-path: |
+            dist-release/controlhub_*.tar.gz
+            dist-release/controlhub-agent-bridge_*.zip
           sbom-path: 'dist-release/controlhub_${{ steps.meta.outputs.tag }}.spdx.json'
 
       - name: Attest binary release SPDX SBOM (final attempt 6)
         if: steps.meta.outputs.publish == 'true' && steps.attest_bin_sbom_5.outcome == 'failure'
         uses: actions/attest@v4
         with:
-          subject-path: 'dist-release/controlhub_*.tar.gz'
+          subject-path: |
+            dist-release/controlhub_*.tar.gz
+            dist-release/controlhub-agent-bridge_*.zip
           sbom-path: 'dist-release/controlhub_${{ steps.meta.outputs.tag }}.spdx.json'
 
       - name: Attest GHCR image build provenance (attempt 1)

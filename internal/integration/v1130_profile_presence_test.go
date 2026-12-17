@@ -10,10 +10,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pressly/goose/v3"
+
 	"github.com/fan/controlhub/internal/api"
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/repository/mysql"
 	"github.com/fan/controlhub/internal/service"
+	"github.com/fan/controlhub/migrations"
 )
 
 type mutableIntegrationClock struct {
@@ -248,4 +251,78 @@ func TestV1130ProfileAvatarAndPresenceMySQL(t *testing.T) {
 	if staleCount != 0 {
 		t.Fatalf("stale session >24h was not pruned, count = %d", staleCount)
 	}
+
+	// 5. Verify migration 00067 Down refuses rollback when durable data exists and leaves schema & data intact.
+	t.Run("migration_00067_populated_down_guard", func(t *testing.T) {
+		guardDBName := uniqueImportDBName("v1130_guard")
+		createDatabase(t, db, guardDBName)
+		t.Cleanup(func() { dropDatabase(t, db, guardDBName) })
+
+		guardDB := openNamedTestDB(t, guardDBName)
+		applyMigrations(t, guardDB)
+		assertUpgradeSchemaVersion(t, guardDB, 67)
+
+		goose.SetBaseFS(migrations.FS)
+		defer goose.SetBaseFS(nil)
+		if err := goose.SetDialect("mysql"); err != nil {
+			t.Fatalf("goose.SetDialect: %v", err)
+		}
+
+		userID := insertAuthzTestUser(t, guardDB, "v1130-guard@example.com", "editor")
+		if _, err := guardDB.Exec(`UPDATE users SET avatar_key = 'corgi' WHERE id = ?`, userID); err != nil {
+			t.Fatalf("seed avatar_key: %v", err)
+		}
+		if _, err := guardDB.Exec(`
+			INSERT INTO user_presence_daily_minutes (user_id, activity_date, active_minutes, last_counted_bucket)
+			VALUES (?, '2026-12-17', 5, '2026-12-17 10:00:00')`, userID); err != nil {
+			t.Fatalf("seed daily minutes: %v", err)
+		}
+		if _, err := guardDB.Exec(`
+			INSERT INTO user_presence_sessions (user_id, client_id, os_label, last_seen_at, created_at)
+			VALUES (?, 'transient-tab-1', 'macOS', '2026-12-17 10:00:00.000', '2026-12-17 10:00:00.000')`, userID); err != nil {
+			t.Fatalf("seed transient session: %v", err)
+		}
+
+		// Refused when user_presence_daily_minutes is populated; schema and data stay intact.
+		if err := goose.DownTo(guardDB, ".", 66); err == nil || !strings.Contains(err.Error(), "user_presence_daily_minutes") {
+			t.Fatalf("expected DownTo(66) refused for user_presence_daily_minutes, got %v", err)
+		}
+		assertUpgradeSchemaVersion(t, guardDB, 67)
+		if !tableExists(t, guardDB, "user_presence_daily_minutes") || !tableExists(t, guardDB, "user_presence_sessions") || !columnExists(t, guardDB, "users", "avatar_key") {
+			t.Fatal("refused rollback must leave 00067 schema intact")
+		}
+		var mins int
+		if err := guardDB.QueryRow(`SELECT active_minutes FROM user_presence_daily_minutes WHERE user_id = ?`, userID).Scan(&mins); err != nil || mins != 5 {
+			t.Fatalf("daily minutes row altered after refused rollback: mins=%d err=%v", mins, err)
+		}
+
+		// Clear daily minutes but keep non-default avatar_key -> still refused!
+		if _, err := guardDB.Exec(`DELETE FROM user_presence_daily_minutes`); err != nil {
+			t.Fatalf("clear daily minutes: %v", err)
+		}
+		if err := goose.DownTo(guardDB, ".", 66); err == nil || !strings.Contains(err.Error(), "avatar_key") {
+			t.Fatalf("expected DownTo(66) refused for users.avatar_key, got %v", err)
+		}
+		assertUpgradeSchemaVersion(t, guardDB, 67)
+		var avatar string
+		if err := guardDB.QueryRow(`SELECT avatar_key FROM users WHERE id = ?`, userID).Scan(&avatar); err != nil || avatar != "corgi" {
+			t.Fatalf("avatar_key altered after refused rollback: avatar=%q err=%v", avatar, err)
+		}
+
+		// Clear avatar_key (leaving transient user_presence_sessions row) -> rollback succeeds cleanly!
+		if _, err := guardDB.Exec(`UPDATE users SET avatar_key = '' WHERE id = ?`, userID); err != nil {
+			t.Fatalf("clear avatar_key: %v", err)
+		}
+		if err := goose.DownTo(guardDB, ".", 66); err != nil {
+			t.Fatalf("clean DownTo(66) with only transient session failed: %v", err)
+		}
+		assertUpgradeSchemaVersion(t, guardDB, 66)
+		if tableExists(t, guardDB, "user_presence_daily_minutes") || tableExists(t, guardDB, "user_presence_sessions") || columnExists(t, guardDB, "users", "avatar_key") {
+			t.Fatal("00067 schema objects must be dropped after clean DownTo(66)")
+		}
+		if err := goose.UpTo(guardDB, ".", 67); err != nil {
+			t.Fatalf("re-apply UpTo(67) after clean rollback: %v", err)
+		}
+		assertUpgradeSchemaVersion(t, guardDB, 67)
+	})
 }

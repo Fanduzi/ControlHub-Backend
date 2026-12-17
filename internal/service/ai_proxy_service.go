@@ -192,6 +192,7 @@ func (e AIProxyAllowEntry) matches(scheme, host, effectivePort string) bool {
 type AIProxyService struct {
 	allowlist []AIProxyAllowEntry
 	timeout   time.Duration
+	transport http.RoundTripper
 }
 
 // NewAIProxyService constructs an AIProxyService with optional allowlisted
@@ -208,6 +209,15 @@ func NewAIProxyService(allowlistRaw []string) *AIProxyService {
 		allowlist: entries,
 		timeout:   aiProxyDefaultTimeout,
 	}
+}
+
+// WithTransport overrides the outbound HTTP RoundTripper for deterministic
+// offline test harnesses (such as OpenAPI fuzzing) after input validation and
+// pre-dial SSRF URL checks have run. Production callers must leave it nil so
+// dial-time SSRF controls always execute.
+func (s *AIProxyService) WithTransport(rt http.RoundTripper) *AIProxyService {
+	s.transport = rt
+	return s
 }
 
 // Chat validates the relay payload, enforces HTTPS + SSRF dial-time controls,
@@ -389,23 +399,28 @@ func (s *AIProxyService) validateBaseURL(raw string) (*url.URL, bool, error) {
 }
 
 func (s *AIProxyService) buildHTTPClient(allowlisted bool) *http.Client {
-	var dialer *net.Dialer
-	if allowlisted {
-		dialer = &net.Dialer{
-			Timeout: aiProxyDialTimeout,
-			Control: allowlistedAIProxyDialControl,
-		}
+	var transport http.RoundTripper
+	if s != nil && s.transport != nil {
+		transport = s.transport
 	} else {
-		dialer = (netprobe.SSRFPolicy{}).NewDialer(aiProxyDialTimeout)
-	}
-	transport := &http.Transport{
-		DialContext:           dialer.DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          4,
-		IdleConnTimeout:       30 * time.Second,
-		TLSHandshakeTimeout:   15 * time.Second,
-		ResponseHeaderTimeout: s.effectiveTimeout(),
-		Proxy:                 nil,
+		var dialer *net.Dialer
+		if allowlisted {
+			dialer = &net.Dialer{
+				Timeout: aiProxyDialTimeout,
+				Control: allowlistedAIProxyDialControl,
+			}
+		} else {
+			dialer = (netprobe.SSRFPolicy{}).NewDialer(aiProxyDialTimeout)
+		}
+		transport = &http.Transport{
+			DialContext:           dialer.DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          4,
+			IdleConnTimeout:       30 * time.Second,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ResponseHeaderTimeout: s.effectiveTimeout(),
+			Proxy:                 nil,
+		}
 	}
 	return &http.Client{
 		Transport: transport,
@@ -560,8 +575,8 @@ func parseOpenAIChatResponse(body []byte, fallbackModel string) (model.AIProxyCh
 	var raw struct {
 		Model   string `json:"model"`
 		Choices []struct {
-			Message struct {
-				Content json.RawMessage `json:"content"`
+			Message *struct {
+				Content *json.RawMessage `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
 		Usage *struct {
@@ -575,7 +590,10 @@ func parseOpenAIChatResponse(body []byte, fallbackModel string) (model.AIProxyCh
 	if len(raw.Choices) == 0 {
 		return model.AIProxyChatResponse{}, fmt.Errorf("%w: upstream returned no choices", ErrAIProxyUpstreamError)
 	}
-	content, err := extractOpenAIMessageContent(raw.Choices[0].Message.Content)
+	if raw.Choices[0].Message == nil || raw.Choices[0].Message.Content == nil {
+		return model.AIProxyChatResponse{}, fmt.Errorf("%w: upstream returned missing message content", ErrAIProxyUpstreamError)
+	}
+	content, err := extractOpenAIMessageContent(*raw.Choices[0].Message.Content)
 	if err != nil {
 		return model.AIProxyChatResponse{}, fmt.Errorf("%w: upstream returned unsupported message content", ErrAIProxyUpstreamError)
 	}
@@ -600,7 +618,7 @@ func parseOpenAIChatResponse(body []byte, fallbackModel string) (model.AIProxyCh
 func extractOpenAIMessageContent(raw json.RawMessage) (string, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return "", nil
+		return "", errors.New("missing content")
 	}
 	var str string
 	if err := json.Unmarshal(trimmed, &str); err == nil {
@@ -624,6 +642,7 @@ func extractOpenAIMessageContent(raw json.RawMessage) (string, error) {
 
 func parseAnthropicChatResponse(body []byte, fallbackModel string) (model.AIProxyChatResponse, error) {
 	var raw struct {
+		Type    string `json:"type"`
 		Model   string `json:"model"`
 		Content []struct {
 			Type string `json:"type"`
@@ -637,11 +656,22 @@ func parseAnthropicChatResponse(body []byte, fallbackModel string) (model.AIProx
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return model.AIProxyChatResponse{}, fmt.Errorf("%w: invalid upstream JSON response", ErrAIProxyUpstreamError)
 	}
+	if strings.EqualFold(strings.TrimSpace(raw.Type), "error") {
+		return model.AIProxyChatResponse{}, fmt.Errorf("%w: upstream returned error payload", ErrAIProxyUpstreamError)
+	}
+	if len(raw.Content) == 0 {
+		return model.AIProxyChatResponse{}, fmt.Errorf("%w: upstream returned no content blocks", ErrAIProxyUpstreamError)
+	}
 	var sb strings.Builder
+	hasTextBlock := false
 	for _, block := range raw.Content {
 		if block.Type == "text" {
+			hasTextBlock = true
 			sb.WriteString(block.Text)
 		}
+	}
+	if !hasTextBlock {
+		return model.AIProxyChatResponse{}, fmt.Errorf("%w: upstream returned no text content blocks", ErrAIProxyUpstreamError)
 	}
 	outModel := strings.TrimSpace(raw.Model)
 	if outModel == "" {

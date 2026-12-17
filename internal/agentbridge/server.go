@@ -110,7 +110,7 @@ func NewServer(cfg Config) (*Server, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/health", s.handleHealth)
 	mux.HandleFunc("POST /v1/pair", s.handlePair)
-	mux.HandleFunc("DELETE /v1/auth/session", s.requireAuth(s.handleDeleteAuthSession))
+	mux.HandleFunc("DELETE /v1/auth/session", s.handleDeleteAuthSession)
 	mux.HandleFunc("GET /v1/capabilities", s.requireAuth(s.handleCapabilities))
 	mux.HandleFunc("POST /v1/rescan", s.requireAuth(s.handleRescan))
 	mux.HandleFunc("POST /v1/sessions", s.requireAuth(s.handleCreateSession))
@@ -331,8 +331,20 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleDeleteAuthSession(w http.ResponseWriter, _ *http.Request, authSessionID string) {
-	s.auth.Revoke(authSessionID)
+func (s *Server) handleDeleteAuthSession(w http.ResponseWriter, r *http.Request) {
+	if s.shuttingDown.Load() {
+		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "bridge server is shutting down")
+		return
+	}
+	authSessionID, ok := s.auth.authenticateForRevoke(r.Header.Get("Authorization"), r.Header.Get("Origin"))
+	if !ok {
+		s.writeError(w, http.StatusUnauthorized, "unauthorized", "missing, expired, or invalid session token")
+		return
+	}
+	if err := s.auth.Revoke(authSessionID); err != nil {
+		s.writeError(w, http.StatusInternalServerError, "internal_error", "session revoked in memory, but failed to persist revocation; retry DELETE /v1/auth/session")
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusNoContent)
 }

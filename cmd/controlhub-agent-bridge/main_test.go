@@ -306,7 +306,7 @@ func TestRunBootstrapPairingCodeFileAndPersistentPairing(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	startInstance := func() (string, context.CancelFunc, <-chan error) {
+	startInstance := func() (string, *lockedBuffer, context.CancelFunc, <-chan error) {
 		ctx, cancel := context.WithCancel(context.Background())
 		var stderr lockedBuffer
 		readyCh := make(chan string, 1)
@@ -329,20 +329,30 @@ func TestRunBootstrapPairingCodeFileAndPersistentPairing(t *testing.T) {
 		}()
 		select {
 		case addr := <-readyCh:
-			return addr, cancel, doneCh
+			return addr, &stderr, cancel, doneCh
 		case err := <-doneCh:
 			cancel()
 			t.Fatalf("bridge exited prematurely: %v (stderr=%s)", err, stderr.String())
-			return "", nil, nil
+			return "", nil, nil, nil
 		case <-time.After(10 * time.Second):
 			cancel()
 			t.Fatal("timed out waiting for bridge startup")
-			return "", nil, nil
+			return "", nil, nil, nil
 		}
 	}
 
-	// Instance 1 consumes and immediately deletes the bootstrap pairing code file.
-	addr1, cancel1, done1 := startInstance()
+	// Instance 1 consumes and immediately deletes the bootstrap pairing code file,
+	// and redacts the raw bootstrap code from the stderr startup banner.
+	addr1, stderr1, cancel1, done1 := startInstance()
+	banner1 := stderr1.String()
+	if strings.Contains(banner1, bootstrapCode) {
+		cancel1()
+		t.Fatalf("startup banner leaked raw bootstrap pairing code to stderr:\n%s", banner1)
+	}
+	if !strings.Contains(banner1, "(configured via bootstrap file, redacted") {
+		cancel1()
+		t.Fatalf("startup banner missing bootstrap redaction notice:\n%s", banner1)
+	}
 	if _, err := os.Stat(codePath); !os.IsNotExist(err) {
 		cancel1()
 		t.Fatalf("expected bootstrap pairing code file deleted on startup, stat err=%v", err)
@@ -373,7 +383,7 @@ func TestRunBootstrapPairingCodeFileAndPersistentPairing(t *testing.T) {
 	}
 
 	// Instance 2 starts cleanly even though bootstrap file is gone, and still honors the persisted token!
-	addr2, cancel2, done2 := startInstance()
+	addr2, _, cancel2, done2 := startInstance()
 	defer func() {
 		cancel2()
 		<-done2

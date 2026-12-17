@@ -371,6 +371,9 @@ func TestAIProxyServiceSSRFBlockingAndProviderDispatch(t *testing.T) {
 			case "auth_fail":
 				w.WriteHeader(http.StatusUnauthorized)
 				_, _ = w.Write([]byte(`{"error":{"message":"invalid sk-secret-openai-key"}}`))
+			case "auth_forbidden":
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":{"message":"forbidden sk-secret-openai-key"}}`))
 			case "redirect":
 				http.Redirect(w, r, "http://169.254.169.254/latest/meta-data", http.StatusFound)
 			case "upstream_500":
@@ -433,7 +436,19 @@ func TestAIProxyServiceSSRFBlockingAndProviderDispatch(t *testing.T) {
 			Messages: []model.AIProxyMessage{{Role: "user", Content: "hi"}},
 		})
 		if !errors.Is(err, ErrAIProxyAuthFailed) || strings.Contains(err.Error(), "sk-secret-openai-key") {
-			t.Fatalf("auth failure err=%v, want sanitized ErrAIProxyAuthFailed", err)
+			t.Fatalf("auth failure 401 err=%v, want sanitized ErrAIProxyAuthFailed", err)
+		}
+
+		mode = "auth_forbidden"
+		_, err = allowSvc.Chat(context.Background(), model.AIProxyChatRequest{
+			Provider: model.AIProxyProviderOpenAI,
+			BaseURL:  srv.URL + "/v1",
+			APIKey:   "sk-secret-openai-key",
+			Model:    "gpt-4o-mini",
+			Messages: []model.AIProxyMessage{{Role: "user", Content: "hi"}},
+		})
+		if !errors.Is(err, ErrAIProxyAuthFailed) || strings.Contains(err.Error(), "sk-secret-openai-key") {
+			t.Fatalf("auth failure 403 err=%v, want sanitized ErrAIProxyAuthFailed", err)
 		}
 
 		mode = "redirect"
@@ -521,6 +536,62 @@ func TestAIProxyServiceSSRFBlockingAndProviderDispatch(t *testing.T) {
 			Messages: []model.AIProxyMessage{{Role: "system", Content: "Only system"}},
 		}); !errors.Is(err, ErrValidationFailed) {
 			t.Fatalf("Anthropic system-only err = %v, want ErrValidationFailed", err)
+		}
+	})
+
+	t.Run("malformed HTTP 200 payloads rejected as upstream errors for OpenAI and Anthropic", func(t *testing.T) {
+		var responseBody string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(responseBody))
+		}))
+		defer srv.Close()
+
+		allowSvc := NewAIProxyService([]string{srv.URL})
+		for name, payload := range map[string]string{
+			"empty object":            `{}`,
+			"error envelope":          `{"error":{"message":"gateway rate limited"}}`,
+			"empty choices":           `{"choices":[]}`,
+			"missing message":         `{"choices":[{}]}`,
+			"missing message content": `{"choices":[{"message":{"role":"assistant"}}]}`,
+			"null message content":    `{"choices":[{"message":{"role":"assistant","content":null}}]}`,
+		} {
+			t.Run("openai/"+name, func(t *testing.T) {
+				responseBody = payload
+				_, err := allowSvc.Chat(context.Background(), model.AIProxyChatRequest{
+					Provider: model.AIProxyProviderOpenAI,
+					BaseURL:  srv.URL + "/v1",
+					APIKey:   "sk-openai-malformed",
+					Model:    "gpt-4o-mini",
+					Messages: []model.AIProxyMessage{{Role: "user", Content: "hi"}},
+				})
+				if !errors.Is(err, ErrAIProxyUpstreamError) {
+					t.Fatalf("OpenAI malformed 200 (%s) err = %v, want ErrAIProxyUpstreamError", payload, err)
+				}
+			})
+		}
+
+		for name, payload := range map[string]string{
+			"empty object":          `{}`,
+			"error envelope":        `{"error":{"type":"overloaded_error","message":"busy"}}`,
+			"type error envelope":   `{"type":"error","error":{"message":"busy"}}`,
+			"empty content array":   `{"type":"message","content":[]}`,
+			"non-text content only": `{"type":"message","content":[{"type":"unknown"}]}`,
+		} {
+			t.Run("anthropic/"+name, func(t *testing.T) {
+				responseBody = payload
+				_, err := allowSvc.Chat(context.Background(), model.AIProxyChatRequest{
+					Provider: model.AIProxyProviderAnthropic,
+					BaseURL:  srv.URL + "/v1",
+					APIKey:   "sk-ant-malformed",
+					Model:    "claude-3-7-sonnet",
+					Messages: []model.AIProxyMessage{{Role: "user", Content: "hi"}},
+				})
+				if !errors.Is(err, ErrAIProxyUpstreamError) {
+					t.Fatalf("Anthropic malformed 200 (%s) err = %v, want ErrAIProxyUpstreamError", payload, err)
+				}
+			})
 		}
 	})
 }

@@ -27,6 +27,21 @@ CREATE TABLE IF NOT EXISTS user_presence_daily_minutes (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='Deduplicated per-user daily active presence duration in minutes';
 
 -- +goose Down
+DROP PROCEDURE IF EXISTS guard_v113_down;
+-- +goose StatementBegin
+CREATE PROCEDURE guard_v113_down()
+BEGIN
+    IF EXISTS (SELECT 1 FROM user_presence_daily_minutes LIMIT 1) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'cannot drop user_presence_daily_minutes while presence duration rows exist';
+    END IF;
+    IF EXISTS (SELECT 1 FROM users WHERE avatar_key <> '' LIMIT 1) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'cannot drop users.avatar_key while non-default operator avatars exist';
+    END IF;
+END;
+-- +goose StatementEnd
+CALL guard_v113_down();
+DROP PROCEDURE guard_v113_down;
+
 DROP TABLE IF EXISTS user_presence_daily_minutes;
 DROP TABLE IF EXISTS user_presence_sessions;
 ALTER TABLE users DROP COLUMN avatar_key;

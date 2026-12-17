@@ -126,7 +126,7 @@ func buildDefaultRuntimes(opts cliOptions) []agentbridge.Runtime {
 	}
 }
 
-func printStartupBanner(w io.Writer, scheme, boundAddr string, srv *agentbridge.Server, pairingTTL time.Duration, mcpConfigured bool, mcpReason string) {
+func printStartupBanner(w io.Writer, scheme, boundAddr string, srv *agentbridge.Server, pairingTTL time.Duration, mcpConfigured bool, mcpReason string, pairingFromBootstrapFile bool) {
 	caps := srv.Capabilities()
 	wsInfos := caps.Workspaces
 	wsSummary := "none (clean ephemeral temp dir per session)"
@@ -173,7 +173,11 @@ func printStartupBanner(w io.Writer, scheme, boundAddr string, srv *agentbridge.
 	if srv.PersistentPairing() {
 		fmt.Fprintf(w, "  Pairing mode:    persistent (origin-bound, 30d idle TTL)\n")
 	}
-	fmt.Fprintf(w, "  Pairing code:    %s (one-time, expires in %s)\n", srv.PairingCode(), pairingTTL)
+	if pairingFromBootstrapFile {
+		fmt.Fprintf(w, "  Pairing code:    (configured via bootstrap file, redacted; one-time, expires in %s)\n", pairingTTL)
+	} else {
+		fmt.Fprintf(w, "  Pairing code:    %s (one-time, expires in %s)\n", srv.PairingCode(), pairingTTL)
+	}
 }
 
 func run(ctx context.Context, args []string, getenv func(string) string, stderr io.Writer, runtimes []agentbridge.Runtime, onReady func(boundAddr string)) error {
@@ -223,7 +227,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stderr 
 	}
 
 	return srv.ListenAndServe(ctx, opts.listenAddr, opts.tlsCert, opts.tlsKey, func(boundAddr string) {
-		printStartupBanner(stderr, scheme, boundAddr, srv, opts.pairingTTL, mcpConfigured, mcpReason)
+		printStartupBanner(stderr, scheme, boundAddr, srv, opts.pairingTTL, mcpConfigured, mcpReason, bootstrapCode != "")
 		if onReady != nil {
 			onReady(boundAddr)
 		}

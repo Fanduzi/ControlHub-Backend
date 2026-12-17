@@ -18,43 +18,43 @@ import (
 )
 
 const (
-	maxPiPreAckEvents            = 1024
-	maxPiConcurrentUIResponses   = 16
-	piTurnStartTimeout           = 30 * time.Second
-	piAbortTimeout               = 5 * time.Second
-	defaultPiAgentEndFallbackDur = 150 * time.Millisecond
+	maxPiPreAckEvents          = 1024
+	maxPiConcurrentUIResponses = 16
+	piTurnStartTimeout         = 30 * time.Second
+	piAbortTimeout             = 5 * time.Second
+	piDesyncAbortTimeout       = 1 * time.Second
 )
 
 type PiRuntimeConfig struct {
-	Binary                string
-	ExtraArgs             []string
-	ExtraEnv              []string
-	InitTimeout           time.Duration
-	ShutdownGrace         time.Duration
-	ProbeTimeout          time.Duration
-	AgentEndFallbackDelay time.Duration
+	Binary           string
+	ExtraArgs        []string
+	ExtraEnv         []string
+	InitTimeout      time.Duration
+	ShutdownGrace    time.Duration
+	ProbeTimeout     time.Duration
+	TurnStartTimeout time.Duration
 }
 
 type PiRPCAdapter struct {
-	binary                string
-	extraArgs             []string
-	extraEnv              []string
-	initTimeout           time.Duration
-	shutdownGrace         time.Duration
-	probeTimeout          time.Duration
-	agentEndFallbackDelay time.Duration
-	versionCache          versionProbeCache
+	binary           string
+	extraArgs        []string
+	extraEnv         []string
+	initTimeout      time.Duration
+	shutdownGrace    time.Duration
+	probeTimeout     time.Duration
+	turnStartTimeout time.Duration
+	versionCache     versionProbeCache
 }
 
 func NewPiRuntime(cfg PiRuntimeConfig) *PiRPCAdapter {
 	return &PiRPCAdapter{
-		binary:                cmp.Or(strings.TrimSpace(cfg.Binary), "pi"),
-		extraArgs:             append([]string(nil), cfg.ExtraArgs...),
-		extraEnv:              append([]string(nil), cfg.ExtraEnv...),
-		initTimeout:           cmp.Or(cfg.InitTimeout, defaultRPCInitTimeout),
-		shutdownGrace:         cmp.Or(cfg.ShutdownGrace, defaultShutdownGrace),
-		probeTimeout:          cmp.Or(cfg.ProbeTimeout, defaultProbeTimeout),
-		agentEndFallbackDelay: cmp.Or(cfg.AgentEndFallbackDelay, defaultPiAgentEndFallbackDur),
+		binary:           cmp.Or(strings.TrimSpace(cfg.Binary), "pi"),
+		extraArgs:        append([]string(nil), cfg.ExtraArgs...),
+		extraEnv:         append([]string(nil), cfg.ExtraEnv...),
+		initTimeout:      cmp.Or(cfg.InitTimeout, defaultRPCInitTimeout),
+		shutdownGrace:    cmp.Or(cfg.ShutdownGrace, defaultShutdownGrace),
+		probeTimeout:     cmp.Or(cfg.ProbeTimeout, defaultProbeTimeout),
+		turnStartTimeout: cmp.Or(cfg.TurnStartTimeout, piTurnStartTimeout),
 	}
 }
 
@@ -167,7 +167,7 @@ func (a *PiRPCAdapter) StartSession(ctx context.Context, req SessionStartRequest
 		stdin:                 stdin,
 		stderr:                newRedactedTailBuffer(maxStderrTailBytes, redactor),
 		shutdownGrace:         a.shutdownGrace,
-		agentEndFallbackDelay: a.agentEndFallbackDelay,
+		turnStartTimeout:      a.turnStartTimeout,
 		redactor:              redactor,
 		streams:               newStreamRedactor(redactor),
 		callbacks:             callbacks,
@@ -245,7 +245,7 @@ type piSessionHandle struct {
 	writeMu               sync.Mutex
 	stderr                *redactedTailBuffer
 	shutdownGrace         time.Duration
-	agentEndFallbackDelay time.Duration
+	turnStartTimeout      time.Duration
 	redactor              secretRedactor
 	streams               *streamRedactor
 	callbacks             SessionCallbacks
@@ -281,7 +281,6 @@ type piSessionHandle struct {
 	sawTextDelta      bool
 	sawAgentEnd       bool
 	agentEndWillRetry bool
-	agentEndTimer     *time.Timer
 	lastStopReason    string
 	lastErrorMessage  string
 	toolNames         map[string]string
@@ -300,12 +299,17 @@ func (h *piSessionHandle) OnTransportClosed(fn func()) {
 }
 
 func (h *piSessionHandle) writeJSONL(ctx context.Context, v any) error {
+	_, err := h.writeJSONLTracked(ctx, v)
+	return err
+}
+
+func (h *piSessionHandle) writeJSONLTracked(ctx context.Context, v any) (bool, error) {
 	if ctx != nil && ctx.Err() != nil {
-		return ctx.Err()
+		return false, ctx.Err()
 	}
 	raw, err := json.Marshal(v)
 	if err != nil {
-		return fmt.Errorf("marshal pi rpc frame: %w", err)
+		return false, fmt.Errorf("marshal pi rpc frame: %w", err)
 	}
 	raw = append(raw, '\n')
 
@@ -316,18 +320,24 @@ func (h *piSessionHandle) writeJSONL(ctx context.Context, v any) error {
 	closed := h.closed
 	h.mu.Unlock()
 	if closed {
-		return errTransportClosed
+		return false, errTransportClosed
 	}
 	if ctx != nil && ctx.Err() != nil {
-		return ctx.Err()
+		return false, ctx.Err()
 	}
-	if _, err := h.stdin.Write(raw); err != nil {
-		return errTransportClosed
+	n, err := h.stdin.Write(raw)
+	if err != nil {
+		return n > 0, errTransportClosed
 	}
-	return nil
+	return true, nil
 }
 
 func (h *piSessionHandle) call(ctx context.Context, id string, frame any) (piWireRecord, error) {
+	rec, _, err := h.callTracked(ctx, id, frame)
+	return rec, err
+}
+
+func (h *piSessionHandle) callTracked(ctx context.Context, id string, frame any) (piWireRecord, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -336,31 +346,32 @@ func (h *piSessionHandle) call(ctx context.Context, id string, frame any) (piWir
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
-		return piWireRecord{}, errTransportClosed
+		return piWireRecord{}, false, errTransportClosed
 	}
 	h.pending[id] = resCh
 	h.mu.Unlock()
 
-	if err := h.writeJSONL(ctx, frame); err != nil {
+	written, err := h.writeJSONLTracked(ctx, frame)
+	if err != nil {
 		h.mu.Lock()
 		delete(h.pending, id)
 		h.mu.Unlock()
-		return piWireRecord{}, err
+		return piWireRecord{}, written, err
 	}
 
 	select {
 	case res := <-resCh:
 		if res.err != nil {
-			return piWireRecord{}, res.err
+			return piWireRecord{}, true, res.err
 		}
-		return res.rec, nil
+		return res.rec, true, nil
 	case <-ctx.Done():
 		h.mu.Lock()
 		delete(h.pending, id)
 		h.mu.Unlock()
-		return piWireRecord{}, ctx.Err()
+		return piWireRecord{}, true, ctx.Err()
 	case <-h.doneCh:
-		return piWireRecord{}, errTransportClosed
+		return piWireRecord{}, true, errTransportClosed
 	}
 }
 
@@ -399,32 +410,43 @@ func (h *piSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) (
 	h.agentEndWillRetry = false
 	h.lastStopReason = ""
 	h.lastErrorMessage = ""
-	h.stopAgentEndTimerLocked()
 	clear(h.toolNames)
 	h.streams.Reset()
 	h.mu.Unlock()
 
-	callCtx, cancel := context.WithTimeout(ctx, piTurnStartTimeout)
+	callCtx, cancel := context.WithTimeout(ctx, h.turnStartTimeout)
 	defer cancel()
 
-	resp, err := h.call(callCtx, cmdID, map[string]any{
+	resp, sent, err := h.callTracked(callCtx, cmdID, map[string]any{
 		"id":      cmdID,
 		"type":    "prompt",
 		"message": formatTurnPrompt(instr, h.action, effectiveCtx, req.Prompt),
 	})
+
+	if err != nil {
+		h.eventMu.Lock()
+		h.mu.Lock()
+		h.starting = false
+		h.activeTurnID = ""
+		h.preAckEvents = nil
+		h.mu.Unlock()
+		h.eventMu.Unlock()
+
+		if sent || errors.Is(err, errTransportClosed) {
+			h.abortAndTeardownDesync(err)
+		}
+		return "", fmt.Errorf("pi prompt failed: %w", err)
+	}
 
 	h.eventMu.Lock()
 	defer h.eventMu.Unlock()
 
 	h.mu.Lock()
 	h.starting = false
-	if err != nil || !resp.Success || (resp.Command != "" && resp.Command != "prompt") {
+	if !resp.Success || (resp.Command != "" && resp.Command != "prompt") {
 		h.activeTurnID = ""
 		h.preAckEvents = nil
 		h.mu.Unlock()
-		if err != nil {
-			return "", fmt.Errorf("pi prompt failed: %w", err)
-		}
 		return "", fmt.Errorf("pi prompt rejected: %s", cmp.Or(h.redactor.scrubString(strings.TrimSpace(resp.Error)), "unknown error"))
 	}
 	h.turnCount++
@@ -455,6 +477,21 @@ func (h *piSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) (
 		h.dispatchSessionEvent(rec)
 	}
 	return cmdID, nil
+}
+
+func (h *piSessionHandle) abortAndTeardownDesync(cause error) {
+	if !errors.Is(cause, errTransportClosed) {
+		abortID := fmt.Sprintf("abort-%d", h.abortSeq.Add(1))
+		abortCtx, abortCancel := context.WithTimeout(context.Background(), piDesyncAbortTimeout)
+		_, _ = h.call(abortCtx, abortID, map[string]any{
+			"id":   abortID,
+			"type": "abort",
+		})
+		abortCancel()
+	}
+	teardownCtx, teardownCancel := context.WithTimeout(context.Background(), h.shutdownGrace+time.Second)
+	defer teardownCancel()
+	h.teardown(teardownCtx, false, cause)
 }
 
 func (h *piSessionHandle) CancelTurn(ctx context.Context, _ string) error {
@@ -499,7 +536,6 @@ func (h *piSessionHandle) teardown(ctx context.Context, explicitClose bool, caus
 	h.teardownOnce.Do(func() {
 		h.mu.Lock()
 		h.closed = true
-		h.stopAgentEndTimerLocked()
 		pending := h.pending
 		h.pending = make(map[string]chan piCallResult)
 		hadTurn := h.starting || h.activeTurnID != ""
@@ -661,13 +697,6 @@ func (h *piSessionHandle) handleExtensionUIRequest(rec piWireRecord) {
 	}()
 }
 
-func (h *piSessionHandle) stopAgentEndTimerLocked() {
-	if h.agentEndTimer != nil {
-		h.agentEndTimer.Stop()
-		h.agentEndTimer = nil
-	}
-}
-
 func (h *piSessionHandle) dispatchSessionEvent(rec piWireRecord) {
 	h.mu.Lock()
 	if h.closed {
@@ -688,12 +717,19 @@ func (h *piSessionHandle) dispatchSessionEvent(rec piWireRecord) {
 	}
 
 	switch rec.Type {
-	case "agent_start", "turn_start", "message_start", "auto_retry_start",
-		"compaction_start", "summarization_retry_scheduled", "summarization_retry_attempt_start":
+	case "agent_start", "auto_retry_start":
 		h.mu.Lock()
 		h.sawAgentEnd = false
 		h.agentEndWillRetry = false
-		h.stopAgentEndTimerLocked()
+		h.lastStopReason = ""
+		h.lastErrorMessage = ""
+		h.mu.Unlock()
+
+	case "turn_start", "message_start", "compaction_start",
+		"summarization_retry_scheduled", "summarization_retry_attempt_start":
+		h.mu.Lock()
+		h.sawAgentEnd = false
+		h.agentEndWillRetry = false
 		h.mu.Unlock()
 
 	case "message_update":
@@ -735,33 +771,27 @@ func (h *piSessionHandle) dispatchSessionEvent(rec piWireRecord) {
 		emitToolCompleted(h.callbacks, h.redactor, h.sessionID, turnID, rec.ToolCallID, name, status, summary)
 
 	case "agent_end":
+		// Record the latest assistant stop reason/error, but do NOT release turn
+		// ownership yet: Pi 1.10.0 may run agent_before_settle hooks or continue
+		// execution before emitting the terminal agent_settled event (or clean EOF).
 		stopReason, errMsg := extractPiLastAssistantStatus(rec.Messages)
 		h.mu.Lock()
 		if h.closed || h.activeTurnID != turnID {
 			h.mu.Unlock()
 			return
 		}
-		if stopReason != "" && h.lastStopReason == "" {
+		if stopReason != "" {
 			h.lastStopReason = stopReason
 		}
-		if errMsg != "" && h.lastErrorMessage == "" {
+		if errMsg != "" {
 			h.lastErrorMessage = errMsg
 		}
 		h.sawAgentEnd = true
 		h.agentEndWillRetry = rec.WillRetry
-		h.stopAgentEndTimerLocked()
-		if !rec.WillRetry {
-			delay := h.agentEndFallbackDelay
-			expectedTurn := turnID
-			h.agentEndTimer = time.AfterFunc(delay, func() {
-				h.completeFromAgentEndFallback(expectedTurn)
-			})
-		}
 		h.mu.Unlock()
 
 	case "agent_settled":
 		h.mu.Lock()
-		h.stopAgentEndTimerLocked()
 		stopReason := h.lastStopReason
 		errMsg := h.lastErrorMessage
 		h.mu.Unlock()
@@ -774,29 +804,6 @@ func (h *piSessionHandle) dispatchSessionEvent(rec piWireRecord) {
 		default:
 			h.finishTurn(turnID, false, "completed", "", "")
 		}
-	}
-}
-
-func (h *piSessionHandle) completeFromAgentEndFallback(expectedTurnID string) {
-	h.eventMu.Lock()
-	defer h.eventMu.Unlock()
-
-	h.mu.Lock()
-	if h.closed || h.activeTurnID != expectedTurnID || !h.sawAgentEnd || h.agentEndWillRetry {
-		h.mu.Unlock()
-		return
-	}
-	stopReason := h.lastStopReason
-	errMsg := h.lastErrorMessage
-	h.mu.Unlock()
-
-	switch stopReason {
-	case "aborted":
-		h.finishTurn(expectedTurnID, false, "aborted", "", "")
-	case "error":
-		h.finishTurn(expectedTurnID, true, "", "pi_error", cmp.Or(h.redactor.scrubString(strings.TrimSpace(errMsg)), "agent turn failed"))
-	default:
-		h.finishTurn(expectedTurnID, false, "completed", "", "")
 	}
 }
 
@@ -902,7 +909,6 @@ func (h *piSessionHandle) finishTurn(turnID string, failed bool, stopReason, err
 		h.mu.Unlock()
 		return
 	}
-	h.stopAgentEndTimerLocked()
 	flushed := flushStreamEvents(h.sessionID, turnID, h.streams)
 	h.activeTurnID = ""
 	h.sawTextDelta = false

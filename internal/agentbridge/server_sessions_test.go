@@ -1055,3 +1055,107 @@ func TestServerHealthRescanSessionOptionsAndPersistentPairingHTTP(t *testing.T) 
 		t.Fatalf("revoked token after restart status = %d, want 401", rRevoked.StatusCode)
 	}
 }
+
+func TestDeleteAuthSessionPersistentStoreFailureAndRecovery(t *testing.T) {
+	stateDir := t.TempDir()
+	rt := &rescanFakeRuntime{
+		id:          "codex",
+		displayName: "Codex app-server",
+		available:   true,
+	}
+
+	makeServer := func(pairCode string) (*Server, *httptest.Server) {
+		srv, err := NewServer(Config{
+			AllowedOrigins:    []string{"http://localhost:3000", "https://console.internal"},
+			Runtimes:          []Runtime{rt},
+			PairingCode:       pairCode,
+			PersistentPairing: true,
+			StateDir:          stateDir,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return srv, httptest.NewServer(srv.Handler())
+	}
+
+	srv1, ts1 := makeServer("CHB-REVOKEFAILTEST123456")
+	pairResp := bridgeHTTPReq(t, ts1.URL, http.MethodPost, "/v1/pair", "", `{"pairingCode":"CHB-REVOKEFAILTEST123456"}`)
+	var pairOut struct {
+		SessionToken string `json:"sessionToken"`
+	}
+	if err := json.NewDecoder(pairResp.Body).Decode(&pairOut); err != nil {
+		t.Fatal(err)
+	}
+	pairResp.Body.Close()
+	if pairResp.StatusCode != http.StatusOK || pairOut.SessionToken == "" {
+		t.Fatalf("pair failed: status=%d", pairResp.StatusCode)
+	}
+	tok := pairOut.SessionToken
+
+	// Inject persistent store save failure on DELETE /v1/auth/session.
+	srv1.auth.mu.Lock()
+	srv1.auth.savePersistentHook = func() error {
+		return errors.New("injected disk full")
+	}
+	srv1.auth.mu.Unlock()
+
+	rFail := bridgeHTTPReq(t, ts1.URL, http.MethodDelete, "/v1/auth/session", tok, "")
+	failBody, _ := io.ReadAll(rFail.Body)
+	rFail.Body.Close()
+	if rFail.StatusCode != http.StatusInternalServerError || !strings.Contains(string(failBody), `"internal_error"`) {
+		t.Fatalf("DELETE /v1/auth/session with store failure = %d body=%s, want 500 internal_error", rFail.StatusCode, string(failBody))
+	}
+
+	// Token must be immediately unusable in memory even though durable persistence failed.
+	rCaps := bridgeHTTPReq(t, ts1.URL, http.MethodGet, "/v1/capabilities", tok, "")
+	rCaps.Body.Close()
+	if rCaps.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("GET /v1/capabilities after failed durable revoke = %d, want 401", rCaps.StatusCode)
+	}
+
+	// Retrying DELETE with the wrong origin must still be rejected.
+	wrongOriginDel, _ := http.NewRequest(http.MethodDelete, ts1.URL+"/v1/auth/session", nil)
+	wrongOriginDel.Header.Set("Origin", "https://console.internal")
+	wrongOriginDel.Header.Set("Authorization", "Bearer "+tok)
+	rWrongDel, err := http.DefaultClient.Do(wrongOriginDel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rWrongDel.Body.Close()
+	if rWrongDel.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("retry DELETE with wrong origin = %d, want 401", rWrongDel.StatusCode)
+	}
+
+	// Resolve storage failure and retry DELETE /v1/auth/session -> succeeds durably with 204!
+	srv1.auth.mu.Lock()
+	srv1.auth.savePersistentHook = nil
+	srv1.auth.mu.Unlock()
+
+	rRetry := bridgeHTTPReq(t, ts1.URL, http.MethodDelete, "/v1/auth/session", tok, "")
+	rRetry.Body.Close()
+	if rRetry.StatusCode != http.StatusNoContent {
+		t.Fatalf("retry DELETE /v1/auth/session after storage recovery = %d, want 204", rRetry.StatusCode)
+	}
+
+	// Subsequent DELETE after durable completion returns 401.
+	rAfter := bridgeHTTPReq(t, ts1.URL, http.MethodDelete, "/v1/auth/session", tok, "")
+	rAfter.Body.Close()
+	if rAfter.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("DELETE /v1/auth/session after durable completion = %d, want 401", rAfter.StatusCode)
+	}
+
+	_ = srv1.Close(context.Background())
+	ts1.Close()
+
+	// Restart bridge -> revoked token must NOT resurrect from paired-tokens.json!
+	srv2, ts2 := makeServer("CHB-REVOKEFAILTEST999999")
+	defer func() {
+		_ = srv2.Close(context.Background())
+		ts2.Close()
+	}()
+	rRestart := bridgeHTTPReq(t, ts2.URL, http.MethodGet, "/v1/capabilities", tok, "")
+	rRestart.Body.Close()
+	if rRestart.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("revoked token after restart = %d, want 401", rRestart.StatusCode)
+	}
+}

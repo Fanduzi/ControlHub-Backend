@@ -128,26 +128,34 @@ type authSession struct {
 	timer               *time.Timer
 }
 
+type pendingRevocation struct {
+	id        string
+	tokenHash [32]byte
+	origin    string
+}
+
 // AuthManager enforces single-use pairing with failure lockout and manages
 // 256-bit bearer session tokens with constant-time validation.
 type AuthManager struct {
-	mu                sync.Mutex
-	now               func() time.Time
-	pairingCode       string
-	pairingCodeHash   [32]byte
-	pairingExpiresAt  time.Time
-	pairingConsumed   bool
-	pairingLocked     bool
-	failedAttempts    int
-	maxFailedAttempts int
-	sessionTTL        time.Duration
-	sessionIdleTTL    time.Duration
-	persistentPairing bool
-	stateDir          string
-	persistentIdleTTL time.Duration
-	sessions          map[string]*authSession
-	closed            bool
-	onInvalidate      func(authID, reason string)
+	mu                 sync.Mutex
+	now                func() time.Time
+	pairingCode        string
+	pairingCodeHash    [32]byte
+	pairingExpiresAt   time.Time
+	pairingConsumed    bool
+	pairingLocked      bool
+	failedAttempts     int
+	maxFailedAttempts  int
+	sessionTTL         time.Duration
+	sessionIdleTTL     time.Duration
+	persistentPairing  bool
+	stateDir           string
+	persistentIdleTTL  time.Duration
+	sessions           map[string]*authSession
+	pendingRevocations map[string]pendingRevocation
+	savePersistentHook func() error
+	closed             bool
+	onInvalidate       func(authID, reason string)
 }
 
 func NewAuthManager(cfg AuthConfig) (*AuthManager, error) {
@@ -180,17 +188,18 @@ func NewAuthManager(cfg AuthConfig) (*AuthManager, error) {
 	}
 	now := nowFn().UTC()
 	am := &AuthManager{
-		now:               nowFn,
-		pairingCode:       code,
-		pairingCodeHash:   sha256.Sum256([]byte(code)),
-		pairingExpiresAt:  now.Add(cmp.Or(cfg.PairingTTL, DefaultPairingTTL)),
-		maxFailedAttempts: cmp.Or(cfg.MaxFailedAttempts, DefaultMaxPairingFailures),
-		sessionTTL:        cmp.Or(cfg.SessionTTL, DefaultSessionTTL),
-		sessionIdleTTL:    cmp.Or(cfg.SessionIdleTTL, DefaultSessionIdleTTL),
-		persistentPairing: cfg.PersistentPairing,
-		stateDir:          stateDir,
-		persistentIdleTTL: cmp.Or(cfg.PersistentIdleTTL, DefaultPersistentIdleTTL),
-		sessions:          make(map[string]*authSession),
+		now:                nowFn,
+		pairingCode:        code,
+		pairingCodeHash:    sha256.Sum256([]byte(code)),
+		pairingExpiresAt:   now.Add(cmp.Or(cfg.PairingTTL, DefaultPairingTTL)),
+		maxFailedAttempts:  cmp.Or(cfg.MaxFailedAttempts, DefaultMaxPairingFailures),
+		sessionTTL:         cmp.Or(cfg.SessionTTL, DefaultSessionTTL),
+		sessionIdleTTL:     cmp.Or(cfg.SessionIdleTTL, DefaultSessionIdleTTL),
+		persistentPairing:  cfg.PersistentPairing,
+		stateDir:           stateDir,
+		persistentIdleTTL:  cmp.Or(cfg.PersistentIdleTTL, DefaultPersistentIdleTTL),
+		sessions:           make(map[string]*authSession),
+		pendingRevocations: make(map[string]pendingRevocation),
 	}
 	if am.persistentPairing {
 		if err := am.loadPersistentTokens(now); err != nil {
@@ -331,6 +340,40 @@ func (a *AuthManager) authenticateRequest(header, origin string) (context.Contex
 	return sess.ctx, sess.id, true
 }
 
+// authenticateForRevoke authenticates either an active session or an already
+// memory-revoked persistent session whose durable store removal previously failed,
+// enabling callers to retry DELETE /v1/auth/session after a transient storage error.
+func (a *AuthManager) authenticateForRevoke(authHeader, origin string) (string, bool) {
+	if sess := a.authenticate(authHeader, origin); sess != nil {
+		return sess.id, true
+	}
+	token, ok := parseBearerHeader(authHeader)
+	if !ok {
+		return "", false
+	}
+	digest := sha256.Sum256([]byte(token))
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return "", false
+	}
+	var matched *pendingRevocation
+	for _, p := range a.pendingRevocations {
+		if subtle.ConstantTimeCompare(digest[:], p.tokenHash[:]) == 1 {
+			cp := p
+			matched = &cp
+		}
+	}
+	if matched == nil {
+		return "", false
+	}
+	if matched.origin != "" && subtle.ConstantTimeCompare([]byte(matched.origin), []byte(origin)) != 1 {
+		return "", false
+	}
+	return matched.id, true
+}
+
 func (a *AuthManager) sessionContext(authSessionID string) context.Context {
 	a.mu.Lock()
 	sess := a.sessions[authSessionID]
@@ -452,20 +495,35 @@ func (a *AuthManager) IsValid(authSessionID string) bool {
 	return !a.closed && sess != nil && a.now().UTC().Before(a.deadline(sess))
 }
 
-func (a *AuthManager) Revoke(authSessionID string) {
+func (a *AuthManager) Revoke(authSessionID string) error {
 	a.mu.Lock()
 	sess := a.sessions[authSessionID]
+	var persistErr error
 	if sess != nil {
 		wasPersistent := sess.persistent
+		pending := pendingRevocation{
+			id:        sess.id,
+			tokenHash: sess.tokenHash,
+			origin:    sess.origin,
+		}
 		a.invalidateLocked(sess)
 		if wasPersistent {
-			_ = a.savePersistentLocked()
+			persistErr = a.savePersistentLocked()
+			if persistErr != nil {
+				a.pendingRevocations[sess.id] = pending
+			}
 		}
+	} else if _, isPending := a.pendingRevocations[authSessionID]; isPending {
+		persistErr = a.savePersistentLocked()
 	}
 	a.mu.Unlock()
 	if sess != nil {
 		a.notifyInvalidated(sess.id, "auth_session_revoked")
 	}
+	if persistErr != nil {
+		return fmt.Errorf("persist revoked session removal: %w", persistErr)
+	}
+	return nil
 }
 
 func (a *AuthManager) pairedTokensPath() string {
@@ -557,6 +615,11 @@ func (a *AuthManager) savePersistentLocked() error {
 	if !a.persistentPairing || a.stateDir == "" {
 		return nil
 	}
+	if a.savePersistentHook != nil {
+		if err := a.savePersistentHook(); err != nil {
+			return err
+		}
+	}
 	if err := os.MkdirAll(a.stateDir, 0o700); err != nil {
 		return fmt.Errorf("create state dir: %w", err)
 	}
@@ -627,6 +690,7 @@ func (a *AuthManager) savePersistentLocked() error {
 	}
 	cleanupTmp = false
 	_ = os.Chmod(finalPath, 0o600)
+	clear(a.pendingRevocations)
 	return nil
 }
 

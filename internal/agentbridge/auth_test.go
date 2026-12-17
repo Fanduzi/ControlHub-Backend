@@ -192,7 +192,9 @@ func TestAuthManagerRevokeAndActiveTimerExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	authCtx := am2.sessionContext(authID2)
-	am2.Revoke(authID2)
+	if err := am2.Revoke(authID2); err != nil {
+		t.Fatalf("Revoke failed: %v", err)
+	}
 
 	if authCtx.Err() == nil {
 		t.Fatal("expected auth context canceled on Revoke")
@@ -347,7 +349,9 @@ func TestAuthManagerPersistentOriginBoundTokensSurviveRestartAndRevokeFromDisk(t
 	}
 
 	// Revoke removes token from memory AND disk.
-	am2.Revoke(authID)
+	if err := am2.Revoke(authID); err != nil {
+		t.Fatalf("Revoke failed: %v", err)
+	}
 	if _, ok := am2.AuthenticateWithOrigin("Bearer "+tok, "http://localhost:3000"); ok {
 		t.Fatal("revoked token still accepted in memory")
 	}

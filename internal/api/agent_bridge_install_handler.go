@@ -21,7 +21,7 @@ import (
 const (
 	defaultAgentBridgeVersion       = "v1.13.0"
 	defaultAgentBridgeListenAddr    = "127.0.0.1:4318"
-	defaultAgentBridgeReleaseBase   = "https://github.com/Fanduzi/ControlHub/releases/download"
+	defaultAgentBridgeReleaseBase   = "https://github.com/Fanduzi/ControlHub-Backend/releases/download"
 	agentBridgeInstallScriptPath    = "/agent-bridge/install.sh"
 	agentBridgeInstallPs1Path       = "/agent-bridge/install.ps1"
 	agentBridgeBinaryFileNamePrefix = "controlhub-agent-bridge"
@@ -452,10 +452,84 @@ if [ -n "${PAIR_CODE}" ]; then
   chmod 600 "${PAIR_FILE}"
 fi
 
+build_service_path() {
+  clean_path="$(printf '%%s' "${PATH:-}" | tr '\r\n' '::')"
+  raw_path="${clean_path}:${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  out=""
+  old_ifs="${IFS}"
+  IFS=':'
+  set -f
+  for entry in ${raw_path}; do
+    [ -n "${entry}" ] || continue
+    case "${entry}" in
+      /*) ;;
+      *) continue ;;
+    esac
+    case ":${out}:" in
+      *":${entry}:"*) continue ;;
+    esac
+    if [ -z "${out}" ]; then
+      out="${entry}"
+    else
+      out="${out}:${entry}"
+    fi
+  done
+  set +f
+  IFS="${old_ifs}"
+  printf '%%s' "${out}"
+}
+
+xml_escape() {
+  printf '%%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g' -e "s/'/\&apos;/g"
+}
+
+systemd_escape() {
+  printf '%%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/%%/%%%%/g'
+}
+
+print_adapter_status() {
+  health_json="$1"
+  [ -n "${health_json}" ] || return 0
+  if command -v python3 >/dev/null 2>&1; then
+    printf '%%s' "${health_json}" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+adapters = data.get("adapters") or []
+if not adapters:
+    sys.exit(0)
+print("Detected adapters:")
+avail_count = 0
+for ad in adapters:
+    aid = ad.get("id") or ad.get("displayName") or "unknown"
+    if ad.get("available"):
+        avail_count += 1
+        ver = ad.get("cliVersion") or ""
+        suffix = f" ({ver})" if ver else ""
+        print(f"  - {aid}: available{suffix}")
+    else:
+        reason = ad.get("unavailableReason") or "not found in daemon PATH"
+        print(f"  - {aid}: unavailable ({reason})")
+if avail_count == 0:
+    print("Note: no local agent CLIs detected yet. Install codex or pi and click Rescan in ControlHub.")
+' 2>/dev/null && return 0
+  fi
+  if printf '%%s' "${health_json}" | grep -q '"available":true'; then
+    echo "Detected adapters: at least one local agent CLI is available (see ${HEALTH_URL})."
+  else
+    echo "Note: no local agent CLIs detected yet. Install codex or pi and click Rescan in ControlHub."
+  fi
+}
+
+SERVICE_PATH="$(build_service_path)"
+
 if [ "${OS}" = "darwin" ]; then
   LAUNCH_AGENTS_DIR="${HOME}/Library/LaunchAgents"
   LOGS_DIR="${HOME}/Library/Logs"
   PLIST_PATH="${LAUNCH_AGENTS_DIR}/dev.controlhub.agent-bridge.plist"
+  ESCAPED_SERVICE_PATH="$(xml_escape "${SERVICE_PATH}")"
   mkdir -p "${LAUNCH_AGENTS_DIR}" "${LOGS_DIR}"
   {
     cat <<EOF
@@ -465,6 +539,11 @@ if [ "${OS}" = "darwin" ]; then
 <dict>
   <key>Label</key>
   <string>dev.controlhub.agent-bridge</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>${ESCAPED_SERVICE_PATH}</string>
+  </dict>
   <key>ProgramArguments</key>
   <array>
     <string>${BIN_PATH}</string>
@@ -505,6 +584,7 @@ else
   if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
     SYSTEMD_DIR="${HOME}/.config/systemd/user"
     UNIT_PATH="${SYSTEMD_DIR}/controlhub-agent-bridge.service"
+    SYSTEMD_SERVICE_PATH="$(systemd_escape "${SERVICE_PATH}")"
     mkdir -p "${SYSTEMD_DIR}"
     EXEC_ARGS="--listen ${LISTEN_ADDR} --allow-origin ${ORIGIN} --persistent-pairing"
     if [ -n "${PAIR_FILE}" ]; then
@@ -517,6 +597,7 @@ After=network-online.target
 
 [Service]
 Type=simple
+Environment="PATH=${SYSTEMD_SERVICE_PATH}"
 ExecStart=${BIN_PATH} ${EXEC_ARGS}
 Restart=on-failure
 RestartSec=3
@@ -525,7 +606,7 @@ RestartSec=3
 WantedBy=default.target
 EOF
     systemctl --user daemon-reload
-    systemctl --user enable --now controlhub-agent-bridge.service
+    systemctl --user enable controlhub-agent-bridge.service
     systemctl --user restart controlhub-agent-bridge.service
   else
     PID_FILE="${STATE_DIR}/bridge.pid"
@@ -536,19 +617,20 @@ EOF
       fi
     fi
     if [ -n "${PAIR_FILE}" ]; then
-      nohup "${BIN_PATH}" --listen "${LISTEN_ADDR}" --allow-origin "${ORIGIN}" --persistent-pairing --bootstrap-pairing-code-file "${PAIR_FILE}" >"${STATE_DIR}/bridge.log" 2>&1 </dev/null &
+      PATH="${SERVICE_PATH}" nohup "${BIN_PATH}" --listen "${LISTEN_ADDR}" --allow-origin "${ORIGIN}" --persistent-pairing --bootstrap-pairing-code-file "${PAIR_FILE}" >"${STATE_DIR}/bridge.log" 2>&1 </dev/null &
     else
-      nohup "${BIN_PATH}" --listen "${LISTEN_ADDR}" --allow-origin "${ORIGIN}" --persistent-pairing >"${STATE_DIR}/bridge.log" 2>&1 </dev/null &
+      PATH="${SERVICE_PATH}" nohup "${BIN_PATH}" --listen "${LISTEN_ADDR}" --allow-origin "${ORIGIN}" --persistent-pairing >"${STATE_DIR}/bridge.log" 2>&1 </dev/null &
     fi
     echo "$!" > "${PID_FILE}"
   fi
 fi
 
 HEALTH_URL="http://${LISTEN_ADDR}/v1/health"
+HEALTH_JSON=""
 READY=0
 ATTEMPT=0
 while [ "${ATTEMPT}" -lt 8 ]; do
-  if curl -fsS "${HEALTH_URL}" >/dev/null 2>&1; then
+  if HEALTH_JSON="$(curl -fsS "${HEALTH_URL}" 2>/dev/null)"; then
     READY=1
     break
   fi
@@ -559,6 +641,7 @@ done
 if [ "${READY}" -eq 1 ]; then
   echo "ControlHub Agent Bridge is running and healthy at ${HEALTH_URL} (origin: ${ORIGIN})."
   echo "Binary installed at ${BIN_PATH}"
+  print_adapter_status "${HEALTH_JSON}"
 else
   echo "warning: bridge daemon started but ${HEALTH_URL} did not respond within 8s; check logs." >&2
   exit 1
@@ -597,7 +680,7 @@ New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
 
 try {
   $DirectUrl = "$Origin/agent-bridge/binary/windows/$Arch"
-  $ArchiveUrl = "$GitHubReleaseBaseUrl/$Version/controlhub_${Version}_windows_${Arch}.tar.gz"
+  $ArchiveUrl = "$GitHubReleaseBaseUrl/$Version/controlhub-agent-bridge_${Version}_windows_${Arch}.zip"
   $TmpBin = Join-Path $TmpDir "controlhub-agent-bridge.exe"
 
   Write-Host "Installing controlhub-agent-bridge ($Version, windows/$Arch) for $Origin..."
@@ -613,10 +696,10 @@ try {
   }
 
   if (-not $Downloaded) {
-    $ArchivePath = Join-Path $TmpDir "bundle.tar.gz"
+    $ArchivePath = Join-Path $TmpDir "bundle.zip"
     Write-Host "Server binary not hosted; downloading release archive from $ArchiveUrl..."
     Invoke-WebRequest -UseBasicParsing -Uri $ArchiveUrl -OutFile $ArchivePath
-    tar -xzf $ArchivePath -C $TmpDir
+    Expand-Archive -Path $ArchivePath -DestinationPath $TmpDir -Force
     if (-not (Test-Path $TmpBin)) {
       throw "controlhub-agent-bridge.exe not found inside release archive"
     }

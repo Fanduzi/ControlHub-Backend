@@ -158,7 +158,7 @@ func TestAgentBridgeInstallerEndpointsAndOriginInjectionDefense(t *testing.T) {
 	if err := json.Unmarshal(infoRec.Body.Bytes(), &info); err != nil {
 		t.Fatalf("decode install-info: %v", err)
 	}
-	if info.Version != "v1.13.0" || info.DefaultListenAddr != "127.0.0.1:4318" || info.InstallScriptPath != "/agent-bridge/install.sh" || info.InstallPs1Path != "/agent-bridge/install.ps1" {
+	if info.Version != "v1.13.0" || info.DefaultListenAddr != "127.0.0.1:4318" || info.GitHubReleaseBaseURL != "https://github.com/Fanduzi/ControlHub-Backend/releases/download" || info.InstallScriptPath != "/agent-bridge/install.sh" || info.InstallPs1Path != "/agent-bridge/install.ps1" {
 		t.Fatalf("unexpected install-info: %+v", info)
 	}
 	if len(info.HostedPlatforms) != 1 || info.HostedPlatforms[0] != "darwin/arm64" {
@@ -179,21 +179,70 @@ func TestAgentBridgeInstallerEndpointsAndOriginInjectionDefense(t *testing.T) {
 	for _, needle := range []string{
 		"ORIGIN='https://console.example.com:8443'",
 		"VERSION='v1.13.0'",
+		"GITHUB_RELEASE_BASE_URL='https://github.com/Fanduzi/ControlHub-Backend/releases/download'",
+		"ARCHIVE_URL=\"${GITHUB_RELEASE_BASE_URL}/${VERSION}/controlhub_${VERSION}_${OS}_${ARCH}.tar.gz\"",
 		"--persistent-pairing",
 		"--bootstrap-pairing-code-file",
 		"dev.controlhub.agent-bridge.plist",
+		"<key>EnvironmentVariables</key>",
+		"<string>${ESCAPED_SERVICE_PATH}</string>",
 		"controlhub-agent-bridge.service",
+		`Environment="PATH=${SYSTEMD_SERVICE_PATH}"`,
+		"systemctl --user enable controlhub-agent-bridge.service",
+		"systemctl --user restart controlhub-agent-bridge.service",
+		"print_adapter_status",
 		"127.0.0.1:4318",
 	} {
 		if !strings.Contains(script, needle) {
 			t.Fatalf("install.sh missing %q", needle)
 		}
 	}
+	if strings.Contains(script, "enable --now") {
+		t.Fatalf("install.sh must NOT use `systemctl --user enable --now` before restart (races bootstrap pairing code unlink)")
+	}
+	if strings.Contains(script, "https://github.com/Fanduzi/ControlHub/releases/download") {
+		t.Fatalf("install.sh still references wrong repository URL")
+	}
+	if strings.Contains(script, "%!(") {
+		t.Fatalf("install.sh contains Go fmt.Sprintf formatting error")
+	}
 	if shBin, err := exec.LookPath("sh"); err == nil {
 		cmd := exec.Command(shBin, "-n")
 		cmd.Stdin = strings.NewReader(script)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("install.sh failed POSIX sh -n syntax check: %v\n%s", err, string(out))
+		}
+		// Exercise POSIX helper functions directly to verify PATH deduplication and launchd/systemd escaping.
+		startIdx := strings.Index(script, "build_service_path() {")
+		endIdx := strings.Index(script, "SERVICE_PATH=\"$(build_service_path)\"")
+		if startIdx < 0 || endIdx <= startIdx {
+			t.Fatalf("could not locate helper functions in install.sh")
+		}
+		harness := "#!/bin/sh\nset -eu\n" + script[startIdx:endIdx] + `
+HOME=/Users/tester
+PATH='/opt/custom/bin:relative/skip:/opt/custom/bin:/Users/tester/a&b<c>"d%e\f:/usr/bin'
+SP="$(build_service_path)"
+printf 'SP=%s\n' "${SP}"
+printf 'XML=%s\n' "$(xml_escape "${SP}")"
+printf 'SYS=%s\n' "$(systemd_escape "${SP}")"
+`
+		testCmd := exec.Command(shBin, "-c", harness)
+		out, err := testCmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("install.sh helper harness failed: %v\n%s", err, string(out))
+		}
+		outStr := string(out)
+		if strings.Contains(outStr, "relative/skip") {
+			t.Fatalf("build_service_path did not filter relative entry: %s", outStr)
+		}
+		if strings.Count(strings.Split(outStr, "\n")[0], "/opt/custom/bin") != 1 {
+			t.Fatalf("build_service_path did not deduplicate PATH: %s", outStr)
+		}
+		if !strings.Contains(outStr, `/Users/tester/a&amp;b&lt;c&gt;&quot;d%e\f`) {
+			t.Fatalf("xml_escape failed: %s", outStr)
+		}
+		if !strings.Contains(outStr, `/Users/tester/a&b<c>\"d%%e\\f`) {
+			t.Fatalf("systemd_escape failed: %s", outStr)
 		}
 	}
 
@@ -237,12 +286,27 @@ func TestAgentBridgeInstallerEndpointsAndOriginInjectionDefense(t *testing.T) {
 		}
 	}
 
-	// 5. Public GET /agent-bridge/install.ps1 succeeds with valid origin.
+	// 5. Public GET /agent-bridge/install.ps1 succeeds with valid origin and matches release archive layout.
 	psReq := httptest.NewRequest(http.MethodGet, "/agent-bridge/install.ps1?origin=https://console.example.com", nil)
 	psRec := httptest.NewRecorder()
 	router.ServeHTTP(psRec, psReq)
-	if psRec.Code != http.StatusOK || psRec.Header().Get("Content-Type") != "text/plain; charset=utf-8" || !strings.Contains(psRec.Body.String(), "$Origin = 'https://console.example.com'") {
+	psScript := psRec.Body.String()
+	if psRec.Code != http.StatusOK || psRec.Header().Get("Content-Type") != "text/plain; charset=utf-8" {
 		t.Fatalf("install.ps1 failed: code=%d ct=%q", psRec.Code, psRec.Header().Get("Content-Type"))
+	}
+	for _, needle := range []string{
+		"$Origin = 'https://console.example.com'",
+		"$GitHubReleaseBaseUrl = 'https://github.com/Fanduzi/ControlHub-Backend/releases/download'",
+		`$DirectUrl = "$Origin/agent-bridge/binary/windows/$Arch"`,
+		`$ArchiveUrl = "$GitHubReleaseBaseUrl/$Version/controlhub-agent-bridge_${Version}_windows_${Arch}.zip"`,
+		"Expand-Archive -Path $ArchivePath -DestinationPath $TmpDir -Force",
+	} {
+		if !strings.Contains(psScript, needle) {
+			t.Fatalf("install.ps1 missing %q", needle)
+		}
+	}
+	if strings.Contains(psScript, "https://github.com/Fanduzi/ControlHub/releases/download") {
+		t.Fatalf("install.ps1 still references wrong repository URL")
 	}
 
 	// 6. Binary download: hosted succeeds, symlink escape -> 404, missing -> 404, invalid os/arch -> 400.
@@ -268,8 +332,12 @@ func TestAgentBridgeInstallerEndpointsAndOriginInjectionDefense(t *testing.T) {
 func TestAIProxyHandlerErrorMappingAndPayloadLimits(t *testing.T) {
 	now := time.Date(2026, 12, 17, 2, 0, 0, 0, time.UTC)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") == "Bearer bad-key" {
+		switch r.Header.Get("Authorization") {
+		case "Bearer bad-key":
 			w.WriteHeader(http.StatusUnauthorized)
+			return
+		case "Bearer forbidden-key":
+			w.WriteHeader(http.StatusForbidden)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -301,6 +369,10 @@ func TestAIProxyHandlerErrorMappingAndPayloadLimits(t *testing.T) {
 
 	// Upstream 401 -> 502 ai_proxy_auth_failed (NOT 401 so Console BFF keeps session cookie!).
 	rec = postProxy(`{"provider":"openai","baseUrl":"` + upstream.URL + `/v1","apiKey":"bad-key","model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}`)
+	assertAPIError(t, rec, http.StatusBadGateway, "ai_proxy_auth_failed")
+
+	// Upstream 403 -> 502 ai_proxy_auth_failed as well.
+	rec = postProxy(`{"provider":"openai","baseUrl":"` + upstream.URL + `/v1","apiKey":"forbidden-key","model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}`)
 	assertAPIError(t, rec, http.StatusBadGateway, "ai_proxy_auth_failed")
 
 	// Oversized (>256 KiB) -> 413 payload_too_large.
