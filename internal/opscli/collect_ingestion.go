@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	discoveryCollectorUserAgent = "ControlHub-Discovery-Collector/1.13.1"
+	discoveryCollectorUserAgent = "ControlHub-Discovery-Collector/1.14.0"
 	maxIngestionResponseBody    = 8 << 20 // 8 MiB
 )
 

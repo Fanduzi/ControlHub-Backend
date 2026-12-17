@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/fan/controlhub/internal/credvault"
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/sqlexec"
+	"github.com/fan/controlhub/internal/sqllint"
 )
 
 func newTestExecKeyring(t *testing.T) *credvault.Keyring {
@@ -955,5 +957,138 @@ func TestSQLExecPlanService_RejectsNonSQLChangeTypeBeforePersistence(t *testing.
 	}
 	if planRepo.savedIn != nil {
 		t.Fatalf("expected SaveExecutionPlanWithAudit not to be called for non-SQL changeType, got %+v", planRepo.savedIn)
+	}
+}
+
+func TestSQLExecPlanService_InlineAutoPrecheckAppliesEnvironmentAuditPolicy(t *testing.T) {
+	ctx := context.Background()
+	kr := newTestExecKeyring(t)
+	secretRef := "0123456789abcdef0123456789abcdef"
+	ct, kid, err := kr.EncryptContext(ctx, DBExecCredentialAAD(secretRef), "app:pw@tcp(10.10.0.5:3306)/appdb")
+	if err != nil {
+		t.Fatalf("encrypt: %v", err)
+	}
+
+	credRepo := &stubDBExecCredRepo{
+		creds: map[uint64]model.DBExecCredentialRecord{
+			1: {
+				DBExecCredential: model.DBExecCredential{
+					ID:                  1,
+					Name:                "orders-writer",
+					ResourceID:          7,
+					Engine:              "mysql",
+					BoundHost:           "10.10.0.5",
+					BoundPort:           3306,
+					AllowedDatabases:    []string{"appdb"},
+					AllowedModes:        []string{model.SQLExecModeDMLSingleTX},
+					MaxDMLRowsPerChange: 500,
+					KeyID:               kid,
+					Enabled:             true,
+					PolicyVersion:       2,
+				},
+				SecretRef:     secretRef,
+				DSNCiphertext: ct,
+			},
+		},
+		liveRes: map[uint64]DBExecLiveResourceInfo{
+			7: {
+				ResourceID:      7,
+				ResourceType:    "database_instance",
+				EnvironmentTier: model.EnvironmentTierStaging,
+				ProfileEngine:   "mysql",
+				ProfileHost:     "10.10.0.5",
+				ProfilePort:     3306,
+			},
+		},
+	}
+
+	fakeMeta := sqlexec.TableSafetyMetadata{
+		Engine:             "mysql",
+		ServerFlavor:       "mysql",
+		EngineVersion:      "8.0.40",
+		DatabaseName:       "appdb",
+		TableName:          "orders",
+		Exists:             true,
+		IsBaseTable:        true,
+		StorageEngine:      "InnoDB",
+		PrimaryKeyColumns:  []string{"id"},
+		PrimaryKeyDataType: "int64",
+		Columns: map[string]sqlexec.ColumnMeta{
+			"id":     {Name: "id", DataType: "bigint"},
+			"status": {Name: "status", DataType: "varchar"},
+		},
+	}
+
+	envID := uint64(2) // Staging in fakeSQLAuditRuleRepo
+	tier := model.EnvironmentTierStaging
+	ruleRepo := newFakeSQLAuditRuleRepo()
+	ruleSvc := NewSQLAuditRuleService(ruleRepo)
+	admin := AuthenticatedUser{ID: 1, Role: "admin"}
+	editor := AuthenticatedUser{ID: 5, Role: "editor"}
+
+	// Override DML_UNBOUNDED_BATCH to critical on env 2 (Staging).
+	if _, err := ruleSvc.Update(ctx, admin, model.SQLAuditRulePolicyUpdateRequest{
+		EnvironmentID: uint64PtrVal(envID),
+		Rules: []model.SQLAuditRuleOverrideInput{
+			{RuleCode: sqllint.RuleDMLUnboundedBatch, Enabled: boolPtr(true), Severity: sqllint.SeverityCritical},
+		},
+	}); err != nil {
+		t.Fatalf("Update rule override: %v", err)
+	}
+
+	cfg := config.SQLExecConfig{IsProduction: false, AllowPrivate: true}
+	req := model.ChangeSQLExecutionPlanCreateRequest{
+		SQL:              "UPDATE orders SET status = 'archived' WHERE id IN (1, 2)",
+		ExecCredentialID: 1,
+		DatabaseName:     "appdb",
+	}
+
+	// 1. With SQLAuditRuleService wired, inline auto-precheck applies env 2 policy -> critical!
+	planRepoWired := &stubSQLExecPlanRepo{
+		parent: SQLExecPlanCompileParent{
+			ChangeID:           42,
+			ChangeType:         model.ChangeTypeDatabaseDML,
+			ChangeStatus:       model.ChangeStatusDraft,
+			ChangeSpecSHA256:   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			ScopeEnvironmentID: &envID,
+			EnvironmentTier:    &tier,
+		},
+	}
+	svcWired := NewSQLExecPlanService(planRepoWired, credRepo, kr, cfg, nil, nil).
+		WithTableInspector(func(context.Context, string, string, string, string, string, sqlexec.DSNPolicy, sqlexec.TargetPin) (sqlexec.TableSafetyMetadata, error) {
+			return fakeMeta, nil
+		}).
+		WithSQLAuditRuleService(ruleSvc)
+	if _, err := svcWired.CompileAndAttach(ctx, editor, 42, req); err != nil {
+		t.Fatalf("CompileAndAttach wired: %v", err)
+	}
+	if planRepoWired.savedIn == nil || planRepoWired.savedIn.AutoPrecheck == nil {
+		t.Fatal("expected AutoPrecheck to be populated when wired")
+	}
+	ap := planRepoWired.savedIn.AutoPrecheck
+	if !ap.HasCriticalFindings || ap.RiskLevel != sqllint.SeverityCritical {
+		t.Fatalf("wired inline AutoPrecheck expected critical risk, got risk=%s critical=%v findings=%s",
+			ap.RiskLevel, ap.HasCriticalFindings, string(ap.FindingsJSON))
+	}
+	var wiredFindings []model.SQLPrecheckFinding
+	if err := json.Unmarshal(ap.FindingsJSON, &wiredFindings); err != nil {
+		t.Fatalf("unmarshal wired findings: %v", err)
+	}
+	if len(wiredFindings) != 1 || wiredFindings[0].RuleCode != sqllint.RuleDMLUnboundedBatch || wiredFindings[0].Severity != sqllint.SeverityCritical {
+		t.Fatalf("wired inline findings = %+v, want 1 critical DML_UNBOUNDED_BATCH", wiredFindings)
+	}
+
+	// 2. When SQLAuditRuleService is nil, falls back to legacy sqllint.Lint -> medium!
+	planRepoNil := &stubSQLExecPlanRepo{parent: planRepoWired.parent}
+	svcNil := NewSQLExecPlanService(planRepoNil, credRepo, kr, cfg, nil, nil).
+		WithTableInspector(func(context.Context, string, string, string, string, string, sqlexec.DSNPolicy, sqlexec.TargetPin) (sqlexec.TableSafetyMetadata, error) {
+			return fakeMeta, nil
+		})
+	if _, err := svcNil.CompileAndAttach(ctx, editor, 42, req); err != nil {
+		t.Fatalf("CompileAndAttach nil resolver: %v", err)
+	}
+	apNil := planRepoNil.savedIn.AutoPrecheck
+	if apNil == nil || apNil.HasCriticalFindings || apNil.RiskLevel != sqllint.SeverityMedium {
+		t.Fatalf("nil-resolver fallback expected medium/non-critical, got %+v", apNil)
 	}
 }

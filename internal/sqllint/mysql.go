@@ -1,6 +1,7 @@
 package sqllint
 
 import (
+	"fmt"
 	"strings"
 	"sync"
 
@@ -20,7 +21,7 @@ func getMySQLParser() (*sqlparser.Parser, error) {
 	return mysqlParserInst, mysqlParserErr
 }
 
-func analyzeMySQLStatement(stmtSQL string, idx int) (StatementSummary, []Finding) {
+func analyzeMySQLStatement(stmtSQL string, idx int, policy EffectivePolicy) (StatementSummary, []Finding) {
 	summary := StatementSummary{
 		Index: idx,
 		Kind:  StatementKindOther,
@@ -110,7 +111,19 @@ func analyzeMySQLStatement(stmtSQL string, idx int) (StatementSummary, []Finding
 		summary.Kind = StatementKindDDL
 		summary.Candidate.SkipReason = ExplainSkipDDL
 		summary.Tables = appendMySQLTableRef(summary.Tables, s.Table, idx, true, true)
-		findings = append(findings, inspectMySQLAlterTable(s, idx)...)
+		if !s.IsFullyParsed() && policyHasMySQLSchemaInspection(policy) {
+			findings = append(findings, scanFallbackTokens(stmtSQL, EngineMySQL, idx)...)
+			findings = append(findings, Finding{
+				RuleCode:       RuleSQLParseError,
+				Severity:       SeverityHigh,
+				Category:       CategorySyntax,
+				StatementIndex: idx,
+				Message:        "MySQL parser only partially parsed ALTER TABLE statement (fail-closed inspection applied)",
+				Suggestion:     "Remove unsupported vendor DDL options or review manually so schema governance rules can inspect the full AST.",
+			})
+		} else {
+			findings = append(findings, inspectMySQLAlterTable(s, idx, policy)...)
+		}
 
 	case *sqlparser.CreateTable:
 		summary.Kind = StatementKindDDL
@@ -118,6 +131,19 @@ func analyzeMySQLStatement(stmtSQL string, idx int) (StatementSummary, []Finding
 		summary.Tables = appendMySQLTableRef(summary.Tables, s.Table, idx, true, false)
 		if s.Select != nil {
 			summary.Tables = append(summary.Tables, collectMySQLTableStatementRefs(s.Select, idx, nil)...)
+		}
+		if !s.IsFullyParsed() && policyHasMySQLSchemaInspection(policy) {
+			findings = append(findings, scanFallbackTokens(stmtSQL, EngineMySQL, idx)...)
+			findings = append(findings, Finding{
+				RuleCode:       RuleSQLParseError,
+				Severity:       SeverityHigh,
+				Category:       CategorySyntax,
+				StatementIndex: idx,
+				Message:        "MySQL parser only partially parsed CREATE TABLE statement (fail-closed inspection applied)",
+				Suggestion:     "Remove unsupported vendor DDL options or review manually so schema governance rules can inspect the full AST.",
+			})
+		} else {
+			findings = append(findings, inspectMySQLCreateTable(s, idx, policy)...)
 		}
 
 	case *sqlparser.CreateView:
@@ -373,14 +399,274 @@ func inspectMySQLCommonNodes(stmt sqlparser.Statement, idx int) []Finding {
 	return findings
 }
 
-func inspectMySQLAlterTable(alt *sqlparser.AlterTable, idx int) []Finding {
+func policyHasMySQLSchemaInspection(policy EffectivePolicy) bool {
+	return policy.IsEnabled(RuleDDLRequirePrimaryKey) ||
+		policy.IsEnabled(RuleDDLRequireTableComment) ||
+		policy.IsEnabled(RuleDDLRequireColumnComment) ||
+		policy.IsEnabled(RuleDDLRequireUTF8MB4) ||
+		policy.IsEnabled(RuleDDLMaxIndexesPerTable) ||
+		policy.IsEnabled(RuleDDLDisallowForeignKey)
+}
+
+func inspectMySQLCreateTable(ct *sqlparser.CreateTable, idx int, policy EffectivePolicy) []Finding {
+	if ct == nil || ct.OptLike != nil {
+		return nil
+	}
+	if ct.TableSpec == nil {
+		if ct.Select != nil && policy.IsEnabled(RuleDDLRequirePrimaryKey) {
+			return []Finding{{
+				RuleCode:       RuleDDLRequirePrimaryKey,
+				Severity:       SeverityHigh,
+				Category:       CategorySchema,
+				StatementIndex: idx,
+				Message:        "CREATE TABLE ... AS SELECT does not define a PRIMARY KEY",
+				Suggestion:     "Add an explicit PRIMARY KEY column or constraint to ensure InnoDB clustered index and replication safety.",
+			}}
+		}
+		return nil
+	}
+	ts := ct.TableSpec
+	var findings []Finding
+
+	if policy.IsEnabled(RuleDDLRequirePrimaryKey) {
+		hasPK := false
+		for _, col := range ts.Columns {
+			if col != nil && col.Type != nil && col.Type.Options != nil &&
+				(col.Type.Options.KeyOpt == sqlparser.ColKeyPrimary || col.Type.Options.KeyOpt == sqlparser.ColKey) {
+				hasPK = true
+				break
+			}
+		}
+		if !hasPK {
+			for _, ix := range ts.Indexes {
+				if ix != nil && ix.Info != nil && ix.Info.Type == sqlparser.IndexTypePrimary {
+					hasPK = true
+					break
+				}
+			}
+		}
+		if !hasPK {
+			findings = append(findings, Finding{
+				RuleCode:       RuleDDLRequirePrimaryKey,
+				Severity:       SeverityHigh,
+				Category:       CategorySchema,
+				StatementIndex: idx,
+				Message:        "CREATE TABLE does not define a PRIMARY KEY",
+				Suggestion:     "Add an explicit PRIMARY KEY column or constraint to ensure InnoDB clustered index and replication safety.",
+			})
+		}
+	}
+
+	if policy.IsEnabled(RuleDDLRequireTableComment) {
+		hasComment := false
+		for _, opt := range ts.Options {
+			if opt != nil && strings.EqualFold(strings.TrimSpace(opt.Name), "comment") {
+				if strings.TrimSpace(mysqlTableOptionValue(opt)) != "" {
+					hasComment = true
+					break
+				}
+			}
+		}
+		if !hasComment {
+			findings = append(findings, Finding{
+				RuleCode:       RuleDDLRequireTableComment,
+				Severity:       SeverityLow,
+				Category:       CategorySchema,
+				StatementIndex: idx,
+				Message:        "CREATE TABLE is missing a table COMMENT",
+				Suggestion:     "Add a descriptive table COMMENT='...' explaining the table's business purpose.",
+			})
+		}
+	}
+
+	if policy.IsEnabled(RuleDDLRequireColumnComment) {
+		missingCols := collectMySQLColumnsMissingComment(ts.Columns)
+		if len(missingCols) > 0 {
+			findings = append(findings, Finding{
+				RuleCode:       RuleDDLRequireColumnComment,
+				Severity:       SeverityLow,
+				Category:       CategorySchema,
+				StatementIndex: idx,
+				Message:        "CREATE TABLE is missing column COMMENT on: " + summarizeColumnNames(missingCols),
+				Suggestion:     "Add an explicit COMMENT '...' to each column definition.",
+			})
+		}
+	}
+
+	if policy.IsEnabled(RuleDDLRequireUTF8MB4) {
+		if bad := findMySQLNonUTF8MB4InTableOptions(ts.Options); bad != "" {
+			findings = append(findings, Finding{
+				RuleCode:       RuleDDLRequireUTF8MB4,
+				Severity:       SeverityMedium,
+				Category:       CategorySchema,
+				StatementIndex: idx,
+				Message:        fmt.Sprintf("CREATE TABLE specifies non-utf8mb4 charset/collation (%s)", bad),
+				Suggestion:     "Use DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci to avoid 4-byte UTF-8 truncation.",
+			})
+		} else if badCol := findMySQLNonUTF8MB4InColumns(ts.Columns); badCol != "" {
+			findings = append(findings, Finding{
+				RuleCode:       RuleDDLRequireUTF8MB4,
+				Severity:       SeverityMedium,
+				Category:       CategorySchema,
+				StatementIndex: idx,
+				Message:        fmt.Sprintf("CREATE TABLE column specifies non-utf8mb4 charset/collation (%s)", badCol),
+				Suggestion:     "Use utf8mb4 charset and utf8mb4_* collation on text columns.",
+			})
+		}
+	}
+
+	if policy.IsEnabled(RuleDDLMaxIndexesPerTable) {
+		maxIdx := policy.Threshold(RuleDDLMaxIndexesPerTable)
+		if maxIdx <= 0 {
+			maxIdx = 5
+		}
+		secondaryCount := 0
+		for _, ix := range ts.Indexes {
+			if ix != nil && ix.Info != nil && ix.Info.Type != sqlparser.IndexTypePrimary {
+				secondaryCount++
+			}
+		}
+		for _, col := range ts.Columns {
+			if col != nil && col.Type != nil && col.Type.Options != nil &&
+				(col.Type.Options.KeyOpt == sqlparser.ColKeyUnique || col.Type.Options.KeyOpt == sqlparser.ColKeyUniqueKey) {
+				secondaryCount++
+			}
+		}
+		if secondaryCount > maxIdx {
+			findings = append(findings, Finding{
+				RuleCode:       RuleDDLMaxIndexesPerTable,
+				Severity:       SeverityMedium,
+				Category:       CategoryPerformance,
+				StatementIndex: idx,
+				Message:        fmt.Sprintf("CREATE TABLE defines %d secondary/unique indexes, exceeding the maximum of %d", secondaryCount, maxIdx),
+				Suggestion:     "Consolidate redundant indexes or keep secondary indexes within the configured environment threshold.",
+			})
+		}
+	}
+
+	if policy.IsEnabled(RuleDDLDisallowForeignKey) {
+		hasFK := false
+		for _, c := range ts.Constraints {
+			if c != nil {
+				if _, ok := c.Details.(*sqlparser.ForeignKeyDefinition); ok {
+					hasFK = true
+					break
+				}
+			}
+		}
+		if !hasFK {
+			for _, col := range ts.Columns {
+				if col != nil && col.Type != nil && col.Type.Options != nil && col.Type.Options.Reference != nil {
+					hasFK = true
+					break
+				}
+			}
+		}
+		if hasFK {
+			findings = append(findings, Finding{
+				RuleCode:       RuleDDLDisallowForeignKey,
+				Severity:       SeverityMedium,
+				Category:       CategorySchema,
+				StatementIndex: idx,
+				Message:        "CREATE TABLE defines a FOREIGN KEY constraint",
+				Suggestion:     "Enforce referential integrity at the application layer rather than using database-level FOREIGN KEY constraints.",
+			})
+		}
+	}
+
+	return findings
+}
+
+func mysqlTableOptionValue(opt *sqlparser.TableOption) string {
+	if opt == nil {
+		return ""
+	}
+	if opt.Value != nil {
+		return opt.Value.Val
+	}
+	return opt.String
+}
+
+func collectMySQLColumnsMissingComment(cols []*sqlparser.ColumnDefinition) []string {
+	var missing []string
+	for _, col := range cols {
+		if col == nil {
+			continue
+		}
+		hasComment := col.Type != nil && col.Type.Options != nil &&
+			col.Type.Options.Comment != nil && strings.TrimSpace(col.Type.Options.Comment.Val) != ""
+		if !hasComment {
+			missing = append(missing, col.Name.String())
+		}
+	}
+	return missing
+}
+
+func summarizeColumnNames(cols []string) string {
+	const maxShown = 5
+	if len(cols) <= maxShown {
+		return strings.Join(cols, ", ")
+	}
+	return fmt.Sprintf("%s (+%d more)", strings.Join(cols[:maxShown], ", "), len(cols)-maxShown)
+}
+
+func isNonUTF8MB4Charset(cs string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(cs))
+	return trimmed != "" && trimmed != "utf8mb4"
+}
+
+func isNonUTF8MB4Collation(coll string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(coll))
+	return trimmed != "" && !strings.HasPrefix(trimmed, "utf8mb4_")
+}
+
+func findMySQLNonUTF8MB4InTableOptions(opts sqlparser.TableOptions) string {
+	for _, opt := range opts {
+		if opt == nil {
+			continue
+		}
+		name := strings.ToLower(strings.TrimSpace(opt.Name))
+		val := strings.TrimSpace(mysqlTableOptionValue(opt))
+		switch name {
+		case "charset", "character set", "default charset", "default character set":
+			if isNonUTF8MB4Charset(val) {
+				return val
+			}
+		case "collate", "default collate":
+			if isNonUTF8MB4Collation(val) {
+				return val
+			}
+		}
+	}
+	return ""
+}
+
+func findMySQLNonUTF8MB4InColumns(cols []*sqlparser.ColumnDefinition) string {
+	for _, col := range cols {
+		if col == nil || col.Type == nil {
+			continue
+		}
+		if isNonUTF8MB4Charset(col.Type.Charset.Name) {
+			return col.Type.Charset.Name
+		}
+		if col.Type.Options != nil && isNonUTF8MB4Collation(col.Type.Options.Collate) {
+			return col.Type.Options.Collate
+		}
+	}
+	return ""
+}
+
+func inspectMySQLAlterTable(alt *sqlparser.AlterTable, idx int, policy EffectivePolicy) []Finding {
 	var (
-		findings   []Finding
-		algOnline  bool
-		lockNone   bool
-		hasAddIdx  bool
-		hasLockDDL bool
-		lockReason string
+		findings          []Finding
+		algOnline         bool
+		lockNone          bool
+		hasAddIdx         bool
+		hasLockDDL        bool
+		lockReason        string
+		missingColComment []string
+		badCharset        string
+		hasAddFK          bool
 	)
 
 	if alt.PartitionSpec != nil {
@@ -407,12 +693,38 @@ func inspectMySQLAlterTable(alt *sqlparser.AlterTable, idx int) []Finding {
 			if o.Type == sqlparser.NoneType {
 				lockNone = true
 			}
+		case *sqlparser.AddColumns:
+			missingColComment = append(missingColComment, collectMySQLColumnsMissingComment(o.Columns)...)
+			if badCharset == "" {
+				badCharset = findMySQLNonUTF8MB4InColumns(o.Columns)
+			}
+			for _, col := range o.Columns {
+				if col != nil && col.Type != nil && col.Type.Options != nil && col.Type.Options.Reference != nil {
+					hasAddFK = true
+				}
+			}
 		case *sqlparser.ModifyColumn:
 			hasLockDDL = true
 			lockReason = "ALTER TABLE MODIFY COLUMN may rebuild the table and block concurrent writes"
+			if o.NewColDefinition != nil {
+				if badCharset == "" {
+					badCharset = findMySQLNonUTF8MB4InColumns([]*sqlparser.ColumnDefinition{o.NewColDefinition})
+				}
+				if o.NewColDefinition.Type != nil && o.NewColDefinition.Type.Options != nil && o.NewColDefinition.Type.Options.Reference != nil {
+					hasAddFK = true
+				}
+			}
 		case *sqlparser.ChangeColumn:
 			hasLockDDL = true
 			lockReason = "ALTER TABLE CHANGE COLUMN may rebuild the table and block concurrent writes"
+			if o.NewColDefinition != nil {
+				if badCharset == "" {
+					badCharset = findMySQLNonUTF8MB4InColumns([]*sqlparser.ColumnDefinition{o.NewColDefinition})
+				}
+				if o.NewColDefinition.Type != nil && o.NewColDefinition.Type.Options != nil && o.NewColDefinition.Type.Options.Reference != nil {
+					hasAddFK = true
+				}
+			}
 		case *sqlparser.DropColumn:
 			hasLockDDL = true
 			lockReason = "ALTER TABLE DROP COLUMN alters table layout and may acquire metadata/rebuild locks"
@@ -440,6 +752,19 @@ func inspectMySQLAlterTable(alt *sqlparser.AlterTable, idx int) []Finding {
 		case *sqlparser.AlterCharset:
 			hasLockDDL = true
 			lockReason = "ALTER TABLE CONVERT TO CHARACTER SET rebuilds the entire table under exclusive copy lock"
+			if badCharset == "" {
+				if isNonUTF8MB4Charset(o.CharacterSet) {
+					badCharset = o.CharacterSet
+				} else if isNonUTF8MB4Collation(o.Collate) {
+					badCharset = o.Collate
+				}
+			}
+		case *sqlparser.AddConstraintDefinition:
+			if o.ConstraintDefinition != nil {
+				if _, ok := o.ConstraintDefinition.Details.(*sqlparser.ForeignKeyDefinition); ok {
+					hasAddFK = true
+				}
+			}
 		case *sqlparser.AddIndexDefinition:
 			if o.IndexDefinition != nil && o.IndexDefinition.Info != nil && o.IndexDefinition.Info.Type == sqlparser.IndexTypePrimary {
 				hasLockDDL = true
@@ -453,6 +778,9 @@ func inspectMySQLAlterTable(alt *sqlparser.AlterTable, idx int) []Finding {
 					hasLockDDL = true
 					lockReason = "ALTER TABLE ENGINE=... rebuilds the entire table"
 				}
+			}
+			if badCharset == "" {
+				badCharset = findMySQLNonUTF8MB4InTableOptions(o)
 			}
 		}
 	}
@@ -474,6 +802,37 @@ func inspectMySQLAlterTable(alt *sqlparser.AlterTable, idx int) []Finding {
 			StatementIndex: idx,
 			Message:        "ALTER TABLE ADD INDEX omits explicit ALGORITHM=INPLACE/INSTANT and LOCK=NONE",
 			Suggestion:     "Specify ALGORITHM=INPLACE, LOCK=NONE to fail fast instead of taking a blocking table lock.",
+		})
+	}
+
+	if len(missingColComment) > 0 && policy.IsEnabled(RuleDDLRequireColumnComment) {
+		findings = append(findings, Finding{
+			RuleCode:       RuleDDLRequireColumnComment,
+			Severity:       SeverityLow,
+			Category:       CategorySchema,
+			StatementIndex: idx,
+			Message:        "ALTER TABLE ADD COLUMN is missing column COMMENT on: " + summarizeColumnNames(missingColComment),
+			Suggestion:     "Add an explicit COMMENT '...' to each newly added column.",
+		})
+	}
+	if badCharset != "" && policy.IsEnabled(RuleDDLRequireUTF8MB4) {
+		findings = append(findings, Finding{
+			RuleCode:       RuleDDLRequireUTF8MB4,
+			Severity:       SeverityMedium,
+			Category:       CategorySchema,
+			StatementIndex: idx,
+			Message:        fmt.Sprintf("ALTER TABLE specifies non-utf8mb4 charset/collation (%s)", badCharset),
+			Suggestion:     "Use utf8mb4 charset and utf8mb4_* collation to preserve full UTF-8 compatibility.",
+		})
+	}
+	if hasAddFK && policy.IsEnabled(RuleDDLDisallowForeignKey) {
+		findings = append(findings, Finding{
+			RuleCode:       RuleDDLDisallowForeignKey,
+			Severity:       SeverityMedium,
+			Category:       CategorySchema,
+			StatementIndex: idx,
+			Message:        "ALTER TABLE adds a FOREIGN KEY constraint",
+			Suggestion:     "Enforce referential integrity at the application layer rather than adding database-level FOREIGN KEY constraints.",
 		})
 	}
 

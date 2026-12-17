@@ -193,7 +193,9 @@ func TestOpenAPIFuzz(t *testing.T) {
 		service.NewExplainNormalizer(),
 		wallClock{},
 	)
-	sqlPrecheckSvc := service.NewSQLPrecheckService(mysql.NewSQLPrecheckRepository(db), sqlPrecheckInspector, wallClock{})
+	sqlAuditRuleSvc := service.NewSQLAuditRuleService(mysql.NewSQLAuditRuleRepository(db))
+	sqlPrecheckSvc := service.NewSQLPrecheckService(mysql.NewSQLPrecheckRepository(db), sqlPrecheckInspector, wallClock{}).
+		WithSQLAuditRuleService(sqlAuditRuleSvc)
 	teamSnippetSvc := service.NewTeamSQLSnippetService(mysql.NewTeamSQLSnippetRepository(db), phase3Guard)
 	dbDiagRepo := mysql.NewDBDiagnosticsRepository(db)
 	dbDiagnosticsSvc := service.NewDBDiagnosticsService(
@@ -214,7 +216,8 @@ func TestOpenAPIFuzz(t *testing.T) {
 	sqlExecCfg := config.SQLExecConfig{IsProduction: true, AllowPrivate: false}
 	dbExecCredSvc := service.NewDBExecCredentialService(sqlExecCredRepo, credKeyring, sqlExecCfg, wallClock{})
 	dbDDLRunnerSvc := service.NewDBDDLRunnerService(sqlExecRunnerRepo, credKeyring, wallClock{})
-	sqlExecPlanSvc := service.NewSQLExecPlanService(sqlExecPlanRepo, sqlExecCredRepo, credKeyring, sqlExecCfg, nil, wallClock{})
+	sqlExecPlanSvc := service.NewSQLExecPlanService(sqlExecPlanRepo, sqlExecCredRepo, credKeyring, sqlExecCfg, nil, wallClock{}).
+		WithSQLAuditRuleService(sqlAuditRuleSvc)
 	sqlExecSvc := service.NewSQLExecService(sqlExecRepo, userMFAService, wallClock{}).WithRollbackSupport(credKeyring, sqlExecCfg)
 	gitopsSQLSvc := service.NewGitOpsSQLService(mysql.NewGitOpsSQLRepository(db), alertRateLimitRepo, credKeyring, nil, wallClock{}).
 		WithSSRFPolicy(sqlExecCfg.SSRFPolicy(), false)
@@ -263,6 +266,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 		ExpiryRadarService:             expiryRadarSvc,
 		StatusPageService:              statusPageSvc,
 		SQLPrecheckService:             sqlPrecheckSvc,
+		SQLAuditRuleService:            sqlAuditRuleSvc,
 		TeamSQLSnippetService:          teamSnippetSvc,
 		DBDiagnosticsService:           dbDiagnosticsSvc,
 		DBExecCredentialService:        dbExecCredSvc,
@@ -499,6 +503,9 @@ func TestOpenAPIFuzz(t *testing.T) {
 		{http.MethodGet, "/changes/1/sql-prechecks"},
 		{http.MethodPost, "/changes/1/sql-prechecks"},
 		{http.MethodGet, "/changes/1/sql-prechecks/1"},
+		{http.MethodGet, "/sql-audit-rules"},
+		{http.MethodPut, "/admin/sql-audit-rules"},
+		{http.MethodPost, "/admin/sql-audit-rules/reset"},
 		{http.MethodGet, "/query/team-snippets"},
 		{http.MethodPost, "/query/team-snippets"},
 		{http.MethodGet, "/query/team-snippets/1"},

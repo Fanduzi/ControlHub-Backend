@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
@@ -65,6 +66,7 @@ type SQLPrecheckMetricsObserver func(engine, riskLevel, result, mode string, dur
 type SQLPrecheckService struct {
 	repo       SQLPrecheckRepository
 	inspector  *SQLPrecheckInspector
+	auditRules SQLAuditRulePolicyResolver
 	clock      Clock
 	onPrecheck SQLPrecheckMetricsObserver
 }
@@ -89,19 +91,46 @@ func (s *SQLPrecheckService) WithMetricsObserver(fn SQLPrecheckMetricsObserver) 
 	return s
 }
 
+// WithSQLAuditRuleService attaches the live per-environment SQL audit rule resolver (v1.14.0).
+func (s *SQLPrecheckService) WithSQLAuditRuleService(resolver SQLAuditRulePolicyResolver) *SQLPrecheckService {
+	if s != nil {
+		s.auditRules = resolver
+	}
+	return s
+}
+
+func (s *SQLPrecheckService) resolveAuditPolicy(ctx context.Context, environmentID uint64) (sqllint.EffectivePolicy, error) {
+	if environmentID > math.MaxInt64 {
+		return sqllint.EffectivePolicy{}, fmt.Errorf("%w: environmentId out of range", ErrValidationFailed)
+	}
+	if s == nil || s.auditRules == nil {
+		return sqllint.DefaultEffectivePolicy(), nil
+	}
+	return s.auditRules.ResolveEffectivePolicy(ctx, environmentID)
+}
+
 func (s *SQLPrecheckService) recordPrecheck(engine, riskLevel, result, mode string, started time.Time) {
 	if s != nil && s.onPrecheck != nil {
 		s.onPrecheck(engine, riskLevel, result, mode, s.clock.Now().Sub(started))
 	}
 }
 
-// LintPreview runs pure-Go static SQL lint without touching any database.
-func (s *SQLPrecheckService) LintPreview(_ context.Context, actor AuthenticatedUser, req model.SQLLintRequest) (model.SQLLintResponse, error) {
+// LintPreview runs pure-Go static SQL lint without touching any target database,
+// applying live per-environment SQL audit rule policies when configured.
+func (s *SQLPrecheckService) LintPreview(ctx context.Context, actor AuthenticatedUser, req model.SQLLintRequest) (model.SQLLintResponse, error) {
 	if actor.ID == 0 || actor.Role == "viewer" {
 		return model.SQLLintResponse{}, ErrQueryCredentialForbidden
 	}
 	started := s.clock.Now()
-	res, err := sqllint.Lint(req.Engine, req.SQL)
+	envID := uint64(0)
+	if req.EnvironmentID != nil {
+		envID = *req.EnvironmentID
+	}
+	policy, err := s.resolveAuditPolicy(ctx, envID)
+	if err != nil {
+		return model.SQLLintResponse{}, err
+	}
+	res, err := sqllint.LintWithPolicy(req.Engine, req.SQL, policy)
 	if err != nil {
 		if normEng, nErr := sqllint.NormalizeEngine(req.Engine); nErr == nil {
 			s.recordPrecheck(normEng, sqllint.SeverityLow, "rejected", "lint_only", started)
@@ -259,7 +288,16 @@ func (s *SQLPrecheckService) Attach(
 		}
 	}
 
-	lintRes, err := sqllint.Lint(req.Engine, req.SQL)
+	envID := uint64(0)
+	if parent.ScopeEnvironmentID != nil {
+		envID = *parent.ScopeEnvironmentID
+	}
+	policy, err := s.resolveAuditPolicy(ctx, envID)
+	if err != nil {
+		return model.ChangeSQLPrecheck{}, err
+	}
+
+	lintRes, err := sqllint.LintWithPolicy(req.Engine, req.SQL, policy)
 	if err != nil {
 		if normEng, nErr := sqllint.NormalizeEngine(req.Engine); nErr == nil {
 			s.recordPrecheck(normEng, sqllint.SeverityLow, "rejected", mode, started)
@@ -286,12 +324,15 @@ func (s *SQLPrecheckService) Attach(
 			s.recordPrecheck(lintRes.Engine, lintRes.RiskLevel, "rejected", mode, started)
 			return model.ChangeSQLPrecheck{}, ErrSQLPrecheckTargetUnsupported
 		}
+		highRowsEnabled := policy.IsEnabled(sqllint.RuleLiveImpactHighRows)
 		outcome, inspErr := s.inspector.Inspect(ctx, SQLPrecheckInspectionInput{
-			Actor:            actor,
-			LintResult:       lintRes,
-			TargetResourceID: *req.TargetResourceID,
-			Database:         dbName,
-			Schema:           schemaName,
+			Actor:             actor,
+			LintResult:        lintRes,
+			TargetResourceID:  *req.TargetResourceID,
+			Database:          dbName,
+			Schema:            schemaName,
+			HighRowsThreshold: int64(policy.Threshold(sqllint.RuleLiveImpactHighRows)),
+			HighRowsEnabled:   &highRowsEnabled,
 		})
 		if inspErr != nil {
 			s.recordPrecheck(lintRes.Engine, lintRes.RiskLevel, "rejected", mode, started)
@@ -310,7 +351,7 @@ func (s *SQLPrecheckService) Attach(
 		}
 	}
 
-	finalFindings, riskLevel, hasCritical, truncated := sqllint.FinalizeFindings(allFindings)
+	finalFindings, riskLevel, hasCritical, truncated := policy.ApplyFindings(allFindings)
 	if lintRes.HasCriticalFindings {
 		hasCritical = true
 		riskLevel = sqllint.SeverityCritical

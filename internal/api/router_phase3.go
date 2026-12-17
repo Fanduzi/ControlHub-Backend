@@ -30,6 +30,16 @@ func registerPhase3Routes(
 			Post("/changes/{id}/sql-prechecks", handleAttachChangeSQLPrecheck(deps.SQLPrecheckService, deps.PersonalQueryBudget))
 	}
 
+	if deps.SQLAuditRuleService != nil {
+		router.With(requireUser).Get("/sql-audit-rules", handleGetSQLAuditRules(deps.SQLAuditRuleService))
+		router.Group(func(r chi.Router) {
+			r.Use(fresh)
+			r.Use(requireAdminActor(emitter))
+			r.Put("/admin/sql-audit-rules", handleUpdateSQLAuditRules(deps.SQLAuditRuleService))
+			r.Post("/admin/sql-audit-rules/reset", handleResetSQLAuditRules(deps.SQLAuditRuleService))
+		})
+	}
+
 	if deps.TeamSQLSnippetService != nil {
 		router.With(requireUser).Get("/query/team-snippets", handleListTeamSnippets(deps.TeamSQLSnippetService))
 		router.With(requireUser).Get("/query/team-snippets/{id}", handleGetTeamSnippet(deps.TeamSQLSnippetService))

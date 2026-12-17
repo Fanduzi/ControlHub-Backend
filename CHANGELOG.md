@@ -4,6 +4,17 @@ All notable changes to ControlHub Backend are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.14.0] - 2026-12-17
+
+### Added
+- **Configurable Per-Environment SQL Audit Rule Engine (`migrations/00068_sql_audit_rule_policies.sql`)**:
+  - Added schema migration `00068_sql_audit_rule_policies.sql` (schema `67 -> 68`, DeltaScope safety-audited with 0 blockers/warnings/notices) creating `sql_audit_rule_policies` with populated downgrade guard `guard_v114_down()`.
+  - Expanded the closed `internal/sqllint` catalog from 17 to **23 rules** with 6 AST-checked DBA schema governance rules across MySQL and PostgreSQL (`DDL_REQUIRE_PRIMARY_KEY`, `DDL_REQUIRE_TABLE_COMMENT`, `DDL_REQUIRE_COLUMN_COMMENT`, `DDL_REQUIRE_UTF8MB4`, `DDL_MAX_INDEXES_PER_TABLE`, `DDL_DISALLOW_FOREIGN_KEY`) defaulting to disabled in built-in defaults so `sqllint.Lint` stays 100% backward compatible with `v1.13.1`.
+  - Added `sqllint.BuiltinRuleCatalog()`, `sqllint.BuildEffectivePolicy()`, and `sqllint.LintWithPolicy()` supporting three-tier inheritance (`builtin -> global_override (environmentId=0) -> environment_override`), fail-closed locked security/syntax rules (`RCE_FILE_EXFIL`, `PRIVILEGE_ESCALATION`, `SQL_PARSE_ERROR` cannot be disabled or downgraded), severity remapping, configurable integer thresholds (`DDL_MAX_INDEXES_PER_TABLE` and `LIVE_IMPACT_HIGH_ROWS`), and accurate `RiskLevel`/`HasCriticalFindings` recomputation.
+  - Added human-operator-session-only `GET /sql-audit-rules?environmentId=0` (viewer/editor/admin allowed; `404 not_found` for nonexistent `environmentId > 0`), fresh global-admin `PUT /admin/sql-audit-rules` (strict 64 KiB JSON, atomic upsert + `sql_audit_rules.updated` audit event), and fresh global-admin `POST /admin/sql-audit-rules/reset` (strict 4 KiB JSON, named presets `default`, `dev_relaxed`, `staging_standard`, `prod_strict`, atomic replacement + `sql_audit_rules.reset` audit event).
+  - Wired `SQLAuditRuleService` into `SQLPrecheckService`: additive optional `environmentId` on `SQLLintRequest` (`POST /changes/sql-lint`) and automatic `ScopeEnvironmentID` policy + `LIVE_IMPACT_HIGH_ROWS` threshold enforcement on `POST /changes/{id}/sql-prechecks`.
+  - **Release Packaging (`1.14.0`)**: Updated OpenAPI (`1.14.0`, 214 controlled error codes, 23 `SQLAuditRuleCode` values, schema version `68`), Helm chart, Compose, systemd, `opscli`, `ddl-runner`, `webhook`/`scheduler`, `netprobe`, and `agentbridge` release pins to `1.14.0` with zero new `go.mod` dependencies.
+
 ## [1.13.1] - 2026-12-17
 
 ### Added

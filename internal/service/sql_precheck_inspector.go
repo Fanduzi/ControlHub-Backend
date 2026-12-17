@@ -38,11 +38,20 @@ var (
 
 // SQLPrecheckInspectionInput carries pre-validated static lint output and target selection.
 type SQLPrecheckInspectionInput struct {
-	Actor            AuthenticatedUser
-	LintResult       sqllint.Result
-	TargetResourceID uint64
-	Database         string
-	Schema           string
+	Actor             AuthenticatedUser
+	LintResult        sqllint.Result
+	TargetResourceID  uint64
+	Database          string
+	Schema            string
+	HighRowsThreshold int64 // optional; <= 0 defaults to precheckHighRowsThresh (100000)
+	HighRowsEnabled   *bool // optional; nil defaults to true (enabled)
+}
+
+func (in SQLPrecheckInspectionInput) highRowsEnabled() bool {
+	if in.HighRowsEnabled == nil {
+		return true
+	}
+	return *in.HighRowsEnabled
 }
 
 // SQLPrecheckInspectionOutcome is the sanitized live impact result plus derived live findings.
@@ -294,7 +303,7 @@ func (s *SQLPrecheckInspector) inspectMySQL(
 		}
 		impact.Tables = tables
 		observedTables = len(tables)
-		liveFindings = append(liveFindings, evaluateTierAFindings(queriedRefs, tables)...)
+		liveFindings = append(liveFindings, evaluateTierAFindings(queriedRefs, tables, in.HighRowsThreshold)...)
 	}
 
 	// Tier B: Double-guarded synthesized SELECT EXPLAIN (capped at 5 statements).
@@ -346,7 +355,7 @@ func (s *SQLPrecheckInspector) inspectMySQL(
 			continue
 		}
 		succeededExplains++
-		item, extra := summarizeNormalizedExplain(cand, norm.Nodes, norm.Risks, norm.Truncated)
+		item, extra := summarizeNormalizedExplain(cand, norm.Nodes, norm.Risks, norm.Truncated, in.HighRowsThreshold, in.highRowsEnabled())
 		impact.Explains = append(impact.Explains, item)
 		liveFindings = append(liveFindings, extra...)
 	}
@@ -451,7 +460,7 @@ func (s *SQLPrecheckInspector) inspectPG(
 		}
 		impact.Tables = tables
 		observedTables = len(tables)
-		liveFindings = append(liveFindings, evaluateTierAFindings(queriedRefs, tables)...)
+		liveFindings = append(liveFindings, evaluateTierAFindings(queriedRefs, tables, in.HighRowsThreshold)...)
 	}
 
 	explained := 0
@@ -494,7 +503,7 @@ func (s *SQLPrecheckInspector) inspectPG(
 			continue
 		}
 		succeededExplains++
-		item, extra := summarizeNormalizedExplain(cand, norm.Nodes, norm.Risks, norm.Truncated)
+		item, extra := summarizeNormalizedExplain(cand, norm.Nodes, norm.Risks, norm.Truncated, in.HighRowsThreshold, in.highRowsEnabled())
 		impact.Explains = append(impact.Explains, item)
 		liveFindings = append(liveFindings, extra...)
 	}

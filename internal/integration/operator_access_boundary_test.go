@@ -81,6 +81,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		ExpiryRadarService:           &boundaryExpiryRadarStub{},
 		StatusPageService:            &boundaryStatusPageStub{},
 		SQLPrecheckService:           &boundarySQLPrecheckStub{},
+		SQLAuditRuleService:          &boundarySQLAuditRuleStub{},
 		TeamSQLSnippetService:        &boundaryTeamSnippetStub{},
 		DBDiagnosticsService:         &boundaryDBDiagnosticsStub{},
 		DBExecCredentialService:      &boundaryDBExecCredentialStub{},
@@ -645,6 +646,10 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"engine":"mysql","sql":"SELECT 1"}`
 	case "POST /changes/{id}/sql-prechecks":
 		return `{"engine":"mysql","sql":"SELECT 1"}`
+	case "PUT /admin/sql-audit-rules":
+		return `{"environmentId":0,"rules":[{"ruleCode":"DDL_REQUIRE_PRIMARY_KEY","enabled":true,"severity":"high"}]}`
+	case "POST /admin/sql-audit-rules/reset":
+		return `{"environmentId":0,"preset":"default"}`
 	case "POST /query/team-snippets":
 		return `{"name":"Boundary Snippet","engineType":"mysql","statement":"SELECT 1","owningTeamId":1}`
 	case "PATCH /query/team-snippets/{id}":
@@ -2219,5 +2224,42 @@ func (*boundaryAIProxyStub) Chat(_ context.Context, req model.AIProxyChatRequest
 		Content: "boundary ok",
 		Model:   req.Model,
 		Usage:   &model.AIProxyUsage{PromptTokens: 10, CompletionTokens: 5},
+	}, nil
+}
+
+type boundarySQLAuditRuleStub struct{}
+
+func (*boundarySQLAuditRuleStub) GetPolicy(_ context.Context, environmentID uint64) (model.SQLAuditRulePolicyResponse, error) {
+	return model.SQLAuditRulePolicyResponse{
+		EnvironmentID:   environmentID,
+		EnvironmentName: "Global Default",
+		IsGlobalDefault: environmentID == 0,
+		Rules:           []model.SQLAuditRulePolicyItem{},
+	}, nil
+}
+
+func (*boundarySQLAuditRuleStub) Update(_ context.Context, _ service.AuthenticatedUser, req model.SQLAuditRulePolicyUpdateRequest) (model.SQLAuditRulePolicyResponse, error) {
+	var envID uint64
+	if req.EnvironmentID != nil {
+		envID = *req.EnvironmentID
+	}
+	return model.SQLAuditRulePolicyResponse{
+		EnvironmentID:   envID,
+		EnvironmentName: "Global Default",
+		IsGlobalDefault: envID == 0,
+		Rules:           []model.SQLAuditRulePolicyItem{},
+	}, nil
+}
+
+func (*boundarySQLAuditRuleStub) Reset(_ context.Context, _ service.AuthenticatedUser, req model.SQLAuditRulePolicyResetRequest) (model.SQLAuditRulePolicyResponse, error) {
+	var envID uint64
+	if req.EnvironmentID != nil {
+		envID = *req.EnvironmentID
+	}
+	return model.SQLAuditRulePolicyResponse{
+		EnvironmentID:   envID,
+		EnvironmentName: "Global Default",
+		IsGlobalDefault: envID == 0,
+		Rules:           []model.SQLAuditRulePolicyItem{},
 	}, nil
 }

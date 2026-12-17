@@ -259,14 +259,15 @@ func TestV1130ProfileAvatarAndPresenceMySQL(t *testing.T) {
 		t.Cleanup(func() { dropDatabase(t, db, guardDBName) })
 
 		guardDB := openNamedTestDB(t, guardDBName)
-		applyMigrations(t, guardDB)
-		assertUpgradeSchemaVersion(t, guardDB, 67)
-
 		goose.SetBaseFS(migrations.FS)
 		defer goose.SetBaseFS(nil)
 		if err := goose.SetDialect("mysql"); err != nil {
 			t.Fatalf("goose.SetDialect: %v", err)
 		}
+		if err := goose.UpTo(guardDB, ".", 67); err != nil {
+			t.Fatalf("goose.UpTo(67): %v", err)
+		}
+		assertUpgradeSchemaVersion(t, guardDB, 67)
 
 		userID := insertAuthzTestUser(t, guardDB, "v1130-guard@example.com", "editor")
 		if _, err := guardDB.Exec(`UPDATE users SET avatar_key = 'corgi' WHERE id = ?`, userID); err != nil {

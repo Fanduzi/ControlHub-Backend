@@ -62,6 +62,12 @@ const (
 	RuleDMLUnboundedBatch         = "DML_UNBOUNDED_BATCH"
 	RuleLiveTargetTableMissing    = "LIVE_TARGET_TABLE_MISSING"
 	RuleSelectStarOrMissingLimit  = "SELECT_STAR_OR_MISSING_LIMIT"
+	RuleDDLRequirePrimaryKey      = "DDL_REQUIRE_PRIMARY_KEY"
+	RuleDDLRequireTableComment    = "DDL_REQUIRE_TABLE_COMMENT"
+	RuleDDLRequireColumnComment   = "DDL_REQUIRE_COLUMN_COMMENT"
+	RuleDDLRequireUTF8MB4         = "DDL_REQUIRE_UTF8MB4"
+	RuleDDLMaxIndexesPerTable     = "DDL_MAX_INDEXES_PER_TABLE"
+	RuleDDLDisallowForeignKey     = "DDL_DISALLOW_FOREIGN_KEY"
 )
 
 // StatementKind categorizes a parsed statement for multi-statement mix analysis.
@@ -166,8 +172,17 @@ func NormalizeEngine(raw string) (string, error) {
 	}
 }
 
-// Lint runs the deterministic two-pass SQL change linter without touching any database.
+// Lint runs the deterministic two-pass SQL change linter without touching any database,
+// using the built-in default policy (100% backward compatible with v1.13.1).
 func Lint(rawEngine, sqlText string) (Result, error) {
+	return LintWithPolicy(rawEngine, sqlText, DefaultEffectivePolicy())
+}
+
+// LintWithPolicy runs the deterministic two-pass SQL change linter with a resolved
+// EffectivePolicy, enforcing locked rules, filtering disabled non-locked rules,
+// remapping overridden severities, evaluating configurable thresholds, and recomputing
+// RiskLevel and HasCriticalFindings.
+func LintWithPolicy(rawEngine, sqlText string, policy EffectivePolicy) (Result, error) {
 	engine, err := NormalizeEngine(rawEngine)
 	if err != nil {
 		return Result{}, err
@@ -228,9 +243,9 @@ func Lint(rawEngine, sqlText string) (Result, error) {
 			summary    StatementSummary
 		)
 		if engine == EngineMySQL {
-			summary, stFindings = analyzeMySQLStatement(st.effectiveSQL, idx)
+			summary, stFindings = analyzeMySQLStatement(st.effectiveSQL, idx, policy)
 		} else {
-			summary, stFindings = analyzePGStatement(st.effectiveSQL, idx)
+			summary, stFindings = analyzePGStatement(st.effectiveSQL, idx, policy)
 		}
 		allFindings = append(allFindings, stFindings...)
 		summaries = append(summaries, summary)
@@ -330,7 +345,7 @@ func Lint(rawEngine, sqlText string) (Result, error) {
 		})
 	}
 
-	findings, riskLevel, hasCritical, truncated := FinalizeFindings(allFindings)
+	findings, riskLevel, hasCritical, truncated := policy.ApplyFindings(allFindings)
 	return Result{
 		Engine:              engine,
 		SQLSHA256:           sqlSHA,

@@ -354,7 +354,10 @@ func targetEnvTierString(t model.QueryTarget) string {
 	}
 }
 
-func evaluateTierAFindings(refs []sqllint.TableRef, tables []model.TableImpactSummary) []sqllint.Finding {
+func evaluateTierAFindings(refs []sqllint.TableRef, tables []model.TableImpactSummary, highRowsThresh int64) []sqllint.Finding {
+	if highRowsThresh <= 0 {
+		highRowsThresh = precheckHighRowsThresh
+	}
 	var findings []sqllint.Finding
 	for i, tbl := range tables {
 		var ref sqllint.TableRef
@@ -375,13 +378,13 @@ func evaluateTierAFindings(refs []sqllint.TableRef, tables []model.TableImpactSu
 			})
 			continue
 		}
-		if ref.Mutating && tbl.EstimatedRows >= precheckHighRowsThresh {
+		if ref.Mutating && tbl.EstimatedRows >= highRowsThresh {
 			findings = append(findings, sqllint.Finding{
 				RuleCode:       sqllint.RuleLiveImpactHighRows,
 				Severity:       sqllint.SeverityHigh,
 				Category:       sqllint.CategoryPerformance,
 				StatementIndex: ref.StmtIndex,
-				Message:        fmt.Sprintf("Target table %q has approximately %d estimated rows; DDL/DML impact is high", tbl.TableName, tbl.EstimatedRows),
+				Message:        fmt.Sprintf("Target table %q has approximately %d estimated rows (threshold %d); DDL/DML impact is high", tbl.TableName, tbl.EstimatedRows, highRowsThresh),
 				Suggestion:     "Schedule during a low-traffic window, verify index selectivity, and batch writes.",
 			})
 		}
@@ -394,7 +397,18 @@ func summarizeNormalizedExplain(
 	nodes []model.ExplainNode,
 	risks []model.ExplainRisk,
 	truncated bool,
+	highRowsThresh int64,
+	highRowsEnabled bool,
 ) (model.StatementExplainImpact, []sqllint.Finding) {
+	if highRowsThresh <= 0 {
+		highRowsThresh = precheckHighRowsThresh
+	}
+	batchRowsThresh := uint64(precheckMedRowsThresh)
+	highThreshU64 := uint64(highRowsThresh)
+	fullScanHighThresh := batchRowsThresh
+	if highThreshU64 < fullScanHighThresh {
+		fullScanHighThresh = highThreshU64
+	}
 	item := model.StatementExplainImpact{
 		StatementIndex: cand.StatementIndex,
 		Kind:           cand.Kind,
@@ -427,7 +441,7 @@ func summarizeNormalizedExplain(
 	}
 
 	var findings []sqllint.Finding
-	if hasRows && (maxRows >= precheckHighRowsThresh || (item.FullTableScan && maxRows >= precheckMedRowsThresh)) {
+	if highRowsEnabled && hasRows && (maxRows >= highThreshU64 || (item.FullTableScan && maxRows >= fullScanHighThresh)) {
 		findings = append(findings, sqllint.Finding{
 			RuleCode:       sqllint.RuleLiveImpactHighRows,
 			Severity:       sqllint.SeverityHigh,
@@ -436,7 +450,7 @@ func summarizeNormalizedExplain(
 			Message:        fmt.Sprintf("Read-only EXPLAIN estimates %d rows (fullTableScan=%v)", maxRows, item.FullTableScan),
 			Suggestion:     "Add or refine an indexed WHERE predicate or execute in bounded chunks.",
 		})
-	} else if hasRows && maxRows >= precheckMedRowsThresh && (cand.Kind == "update" || cand.Kind == "delete") {
+	} else if hasRows && maxRows >= batchRowsThresh && (cand.Kind == "update" || cand.Kind == "delete") {
 		findings = append(findings, sqllint.Finding{
 			RuleCode:       sqllint.RuleDMLUnboundedBatch,
 			Severity:       sqllint.SeverityMedium,

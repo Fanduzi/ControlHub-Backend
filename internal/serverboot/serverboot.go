@@ -447,7 +447,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		db, cfg, queryGuard, accessResolver, targetPools,
 		queryExecutionSvc.ActiveQueryRegistry(), metricsRegistry,
 	)
-	sqlExec := buildSQLExecSubsystems(db, cfg, credKeyring, userMFASvc, replicaID, metricsRegistry)
+	sqlExec := buildSQLExecSubsystems(db, cfg, credKeyring, userMFASvc, phase3.sqlAuditRuleSvc, replicaID, metricsRegistry)
 
 	expectedSchemaVersion, _ := migrations.LatestVersion()
 	readinessChecker := mysql.NewReadinessChecker(db, expectedSchemaVersion)
@@ -545,6 +545,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			ExpiryRadarService:             ops.expiryRadarSvc,
 			StatusPageService:              ops.statusPageSvc,
 			SQLPrecheckService:             phase3.sqlPrecheckSvc,
+			SQLAuditRuleService:            phase3.sqlAuditRuleSvc,
 			TeamSQLSnippetService:          phase3.teamSQLSnippetSvc,
 			SchemaDiffService:              schemaDiffSvc,
 			DisclosureDiscoveryService:     disclosureDiscoverySvc,
