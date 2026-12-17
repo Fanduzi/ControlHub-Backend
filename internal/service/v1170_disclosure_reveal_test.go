@@ -3,8 +3,10 @@ package service
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -535,5 +537,419 @@ func TestV1170PGDisclosureRevealMultiSourceAndProvenance(t *testing.T) {
 	if plan2.columns[1].mode != model.ResultDisclosureRawCopyAllowed || plan2.columns[1].revealGrantID != 102 ||
 		!slices.Equal(plan2.columns[1].revealGrantIDs, []uint64{101, 102}) {
 		t.Fatalf("col[1] both grants unexpected: %+v", plan2.columns[1])
+	}
+}
+
+type mutableCountingInspector struct {
+	detail *ObjectDetail
+	calls  int
+}
+
+func (i *mutableCountingInspector) ListDatabases(context.Context, string, string, bool, int, int) ([]DatabaseSummary, model.PageInfo, error) {
+	return nil, model.PageInfo{}, nil
+}
+
+func (i *mutableCountingInspector) ListObjects(context.Context, string, string, string, string, int, int) ([]ObjectSummary, model.PageInfo, error) {
+	return nil, model.PageInfo{}, nil
+}
+
+func (i *mutableCountingInspector) GetObjectDetails(context.Context, string, string, string, string) (*ObjectDetail, error) {
+	i.calls++
+	return i.detail, nil
+}
+
+func (i *mutableCountingInspector) GetTableDefinition(context.Context, string, string, string) (*TableDefinition, error) {
+	return nil, nil
+}
+
+func (i *mutableCountingInspector) GetRelationshipMap(context.Context, string, string, string) (*RelationshipMapResult, error) {
+	return nil, nil
+}
+
+func TestV1170WildcardSchemaDriftFailsClosedAndInvalidatesCache(t *testing.T) {
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	clock := &fakeQueryAccessClock{now: now}
+	policies := &fakeRevealPolicyReader{
+		policies: map[DisclosurePolicyScope]model.ResultDisclosurePolicy{
+			{Database: "sandbox", Schema: "", Object: "customers", Column: "id"}:    {Mode: model.ResultDisclosureRawCopyAllowed},
+			{Database: "sandbox", Schema: "", Object: "customers", Column: "email"}: {Mode: model.ResultDisclosureMaskedNoCopy},
+			{Database: "sandbox", Schema: "", Object: "customers", Column: "ssn"}:   {Mode: model.ResultDisclosureMaskedNoCopy},
+		},
+	}
+	grants := &fakeActiveRevealGrantReader{
+		grants: []model.QueryDisclosureRevealGrant{
+			{
+				RequestID:        77,
+				RequesterUserID:  7,
+				TargetResourceID: 9001,
+				DatabaseName:     "sandbox",
+				ObjectName:       "customers",
+				ColumnName:       "email",
+				ExpiresAt:        now.Add(15 * time.Minute),
+			},
+		},
+	}
+	inspector := &mutableCountingInspector{
+		detail: &ObjectDetail{
+			Columns: []ColumnSummary{{Name: "id"}, {Name: "email"}, {Name: "ssn"}},
+		},
+	}
+	cache := NewQuerySchemaCache(32, clock)
+	discSvc := NewQueryDisclosureService(policies, nil, inspector, &fakeTargetRepo{}).
+		WithSchemaCache(cache).
+		WithRevealGrants(grants, clock)
+
+	ctx7 := withDisclosureRevealCaller(context.Background(), 7)
+
+	// 1. Warm the schema cache with SELECT * -> [id, email, ssn].
+	plan1, err := discSvc.Preflight(ctx7, testResolverDSN, 9001, GuardedQuery{OriginalStatement: "SELECT * FROM customers"})
+	if err != nil {
+		t.Fatalf("warm Preflight: %v", err)
+	}
+	if inspector.calls != 1 {
+		t.Fatalf("inspector.calls = %d, want 1", inspector.calls)
+	}
+	cols1, rows1, err := discSvc.Apply(plan1, []model.QueryResultColumn{
+		{Name: "id", DatabaseType: "BIGINT"},
+		{Name: "email", DatabaseType: "VARCHAR"},
+		{Name: "ssn", DatabaseType: "VARCHAR"},
+	}, [][]any{{int64(1), "alice@example.com", "123-45-6789"}})
+	if err != nil {
+		t.Fatalf("warm Apply: %v", err)
+	}
+	if cols1[1].RevealGrantID != 77 || rows1[0][1] != "alice@example.com" || rows1[0][2] != "[MASKED]" {
+		t.Fatalf("warm Apply unexpected: cols=%+v rows=%+v", cols1, rows1)
+	}
+
+	// 2. Simulate ALTER TABLE reordering masked columns with UNCHANGED width: [id, ssn, email].
+	//    Cache is still warm, so Preflight uses cached [id, email, ssn].
+	inspector.detail = &ObjectDetail{
+		Columns: []ColumnSummary{{Name: "id"}, {Name: "ssn"}, {Name: "email"}},
+	}
+	planStale, err := discSvc.Preflight(ctx7, testResolverDSN, 9001, GuardedQuery{OriginalStatement: "SELECT * FROM customers"})
+	if err != nil {
+		t.Fatalf("cached Preflight: %v", err)
+	}
+	if inspector.calls != 1 {
+		t.Fatalf("expected warm cache hit (inspector.calls=%d, want 1)", inspector.calls)
+	}
+	// Apply MUST fail closed when executor returns [id, ssn, email], and MUST invalidate cache!
+	badCols, badRows, applyErr := discSvc.Apply(planStale, []model.QueryResultColumn{
+		{Name: "id", DatabaseType: "BIGINT"},
+		{Name: "ssn", DatabaseType: "VARCHAR"},
+		{Name: "email", DatabaseType: "VARCHAR"},
+	}, [][]any{{int64(1), "123-45-6789", "alice@example.com"}})
+	if !errors.Is(applyErr, ErrQueryDisclosureBlocked) {
+		t.Fatalf("reordered wildcard Apply err = %v, want ErrQueryDisclosureBlocked", applyErr)
+	}
+	if badCols != nil || badRows != nil {
+		t.Fatalf("failed Apply must not return columns/rows: cols=%+v rows=%+v", badCols, badRows)
+	}
+
+	// Next Preflight must miss invalidated cache and inspect live [id, ssn, email].
+	planFresh, err := discSvc.Preflight(ctx7, testResolverDSN, 9001, GuardedQuery{OriginalStatement: "SELECT * FROM customers"})
+	if err != nil {
+		t.Fatalf("post-invalidation Preflight: %v", err)
+	}
+	if inspector.calls != 2 {
+		t.Fatalf("expected cache miss after invalidation (inspector.calls=%d, want 2)", inspector.calls)
+	}
+	colsFresh, rowsFresh, err := discSvc.Apply(planFresh, []model.QueryResultColumn{
+		{Name: "id", DatabaseType: "BIGINT"},
+		{Name: "ssn", DatabaseType: "VARCHAR"},
+		{Name: "email", DatabaseType: "VARCHAR"},
+	}, [][]any{{int64(1), "123-45-6789", "alice@example.com"}})
+	if err != nil {
+		t.Fatalf("post-invalidation Apply: %v", err)
+	}
+	if colsFresh[1].DisplayMode != model.ResultDisclosureMaskedNoCopy || colsFresh[1].RevealGrantID != 0 || rowsFresh[0][1] != "[MASKED]" {
+		t.Fatalf("ssn at index 1 must stay masked: col=%+v val=%v", colsFresh[1], rowsFresh[0][1])
+	}
+	if colsFresh[2].DisplayMode != model.ResultDisclosureRawCopyAllowed || colsFresh[2].RevealGrantID != 77 || rowsFresh[0][2] != "alice@example.com" {
+		t.Fatalf("email at index 2 must be revealed: col=%+v val=%v", colsFresh[2], rowsFresh[0][2])
+	}
+
+	// 3. Simulate same-width column replacement ([id, ssn, email] -> [id, tax_id, email]) where tax_id has no policy.
+	inspector.detail = &ObjectDetail{
+		Columns: []ColumnSummary{{Name: "id"}, {Name: "tax_id"}, {Name: "email"}},
+	}
+	planStale2, err := discSvc.Preflight(ctx7, testResolverDSN, 9001, GuardedQuery{OriginalStatement: "SELECT * FROM customers"})
+	if err != nil {
+		t.Fatalf("cached Preflight before replacement: %v", err)
+	}
+	if _, _, err := discSvc.Apply(planStale2, []model.QueryResultColumn{
+		{Name: "id", DatabaseType: "BIGINT"},
+		{Name: "tax_id", DatabaseType: "VARCHAR"},
+		{Name: "email", DatabaseType: "VARCHAR"},
+	}, [][]any{{int64(1), "TAX-99", "alice@example.com"}}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+		t.Fatalf("replaced wildcard Apply err = %v, want ErrQueryDisclosureBlocked", err)
+	}
+	// Cache invalidated: next Preflight re-inspects and blocks unconfigured tax_id.
+	if _, err := discSvc.Preflight(ctx7, testResolverDSN, 9001, GuardedQuery{OriginalStatement: "SELECT * FROM customers"}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+		t.Fatalf("post-replacement Preflight err = %v, want ErrQueryDisclosureBlocked", err)
+	}
+	if inspector.calls != 3 {
+		t.Fatalf("expected cache miss on replacement retry (inspector.calls=%d, want 3)", inspector.calls)
+	}
+
+	// 4. Added column (width change) also fails closed and invalidates cache.
+	discSvc.InvalidateTargetSchemaCache(9001)
+	inspector.detail = &ObjectDetail{
+		Columns: []ColumnSummary{{Name: "id"}, {Name: "email"}, {Name: "ssn"}},
+	}
+	planWidth, err := discSvc.Preflight(ctx7, testResolverDSN, 9001, GuardedQuery{OriginalStatement: "SELECT * FROM customers"})
+	if err != nil {
+		t.Fatalf("Preflight before width change: %v", err)
+	}
+	if _, _, err := discSvc.Apply(planWidth, []model.QueryResultColumn{
+		{Name: "id", DatabaseType: "BIGINT"},
+		{Name: "email", DatabaseType: "VARCHAR"},
+		{Name: "ssn", DatabaseType: "VARCHAR"},
+		{Name: "extra", DatabaseType: "VARCHAR"},
+	}, [][]any{{int64(1), "alice@example.com", "123-45-6789", "x"}}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+		t.Fatalf("added column Apply err = %v, want ErrQueryDisclosureBlocked", err)
+	}
+	// Verify cache was invalidated by step 4 (step 5 re-warms cache with [id, email, ssn]).
+	callsAfterWidthDrift := inspector.calls
+
+	// 5. Explicit projections & aliases are preserved without false positives.
+	planAlias, err := discSvc.Preflight(ctx7, testResolverDSN, 9001, GuardedQuery{OriginalStatement: "SELECT id, email AS contact_email, ssn AS social FROM customers"})
+	if err != nil {
+		t.Fatalf("explicit alias Preflight: %v", err)
+	}
+	if inspector.calls != callsAfterWidthDrift+1 {
+		t.Fatalf("expected cache miss after width-change invalidation (calls=%d, want %d)", inspector.calls, callsAfterWidthDrift+1)
+	}
+	colsAlias, rowsAlias, err := discSvc.Apply(planAlias, []model.QueryResultColumn{
+		{Name: "id", DatabaseType: "BIGINT"},
+		{Name: "contact_email", DatabaseType: "VARCHAR"},
+		{Name: "social", DatabaseType: "VARCHAR"},
+	}, [][]any{{int64(1), "alice@example.com", "123-45-6789"}})
+	if err != nil {
+		t.Fatalf("explicit alias Apply must succeed without false positive: %v", err)
+	}
+	if colsAlias[1].Name != "contact_email" || colsAlias[1].SourceColumn != "email" || rowsAlias[0][1] != "alice@example.com" || rowsAlias[0][2] != "[MASKED]" {
+		t.Fatalf("explicit alias result unexpected: cols=%+v rows=%+v", colsAlias, rowsAlias)
+	}
+
+	// 6. Full QueryExecutionService.Execute regression: warmed cache + same-width reordered wildcard
+	//    delivers NO rows and records NO successful reveal grant audit.
+	execRepo := &fakeExecRepo{
+		credentials: map[uint64]model.QueryCredentialMetadata{
+			9001: {
+				ResourceID:        9001,
+				Engine:            "mysql",
+				CredentialRef:     "SANDBOX_RO",
+				Enabled:           true,
+				EnvironmentPolicy: model.QueryEnvPolicyAllEnvironments,
+			},
+		},
+	}
+	executor := &fakeExecutor{
+		result: QueryDatabaseResult{
+			Columns: []model.QueryResultColumn{
+				{Name: "id", DatabaseType: "BIGINT"},
+				{Name: "ssn", DatabaseType: "VARCHAR"},
+				{Name: "email", DatabaseType: "VARCHAR"},
+			},
+			Rows:          [][]any{{int64(1), "123-45-6789", "alice@example.com"}},
+			CellTruncated: [][]bool{{false, false, false}},
+			RowCount:      1,
+		},
+	}
+	execSvc := NewQueryExecutionService(
+		fakeTargetRepo{targets: []model.QueryTarget{mysqlTarget("Development")}},
+		execRepo,
+		&fakeResolver{dsn: testResolverDSN},
+		executor,
+		NewQueryGuard(QueryGuardConfig{DefaultMaxRows: 100, HardMaxRows: 500}),
+		clock,
+		inspector,
+		discSvc,
+	).WithDisclosureRevealGrants(grants)
+
+	// Cache currently holds [id, email, ssn]; executor returns reordered [id, ssn, email].
+	resp, execErr := execSvc.Execute(context.Background(), model.QueryExecutionIdentity{Kind: model.QueryExecutionActorUser, ID: 7}, 9001, model.QueryExecuteRequest{
+		Statement:    "SELECT * FROM customers",
+		Capabilities: []string{CapabilityCellTruncated},
+	})
+	if execErr == nil {
+		t.Fatalf("Execute with reordered wildcard columns must fail closed, got resp=%+v", resp)
+	}
+	if len(resp.Rows) != 0 || len(resp.Columns) != 0 {
+		t.Fatalf("failed Execute must deliver no rows/columns: %+v", resp)
+	}
+	if len(execRepo.pairCalls) != 1 {
+		t.Fatalf("pairCalls = %d, want 1 terminal failure record", len(execRepo.pairCalls))
+	}
+	lastCall := execRepo.pairCalls[0]
+	if lastCall.rec.Status == model.QueryExecutionSuccess || len(lastCall.rec.RevealGrantIDs) != 0 {
+		t.Fatalf("failed drift attempt must not record success or revealGrantIds: status=%s grantIDs=%v", lastCall.rec.Status, lastCall.rec.RevealGrantIDs)
+	}
+}
+
+func TestV1170PersonalTokenListRestrictedToTargetAccess(t *testing.T) {
+	clock := &fakeQueryAccessClock{now: time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)}
+	store := newFakeRevealAccessStore()
+	audit := &fakeQueryAccessAuditWriter{}
+	policies := &fakeRevealPolicyReader{
+		policies: map[DisclosurePolicyScope]model.ResultDisclosurePolicy{
+			{Database: "orders", Schema: "", Object: "customers", Column: "email"}: {Mode: model.ResultDisclosureMaskedNoCopy},
+		},
+	}
+	svc := NewQueryAccessRequestService(store, audit, clock).WithDisclosurePolicyReader(policies)
+	editor := AuthenticatedUser{ID: 7, Role: "editor", Email: "editor@example.com"}
+
+	// Create an older target_access, then newer export_exception and disclosure_reveal rows for user 7.
+	ta, err := svc.Submit(context.Background(), editor, model.QueryAccessRequestCreateInput{
+		Kind: model.QueryAccessRequestKindTargetAccess, TargetResourceID: 22,
+		DatabaseName: "orders", Reason: "access", RequestedDurationMinutes: 60,
+	})
+	if err != nil {
+		t.Fatalf("Submit target_access: %v", err)
+	}
+	if _, err := svc.Submit(context.Background(), editor, model.QueryAccessRequestCreateInput{
+		Kind: model.QueryAccessRequestKindExportException, TargetResourceID: 22,
+		DatabaseName: "orders", Reason: "export", RequestedDurationMinutes: 60,
+	}); err != nil {
+		t.Fatalf("Submit export_exception: %v", err)
+	}
+	if _, err := svc.Submit(context.Background(), editor, model.QueryAccessRequestCreateInput{
+		Kind: model.QueryAccessRequestKindDisclosureReveal, TargetResourceID: 23,
+		DatabaseName: "orders", ObjectName: "customers", ColumnName: "email",
+		Reason: "reveal", RequestedDurationMinutes: 15,
+	}); err != nil {
+		t.Fatalf("Submit disclosure_reveal: %v", err)
+	}
+
+	personalCtx := WithPersonalMachineCaller(context.Background(), 7, 99)
+
+	// 1. Implicit personal list forces Kind=target_access into the repository filter BEFORE SQL LIMIT.
+	items, err := svc.List(personalCtx, editor, model.QueryAccessRequestListFilter{})
+	if err != nil {
+		t.Fatalf("personal List unfiltered: %v", err)
+	}
+	if store.lastListFilter.Kind != model.QueryAccessRequestKindTargetAccess {
+		t.Fatalf("store.lastListFilter.Kind = %q, want target_access pushed into SQL filter before LIMIT", store.lastListFilter.Kind)
+	}
+	if len(items) != 1 || items[0].ID != ta.ID || items[0].Kind != model.QueryAccessRequestKindTargetAccess {
+		t.Fatalf("personal List unfiltered = %+v, want only target_access #%d", items, ta.ID)
+	}
+
+	// 2. Explicit kind=disclosure_reveal and kind=export_exception return ErrMachineScopeDenied.
+	for _, disallowed := range []model.QueryAccessRequestKind{
+		model.QueryAccessRequestKindDisclosureReveal,
+		model.QueryAccessRequestKindExportException,
+	} {
+		if _, err := svc.List(personalCtx, editor, model.QueryAccessRequestListFilter{Kind: disallowed}); !errors.Is(err, ErrMachineScopeDenied) {
+			t.Fatalf("personal List(kind=%s) err = %v, want ErrMachineScopeDenied", disallowed, err)
+		}
+	}
+
+	// 3. Explicit kind=target_access succeeds.
+	itemsExplicit, err := svc.List(personalCtx, editor, model.QueryAccessRequestListFilter{Kind: model.QueryAccessRequestKindTargetAccess})
+	if err != nil || len(itemsExplicit) != 1 || itemsExplicit[0].ID != ta.ID {
+		t.Fatalf("personal List(kind=target_access) = %+v err=%v", itemsExplicit, err)
+	}
+
+	// 4. Human session for the same owner still sees all 3 request kinds.
+	humanItems, err := svc.List(context.Background(), editor, model.QueryAccessRequestListFilter{})
+	if err != nil || len(humanItems) != 3 {
+		t.Fatalf("human List unfiltered = %d err=%v, want 3", len(humanItems), err)
+	}
+}
+
+func TestV1170SourceDatabaseProvenance(t *testing.T) {
+	policies := &fakeRevealPolicyReader{
+		policies: map[DisclosurePolicyScope]model.ResultDisclosurePolicy{
+			{Database: "archive", Schema: "", Object: "customers", Column: "email"}: {Mode: model.ResultDisclosureMaskedNoCopy},
+			{Database: "shop", Schema: "", Object: "customers", Column: "email"}:    {Mode: model.ResultDisclosureMaskedNoCopy},
+		},
+	}
+	inspector := &fakeSchemaInspector{
+		detail: &ObjectDetail{
+			Columns: []ColumnSummary{{Name: "email"}},
+		},
+	}
+	svc := NewQueryDisclosureService(policies, nil, inspector, &fakeTargetRepo{})
+	const shopDSN = "ro:pass@tcp(127.0.0.1:3306)/shop"
+
+	// 1. Cross-database qualified query executed under shop emits sourceDatabase="archive".
+	planCross, err := svc.Preflight(context.Background(), shopDSN, 10, GuardedQuery{
+		OriginalStatement: "SELECT email FROM archive.customers",
+	})
+	if err != nil {
+		t.Fatalf("Preflight cross-DB: %v", err)
+	}
+	colsCross, _, err := svc.Apply(planCross, []model.QueryResultColumn{{Name: "email", DatabaseType: "VARCHAR"}}, [][]any{{"a@example.com"}})
+	if err != nil {
+		t.Fatalf("Apply cross-DB: %v", err)
+	}
+	if colsCross[0].SourceDatabase != "archive" || colsCross[0].SourceTable != "customers" || colsCross[0].SourceColumn != "email" {
+		t.Fatalf("cross-DB provenance = %+v, want archive.customers.email", colsCross[0])
+	}
+	rawJSON, err := json.Marshal(colsCross[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawJSON), `"sourceDatabase":"archive"`) {
+		t.Fatalf("QueryResultColumn JSON missing sourceDatabase: %s", rawJSON)
+	}
+
+	// 2. Unqualified query executed under shop falls back to execution database "shop".
+	planLocal, err := svc.Preflight(context.Background(), shopDSN, 10, GuardedQuery{
+		OriginalStatement: "SELECT email FROM customers",
+	})
+	if err != nil {
+		t.Fatalf("Preflight local DB: %v", err)
+	}
+	colsLocal, _, err := svc.Apply(planLocal, []model.QueryResultColumn{{Name: "email", DatabaseType: "VARCHAR"}}, [][]any{{"a@example.com"}})
+	if err != nil {
+		t.Fatalf("Apply local DB: %v", err)
+	}
+	if colsLocal[0].SourceDatabase != "shop" || colsLocal[0].SourceTable != "customers" || colsLocal[0].SourceColumn != "email" {
+		t.Fatalf("local DB provenance = %+v, want shop.customers.email", colsLocal[0])
+	}
+
+	// 3. PostgreSQL single-source vs multi-source provenance includes sourceDatabase on public columns.
+	pgPolicies := &fakeRevealPolicyReader{
+		policies: map[DisclosurePolicyScope]model.ResultDisclosurePolicy{
+			{Database: "discdb", Schema: "sales", Object: "customers", Column: "email"}: {Mode: model.ResultDisclosureMaskedNoCopy},
+			{Database: "discdb", Schema: "sales", Object: "customers", Column: "ssn"}:   {Mode: model.ResultDisclosureMaskedNoCopy},
+		},
+	}
+	rw := &pgsql.RewriteResult{
+		SourceCatalog: map[pgsql.SourceOccurrenceID]pgsql.SourceOccurrence{
+			1: {ID: 1, Kind: pgsql.SourceEntityRangeVar, RefID: 10, HasRefID: true},
+		},
+		PublicProofs: []pgsql.PublicColumnProof{
+			{Resolution: pgsql.ProofComplete, Dependencies: []pgsql.SourceRef{{Occurrence: 1, Slot: pgsql.SourceSlot{Kind: pgsql.SourceSlotColumn, Ordinal: 0}}}},
+			{Resolution: pgsql.ProofComplete, Dependencies: []pgsql.SourceRef{
+				{Occurrence: 1, Slot: pgsql.SourceSlot{Kind: pgsql.SourceSlotColumn, Ordinal: 0}},
+				{Occurrence: 1, Slot: pgsql.SourceSlot{Kind: pgsql.SourceSlotColumn, Ordinal: 1}},
+			}},
+		},
+	}
+	bind := &PGBindResult{
+		Refs: map[pgsql.RefID]*PGBoundRef{
+			10: {TouchConfirmed: true, Schema: "sales", CatalogName: "customers", Columns: []pgsql.ColumnMetadata{{Name: "email"}, {Name: "ssn"}}},
+		},
+	}
+	pgPlan, err := resolvePGDisclosurePlanWithGrants(context.Background(), pgPolicies, nil, 0, nil, 55, "discdb", rw, bind)
+	if err != nil {
+		t.Fatalf("resolvePGDisclosurePlanWithGrants: %v", err)
+	}
+	disclosed, err := applyPGDisclosure(pgPlan, &PGVerifiedResult{
+		Columns: []PGResultColumn{{Name: "email", DatabaseType: "text"}, {Name: "combined", DatabaseType: "text"}},
+	})
+	if err != nil {
+		t.Fatalf("applyPGDisclosure: %v", err)
+	}
+	pubCols := pgPublicColumns(disclosed.Columns)
+	if pubCols[0].SourceDatabase != "discdb" || pubCols[0].SourceSchema != "sales" || pubCols[0].SourceTable != "customers" || pubCols[0].SourceColumn != "email" {
+		t.Fatalf("PG single-source provenance = %+v", pubCols[0])
+	}
+	if pubCols[1].SourceDatabase != "" || pubCols[1].SourceTable != "" || pubCols[1].SourceColumn != "" {
+		t.Fatalf("PG multi-source provenance must remain empty: %+v", pubCols[1])
 	}
 }

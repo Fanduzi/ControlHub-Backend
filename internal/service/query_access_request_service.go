@@ -348,6 +348,13 @@ func (s *QueryAccessRequestService) List(ctx context.Context, caller Authenticat
 		return nil, fmt.Errorf("%w: targetResourceId must be a positive integer", ErrValidationFailed)
 	}
 	if isPersonal {
+		if filter.Kind != "" && filter.Kind != model.QueryAccessRequestKindTargetAccess {
+			return nil, ErrMachineScopeDenied
+		}
+		// Personal tokens are strictly restricted to target_access before SQL
+		// LIMIT/pagination so disclosure_reveal or export_exception rows never
+		// leak or crowd out visible target_access rows.
+		filter.Kind = model.QueryAccessRequestKindTargetAccess
 		if state, ok := ActorMFAStateFromContext(ctx); ok && state.RequireForProductionAccess && !state.Enrolled {
 			// ADR-2 fail-closed aggregate rule for unenrolled personal owners:
 			// require an explicit verified non-production targetResourceId filter.
@@ -496,8 +503,13 @@ func (s *QueryAccessRequestService) Approve(ctx context.Context, caller Authenti
 		if duration > existing.RequestedDurationMinutes {
 			return model.QueryAccessRequest{}, fmt.Errorf("%w: approvedDurationMinutes cannot exceed requestedDurationMinutes for disclosure_reveal", ErrValidationFailed)
 		}
-	} else if !model.IsAllowedQueryAccessDuration(duration) {
-		return model.QueryAccessRequest{}, fmt.Errorf("%w: approvedDurationMinutes must be 60, 240, or 1440", ErrValidationFailed)
+	} else {
+		if !model.IsAllowedQueryAccessDuration(duration) {
+			return model.QueryAccessRequest{}, fmt.Errorf("%w: approvedDurationMinutes must be 60, 240, or 1440", ErrValidationFailed)
+		}
+		if duration > existing.RequestedDurationMinutes {
+			return model.QueryAccessRequest{}, fmt.Errorf("%w: approvedDurationMinutes cannot exceed requestedDurationMinutes", ErrValidationFailed)
+		}
 	}
 	approvedAt := s.now()
 	expiresAt := approvedAt.Add(time.Duration(duration) * time.Minute)

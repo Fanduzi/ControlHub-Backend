@@ -285,7 +285,10 @@ func hasCellTruncatedCapability(capabilities []string) bool {
 //   - the truncation matrix is required evidence for a non-empty page —
 //     missing or malformed → deny;
 //   - no truncation does NOT grant copy permission: every column must carry
-//     raw_copy_allowed + copyAllowed; masked_no_copy or blocked columns deny.
+//     raw_copy_allowed + copyAllowed; masked_no_copy or blocked columns deny;
+//   - any column elevated via a temporary disclosure_reveal grant
+//     (revealGrantId > 0) denies page export/download so temporary plaintext
+//     stays bounded to in-workbench viewing and clipboard copy.
 func DecideCSVExport(columns []model.QueryResultColumn, rows [][]any, cellTruncated [][]bool) error {
 	if len(columns) == 0 {
 		return fmt.Errorf("%w: no columns", ErrCSVExportNotPermitted)
@@ -293,6 +296,9 @@ func DecideCSVExport(columns []model.QueryResultColumn, rows [][]any, cellTrunca
 	for i, col := range columns {
 		if col.DisplayMode != model.ResultDisclosureRawCopyAllowed || !col.CopyAllowed {
 			return fmt.Errorf("%w: column %d not copyable", ErrCSVExportNotPermitted, i)
+		}
+		if col.RevealGrantID > 0 {
+			return fmt.Errorf("%w: column %d elevated via temporary reveal grant", ErrCSVExportNotPermitted, i)
 		}
 	}
 	// The matrix relationship is validated whenever it is provided — a

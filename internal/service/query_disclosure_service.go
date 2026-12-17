@@ -319,7 +319,8 @@ func disclosureRevealCallerFromContext(ctx context.Context) (uint64, bool) {
 
 // DisclosurePlan is the resolved disclosure decision for a query's columns.
 type DisclosurePlan struct {
-	Columns []ColumnDisclosure
+	TargetResourceID uint64
+	Columns          []ColumnDisclosure
 }
 
 // ColumnDisclosure is the per-column disclosure decision.
@@ -639,14 +640,29 @@ func (s *QueryDisclosureService) PreflightRelatedRecords(
 	projection := ProjectionPlan{Columns: make([]ColumnProvenance, 0, len(detail.Columns))}
 	for _, col := range detail.Columns {
 		projection.Columns = append(projection.Columns, ColumnProvenance{
-			OutputName:     col.Name,
-			SourceDatabase: referencedDatabase,
-			SourceObject:   referencedTable,
-			SourceColumn:   col.Name,
+			OutputName:           col.Name,
+			SourceDatabase:       referencedDatabase,
+			SourceObject:         referencedTable,
+			SourceColumn:         col.Name,
+			ExpandedFromWildcard: true,
 		})
 	}
 
 	return s.buildDisclosurePlan(ctx, targetResourceID, projection)
+}
+
+func validateWildcardColumnName(idx int, cd ColumnDisclosure, actualName string) error {
+	if !cd.Provenance.ExpandedFromWildcard {
+		return nil
+	}
+	expectedName := cd.Provenance.OutputName
+	if expectedName == "" {
+		expectedName = cd.Provenance.SourceColumn
+	}
+	if expectedName == "" || actualName != expectedName {
+		return fmt.Errorf("%w: wildcard column %d name mismatch (expected %q, got %q)", ErrQueryDisclosureBlocked, idx, expectedName, actualName)
+	}
+	return nil
 }
 
 // Apply transforms result rows according to the disclosure plan. For
@@ -655,8 +671,11 @@ func (s *QueryDisclosureService) PreflightRelatedRecords(
 // rows and updated column metadata with DisplayMode/CopyAllowed.
 //
 // Returns an error if the plan column count doesn't match the result column
-// count — this catches schema drift between preflight and execution that could
-// otherwise leak unplanned raw values.
+// count, or if any wildcard-expanded column's expected name/order disagrees
+// with the actual column returned by the executor — catching schema drift
+// (including same-width column reordering or replacement while metadata is
+// cached) that could otherwise leak unplanned raw values or mis-apply a reveal
+// grant. Any detected drift invalidates the target's cached schema metadata.
 //
 // Defensive validation: each ColumnDisclosure is validated before copying rows.
 // Invalid mode/copy pairs, blocked mode, empty mode, or unknown values cause
@@ -671,11 +690,17 @@ func (s *QueryDisclosureService) Apply(
 	}
 
 	if len(plan.Columns) != len(columns) {
+		s.InvalidateTargetSchemaCache(plan.TargetResourceID)
 		return nil, nil, fmt.Errorf("%w: plan has %d columns but result has %d", ErrQueryDisclosureBlocked, len(plan.Columns), len(columns))
 	}
 
-	// Defensive validation: verify each column disclosure before copying rows.
+	// Defensive validation: verify wildcard column alignment and each column
+	// disclosure decision before copying any row values.
 	for i, cd := range plan.Columns {
+		if err := validateWildcardColumnName(i, cd, columns[i].Name); err != nil {
+			s.InvalidateTargetSchemaCache(plan.TargetResourceID)
+			return nil, nil, err
+		}
 		if err := cd.Mode.Validate(); err != nil {
 			return nil, nil, fmt.Errorf("%w: column %d has invalid mode: %v", ErrQueryDisclosureBlocked, i, err)
 		}
@@ -694,6 +719,7 @@ func (s *QueryDisclosureService) Apply(
 		outColumns[i].DisplayMode = cd.Mode
 		outColumns[i].CopyAllowed = cd.CopyAllowed
 		if cd.Provenance.SourceObject != "" && cd.Provenance.SourceColumn != "" {
+			outColumns[i].SourceDatabase = cd.Provenance.SourceDatabase
 			outColumns[i].SourceSchema = cd.Provenance.SourceSchema
 			outColumns[i].SourceTable = cd.Provenance.SourceObject
 			outColumns[i].SourceColumn = cd.Provenance.SourceColumn
@@ -729,7 +755,10 @@ func (s *QueryDisclosureService) Apply(
 // exact policy. Literal-only columns (empty source fields) are automatically
 // marked raw_copy_allowed without a policy lookup.
 func (s *QueryDisclosureService) buildDisclosurePlan(ctx context.Context, targetResourceID uint64, projection ProjectionPlan) (DisclosurePlan, error) {
-	plan := DisclosurePlan{Columns: make([]ColumnDisclosure, 0, len(projection.Columns))}
+	plan := DisclosurePlan{
+		TargetResourceID: targetResourceID,
+		Columns:          make([]ColumnDisclosure, 0, len(projection.Columns)),
+	}
 
 	var batchPolicies map[DisclosurePolicyScope]model.ResultDisclosurePolicy
 	haveBatch := false

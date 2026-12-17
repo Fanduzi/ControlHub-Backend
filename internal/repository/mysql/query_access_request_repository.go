@@ -572,6 +572,13 @@ func (r *QueryAccessRequestRepository) CreateWithAudit(
 		actorMachineID = &id
 	}
 	if input.Kind == model.QueryAccessRequestKindDisclosureReveal {
+		// Serialize concurrent reveal submissions for the same requester on the
+		// existing user row before checking pending duplicates so InnoDB empty-range
+		// gap locks cannot deadlock into a 500 instead of clean 201 + 409 outcomes.
+		var lockedUserID uint64
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM users WHERE id = ? FOR UPDATE`, requesterUserID).Scan(&lockedUserID); err != nil {
+			return model.QueryAccessRequest{}, fmt.Errorf("lock requester user for disclosure reveal: %w", err)
+		}
 		var dup int
 		err := tx.QueryRowContext(
 			ctx,

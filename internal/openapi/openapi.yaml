@@ -2705,14 +2705,17 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
     get:
-      summary: List controlled query access and export exception requests
+      summary: List controlled query access, export exception, and disclosure reveal requests
       operationId: listQueryAccessRequests
       description: >
         Returns up to 200 query access requests ordered newest first.
         Non-admin operators and personal machine tokens with query_access:request
         always see only the requester's own requests regardless of the scope
-        filter. Administrators see all requests by default or only their own when
-        scope=mine. Service principals are denied.
+        filter. Personal machine tokens are additionally restricted to
+        target_access requests (implicit listing filters to target_access before
+        pagination; explicit disclosure_reveal or export_exception filters return
+        403 machine_scope_denied). Administrators see all requests by default or
+        only their own when scope=mine. Service principals are denied.
       security:
         - bearerAuth: []
         - machineCredential: []
@@ -2766,7 +2769,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Missing query_access:request scope, service principal forbidden, or production MFA enrollment required (mfa_enrollment_required)
+          description: Missing query_access:request scope, service principal forbidden, disallowed kind for personal tokens (machine_scope_denied), or production MFA enrollment required (mfa_enrollment_required)
           content:
             application/json:
               schema:
@@ -24977,6 +24980,10 @@ components:
         copyAllowed:
           type: boolean
           description: Whether the cell value may be copied to the clipboard.
+        sourceDatabase:
+          type: string
+          maxLength: 128
+          description: Optional resolved source database name when the projected column maps to a single underlying table column (e.g. explicit cross-database qualifier or execution database).
         sourceSchema:
           type: string
           maxLength: 128
@@ -25761,13 +25768,14 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/QueryAccessRequest"
-    CreateQueryAccessRequestBody:
+    CreateLegacyQueryAccessRequestBody:
       type: object
       additionalProperties: false
       required: [kind, targetResourceId, reason, requestedDurationMinutes]
       properties:
         kind:
-          $ref: "#/components/schemas/QueryAccessRequestKind"
+          type: string
+          enum: [target_access, export_exception]
         targetResourceId:
           type: integer
           format: int64
@@ -25775,25 +25783,57 @@ components:
         databaseName:
           type: string
           maxLength: 128
-        schemaName:
-          type: string
-          maxLength: 128
-          description: Optional schema scope (only allowed for disclosure_reveal; defaults for PostgreSQL targets if omitted, must be empty for MySQL/TiDB).
-        objectName:
-          type: string
-          maxLength: 128
-          description: Target table or view name (required for disclosure_reveal; rejected for target_access/export_exception).
-        columnName:
-          type: string
-          maxLength: 128
-          description: Target column name (required for disclosure_reveal; rejected for target_access/export_exception).
+          description: Optional target database name; empty string means target-wide.
         reason:
           type: string
           minLength: 1
           maxLength: 500
         requestedDurationMinutes:
           type: integer
-          enum: [15, 30, 60, 240, 1440]
+          enum: [60, 240, 1440]
+    CreateDisclosureRevealQueryAccessRequestBody:
+      type: object
+      additionalProperties: false
+      required: [kind, targetResourceId, databaseName, objectName, columnName, reason, requestedDurationMinutes]
+      properties:
+        kind:
+          type: string
+          enum: [disclosure_reveal]
+        targetResourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        databaseName:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Required target database name for disclosure_reveal requests.
+        schemaName:
+          type: string
+          maxLength: 128
+          description: Optional schema scope for disclosure_reveal (defaults for PostgreSQL targets if omitted; must be empty for MySQL/TiDB).
+        objectName:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Required target table or view name for disclosure_reveal requests.
+        columnName:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Required target column name for disclosure_reveal requests.
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+        requestedDurationMinutes:
+          type: integer
+          enum: [15, 30, 60, 240]
+    CreateQueryAccessRequestBody:
+      description: Kind-specific request payload for target_access/export_exception vs column-scoped disclosure_reveal requests.
+      oneOf:
+        - $ref: "#/components/schemas/CreateLegacyQueryAccessRequestBody"
+        - $ref: "#/components/schemas/CreateDisclosureRevealQueryAccessRequestBody"
     ApproveQueryAccessRequestBody:
       type: object
       additionalProperties: false
@@ -31961,7 +32001,7 @@ components:
       properties:
         grantKind:
           type: string
-          enum: [target_access, export_exception]
+          enum: [target_access, export_exception, disclosure_reveal]
         databaseName:
           type: string
         approvedDurationMinutes:

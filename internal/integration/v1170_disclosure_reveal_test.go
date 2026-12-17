@@ -77,22 +77,94 @@ func TestV1170DisclosureRevealMySQL(t *testing.T) {
 		if !indexExists(t, guardDB, "query_access_requests", "idx_qar_reveal_active") {
 			t.Fatal("query_access_requests.idx_qar_reveal_active missing after UpTo(70)")
 		}
+		var chkCount int
+		if err := guardDB.QueryRow(`
+			SELECT COUNT(*)
+			FROM information_schema.TABLE_CONSTRAINTS
+			WHERE TABLE_SCHEMA = DATABASE()
+			  AND TABLE_NAME = 'query_access_requests'
+			  AND CONSTRAINT_TYPE = 'CHECK'
+			  AND CONSTRAINT_NAME IN ('chk_qar_kind', 'chk_qar_requested_duration', 'chk_qar_approved_duration', 'chk_qar_scope_by_kind')
+		`).Scan(&chkCount); err != nil {
+			t.Fatalf("lookup CHECK constraints: %v", err)
+		}
+		if chkCount != 4 {
+			t.Fatalf("query_access_requests CHECK constraint count = %d, want 4", chkCount)
+		}
 
 		guardAdminID := insertAuthzTestUser(t, guardDB, "v1170-guard-admin@example.com", "admin")
+		guardReviewerID := insertAuthzTestUser(t, guardDB, "v1170-guard-reviewer@example.com", "admin")
 		var resID uint64
 		if err := guardDB.QueryRow(`SELECT id FROM resources ORDER BY id ASC LIMIT 1`).Scan(&resID); err != nil {
 			t.Fatalf("lookup seed resource: %v", err)
 		}
 		now := time.Now().UTC().Truncate(time.Millisecond)
 
-		if _, err := guardDB.Exec(`
+		// Per-kind CHECK constraints MUST reject invalid reveal and legacy rows at the MySQL layer
+		// (including mixed-version rolling upgrades where an older replica tries to approve with 1440m).
+		for _, tc := range []struct {
+			name string
+			stmt string
+			args []any
+		}{
+			{
+				name: "disclosure_reveal empty database_name rejected",
+				stmt: `INSERT INTO query_access_requests (kind, target_resource_id, database_name, schema_name, object_name, column_name, requester_user_id, reason, requested_duration_minutes, status, created_at, updated_at) VALUES ('disclosure_reveal', ?, '', '', 'customers', 'email', ?, 'bad', 15, 'pending', ?, ?)`,
+				args: []any{resID, guardAdminID, now, now},
+			},
+			{
+				name: "disclosure_reveal empty object_name rejected",
+				stmt: `INSERT INTO query_access_requests (kind, target_resource_id, database_name, schema_name, object_name, column_name, requester_user_id, reason, requested_duration_minutes, status, created_at, updated_at) VALUES ('disclosure_reveal', ?, 'demo', '', '', 'email', ?, 'bad', 15, 'pending', ?, ?)`,
+				args: []any{resID, guardAdminID, now, now},
+			},
+			{
+				name: "disclosure_reveal empty column_name rejected",
+				stmt: `INSERT INTO query_access_requests (kind, target_resource_id, database_name, schema_name, object_name, column_name, requester_user_id, reason, requested_duration_minutes, status, created_at, updated_at) VALUES ('disclosure_reveal', ?, 'demo', '', 'customers', '', ?, 'bad', 15, 'pending', ?, ?)`,
+				args: []any{resID, guardAdminID, now, now},
+			},
+			{
+				name: "disclosure_reveal 1440m requested duration rejected",
+				stmt: `INSERT INTO query_access_requests (kind, target_resource_id, database_name, schema_name, object_name, column_name, requester_user_id, reason, requested_duration_minutes, status, created_at, updated_at) VALUES ('disclosure_reveal', ?, 'demo', '', 'customers', 'email', ?, 'bad', 1440, 'pending', ?, ?)`,
+				args: []any{resID, guardAdminID, now, now},
+			},
+			{
+				name: "legacy target_access 15m requested duration rejected",
+				stmt: `INSERT INTO query_access_requests (kind, target_resource_id, database_name, requester_user_id, reason, requested_duration_minutes, status, created_at, updated_at) VALUES ('target_access', ?, 'demo', ?, 'bad', 15, 'pending', ?, ?)`,
+				args: []any{resID, guardAdminID, now, now},
+			},
+			{
+				name: "legacy target_access non-empty object_name rejected",
+				stmt: `INSERT INTO query_access_requests (kind, target_resource_id, database_name, object_name, requester_user_id, reason, requested_duration_minutes, status, created_at, updated_at) VALUES ('target_access', ?, 'demo', 'customers', ?, 'bad', 60, 'pending', ?, ?)`,
+				args: []any{resID, guardAdminID, now, now},
+			},
+		} {
+			if _, err := guardDB.Exec(tc.stmt, tc.args...); err == nil {
+				t.Fatalf("CHECK constraint %s unexpectedly succeeded", tc.name)
+			}
+		}
+
+		revealRes, err := guardDB.Exec(`
 			INSERT INTO query_access_requests (
 				kind, target_resource_id, database_name, schema_name, object_name, column_name,
 				requester_user_id, reason, requested_duration_minutes, status, created_at, updated_at
-			) VALUES ('disclosure_reveal', ?, 'demo', '', 'customers', 'email', ?, 'guard test', 15, 'pending', ?, ?)
-		`, resID, guardAdminID, now, now); err != nil {
+			) VALUES ('disclosure_reveal', ?, 'demo', '', 'customers', 'email', ?, 'guard test', 30, 'pending', ?, ?)
+		`, resID, guardAdminID, now, now)
+		if err != nil {
 			t.Fatalf("seed disclosure_reveal row: %v", err)
 		}
+		revealID, _ := revealRes.LastInsertId()
+		// Older replica attempting to approve a 30m disclosure_reveal with 1440m or 60m (> requested) MUST be rejected by MySQL CHECK!
+		if _, err := guardDB.Exec(`UPDATE query_access_requests SET status = 'approved', reviewer_user_id = ?, approved_duration_minutes = 1440, approved_at = ?, expires_at = ? WHERE id = ?`, guardReviewerID, now, now.Add(24*time.Hour), revealID); err == nil {
+			t.Fatal("CHECK constraint must reject approving disclosure_reveal with 1440m")
+		}
+		if _, err := guardDB.Exec(`UPDATE query_access_requests SET status = 'approved', reviewer_user_id = ?, approved_duration_minutes = 60, approved_at = ?, expires_at = ? WHERE id = ?`, guardReviewerID, now, now.Add(time.Hour), revealID); err == nil {
+			t.Fatal("CHECK constraint must reject approving disclosure_reveal with approved_duration_minutes > requested_duration_minutes")
+		}
+		// Valid approval within requested ceiling (15 <= 30) succeeds.
+		if _, err := guardDB.Exec(`UPDATE query_access_requests SET status = 'approved', reviewer_user_id = ?, approved_duration_minutes = 15, approved_at = ?, expires_at = ? WHERE id = ?`, guardReviewerID, now, now.Add(15*time.Minute), revealID); err != nil {
+			t.Fatalf("valid disclosure_reveal approval within ceiling rejected: %v", err)
+		}
+
 		if err := goose.DownTo(guardDB, ".", 69); err == nil || !strings.Contains(err.Error(), "disclosure_reveal") {
 			t.Fatalf("expected guard_v117_down refusal for disclosure_reveal row, got: %v", err)
 		}
@@ -101,13 +173,21 @@ func TestV1170DisclosureRevealMySQL(t *testing.T) {
 			t.Fatalf("delete disclosure_reveal row: %v", err)
 		}
 
-		// A legacy target_access row (60m, empty column scope) must allow clean downgrade 70 -> 69 and survive intact.
-		if _, err := guardDB.Exec(`
+		// A legacy target_access row (240m, empty column scope) enforces approval <= requested and allows clean downgrade 70 -> 69.
+		legacyRes, err := guardDB.Exec(`
 			INSERT INTO query_access_requests (
 				kind, target_resource_id, database_name, requester_user_id, reason, requested_duration_minutes, status, created_at, updated_at
-			) VALUES ('target_access', ?, 'demo', ?, 'legacy valid row', 60, 'pending', ?, ?)
-		`, resID, guardAdminID, now, now); err != nil {
+			) VALUES ('target_access', ?, 'demo', ?, 'legacy valid row', 240, 'pending', ?, ?)
+		`, resID, guardAdminID, now, now)
+		if err != nil {
 			t.Fatalf("seed legacy target_access row: %v", err)
+		}
+		legacyID, _ := legacyRes.LastInsertId()
+		if _, err := guardDB.Exec(`UPDATE query_access_requests SET status = 'approved', reviewer_user_id = ?, approved_duration_minutes = 1440, approved_at = ?, expires_at = ? WHERE id = ?`, guardReviewerID, now, now.Add(24*time.Hour), legacyID); err == nil {
+			t.Fatal("CHECK constraint must reject approving legacy target_access above requested_duration_minutes")
+		}
+		if _, err := guardDB.Exec(`UPDATE query_access_requests SET status = 'approved', reviewer_user_id = ?, approved_duration_minutes = 60, approved_at = ?, expires_at = ? WHERE id = ?`, guardReviewerID, now, now.Add(time.Hour), legacyID); err != nil {
+			t.Fatalf("valid legacy target_access approval rejected: %v", err)
 		}
 		if err := goose.DownTo(guardDB, ".", 69); err != nil {
 			t.Fatalf("clean goose.DownTo(69) with legacy target_access row: %v", err)
@@ -272,7 +352,7 @@ func TestV1170DisclosureRevealMySQL(t *testing.T) {
 		t.Fatalf("initial shape cols=%d rows=%d", len(resp.Columns), len(resp.Rows))
 	}
 	if resp.Columns[1].DisplayMode != model.ResultDisclosureMaskedNoCopy || resp.Columns[1].CopyAllowed ||
-		resp.Columns[1].SourceTable != "customers" || resp.Columns[1].SourceColumn != "email" || resp.Columns[1].RevealGrantID != 0 {
+		resp.Columns[1].SourceDatabase != demoDB || resp.Columns[1].SourceTable != "customers" || resp.Columns[1].SourceColumn != "email" || resp.Columns[1].RevealGrantID != 0 {
 		t.Fatalf("initial email col unexpected: %+v", resp.Columns[1])
 	}
 	if resp.Rows[0][1] != "[MASKED]" || resp.Rows[0][2] != "[MASKED]" {
@@ -348,6 +428,124 @@ func TestV1170DisclosureRevealMySQL(t *testing.T) {
 	if approveRec.Code != http.StatusOK {
 		t.Fatalf("approve reveal = %d %s", approveRec.Code, approveRec.Body.String())
 	}
+
+	// Verify Expiry Radar surfaces the approved disclosure_reveal grant with grantKind = "disclosure_reveal".
+	radarPage, err := mysql.NewExpiryRadarRepository(db).ListVisibleExpiryPage(
+		context.Background(),
+		service.AuthenticatedUser{ID: editorAID, Role: "editor"},
+		model.ExpiryRadarListQuery{ItemKind: model.ExpiryItemKindQueryAccessGrant, HorizonDays: 30, Page: 1, PageSize: 20},
+		clock.Now(),
+	)
+	if err != nil {
+		t.Fatalf("ListVisibleExpiryPage for disclosure_reveal: %v", err)
+	}
+	foundRevealInRadar := false
+	for _, item := range radarPage.Items {
+		if item.ItemID == revealReq.ID && item.QueryGrant != nil && item.QueryGrant.GrantKind == string(model.QueryAccessRequestKindDisclosureReveal) {
+			foundRevealInRadar = true
+			break
+		}
+	}
+	if !foundRevealInRadar {
+		t.Fatalf("expected active disclosure_reveal grant #%d in expiry radar, got %+v", revealReq.ID, radarPage.Items)
+	}
+
+	// Verify personal token GET /query-access-requests stays strictly restricted to target_access
+	// (never leaks disclosure_reveal rows and rejects explicit disallowed kinds with 403 machine_scope_denied).
+	taSeed := doBearerWithBody(t, router, http.MethodPost, "/query-access-requests", editorAToken, fmt.Sprintf(`{"kind":"target_access","targetResourceId":%d,"databaseName":%q,"reason":"personal list check","requestedDurationMinutes":60}`, targetID, demoDB))
+	if taSeed.Code != http.StatusCreated {
+		t.Fatalf("seed target_access = %d %s", taSeed.Code, taSeed.Body.String())
+	}
+	for _, disallowedKind := range []string{"disclosure_reveal", "export_exception"} {
+		badList := doBearer(t, router, http.MethodGet, "/query-access-requests?kind="+disallowedKind, personalToken)
+		if badList.Code != http.StatusForbidden || !strings.Contains(badList.Body.String(), `"machine_scope_denied"`) {
+			t.Fatalf("personal GET kind=%s = %d %s, want 403 machine_scope_denied", disallowedKind, badList.Code, badList.Body.String())
+		}
+	}
+	personalListRec := doBearer(t, router, http.MethodGet, "/query-access-requests", personalToken)
+	if personalListRec.Code != http.StatusOK {
+		t.Fatalf("personal GET unfiltered = %d %s", personalListRec.Code, personalListRec.Body.String())
+	}
+	var personalList model.QueryAccessRequestListResponse
+	if err := json.Unmarshal(personalListRec.Body.Bytes(), &personalList); err != nil {
+		t.Fatal(err)
+	}
+	if len(personalList.Items) == 0 {
+		t.Fatal("personal GET unfiltered returned 0 items, expected seeded target_access")
+	}
+	for _, item := range personalList.Items {
+		if item.Kind != model.QueryAccessRequestKindTargetAccess {
+			t.Fatalf("personal GET leaked non-target_access item: %+v", item)
+		}
+	}
+
+	// Verify concurrent duplicate disclosure_reveal submissions serialize cleanly into 1x 201 + (N-1)x 409 (zero 500 deadlocks).
+	t.Run("concurrent duplicate disclosure_reveal returns 201 and 409 without deadlock", func(t *testing.T) {
+		const workers = 4
+		ssnBody := fmt.Sprintf(`{"kind":"disclosure_reveal","targetResourceId":%d,"databaseName":%q,"objectName":"customers","columnName":"ssn","reason":"Concurrent race test","requestedDurationMinutes":15}`, targetID, demoDB)
+		startCh := make(chan struct{})
+		type outcome struct {
+			code int
+			body string
+		}
+		results := make(chan outcome, workers)
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-startCh
+				r := doBearerWithBody(t, router, http.MethodPost, "/query-access-requests", editorAToken, ssnBody)
+				results <- outcome{code: r.Code, body: r.Body.String()}
+			}()
+		}
+		close(startCh)
+		wg.Wait()
+		close(results)
+
+		var createdCount, conflictCount int
+		for out := range results {
+			switch out.code {
+			case http.StatusCreated:
+				createdCount++
+			case http.StatusConflict:
+				if !strings.Contains(out.body, `"resource_conflict"`) {
+					t.Fatalf("409 body missing resource_conflict: %s", out.body)
+				}
+				conflictCount++
+			default:
+				t.Fatalf("unexpected concurrent status %d body=%s (want only 201 or 409)", out.code, out.body)
+			}
+		}
+		if createdCount != 1 || conflictCount != workers-1 {
+			t.Fatalf("concurrent duplicate outcomes: created=%d conflict=%d, want 1 and %d", createdCount, conflictCount, workers-1)
+		}
+
+		var pendingRows int
+		if err := db.QueryRow(`
+			SELECT COUNT(*)
+			FROM query_access_requests
+			WHERE requester_user_id = ? AND target_resource_id = ? AND kind = 'disclosure_reveal'
+			  AND status = 'pending' AND database_name = ? AND object_name = 'customers' AND column_name = 'ssn'
+		`, editorAID, targetID, demoDB).Scan(&pendingRows); err != nil {
+			t.Fatalf("count pending ssn reveals: %v", err)
+		}
+		if pendingRows != 1 {
+			t.Fatalf("pending ssn reveal rows = %d, want 1", pendingRows)
+		}
+		var auditRows int
+		if err := db.QueryRow(`
+			SELECT COUNT(*)
+			FROM audit_events
+			WHERE actor_user_id = ? AND target_resource_id = ? AND event_type = 'query_access_request.submitted'
+			  AND changes LIKE '%"ssn"%'
+		`, editorAID, targetID).Scan(&auditRows); err != nil {
+			t.Fatalf("count ssn reveal audit rows: %v", err)
+		}
+		if auditRows != 1 {
+			t.Fatalf("ssn reveal submission audit rows = %d, want 1", auditRows)
+		}
+	})
 
 	// Step D: editorA sees plaintext email + revealGrantId + audit event changes; ssn stays masked;
 	//         editorB stays masked; unconfigured secret_note stays 403 blocked.
@@ -539,7 +737,7 @@ func TestV1170DisclosureRevealPostgreSQL(t *testing.T) {
 		t.Fatalf("PG initial execute = %d %s", code, raw)
 	}
 	if len(resp.Columns) != 3 || resp.Columns[2].DisplayMode != model.ResultDisclosureMaskedNoCopy ||
-		resp.Columns[2].SourceSchema != "app" || resp.Columns[2].SourceTable != "orders" || resp.Columns[2].SourceColumn != "note" {
+		resp.Columns[2].SourceDatabase != fix.db || resp.Columns[2].SourceSchema != "app" || resp.Columns[2].SourceTable != "orders" || resp.Columns[2].SourceColumn != "note" {
 		t.Fatalf("PG initial note col unexpected: %+v", resp.Columns)
 	}
 	if resp.Rows[0][2] != "[MASKED]" {

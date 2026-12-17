@@ -272,6 +272,12 @@ func (r *DefaultDataExportRunner) executeMySQL(ctx context.Context, ticket model
 	colModes := make([]model.ResultDisclosureMode, len(plan.Columns))
 	maskedCols := make([]string, 0)
 	for i, cd := range plan.Columns {
+		if err := validateWildcardColumnName(i, cd, colTypes[i].Name()); err != nil {
+			if ds, ok := r.mysqlDisclosure.(*QueryDisclosureService); ok {
+				ds.InvalidateTargetSchemaCache(ticket.TargetResourceID)
+			}
+			return DataExportExecutionResult{}, err
+		}
 		if err := cd.Mode.Validate(); err != nil {
 			return DataExportExecutionResult{}, ErrQueryDisclosureBlocked
 		}

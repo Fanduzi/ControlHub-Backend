@@ -31,6 +31,7 @@ type PGDisclosedColumn struct {
 	PGResultColumn
 	DisplayMode          model.ResultDisclosureMode
 	CopyAllowed          bool
+	SourceDatabase       string
 	SourceSchema         string
 	SourceTable          string
 	SourceColumn         string
@@ -76,6 +77,7 @@ type pgColumnDecision struct {
 	copyAllowed          bool
 	keys                 []pgPolicyKey // resolved scopes, for diagnostics/evidence only
 	maskedKeys           []pgPolicyKey // base masked_no_copy scopes needing active reveal grants to elevate
+	sourceDatabase       string
 	sourceSchema         string
 	sourceTable          string
 	sourceColumn         string
@@ -382,6 +384,7 @@ func resolvePGDisclosurePlanWithGrants(
 			}
 		}
 		if len(dec.keys) == 1 {
+			dec.sourceDatabase = dec.keys[0].database
 			dec.sourceSchema = dec.keys[0].schema
 			dec.sourceTable = dec.keys[0].object
 			dec.sourceColumn = dec.keys[0].column
@@ -548,6 +551,7 @@ func applyPGDisclosure(plan *pgDisclosurePlan, verified *PGVerifiedResult) (*PGD
 			PGResultColumn:       verified.Columns[i],
 			DisplayMode:          dec.mode,
 			CopyAllowed:          dec.copyAllowed,
+			SourceDatabase:       dec.sourceDatabase,
 			SourceSchema:         dec.sourceSchema,
 			SourceTable:          dec.sourceTable,
 			SourceColumn:         dec.sourceColumn,

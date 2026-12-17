@@ -587,4 +587,33 @@ func TestQueryAccessRequestHandlers_DisclosureRevealValidationConflictAndMFA(t *
 	if rec.Code != http.StatusOK {
 		t.Fatalf("approve reveal = %d %s, want 200", rec.Code, rec.Body.String())
 	}
+
+	// Personal machine token listing must never expose disclosure_reveal or export_exception requests.
+	// Seed an older target_access and a newer export_exception + disclosure_reveal for editor (user 7).
+	if r := doReq(http.MethodPost, "/query-access-requests", editorToken, `{"kind":"target_access","targetResourceId":23,"databaseName":"orders","reason":"target access","requestedDurationMinutes":60}`); r.Code != http.StatusCreated {
+		t.Fatalf("seed target_access = %d %s", r.Code, r.Body.String())
+	}
+	if r := doReq(http.MethodPost, "/query-access-requests", editorToken, `{"kind":"export_exception","targetResourceId":23,"databaseName":"orders","reason":"export exc","requestedDurationMinutes":60}`); r.Code != http.StatusCreated {
+		t.Fatalf("seed export_exception = %d %s", r.Code, r.Body.String())
+	}
+	// Explicit disallowed kinds -> 403 machine_scope_denied.
+	assertAPIError(t, doReq(http.MethodGet, "/query-access-requests?kind=disclosure_reveal", "chmp_personal.secret", ""), http.StatusForbidden, "machine_scope_denied")
+	assertAPIError(t, doReq(http.MethodGet, "/query-access-requests?kind=export_exception", "chmp_personal.secret", ""), http.StatusForbidden, "machine_scope_denied")
+	// Unfiltered personal GET returns ONLY target_access items.
+	personalListRec := doReq(http.MethodGet, "/query-access-requests", "chmp_personal.secret", "")
+	if personalListRec.Code != http.StatusOK {
+		t.Fatalf("personal GET /query-access-requests = %d %s, want 200", personalListRec.Code, personalListRec.Body.String())
+	}
+	var personalList model.QueryAccessRequestListResponse
+	if err := json.NewDecoder(personalListRec.Body).Decode(&personalList); err != nil {
+		t.Fatal(err)
+	}
+	if len(personalList.Items) != 1 || personalList.Items[0].Kind != model.QueryAccessRequestKindTargetAccess {
+		t.Fatalf("personal GET /query-access-requests leaked non-target_access rows: %+v", personalList.Items)
+	}
+	// Explicit kind=target_access succeeds.
+	personalTargetRec := doReq(http.MethodGet, "/query-access-requests?kind=target_access", "chmp_personal.secret", "")
+	if personalTargetRec.Code != http.StatusOK {
+		t.Fatalf("personal GET /query-access-requests?kind=target_access = %d %s, want 200", personalTargetRec.Code, personalTargetRec.Body.String())
+	}
 }

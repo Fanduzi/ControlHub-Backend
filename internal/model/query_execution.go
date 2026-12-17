@@ -184,8 +184,9 @@ func validateExecutionRequestKey(key string) error {
 // QueryResultColumn describes one result column by its name and database type.
 // DisplayMode and CopyAllowed carry the server-owned disclosure decision for
 // this column (derived from the disclosure policy; absent policy = blocked).
-// SourceSchema, SourceTable, and SourceColumn carry single-column provenance
-// when resolved so masked cells can prefill temporary plaintext reveal requests.
+// SourceDatabase, SourceSchema, SourceTable, and SourceColumn carry
+// single-column provenance when resolved so masked cells can prefill temporary
+// plaintext reveal requests accurately even for cross-database qualified queries.
 // RevealGrantID and RevealGrantExpiresAt are populated when a masked_no_copy
 // column was temporarily elevated via an active per-operator disclosure_reveal grant.
 type QueryResultColumn struct {
@@ -194,6 +195,7 @@ type QueryResultColumn struct {
 	Nullable             bool                 `json:"nullable"`
 	DisplayMode          ResultDisclosureMode `json:"displayMode"`
 	CopyAllowed          bool                 `json:"copyAllowed"`
+	SourceDatabase       string               `json:"sourceDatabase,omitempty"`
 	SourceSchema         string               `json:"sourceSchema,omitempty"`
 	SourceTable          string               `json:"sourceTable,omitempty"`
 	SourceColumn         string               `json:"sourceColumn,omitempty"`

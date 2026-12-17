@@ -36,11 +36,12 @@ func (e *UnknownColumnError) Unwrap() error {
 
 // ColumnProvenance identifies the source table column for a projected column.
 type ColumnProvenance struct {
-	OutputName     string // name as it appears in the result set
-	SourceDatabase string
-	SourceSchema   string // canonical schema segment of the policy key; '' for MySQL/TiDB
-	SourceObject   string // table name
-	SourceColumn   string
+	OutputName           string // name as it appears in the result set
+	SourceDatabase       string
+	SourceSchema         string // canonical schema segment of the policy key; '' for MySQL/TiDB
+	SourceObject         string // table name
+	SourceColumn         string
+	ExpandedFromWildcard bool // true when resolved via wildcard * expansion from table metadata
 }
 
 // ProjectionPlan is the resolved list of column provenances from a SELECT,
@@ -119,7 +120,9 @@ func resolveExecuteProjection(ctx context.Context, inspector QuerySchemaInspecto
 				return ProjectionPlan{}, fmt.Errorf("%w: %s", errProjectionUnsupported, sqlparser.String(expr))
 			}
 			for _, column := range detail.Columns {
-				plan.Columns = append(plan.Columns, source.provenance(column.Name, column.Name))
+				prov := source.provenance(column.Name, column.Name)
+				prov.ExpandedFromWildcard = true
+				plan.Columns = append(plan.Columns, prov)
 			}
 		case *sqlparser.AliasedExpr:
 			column, ok := expr.Expr.(*sqlparser.ColName)

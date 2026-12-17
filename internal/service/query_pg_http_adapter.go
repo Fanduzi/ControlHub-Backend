@@ -169,6 +169,7 @@ func pgPublicColumns(cols []PGDisclosedColumn) []model.QueryResultColumn {
 			Nullable:             true,
 			DisplayMode:          c.DisplayMode,
 			CopyAllowed:          c.CopyAllowed,
+			SourceDatabase:       c.SourceDatabase,
 			SourceSchema:         c.SourceSchema,
 			SourceTable:          c.SourceTable,
 			SourceColumn:         c.SourceColumn,
