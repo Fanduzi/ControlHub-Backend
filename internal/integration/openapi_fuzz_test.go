@@ -107,6 +107,13 @@ func TestOpenAPIFuzz(t *testing.T) {
 	machinePrincipalSvc := service.NewMachinePrincipalService(mysql.NewMachinePrincipalRepository(db))
 
 	accessResolver := service.NewTargetAccessResolver(queryTargetRepo, queryExecutionRepo, credentialResolver)
+	dataDictRepo := mysql.NewDataDictionaryRepository(db)
+	dataDictionarySvc := service.NewDataDictionaryService(
+		dataDictRepo,
+		accessResolver,
+		queryExecutionRepo,
+	).WithTargetPoolCache(targetPools).
+		WithConnectionLister(queryExecutionRepo)
 	queryExplainSvc := service.NewQueryExplainService(
 		service.NewQueryGuard(service.QueryGuardConfig{DefaultMaxRows: 100, HardMaxRows: 500}),
 		accessResolver,
@@ -267,6 +274,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 		StatusPageService:              statusPageSvc,
 		SQLPrecheckService:             sqlPrecheckSvc,
 		SQLAuditRuleService:            sqlAuditRuleSvc,
+		DataDictionaryService:          dataDictionarySvc,
 		TeamSQLSnippetService:          teamSnippetSvc,
 		DBDiagnosticsService:           dbDiagnosticsSvc,
 		DBExecCredentialService:        dbExecCredSvc,
@@ -296,7 +304,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 		QueryExecutionStatementService: queryExecutionSvc,
 		QueryWorkspaceService:          queryWorkspaceSvc,
 		QueryExplainService:            queryExplainSvc,
-		QuerySchemaService:             service.NewQuerySchemaService(accessResolver, service.NewMySQLSchemaInspector(), service.NewQuerySchemaCache(256, wallClock{}), queryExecutionRepo, wallClock{}),
+		QuerySchemaService:             service.NewQuerySchemaService(accessResolver, service.NewMySQLSchemaInspector(), service.NewQuerySchemaCache(256, wallClock{}), queryExecutionRepo, wallClock{}).WithDataDictionaryReader(dataDictRepo),
 		QuerySavedStatementService: service.NewQuerySavedStatementService(
 			mysql.NewQuerySavedStatementRepository(db),
 			mysql.NewQuerySavedStatementRepository(db),
@@ -546,6 +554,14 @@ func TestOpenAPIFuzz(t *testing.T) {
 		{http.MethodGet, "/agent-bridge/install.sh"},
 		{http.MethodGet, "/agent-bridge/install.ps1"},
 		{http.MethodPost, "/ai-assistant/proxy/chat"},
+		{http.MethodGet, "/schema-catalog/search"},
+		{http.MethodGet, "/schema-catalog/notes"},
+		{http.MethodPut, "/schema-catalog/notes"},
+		{http.MethodDelete, "/schema-catalog/notes/1"},
+		{http.MethodGet, "/me/favorite-tables"},
+		{http.MethodPut, "/me/favorite-tables"},
+		{http.MethodDelete, "/me/favorite-tables"},
+		{http.MethodGet, "/query-targets/1/er-graph"},
 	} {
 		recorder := httptest.NewRecorder()
 		router.ServeHTTP(recorder, httptest.NewRequest(route.method, route.path, nil))

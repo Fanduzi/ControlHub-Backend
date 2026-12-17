@@ -57,12 +57,20 @@ type QuerySchemaService struct {
 	poolCache *TargetPoolCache
 	// pgCatalog is nil in production. Tests set it to avoid a live pool.
 	pgCatalog pgSchemaCatalog
+	dataDict  DataDictionaryCatalogReader
 }
 
 // WithTargetPoolCache enables bounded target connection pool reuse for
 // PostgreSQL schema browsing and cross-target catalog search.
 func (s *QuerySchemaService) WithTargetPoolCache(cache *TargetPoolCache) *QuerySchemaService {
 	s.poolCache = cache
+	return s
+}
+
+// WithDataDictionaryReader wires optional team business notes and personal
+// favorite table enrichment into SearchCatalog.
+func (s *QuerySchemaService) WithDataDictionaryReader(reader DataDictionaryCatalogReader) *QuerySchemaService {
+	s.dataDict = reader
 	return s
 }
 

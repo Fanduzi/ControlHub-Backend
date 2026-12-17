@@ -239,13 +239,21 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	}
 
 	accessResolver := service.NewTargetAccessResolver(queryTargetRepo, queryExecutionRepo, credentialResolver)
+	dataDictRepo := mysql.NewDataDictionaryRepository(db)
 	querySchemaSvc := service.NewQuerySchemaService(
 		accessResolver,
 		mysqlSchemaInspector,
 		schemaCache,
 		queryExecutionRepo,
 		RealClock{},
-	).WithTargetPoolCache(targetPools)
+	).WithTargetPoolCache(targetPools).
+		WithDataDictionaryReader(dataDictRepo)
+	dataDictionarySvc := service.NewDataDictionaryService(
+		dataDictRepo,
+		accessResolver,
+		queryExecutionRepo,
+	).WithTargetPoolCache(targetPools).
+		WithConnectionLister(queryExecutionRepo)
 
 	// Query saved statement service (Phase 38R) manages governed saved statements
 	// with personal and shared_template scopes. The PG context wiring (T11)
@@ -546,6 +554,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			StatusPageService:              ops.statusPageSvc,
 			SQLPrecheckService:             phase3.sqlPrecheckSvc,
 			SQLAuditRuleService:            phase3.sqlAuditRuleSvc,
+			DataDictionaryService:          dataDictionarySvc,
 			TeamSQLSnippetService:          phase3.teamSQLSnippetSvc,
 			SchemaDiffService:              schemaDiffSvc,
 			DisclosureDiscoveryService:     disclosureDiscoverySvc,

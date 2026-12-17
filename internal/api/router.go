@@ -51,6 +51,7 @@ type Dependencies struct {
 	StatusPageService          statusPageAPI
 	SQLPrecheckService         sqlPrecheckAPI
 	SQLAuditRuleService        sqlAuditRuleAPI
+	DataDictionaryService      dataDictionaryAPI
 	TeamSQLSnippetService      teamSnippetAPI
 	SchemaDiffService          schemaDiffAPI
 	DisclosureDiscoveryService disclosureDiscoveryAPI
@@ -414,12 +415,13 @@ func NewRouter(deps Dependencies) *chi.Mux {
 			})
 		})
 	}
-	// Query schema metadata routes (Phase 38I). All three require a fresh
-	// bearer token (same freshness policy as query execution).
+	// Query schema metadata routes (Phase 38I + v1.15.0 Data Dictionary).
+	// All require a fresh human operator session (machine tokens rejected 403 machine_scope_denied).
 	if deps.QuerySchemaService != nil {
 		router.Group(func(r chi.Router) {
 			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
 			r.Get("/query-schema-search", handleSearchSchemaCatalog(deps.QuerySchemaService, deps.QueryTargetService))
+			r.Get("/schema-catalog/search", handleSearchSchemaCatalog(deps.QuerySchemaService, deps.QueryTargetService))
 			r.Get("/query-targets/{id}/schema/databases", handleListSchemaDatabases(deps.QuerySchemaService))
 			r.Get("/query-targets/{id}/schema/schemas", handleListSchemaSchemas(deps.QuerySchemaService))
 			r.Get("/query-targets/{id}/schema/objects", handleListSchemaObjects(deps.QuerySchemaService))
@@ -427,6 +429,16 @@ func NewRouter(deps Dependencies) *chi.Mux {
 			r.Get("/query-targets/{id}/schema/table-definition", handleGetTableDefinition(deps.QuerySchemaService))
 			r.Get("/query-targets/{id}/schema/relationship-map", handleGetRelationshipMap(deps.QuerySchemaService))
 		})
+	}
+	if deps.DataDictionaryService != nil {
+		fresh := requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter)
+		router.With(requireUser).Get("/schema-catalog/notes", handleListSchemaCatalogNotes(deps.DataDictionaryService))
+		router.With(fresh, requireNonViewerActor(emitter)).Put("/schema-catalog/notes", handleUpsertSchemaCatalogNote(deps.DataDictionaryService))
+		router.With(fresh, requireNonViewerActor(emitter)).Delete("/schema-catalog/notes/{id}", handleDeleteSchemaCatalogNote(deps.DataDictionaryService))
+		router.With(requireUser).Get("/me/favorite-tables", handleListFavoriteTables(deps.DataDictionaryService))
+		router.With(fresh).Put("/me/favorite-tables", handleUpsertFavoriteTable(deps.DataDictionaryService))
+		router.With(fresh).Delete("/me/favorite-tables", handleDeleteFavoriteTable(deps.DataDictionaryService))
+		router.With(fresh).Get("/query-targets/{id}/er-graph", handleGetERGraph(deps.DataDictionaryService))
 	}
 	if deps.SchemaDiffService != nil {
 		fresh := requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter)

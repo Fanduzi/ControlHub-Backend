@@ -77,6 +77,7 @@ func TestSchemaUsesBigintPrimaryKeysWithoutForeignKeys(t *testing.T) {
 		"incident_status_updates":          {"id", "incident_id", "author_user_id", "updated_by_user_id"},
 		"change_sql_prechecks":             {"id", "change_request_id", "target_resource_id", "created_by_user_id"},
 		"team_sql_snippets":                {"id", "owning_team_id", "scope_environment_id", "scope_owner_id", "scope_uniqueness_key", "version", "created_by_user_id", "updated_by_user_id"},
+		"schema_catalog_notes":             {"id", "resource_id", "updated_by_user_id"},
 	}
 	for _, columnName := range []string{"machine_principal_id", "resource_id"} {
 		assertUnsignedBigintColumn(t, db, "collector_ci_scan_states", columnName)
@@ -133,6 +134,12 @@ func TestSchemaUsesBigintPrimaryKeysWithoutForeignKeys(t *testing.T) {
 		assertUnsignedBigintColumn(t, db, "db_diagnostic_target_generations", columnName)
 	}
 	assertPrimaryKeyColumns(t, db, "db_diagnostic_target_generations", "resource_id")
+
+	// user_favorite_tables is composite-keyed by (user_id, resource_id, database_name, schema_name, table_name).
+	for _, columnName := range []string{"user_id", "resource_id"} {
+		assertUnsignedBigintColumn(t, db, "user_favorite_tables", columnName)
+	}
+	assertPrimaryKeyColumns(t, db, "user_favorite_tables", "user_id", "resource_id", "database_name", "schema_name", "table_name")
 
 	for _, tableName := range []string{
 		"roles",
@@ -221,8 +228,8 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 	if err != nil {
 		t.Fatalf("query max version: %v", err)
 	}
-	if maxVersion != 68 {
-		t.Fatalf("migration version = %d, want 68", maxVersion)
+	if maxVersion != 69 {
+		t.Fatalf("migration version = %d, want 69", maxVersion)
 	}
 	for _, idx := range []struct{ table, name string }{
 		{"audit_events", "idx_audit_created"},
@@ -286,6 +293,10 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 		{"user_presence_sessions", "idx_user_presence_sessions_last_seen"},
 		{"user_presence_daily_minutes", "idx_user_presence_daily_date"},
 		{"sql_audit_rule_policies", "idx_sql_audit_rule_policies_updated"},
+		{"schema_catalog_notes", "uk_schema_catalog_notes_target"},
+		{"schema_catalog_notes", "idx_schema_catalog_notes_updated"},
+		{"user_favorite_tables", "idx_user_favorite_tables_user_created"},
+		{"user_favorite_tables", "idx_user_favorite_tables_resource"},
 	} {
 		if !indexExists(t, db, idx.table, idx.name) {
 			t.Fatalf("expected index %s.%s after migration chain", idx.table, idx.name)
