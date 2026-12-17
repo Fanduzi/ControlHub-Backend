@@ -564,12 +564,16 @@ func TestV1180IMDigestAndPIIDiscoveryMySQL(t *testing.T) {
 		// disclosure_reveal & export_exception IM callback closed loop (non-prod allowed, prod forbidden):
 		insertRevealQAR := func(resID uint64, reqKind string) uint64 {
 			t.Helper()
+			objName, colName, durMins := "", "", 60
+			if reqKind == string(model.QueryAccessRequestKindDisclosureReveal) {
+				objName, colName, durMins = "member_ext", "email", 30
+			}
 			r, iErr := db.Exec(`
 				INSERT INTO query_access_requests (
 					requester_user_id, target_resource_id, database_name, schema_name, object_name, column_name,
 					kind, status, reason, requested_duration_minutes, created_at, updated_at
-				) VALUES (?, ?, ?, '', 'member_ext', 'email', ?, 'pending', 'Investigate customer ticket', 30, ?, ?)
-			`, editorID, resID, liveDemoDB, reqKind, now, now)
+				) VALUES (?, ?, ?, '', ?, ?, ?, 'pending', 'Investigate customer ticket', ?, ?, ?)
+			`, editorID, resID, liveDemoDB, objName, colName, reqKind, durMins, now, now)
 			if iErr != nil {
 				t.Fatalf("insert QAR %s: %v", reqKind, iErr)
 			}
