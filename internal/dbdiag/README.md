@@ -14,6 +14,7 @@ Pure-Go, safe-by-construction database diagnostics collectors, DSN SSRF/TLS/host
 | mysql_replication.go | Version-gated `SHOW REPLICA STATUS` / `SHOW SLAVE STATUS` / `SHOW ALL REPLICAS STATUS` dynamic column mapping (never retrying auth error `1227`), Group Replication member stats, and Galera `wsrep_%` metrics preserving `NULL` lag |
 | mysql_slow_deadlocks.go | Read-only `INNODB_METRICS` (`lock_deadlocks`) honest enabled/disabled reporting and top-20 `events_statements_summary_by_digest` collection omitting `QUERY_SAMPLE_TEXT` and withholding unsafe/commented digest texts |
 | mysql_collector.go | Orchestrates credential probe, live overview collection, threshold-based status evaluation, and sanitized driver error classification |
+| pg_maintenance_advisor.go | Strictly read-only PostgreSQL system-catalog advisor (`pg_stat_user_tables`, `pg_stat_user_indexes`, `pg_index`, `pg_constraint`) collecting top-30 bloat/autovacuum health, top-30 unused non-constraint indexes, and top-20 sequential-scan hotspots with deterministic classification and safe identifier-quoted SQL suggestions |
 
 ## Privacy Invariant
 

@@ -1761,6 +1761,17 @@ func (*boundaryDBDiagnosticsStub) GetSlowQueriesTrends(_ context.Context, _ serv
 		Points: []model.DBSlowQueryTrendPoint{},
 	}, nil
 }
+func (*boundaryDBDiagnosticsStub) GetPGMaintenanceAdvisor(_ context.Context, _ service.AuthenticatedUser, resourceID uint64) (model.PGMaintenanceAdvisorResponse, error) {
+	return model.PGMaintenanceAdvisorResponse{
+		DatabaseID:      resourceID,
+		DatabaseName:    "orders_pg",
+		Engine:          model.DBDiagEnginePostgreSQL,
+		CollectedAt:     time.Now().UTC(),
+		Tables:          []model.PGTableMaintenanceItem{},
+		UnusedIndexes:   []model.PGUnusedIndexItem{},
+		SeqScanHotspots: []model.PGSeqScanHotspotItem{},
+	}, nil
+}
 func (*boundaryDBDiagnosticsStub) CreateSlowQueryIndexDraft(_ context.Context, actor service.AuthenticatedUser, resourceID uint64, req model.DBSlowQueryDraftIndexRequest) (model.DBSlowQueryDraftIndexResponse, error) {
 	now := time.Now().UTC()
 	resID := resourceID

@@ -33,6 +33,7 @@ type dbDiagnosticsAPI interface {
 	GetSlowQueriesTop(ctx context.Context, actor service.AuthenticatedUser, resourceID uint64, sortBy, schemaFilter string, limit int, includeSystem bool) (model.DBSlowQueryTopResponse, error)
 	GetSlowQueriesTrends(ctx context.Context, actor service.AuthenticatedUser, resourceID uint64, hours int, digestFilter, schemaFilter string) (model.DBSlowQueryTrendsResponse, error)
 	CreateSlowQueryIndexDraft(ctx context.Context, actor service.AuthenticatedUser, resourceID uint64, req model.DBSlowQueryDraftIndexRequest) (model.DBSlowQueryDraftIndexResponse, error)
+	GetPGMaintenanceAdvisor(ctx context.Context, actor service.AuthenticatedUser, resourceID uint64) (model.PGMaintenanceAdvisorResponse, error)
 	ExecuteRemediation(ctx context.Context, actor service.AuthenticatedUser, resourceID uint64, req model.DBRemediationCreateRequest) (model.DBRemediationAction, error)
 	ListRemediations(ctx context.Context, actor service.AuthenticatedUser, resourceID uint64, page, pageSize int) (model.DBRemediationListResponse, error)
 }
@@ -333,6 +334,37 @@ func handleGetDatabaseDiagnosticsHistory(svc dbDiagnosticsAPI) http.HandlerFunc 
 		}
 		if resp.Items == nil {
 			resp.Items = []model.DBDiagSnapshotRecord{}
+		}
+		writeJSON(w, http.StatusOK, resp)
+	}
+}
+
+func handleGetDatabasePGMaintenanceAdvisor(svc dbDiagnosticsAPI) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		actor, ok := actorFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusInternalServerError, "internal_error", "authenticated actor missing")
+			return
+		}
+		resourceID, err := parseUint64IDParam(chi.URLParam(r, "id"), "database id")
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+			return
+		}
+		resp, err := svc.GetPGMaintenanceAdvisor(r.Context(), actor, resourceID)
+		if err != nil {
+			writeDBDiagnosticsError(w, err)
+			return
+		}
+		if resp.Tables == nil {
+			resp.Tables = []model.PGTableMaintenanceItem{}
+		}
+		if resp.UnusedIndexes == nil {
+			resp.UnusedIndexes = []model.PGUnusedIndexItem{}
+		}
+		if resp.SeqScanHotspots == nil {
+			resp.SeqScanHotspots = []model.PGSeqScanHotspotItem{}
 		}
 		writeJSON(w, http.StatusOK, resp)
 	}

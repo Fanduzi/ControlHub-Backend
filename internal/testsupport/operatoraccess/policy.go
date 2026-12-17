@@ -293,6 +293,7 @@ func All() []Operation {
 		{FreshAnyRole, "GET", "/databases/{id}/slow-queries/top", "/databases/22/slow-queries/top"},
 		{FreshAnyRole, "GET", "/databases/{id}/slow-queries/trends", "/databases/22/slow-queries/trends"},
 		{FreshAnyRole, "POST", "/databases/{id}/slow-queries/draft-index-change", "/databases/22/slow-queries/draft-index-change"},
+		{FreshAnyRole, "GET", "/databases/{id}/pg-maintenance-advisor", "/databases/22/pg-maintenance-advisor"},
 		{FreshAnyRole, "GET", "/databases/{id}/remediations", "/databases/22/remediations"},
 		{FreshAnyRole, "POST", "/databases/{id}/remediations", "/databases/22/remediations"},
 		// Phase 5 (v1.9.0 Wave 1): Controlled SQL Change Execution Engine Foundation (operator session only).

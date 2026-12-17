@@ -4,6 +4,15 @@ All notable changes to ControlHub Backend are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.16.0] - 2026-12-17
+
+### Added
+- **PostgreSQL Table Bloat, Autovacuum & Unused/Missing Index Advisor (`GET /databases/{id}/pg-maintenance-advisor`)**:
+  - Added human-operator-session-only `GET /databases/{id}/pg-maintenance-advisor` (`Cache-Control: no-store`, zero machine-token admission; `chmp_*` returns `403 machine_scope_denied`) querying strictly read-only PostgreSQL system-catalog statistics (`pg_stat_user_tables`, `pg_stat_user_indexes`, `pg_index`, `pg_constraint`) inside a read-only transaction (`SET LOCAL default_transaction_read_only = on`) with bounded timeouts (`5s` prod / `10s` non-prod) and zero user row or `pg_stat_activity.query` / `pg_stat_statements.query` SQL text access.
+  - Added deterministic PostgreSQL maintenance & index advisor analysis returning `summary` aggregates (`tablesAnalyzed`, `bloatWarningCount`, `bloatCriticalCount`, `unusedIndexCount`, `unusedIndexReclaimableBytes`, `seqScanHotspotCount`), top-30 `tables` with dead-tuple ratios, `healthy|warning|critical` severity, `""|vacuum_analyze|review_index` actions, and safely double-quoted `VACUUM (ANALYZE) "<schema>"."<table>";` suggestions (rejecting NUL/control characters), top-30 `unusedIndexes` excluding primary, unique, and constraint-backed indexes with `DROP INDEX CONCURRENTLY IF EXISTS "<schema>"."<index>";` suggestions, and top-20 `seqScanHotspots` with actionable guidance.
+  - Enforced live `AccessScope` (`404 db_diag_target_not_found`), fail-closed production MFA (`403 mfa_enrollment_required`), PostgreSQL-only target validation (`400 validation_failed` on non-PostgreSQL engines), live CMDB host/port drift refusal (`409 db_diag_target_drift`), production least-privilege enforcement (`422 db_diag_credential_overprivileged`), bounded concurrency (`429 query_rate_limited`), unreachable target handling (`502 db_diag_unreachable`), and whole-instance detail redaction for scoped non-admin operators.
+  - **Release Packaging (`1.16.0`)**: Zero new database migrations (schema stays at `69`); updated OpenAPI (`1.16.0`, zero new error codes; 214 total), Helm chart, Compose, systemd, `opscli`, `ddl-runner`, `webhook`/`scheduler`, `netprobe`, and `agentbridge` release pins to `1.16.0` with zero new `go.mod` dependencies.
+
 ## [1.15.0] - 2026-12-17
 
 ### Added

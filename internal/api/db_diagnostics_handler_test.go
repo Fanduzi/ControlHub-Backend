@@ -61,6 +61,9 @@ func (f *fakeDBDiagErrorAPI) GetSlowQueriesTrends(context.Context, service.Authe
 func (f *fakeDBDiagErrorAPI) CreateSlowQueryIndexDraft(context.Context, service.AuthenticatedUser, uint64, model.DBSlowQueryDraftIndexRequest) (model.DBSlowQueryDraftIndexResponse, error) {
 	return model.DBSlowQueryDraftIndexResponse{}, f.err
 }
+func (f *fakeDBDiagErrorAPI) GetPGMaintenanceAdvisor(context.Context, service.AuthenticatedUser, uint64) (model.PGMaintenanceAdvisorResponse, error) {
+	return model.PGMaintenanceAdvisorResponse{}, f.err
+}
 func (f *fakeDBDiagErrorAPI) ExecuteRemediation(context.Context, service.AuthenticatedUser, uint64, model.DBRemediationCreateRequest) (model.DBRemediationAction, error) {
 	return model.DBRemediationAction{}, f.err
 }
@@ -118,6 +121,11 @@ func TestDBDiagnosticsHandlers_ErrorMappingAndStrictDecoding(t *testing.T) {
 		{"rem list not found", http.MethodGet, "/databases/22/remediations", "", service.ErrDBDiagTargetNotFound, http.StatusNotFound, "db_diag_target_not_found"},
 		{"slow top target drift", http.MethodGet, "/databases/22/slow-queries/top", "", service.ErrDBDiagTargetDrift, http.StatusConflict, "db_diag_target_drift"},
 		{"slow trends target not found", http.MethodGet, "/databases/22/slow-queries/trends", "", service.ErrDBDiagTargetNotFound, http.StatusNotFound, "db_diag_target_not_found"},
+		{"pg advisor non-pg validation", http.MethodGet, "/databases/22/pg-maintenance-advisor", "", service.ErrValidationFailed, http.StatusBadRequest, "validation_failed"},
+		{"pg advisor target not found", http.MethodGet, "/databases/22/pg-maintenance-advisor", "", service.ErrDBDiagTargetNotFound, http.StatusNotFound, "db_diag_target_not_found"},
+		{"pg advisor unreachable", http.MethodGet, "/databases/22/pg-maintenance-advisor", "", service.ErrDBDiagUnreachable, http.StatusBadGateway, "db_diag_unreachable"},
+		{"pg advisor mfa required", http.MethodGet, "/databases/22/pg-maintenance-advisor", "", service.ErrMFAEnrollmentRequired, http.StatusForbidden, "mfa_enrollment_required"},
+		{"pg advisor drift", http.MethodGet, "/databases/22/pg-maintenance-advisor", "", service.ErrDBDiagTargetDrift, http.StatusConflict, "db_diag_target_drift"},
 		{"slow draft forbidden viewer", http.MethodPost, "/databases/22/slow-queries/draft-index-change", `{"databaseName":"appdb","sql":"ALTER TABLE orders ADD INDEX idx_s (status)"}`, service.ErrDBRemediationForbidden, http.StatusForbidden, "forbidden"},
 		{"slow draft validation failed", http.MethodPost, "/databases/22/slow-queries/draft-index-change", `{"databaseName":"appdb","sql":"DROP TABLE orders"}`, service.ErrValidationFailed, http.StatusBadRequest, "validation_failed"},
 	}
@@ -165,5 +173,41 @@ func TestDBDiagnosticsHandlers_ErrorMappingAndStrictDecoding(t *testing.T) {
 				t.Fatalf("%s: got %d %s, want %d", tc.name, w.Code, w.Body.String(), tc.wantCode)
 			}
 		})
+	}
+}
+
+func TestPGMaintenanceAdvisorHandler_EmptyArraysAndInvalidID(t *testing.T) {
+	now := time.Date(2026, 12, 17, 8, 0, 0, 0, time.UTC)
+	server := NewTestServer()
+	errSvc := &fakeDBDiagErrorAPI{}
+	server.deps.DBDiagnosticsService = errSvc
+	server.deps.QueryExecutionAuth = QueryExecutionAuthConfig{Clock: func() time.Time { return now }}
+	router := NewRouter(server.deps)
+	token := mintToken(t, "test-secret", 1, "admin", now)
+
+	// Invalid IDs return 400 validation_failed.
+	for _, path := range []string{"/databases/abc/pg-maintenance-advisor", "/databases/0/pg-maintenance-advisor"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"error":"validation_failed"`) || rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("GET %s = %d cc=%q body=%s, want 400 validation_failed no-store", path, rec.Code, rec.Header().Get("Cache-Control"), rec.Body.String())
+		}
+	}
+
+	// Nil slices returned by service must serialize as [] (never null).
+	req := httptest.NewRequest(http.MethodGet, "/databases/22/pg-maintenance-advisor", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("GET /databases/22/pg-maintenance-advisor = %d cc=%q body=%s", rec.Code, rec.Header().Get("Cache-Control"), rec.Body.String())
+	}
+	body := rec.Body.String()
+	for _, want := range []string{`"tables":[]`, `"unusedIndexes":[]`, `"seqScanHotspots":[]`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("response missing %s: %s", want, body)
+		}
 	}
 }

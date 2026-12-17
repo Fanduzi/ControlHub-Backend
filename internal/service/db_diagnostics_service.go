@@ -32,17 +32,18 @@ const (
 // By construction, it NEVER depends on QueryCredentialSecretRepository or
 // CompositeCredentialResolver.
 type DBDiagnosticsService struct {
-	repo          DBDiagnosticsRepository
-	remRepo       DBRemediationRepository
-	sweepRepo     DBDiagSweepRepository
-	slowQueryRepo DBSlowQueryRepository
-	draftStore    ManagedSQLDraftStore
-	stepUp        DBDiagStepUpVerifier
-	metrics       DBDiagMetricsObserver
-	keyring       *credvault.Keyring
-	collector     DBDiagCollector
-	cfg           config.DBDiagnosticsConfig
-	clock         Clock
+	repo               DBDiagnosticsRepository
+	remRepo            DBRemediationRepository
+	sweepRepo          DBDiagSweepRepository
+	slowQueryRepo      DBSlowQueryRepository
+	draftStore         ManagedSQLDraftStore
+	stepUp             DBDiagStepUpVerifier
+	metrics            DBDiagMetricsObserver
+	keyring            *credvault.Keyring
+	collector          DBDiagCollector
+	pgAdvisorCollector DBPGMaintenanceAdvisorCollector
+	cfg                config.DBDiagnosticsConfig
+	clock              Clock
 
 	mu             sync.Mutex
 	targetInFlight map[uint64]int
@@ -113,6 +114,16 @@ func (s *DBDiagnosticsService) WithSweepRepo(r DBDiagSweepRepository) *DBDiagnos
 func (s *DBDiagnosticsService) WithMetricsObserver(m DBDiagMetricsObserver) *DBDiagnosticsService {
 	if s != nil {
 		s.metrics = m
+	}
+	return s
+}
+
+// WithPGMaintenanceAdvisorCollector attaches an explicit PostgreSQL maintenance
+// advisor collector hook (primarily for unit tests; production uses
+// dbdiag.MultiEngineCollector directly via s.collector).
+func (s *DBDiagnosticsService) WithPGMaintenanceAdvisorCollector(c DBPGMaintenanceAdvisorCollector) *DBDiagnosticsService {
+	if s != nil {
+		s.pgAdvisorCollector = c
 	}
 	return s
 }

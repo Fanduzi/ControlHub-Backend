@@ -255,6 +255,18 @@ type DBSlowQueryCollector interface {
 	) (dbdiag.SlowQueryCollectResult, error)
 }
 
+// DBPGMaintenanceAdvisorCollector is optionally implemented by DBDiagCollector
+// (and always by dbdiag.MultiEngineCollector) to run read-only PostgreSQL
+// table bloat, autovacuum, unused index, and sequential-scan hotspot probes.
+type DBPGMaintenanceAdvisorCollector interface {
+	CollectPGMaintenanceAdvisor(
+		ctx context.Context,
+		rawDSN string,
+		policy dbdiag.DSNPolicy,
+		pin dbdiag.TargetPin,
+	) (dbdiag.PGMaintenanceAdvisorResult, error)
+}
+
 // DBSlowQueryDigestKey uniquely identifies one digest within a target generation.
 type DBSlowQueryDigestKey struct {
 	SchemaName string
