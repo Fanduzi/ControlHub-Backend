@@ -23,43 +23,53 @@ import (
 
 func TestV1140SQLAuditRulePoliciesMySQL(t *testing.T) {
 	db := setupIsolatedV160DB(t, "ch_v1140_sql_audit_rules")
-	adminID := insertAuthzTestUser(t, db, "v1140-admin@example.com", "admin")
+	_ = insertAuthzTestUser(t, db, "v1140-admin@example.com", "admin")
 	_ = insertAuthzTestUser(t, db, "v1140-editor@example.com", "editor")
 	_ = insertAuthzTestUser(t, db, "v1140-viewer@example.com", "viewer")
 
 	// 1. Verify migration 00068 populated rollback guard (guard_v114_down) and clean rollback/re-up.
 	t.Run("migration 00068 down guard and clean rollback", func(t *testing.T) {
+		guardDBName := uniqueImportDBName("v1140_guard")
+		createDatabase(t, db, guardDBName)
+		t.Cleanup(func() { dropDatabase(t, db, guardDBName) })
+
+		guardDB := openNamedTestDB(t, guardDBName)
 		goose.SetBaseFS(migrations.FS)
 		defer goose.SetBaseFS(nil)
 		if err := goose.SetDialect("mysql"); err != nil {
 			t.Fatalf("goose.SetDialect: %v", err)
 		}
-
-		if _, err := db.Exec(`
-			INSERT INTO sql_audit_rule_policies (environment_id, rule_code, enabled, severity, threshold_int, updated_by_user_id)
-			VALUES (0, 'DDL_REQUIRE_PRIMARY_KEY', 1, 'critical', NULL, ?)
-		`, adminID); err != nil {
-			t.Fatalf("seed sql_audit_rule_policies: %v", err)
-		}
-		if err := goose.DownTo(db, ".", 67); err == nil || !strings.Contains(err.Error(), "sql_audit_rule_policies") {
-			t.Fatalf("expected guard_v114_down to block downgrade when populated, got: %v", err)
-		}
-		if _, err := db.Exec(`DELETE FROM sql_audit_rule_policies`); err != nil {
-			t.Fatalf("clear sql_audit_rule_policies: %v", err)
-		}
-		if err := goose.DownTo(db, ".", 67); err != nil {
-			t.Fatalf("clean goose.DownTo(67): %v", err)
-		}
-		if tableExists(t, db, "sql_audit_rule_policies") {
-			t.Fatal("sql_audit_rule_policies should be dropped after DownTo(67)")
-		}
-		if err := goose.UpTo(db, ".", 68); err != nil {
+		if err := goose.UpTo(guardDB, ".", 68); err != nil {
 			t.Fatalf("goose.UpTo(68): %v", err)
 		}
-		if !tableExists(t, db, "sql_audit_rule_policies") {
+		assertUpgradeSchemaVersion(t, guardDB, 68)
+		guardAdminID := insertAuthzTestUser(t, guardDB, "v1140-guard-admin@example.com", "admin")
+
+		if _, err := guardDB.Exec(`
+			INSERT INTO sql_audit_rule_policies (environment_id, rule_code, enabled, severity, threshold_int, updated_by_user_id)
+			VALUES (0, 'DDL_REQUIRE_PRIMARY_KEY', 1, 'critical', NULL, ?)
+		`, guardAdminID); err != nil {
+			t.Fatalf("seed sql_audit_rule_policies: %v", err)
+		}
+		if err := goose.DownTo(guardDB, ".", 67); err == nil || !strings.Contains(err.Error(), "sql_audit_rule_policies") {
+			t.Fatalf("expected guard_v114_down to block downgrade when populated, got: %v", err)
+		}
+		if _, err := guardDB.Exec(`DELETE FROM sql_audit_rule_policies`); err != nil {
+			t.Fatalf("clear sql_audit_rule_policies: %v", err)
+		}
+		if err := goose.DownTo(guardDB, ".", 67); err != nil {
+			t.Fatalf("clean goose.DownTo(67): %v", err)
+		}
+		if tableExists(t, guardDB, "sql_audit_rule_policies") {
+			t.Fatal("sql_audit_rule_policies should be dropped after DownTo(67)")
+		}
+		if err := goose.UpTo(guardDB, ".", 68); err != nil {
+			t.Fatalf("goose.UpTo(68): %v", err)
+		}
+		if !tableExists(t, guardDB, "sql_audit_rule_policies") {
 			t.Fatal("sql_audit_rule_policies should exist after UpTo(68)")
 		}
-		if !indexExists(t, db, "sql_audit_rule_policies", "idx_sql_audit_rule_policies_updated") {
+		if !indexExists(t, guardDB, "sql_audit_rule_policies", "idx_sql_audit_rule_policies_updated") {
 			t.Fatal("expected idx_sql_audit_rule_policies_updated index after UpTo(68)")
 		}
 	})
