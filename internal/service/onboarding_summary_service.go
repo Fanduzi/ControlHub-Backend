@@ -11,7 +11,7 @@ import (
 
 // DefaultOnboardingServerVersion is reported when no release ldflags version
 // (or a placeholder "dev" build string) is stamped on the server binary.
-const DefaultOnboardingServerVersion = "v1.20.0"
+const DefaultOnboardingServerVersion = "v1.20.1"
 
 // OnboardingSummaryStore provides read-only aggregate counts from the control
 // plane database without exposing secrets, DSNs, URLs, or hostnames.

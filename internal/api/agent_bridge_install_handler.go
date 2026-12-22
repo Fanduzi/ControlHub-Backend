@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	defaultAgentBridgeVersion          = "v1.20.0"
+	defaultAgentBridgeVersion          = "v1.20.1"
 	defaultAgentBridgeListenAddr       = "127.0.0.1:4318"
 	defaultAgentBridgeReleaseBase      = "https://github.com/Fanduzi/ControlHub-Backend/releases/download"
 	agentBridgeInstallScriptPath       = "/agent-bridge/install.sh"

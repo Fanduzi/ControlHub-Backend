@@ -4,6 +4,13 @@ All notable changes to ControlHub Backend are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.20.1] - 2026-12-22
+
+### Changed
+- **Console Dual Workspace Navigation (`ControlHub-Frontend v1.20.1`)**:
+  - Pairs single-binary release packaging with ControlHub Frontend `v1.20.1`, introducing the Dual Workspace Switcher in the Console sidebar to cleanly separate **Database Studio** and **SRE & Ops** workflows.
+- **Zero-Migration Release Packaging (`1.20.1`)**: Zero new SQL migrations (`schemaVersion` remains `72`); updated OpenAPI (`1.20.1`, zero new error codes; `214` total), Helm chart, Compose, demo playground, systemd, `opscli`, `ddl-runner`, `webhook`/`scheduler`, `netprobe`, `onboarding_summary`, and `agentbridge` release pins to `1.20.1` with zero new `go.mod` dependencies.
+
 ## [1.20.0] - 2026-12-22
 
 ### Added
