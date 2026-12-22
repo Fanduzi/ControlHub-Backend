@@ -61,6 +61,7 @@ Data access layer implementing service-layer repository interfaces with raw SQL 
 | db_slow_queries_repository.go | Raw `database/sql` generation-isolated persistence for `db_slow_query_snapshots` (`RecordSlowQuerySnapshotBatch` with `FOR UPDATE` target generation verification and reset-safe non-negative deltas, read-only `GetLatestSlowQueryCounters`, bounded chronological `ListSlowQueryTrends`, and scope-reverified `PruneOldSlowQuerySnapshots`) |
 | vault_inventory_repository.go | Server-side prefix inventory across all 8 Vault-sealed secret tables (with `ignoreMissingTables` for pre-`00062` `doctor` checks) |
 | vault_security_repository.go | Unified 8-table lock-free CAS Vault rewrap and KMS self-test audit coordination |
+| onboarding_summary_repository.go | Raw `database/sql` read-only aggregate counts of active CMDB resources (deterministically partitioned by origin), database target bindings, and enabled operational integrations for `GET /admin/onboarding/summary` |
 
 ## Exports
 - `NewResourceRepository(db)`, `NewRelationRepository(db)`, `NewAuditRepository(db)`, `NewUserRepository(db)`, `NewDictionaryRepository(db)`, `NewAuthAuditEmitter(db)`, `NewLoginRateLimitRepository(db)`, `NewUserMFARepository(db)` — constructor functions

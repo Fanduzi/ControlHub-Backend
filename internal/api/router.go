@@ -98,6 +98,7 @@ type Dependencies struct {
 	QueryCredentialService       queryCredentialAPI
 	QueryCredentialSecretService queryCredentialSecretAPI
 	WorkbookEngineConfigService  workbookEngineConfigAPI
+	OnboardingSummaryService     onboardingSummaryAPI
 	// Query schema metadata (Phase 38I). querySchemaAPI is the thin interface
 	// the handlers depend on; the concrete *service.QuerySchemaService satisfies
 	// it. All three routes require a fresh bearer token.
@@ -639,6 +640,14 @@ func NewRouter(deps Dependencies) *chi.Mux {
 			r.Get("/admin/workbook-engines/{resourceId}", handleGetWorkbookEngineConfig(deps.WorkbookEngineConfigService))
 			r.Put("/admin/workbook-engines/{resourceId}", handleUpsertWorkbookEngineConfig(deps.WorkbookEngineConfigService))
 			r.Delete("/admin/workbook-engines/{resourceId}", handleDeleteWorkbookEngineConfig(deps.WorkbookEngineConfigService))
+		})
+	}
+	if deps.OnboardingSummaryService != nil {
+		router.Group(func(r chi.Router) {
+			r.Use(setNoStoreCacheControl)
+			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
+			r.Use(requireAdminActor(emitter))
+			r.Get("/admin/onboarding/summary", handleGetOnboardingSummary(deps.OnboardingSummaryService))
 		})
 	}
 	return router

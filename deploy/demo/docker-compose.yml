@@ -1,0 +1,261 @@
+# ==============================================================================
+# ControlHub v1.20.0 — Turnkey 6-Engine Local Playground
+#
+# WARNING: LOCAL PLAYGROUND / DEMO ONLY — NOT FOR PRODUCTION.
+# Uses ephemeral local TLS certificates, local nonproduction runtime toggles,
+# and fixed demo database accounts. For production deployments, use
+# deploy/compose/, deploy/systemd/, or charts/controlhub/.
+# ==============================================================================
+
+name: controlhub-demo
+
+services:
+  controlhub-mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --log-bin-trust-function-creators=1
+      - --default-time-zone=+00:00
+    environment:
+      MYSQL_DATABASE: controlhub
+      MYSQL_USER: controlhub
+      MYSQL_PASSWORD: "${DEMO_META_MYSQL_PASSWORD:-demo_meta_mysql_pass_only}"
+      MYSQL_ROOT_PASSWORD: "${DEMO_META_MYSQL_ROOT_PASSWORD:-demo_meta_root_pass_only}"
+    volumes:
+      - controlhub_demo_meta_data:/var/lib/mysql
+    networks:
+      - demo_net
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-ucontrolhub", "-p${DEMO_META_MYSQL_PASSWORD:-demo_meta_mysql_pass_only}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  controlhub-migrate:
+    image: "${CONTROLHUB_IMAGE:-ghcr.io/fanduzi/controlhub:v1.20.0}"
+    restart: "no"
+    command: ["migrate", "up"]
+    environment:
+      DATABASE_DSN: "controlhub:${DEMO_META_MYSQL_PASSWORD:-demo_meta_mysql_pass_only}@tcp(controlhub-mysql:3306)/controlhub?parseTime=true&charset=utf8mb4"
+    depends_on:
+      controlhub-mysql:
+        condition: service_healthy
+    networks:
+      - demo_net
+
+  controlhub:
+    image: "${CONTROLHUB_IMAGE:-ghcr.io/fanduzi/controlhub:v1.20.0}"
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${CONTROLHUB_DEMO_PORT:-18780}:8080"
+    environment:
+      APP_PORT: "8080"
+      DATABASE_DSN: "controlhub:${DEMO_META_MYSQL_PASSWORD:-demo_meta_mysql_pass_only}@tcp(controlhub-mysql:3306)/controlhub?parseTime=true&charset=utf8mb4"
+      CONTROLHUB_ENVIRONMENT: nonproduction
+      CONTROLHUB_REPLICA_ID: controlhub-demo-1
+      JWT_SECRET: "${DEMO_JWT_SECRET:-demo-only-local-playground-jwt-signing-secret-do-not-use-in-prod-0123456789}"
+      CONTROLHUB_BFF_SESSION_KEY: "${DEMO_BFF_SESSION_KEY:-ZGVtby1vbmx5LWxvY2FsLXBsYXlncm91bmQtYmZmLWtleQ==}"
+      CONTROLHUB_BFF_CONSOLE_ORIGIN: "http://localhost:${CONTROLHUB_DEMO_PORT:-18780}"
+      CONTROLHUB_BFF_SECURE_COOKIES: "false"
+      CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY_ID: demo-k1
+      CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY: "${DEMO_VAULT_KEY:-ZGVtby1vbmx5LWxvY2FsLXBsYXlncm91bmQtdmF1bHQta2V5}"
+      CONTROLHUB_PG_HTTP_ENTRIES: "on"
+      CONTROLHUB_PG_LOCK_EVIDENCE: "on"
+      CONTROLHUB_PERSONAL_QUERY_TOKENS: "on"
+      CONTROLHUB_DEPLOYMENT_INVESTIGATION: "on"
+      CONTROLHUB_METRICS_ENABLED: "on"
+      CONTROLHUB_BUILTIN_SCHEDULER: "on"
+      CONTROLHUB_SCHEDULER_PROBE_ALLOW_PRIVATE: "on"
+      CONTROLHUB_DB_DIAG_ALLOW_PRIVATE: "on"
+      CONTROLHUB_SQL_EXEC_ALLOW_PRIVATE: "on"
+      CONTROLHUB_WEBHOOK_ALLOW_PRIVATE_URLS: "on"
+    depends_on:
+      controlhub-migrate:
+        condition: service_completed_successfully
+    networks:
+      - demo_net
+    healthcheck:
+      test: ["CMD", "/controlhub", "healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # ----------------------------------------------------------------------------
+  # Engine 1: MySQL 8.0 (shop_demo + deliberately drifted shop_demo_staging)
+  # ----------------------------------------------------------------------------
+  demo-mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --performance-schema=ON
+      - --slow-query-log=ON
+      - --long-query-time=0.05
+      - --default-time-zone=+00:00
+    environment:
+      MYSQL_ROOT_PASSWORD: "${DEMO_DB_ROOT_PASSWORD:-demo_mysql_root_only}"
+    volumes:
+      - demo_mysql_data:/var/lib/mysql
+    networks:
+      - demo_net
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-p${DEMO_DB_ROOT_PASSWORD:-demo_mysql_root_only}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # ----------------------------------------------------------------------------
+  # Engine 2: PostgreSQL 16 (analytics_demo, pg_stat_statements, bloat & PII)
+  # ----------------------------------------------------------------------------
+  demo-postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.track=all
+      - -c
+      - track_io_timing=on
+      - -c
+      - log_min_duration_statement=100
+    environment:
+      POSTGRES_DB: analytics_demo
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: "${DEMO_PG_SUPER_PASSWORD:-demo_pg_super_only}"
+    volumes:
+      - demo_pg_data:/var/lib/postgresql/data
+    networks:
+      - demo_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d analytics_demo"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # ----------------------------------------------------------------------------
+  # Engine 3: TiDB 8.5 unistore (ledger_demo)
+  # ----------------------------------------------------------------------------
+  demo-tidb:
+    image: pingcap/tidb:v8.5.0
+    restart: unless-stopped
+    command:
+      - --store=unistore
+      - --path=/tmp/tidb-unistore
+      - --advertise-address=demo-tidb
+    networks:
+      - demo_net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:10080/status >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  # ----------------------------------------------------------------------------
+  # Engine 4: Redis 8 with ephemeral local TLS + least-privilege ACL ch_ro
+  # ----------------------------------------------------------------------------
+  demo-redis:
+    image: redis:8.10.3-alpine
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --port
+      - "0"
+      - --tls-port
+      - "6379"
+      - --tls-cert-file
+      - /demo-certs/demo-redis.crt
+      - --tls-key-file
+      - /demo-certs/demo-redis.key
+      - --tls-ca-cert-file
+      - /demo-ca/ca.crt
+      - --tls-auth-clients
+      - "no"
+      - --requirepass
+      - "${DEMO_REDIS_ADMIN_PASSWORD:-demo_redis_admin_only}"
+      - --save
+      - ""
+    volumes:
+      - ./.demo-state/tls/redis:/demo-certs:ro
+      - ./.demo-state/tls/ca.crt:/demo-ca/ca.crt:ro
+    networks:
+      - demo_net
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --tls --cacert /demo-ca/ca.crt -p 6379 -a ${DEMO_REDIS_ADMIN_PASSWORD:-demo_redis_admin_only} ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # ----------------------------------------------------------------------------
+  # Engine 5: MongoDB 8 with ephemeral local TLS + indexed collections
+  # ----------------------------------------------------------------------------
+  demo-mongo:
+    image: mongo:8.0.38
+    restart: unless-stopped
+    command:
+      - mongod
+      - --bind_ip_all
+      - --auth
+      - --tlsMode
+      - requireTLS
+      - --tlsCertificateKeyFile
+      - /demo-certs/demo-mongo.pem
+      - --tlsCAFile
+      - /demo-ca/ca.crt
+      - --tlsAllowConnectionsWithoutCertificates
+    environment:
+      # Workaround for MongoDB SERVER-121912 on Docker Desktop LinuxKit 6.19.0-7.0.13 kernels.
+      GLIBC_TUNABLES: "glibc.pthread.rseq=1"
+      MONGO_INITDB_ROOT_USERNAME: root
+      MONGO_INITDB_ROOT_PASSWORD: "${DEMO_MONGO_ROOT_PASSWORD:-demo_mongo_root_only}"
+    volumes:
+      - ./.demo-state/tls/mongo:/demo-certs:ro
+      - ./.demo-state/tls/ca.crt:/demo-ca/ca.crt:ro
+      - demo_mongo_data:/data/db
+    networks:
+      - demo_net
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --quiet --tls --tlsCAFile /demo-ca/ca.crt --host demo-mongo -u root -p ${DEMO_MONGO_ROOT_PASSWORD:-demo_mongo_root_only} --authenticationDatabase admin --eval 'db.adminCommand({ping:1}).ok' | grep -q 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 25
+
+  # ----------------------------------------------------------------------------
+  # Engine 6: ClickHouse 26 with native TLS (9440) + budgeted ch_ro profile
+  # ----------------------------------------------------------------------------
+  demo-clickhouse:
+    image: clickhouse/clickhouse-server:26.8.34.13
+    restart: unless-stopped
+    environment:
+      CLICKHOUSE_DB: telemetry_demo
+      CLICKHOUSE_USER: ch_admin
+      CLICKHOUSE_PASSWORD: "${DEMO_CH_ADMIN_PASSWORD:-demo_ch_admin_only}"
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    volumes:
+      - ./.demo-state/tls/clickhouse:/etc/clickhouse-server/demo-certs:ro
+      - ./.demo-state/tls/ca.crt:/etc/clickhouse-server/demo-ca/ca.crt:ro
+      - ./.demo-state/clickhouse/tls.xml:/etc/clickhouse-server/config.d/z_demo_tls.xml:ro
+      - ./.demo-state/clickhouse/users.xml:/etc/clickhouse-server/users.d/z_demo_users.xml:ro
+      - demo_ch_data:/var/lib/clickhouse
+    networks:
+      - demo_net
+    healthcheck:
+      test: ["CMD-SHELL", "clickhouse-client --secure --config-file /etc/clickhouse-server/config.d/z_demo_tls.xml --host demo-clickhouse --port 9440 --user ch_admin --password ${DEMO_CH_ADMIN_PASSWORD:-demo_ch_admin_only} --query 'SELECT 1' | grep -q 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 25
+
+networks:
+  demo_net:
+    driver: bridge
+
+volumes:
+  controlhub_demo_meta_data:
+  demo_mysql_data:
+  demo_pg_data:
+  demo_mongo_data:
+  demo_ch_data:

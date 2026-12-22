@@ -23,3 +23,4 @@ prometheus-metrics.token
 /cutover-local
 /bin/
 /internal/consoleassets/dist/
+deploy/demo/.demo-state/

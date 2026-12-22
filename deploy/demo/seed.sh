@@ -1,0 +1,1069 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# ControlHub v1.20.0 — 6-Engine Local Playground Bootstrap & Seeder
+#
+# WARNING: LOCAL PLAYGROUND / DEMO ONLY — NOT FOR PRODUCTION.
+# Generates ephemeral local TLS certificates and local demo secrets under
+# ./deploy/demo/.demo-state/, boots all 6 real database engines + ControlHub,
+# seeds realistic schemas/bloat/drift/PII data, and wires all 7 targets via
+# ControlHub's live REST API.
+# ==============================================================================
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+COMPOSE_FILE="${SCRIPT_DIR}/docker-compose.yml"
+STATE_DIR="${SCRIPT_DIR}/.demo-state"
+TLS_DIR="${STATE_DIR}/tls"
+CH_DIR="${STATE_DIR}/clickhouse"
+ENV_FILE="${STATE_DIR}/demo.env"
+
+CONTROLHUB_PORT="${CONTROLHUB_DEMO_PORT:-18780}"
+API_URL="http://127.0.0.1:${CONTROLHUB_PORT}"
+
+# Local playground operator accounts (NEVER use these outside local evaluation)
+ADMIN_EMAIL="${DEMO_ADMIN_EMAIL:-admin@company.local}"
+ADMIN_PASSWORD="${DEMO_ADMIN_PASSWORD:-DemoAdmin!2026}"
+DEV_EMAIL="${DEMO_DEV_EMAIL:-dev@company.local}"
+DEV_PASSWORD="${DEMO_DEV_PASSWORD:-DemoDev!2026}"
+
+# Local playground database passwords
+MYSQL_ROOT_PASS="${DEMO_DB_ROOT_PASSWORD:-demo_mysql_root_only}"
+MYSQL_RO_PASS="demo_mysql_ro_pass"
+MYSQL_DIAG_PASS="demo_mysql_diag_pass"
+PG_SUPER_PASS="${DEMO_PG_SUPER_PASSWORD:-demo_pg_super_only}"
+PG_RO_PASS="demo_pg_ro_pass"
+PG_DIAG_PASS="demo_pg_diag_pass"
+TIDB_RO_PASS="demo_tidb_ro_pass"
+REDIS_ADMIN_PASS="${DEMO_REDIS_ADMIN_PASSWORD:-demo_redis_admin_only}"
+REDIS_RO_PASS="demo_redis_ro_pass"
+MONGO_ROOT_PASS="${DEMO_MONGO_ROOT_PASSWORD:-demo_mongo_root_only}"
+MONGO_RO_PASS="demo_mongo_ro_pass"
+CH_ADMIN_PASS="${DEMO_CH_ADMIN_PASSWORD:-demo_ch_admin_only}"
+CH_RO_PASS="demo_ch_ro_pass"
+
+log() {
+  printf '\033[1;34m[demo]\033[0m %s\n' "$*"
+}
+
+warn() {
+  printf '\033[1;33m[demo]\033[0m %s\n' "$*" >&2
+}
+
+require_cmd() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    echo "Error: required command '$1' not found in PATH." >&2
+    exit 1
+  fi
+}
+
+require_cmd docker
+require_cmd openssl
+require_cmd curl
+require_cmd python3
+
+compose() {
+  docker compose -f "${COMPOSE_FILE}" --env-file "${ENV_FILE}" "$@"
+}
+
+# ------------------------------------------------------------------------------
+# 1. Generate ephemeral local TLS certs, ClickHouse configs, and demo.env
+# ------------------------------------------------------------------------------
+prepare_state() {
+  mkdir -p "${TLS_DIR}/redis" "${TLS_DIR}/mongo" "${TLS_DIR}/clickhouse" "${CH_DIR}"
+  chmod 755 "${STATE_DIR}" "${TLS_DIR}" "${TLS_DIR}/redis" "${TLS_DIR}/mongo" "${TLS_DIR}/clickhouse" "${CH_DIR}"
+  # Remove any legacy shared cert directory (which previously held ca.key).
+  rm -rf "${STATE_DIR}/certs"
+
+  if [ ! -f "${ENV_FILE}" ]; then
+    log "Generating ephemeral local demo secrets under ${ENV_FILE}..."
+    local jwt_secret bff_key vault_key
+    jwt_secret="$(openssl rand -hex 32)"
+    bff_key="$(openssl rand -base64 32 | tr -d '\n')"
+    vault_key="$(openssl rand -base64 32 | tr -d '\n')"
+    cat > "${ENV_FILE}" <<EOF
+CONTROLHUB_DEMO_PORT=${CONTROLHUB_PORT}
+DEMO_JWT_SECRET=${jwt_secret}
+DEMO_BFF_SESSION_KEY=${bff_key}
+DEMO_VAULT_KEY=${vault_key}
+DEMO_META_MYSQL_PASSWORD=demo_meta_mysql_pass_only
+DEMO_META_MYSQL_ROOT_PASSWORD=demo_meta_root_pass_only
+DEMO_DB_ROOT_PASSWORD=${MYSQL_ROOT_PASS}
+DEMO_PG_SUPER_PASSWORD=${PG_SUPER_PASS}
+DEMO_REDIS_ADMIN_PASSWORD=${REDIS_ADMIN_PASS}
+DEMO_MONGO_ROOT_PASSWORD=${MONGO_ROOT_PASS}
+DEMO_CH_ADMIN_PASSWORD=${CH_ADMIN_PASS}
+EOF
+    chmod 600 "${ENV_FILE}"
+  fi
+
+  if [ ! -f "${TLS_DIR}/ca.crt" ] \
+    || [ ! -f "${TLS_DIR}/redis/demo-redis.key" ] \
+    || [ ! -f "${TLS_DIR}/mongo/demo-mongo.pem" ] \
+    || [ ! -f "${TLS_DIR}/clickhouse/demo-clickhouse.key" ]; then
+    log "Generating ephemeral local TLS CA and per-service certs for Redis, MongoDB, and ClickHouse..."
+    local ca_priv
+    ca_priv="$(mktemp -d "${STATE_DIR}/ca-private.XXXXXX")"
+    chmod 700 "${ca_priv}"
+
+    openssl req -x509 -newkey rsa:2048 -nodes \
+      -keyout "${ca_priv}/ca.key" \
+      -out "${ca_priv}/ca.crt" \
+      -days 30 \
+      -subj "/CN=ControlHub Local Demo CA" >/dev/null 2>&1
+    chmod 600 "${ca_priv}/ca.key"
+
+    sign_service_cert() {
+      local svc="$1" out_dir="$2"
+      local ext_file="${ca_priv}/${svc}.ext"
+      cat > "${ext_file}" <<EOF
+authorityKeyIdentifier=keyid,issuer
+basicConstraints=CA:FALSE
+keyUsage=digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth,clientAuth
+subjectAltName=DNS:${svc},DNS:localhost,IP:127.0.0.1
+EOF
+      openssl req -newkey rsa:2048 -nodes \
+        -keyout "${out_dir}/${svc}.key" \
+        -out "${ca_priv}/${svc}.csr" \
+        -subj "/CN=${svc}" >/dev/null 2>&1
+      openssl x509 -req \
+        -in "${ca_priv}/${svc}.csr" \
+        -CA "${ca_priv}/ca.crt" \
+        -CAkey "${ca_priv}/ca.key" \
+        -CAcreateserial \
+        -out "${out_dir}/${svc}.crt" \
+        -days 30 \
+        -extfile "${ext_file}" >/dev/null 2>&1
+      rm -f "${ca_priv}/${svc}.csr" "${ext_file}"
+    }
+
+    sign_service_cert "demo-redis" "${TLS_DIR}/redis"
+    sign_service_cert "demo-mongo" "${ca_priv}"
+    cat "${ca_priv}/demo-mongo.crt" "${ca_priv}/demo-mongo.key" > "${TLS_DIR}/mongo/demo-mongo.pem"
+    sign_service_cert "demo-clickhouse" "${TLS_DIR}/clickhouse"
+
+    cp "${ca_priv}/ca.crt" "${TLS_DIR}/ca.crt"
+    # Delete the CA signing key immediately after issuing service certs so no container can ever read it.
+    rm -rf "${ca_priv}"
+
+    # Per-service keypairs are mounted ONLY into their respective container.
+    chmod 644 "${TLS_DIR}/ca.crt" \
+      "${TLS_DIR}/redis/demo-redis.crt" "${TLS_DIR}/redis/demo-redis.key" \
+      "${TLS_DIR}/mongo/demo-mongo.pem" \
+      "${TLS_DIR}/clickhouse/demo-clickhouse.crt" "${TLS_DIR}/clickhouse/demo-clickhouse.key"
+  fi
+
+  cat > "${CH_DIR}/tls.xml" <<'EOF'
+<clickhouse>
+  <tcp_port_secure>9440</tcp_port_secure>
+  <openSSL>
+    <server>
+      <certificateFile>/etc/clickhouse-server/demo-certs/demo-clickhouse.crt</certificateFile>
+      <privateKeyFile>/etc/clickhouse-server/demo-certs/demo-clickhouse.key</privateKeyFile>
+      <caConfig>/etc/clickhouse-server/demo-ca/ca.crt</caConfig>
+      <verificationMode>none</verificationMode>
+      <loadDefaultCAFile>false</loadDefaultCAFile>
+      <cacheSessions>true</cacheSessions>
+      <disableProtocols>sslv2,sslv3</disableProtocols>
+      <preferServerCiphers>true</preferServerCiphers>
+    </server>
+    <client>
+      <caConfig>/etc/clickhouse-server/demo-ca/ca.crt</caConfig>
+      <loadDefaultCAFile>false</loadDefaultCAFile>
+      <verificationMode>strict</verificationMode>
+    </client>
+  </openSSL>
+</clickhouse>
+EOF
+
+  cat > "${CH_DIR}/users.xml" <<EOF
+<clickhouse>
+  <profiles>
+    <ch_ro_budgeted>
+      <readonly>1</readonly>
+      <allow_ddl>0</allow_ddl>
+      <max_execution_time>5</max_execution_time>
+      <max_result_rows>4096</max_result_rows>
+      <max_result_bytes>1048576</max_result_bytes>
+      <max_rows_to_read>100000</max_rows_to_read>
+      <max_memory_usage>134217728</max_memory_usage>
+      <result_overflow_mode>throw</result_overflow_mode>
+      <read_overflow_mode>throw</read_overflow_mode>
+      <timeout_overflow_mode>throw</timeout_overflow_mode>
+      <constraints>
+        <readonly><readonly/></readonly>
+        <allow_ddl><readonly/></allow_ddl>
+        <max_execution_time><max>5</max></max_execution_time>
+        <max_result_rows><max>4096</max></max_result_rows>
+        <max_result_bytes><max>1048576</max></max_result_bytes>
+        <max_rows_to_read><max>100000</max></max_rows_to_read>
+        <max_memory_usage><max>134217728</max></max_memory_usage>
+        <result_overflow_mode><readonly/></result_overflow_mode>
+        <read_overflow_mode><readonly/></read_overflow_mode>
+        <timeout_overflow_mode><readonly/></timeout_overflow_mode>
+      </constraints>
+    </ch_ro_budgeted>
+  </profiles>
+  <users>
+    <ch_ro>
+      <password>${CH_RO_PASS}</password>
+      <profile>ch_ro_budgeted</profile>
+      <networks><ip>::/0</ip></networks>
+      <grants>
+        <query>GRANT SELECT ON telemetry_demo.*</query>
+      </grants>
+    </ch_ro>
+  </users>
+</clickhouse>
+EOF
+  chmod 644 "${CH_DIR}/tls.xml" "${CH_DIR}/users.xml"
+}
+
+if [ "${1:-}" = "--prepare-only" ]; then
+  prepare_state
+  log "Prepared ephemeral demo state under ${STATE_DIR}."
+  exit 0
+fi
+
+# ------------------------------------------------------------------------------
+# 2. Boot all containers and wait for readiness
+# ------------------------------------------------------------------------------
+prepare_state
+log "Starting ControlHub v1.20.0 + all 6 database engines via Docker Compose..."
+compose up -d --wait
+
+wait_http() {
+  local url="$1"
+  for _ in $(seq 1 60); do
+    if curl -fsS "$url" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 2
+  done
+  echo "Error: timed out waiting for ${url}" >&2
+  exit 1
+}
+
+wait_http "${API_URL}/readyz"
+log "ControlHub /readyz is healthy."
+
+# ------------------------------------------------------------------------------
+# 3. Bootstrap admin account and obtain operator Bearer tokens
+# ------------------------------------------------------------------------------
+log "Ensuring local admin operator (${ADMIN_EMAIL})..."
+compose run --rm --no-deps \
+  -e "BOOTSTRAP_ADMIN_EMAIL=${ADMIN_EMAIL}" \
+  -e "BOOTSTRAP_ADMIN_PASSWORD=${ADMIN_PASSWORD}" \
+  controlhub bootstrap-admin >/dev/null 2>&1 || true
+
+API_RESP_BODY=""
+API_RESP_STATUS=""
+
+api_error_summary() {
+  printf '%s' "${API_RESP_BODY}" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    code = d.get("error", "")
+    msg = d.get("message", "")
+    if code or msg:
+        print(f"{code}: {msg}".strip(": "))
+        sys.exit(0)
+except Exception:
+    pass
+print("unexpected non-JSON response")
+'
+}
+
+api_request() {
+  local method="$1" path="$2" body="${3:-}" token="${4:-$ADMIN_TOKEN}"
+  local tmp_body
+  tmp_body="$(mktemp)"
+  if [ -n "$body" ]; then
+    API_RESP_STATUS="$(curl -sS -o "$tmp_body" -w '%{http_code}' -X "$method" "${API_URL}${path}" \
+      -H "Authorization: Bearer ${token}" \
+      -H "Content-Type: application/json" \
+      -d "$body")"
+  else
+    API_RESP_STATUS="$(curl -sS -o "$tmp_body" -w '%{http_code}' -X "$method" "${API_URL}${path}" \
+      -H "Authorization: Bearer ${token}")"
+  fi
+  API_RESP_BODY="$(cat "$tmp_body")"
+  rm -f "$tmp_body"
+}
+
+api_expect() {
+  local expected_csv="$1" method="$2" path="$3" body="${4:-}" token="${5:-$ADMIN_TOKEN}"
+  api_request "$method" "$path" "$body" "$token"
+  case ",${expected_csv}," in
+    *",${API_RESP_STATUS},"*)
+      return 0
+      ;;
+    *)
+      echo "Error: ${method} ${path} failed with HTTP ${API_RESP_STATUS} ($(api_error_summary))" >&2
+      exit 1
+      ;;
+  esac
+}
+
+login_token() {
+  local email="$1" password="$2"
+  local tmp_body status body
+  tmp_body="$(mktemp)"
+  status="$(curl -sS -o "$tmp_body" -w '%{http_code}' -X POST "${API_URL}/auth/login" \
+    -H "Content-Type: application/json" \
+    -d "$(python3 -c 'import json,sys; print(json.dumps({"email":sys.argv[1],"password":sys.argv[2]}))' "$email" "$password")")"
+  body="$(cat "$tmp_body")"
+  rm -f "$tmp_body"
+  if [ "$status" != "200" ]; then
+    API_RESP_BODY="$body"
+    echo "Error: POST /auth/login for ${email} failed with HTTP ${status} ($(api_error_summary))" >&2
+    exit 1
+  fi
+  printf '%s' "$body" | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])'
+}
+
+ADMIN_TOKEN="$(login_token "${ADMIN_EMAIL}" "${ADMIN_PASSWORD}")"
+
+# Create developer account (dev@company.local)
+api_expect "200,201,409" POST /admin/users "$(python3 -c 'import json,sys; print(json.dumps({"email":sys.argv[1],"displayName":"Demo Developer","role":"editor","accessMode":"global","password":sys.argv[2]}))' "$DEV_EMAIL" "$DEV_PASSWORD")"
+if [ "${API_RESP_STATUS}" = "200" ] || [ "${API_RESP_STATUS}" = "201" ]; then
+  DEV_USER_ID="$(printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+else
+  api_expect "200" GET "/admin/users?q=${DEV_EMAIL}"
+  DEV_USER_ID="$(printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; email=sys.argv[1]; items=json.load(sys.stdin).get("items",[]); print(next((str(u["id"]) for u in items if u.get("email")==email), ""))' "${DEV_EMAIL}")"
+fi
+if [ -z "${DEV_USER_ID}" ]; then
+  echo "Error: unable to resolve developer operator ID for ${DEV_EMAIL}." >&2
+  exit 1
+fi
+
+api_expect "200" GET "/admin/users?q=${ADMIN_EMAIL}"
+ADMIN_USER_ID="$(printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; email=sys.argv[1]; items=json.load(sys.stdin).get("items",[]); print(next((str(u["id"]) for u in items if u.get("email")==email), ""))' "${ADMIN_EMAIL}")"
+if [ -z "${ADMIN_USER_ID}" ]; then
+  echo "Error: unable to resolve admin operator ID for ${ADMIN_EMAIL}." >&2
+  exit 1
+fi
+DEV_TOKEN="$(login_token "${DEV_EMAIL}" "${DEV_PASSWORD}")"
+log "Operators ready: admin(id=${ADMIN_USER_ID}) and dev(id=${DEV_USER_ID})."
+
+# ------------------------------------------------------------------------------
+# 4. Seed all 6 real database engines
+# ------------------------------------------------------------------------------
+log "Seeding Engine 1/6: MySQL 8.0 (shop_demo + drifted shop_demo_staging)..."
+compose exec -T demo-mysql mysql -uroot "-p${MYSQL_ROOT_PASS}" <<SQL
+CREATE DATABASE IF NOT EXISTS shop_demo CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+CREATE DATABASE IF NOT EXISTS shop_demo_staging CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+
+CREATE USER IF NOT EXISTS 'ch_ro'@'%' IDENTIFIED BY '${MYSQL_RO_PASS}';
+GRANT SELECT ON shop_demo.* TO 'ch_ro'@'%';
+GRANT SELECT ON shop_demo_staging.* TO 'ch_ro'@'%';
+
+CREATE USER IF NOT EXISTS 'ch_diag_ro'@'%' IDENTIFIED BY '${MYSQL_DIAG_PASS}';
+GRANT PROCESS, REPLICATION CLIENT ON *.* TO 'ch_diag_ro'@'%';
+GRANT SELECT ON performance_schema.* TO 'ch_diag_ro'@'%';
+FLUSH PRIVILEGES;
+
+USE shop_demo;
+CREATE TABLE IF NOT EXISTS customers (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  customer_code VARCHAR(32) NOT NULL UNIQUE,
+  full_name VARCHAR(120) NOT NULL COMMENT 'Customer full display name',
+  email VARCHAR(191) NOT NULL COMMENT 'Primary contact email',
+  phone VARCHAR(32) NOT NULL COMMENT 'Mobile phone number',
+  id_card_no VARCHAR(32) NOT NULL DEFAULT '' COMMENT 'National ID card number',
+  ext_contact_1 VARCHAR(64) NOT NULL DEFAULT '' COMMENT 'Legacy extension column',
+  tier ENUM('free','pro','enterprise') NOT NULL DEFAULT 'free',
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB COMMENT='Core e-commerce customer directory';
+
+CREATE TABLE IF NOT EXISTS orders (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  order_no VARCHAR(32) NOT NULL UNIQUE,
+  customer_id BIGINT UNSIGNED NOT NULL,
+  status ENUM('pending','paid','shipped','refunded') NOT NULL DEFAULT 'pending',
+  total_cents BIGINT NOT NULL,
+  discount_cents BIGINT NOT NULL DEFAULT 0 COMMENT 'Applied promotional discount in cents',
+  currency CHAR(3) NOT NULL DEFAULT 'USD',
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY idx_orders_customer (customer_id),
+  KEY idx_orders_status_created (status, created_at),
+  CONSTRAINT fk_orders_customer FOREIGN KEY (customer_id) REFERENCES customers(id)
+) ENGINE=InnoDB COMMENT='Customer purchase orders';
+
+INSERT IGNORE INTO customers (id, customer_code, full_name, email, phone, id_card_no, ext_contact_1, tier) VALUES
+  (1, 'CUST-1001', 'Alice Chen', 'alice.chen@acme.test', '+1-415-555-0101', '310101199001011234', '13800138001', 'enterprise'),
+  (2, 'CUST-1002', 'Bob Martinez', 'bob.martinez@acme.test', '+1-415-555-0102', '310101198805125678', '13800138002', 'pro'),
+  (3, 'CUST-1003', 'Carol Sato', 'carol.sato@acme.test', '+1-415-555-0103', '310101199311229012', '13800138003', 'free');
+
+INSERT IGNORE INTO orders (id, order_no, customer_id, status, total_cents, discount_cents, currency) VALUES
+  (101, 'ORD-2026-0001', 1, 'paid', 14900, 1500, 'USD'),
+  (102, 'ORD-2026-0002', 2, 'shipped', 8900, 0, 'USD'),
+  (103, 'ORD-2026-0003', 1, 'pending', 25900, 2000, 'USD'),
+  (104, 'ORD-2026-0004', 3, 'refunded', 4200, 500, 'USD');
+
+-- Deliberately drifted staging schema for live Schema Diff showcase:
+--   * Missing orders.discount_cents column
+--   * Missing orders.idx_orders_status_created index
+--   * Extra legacy_coupon_code column
+USE shop_demo_staging;
+CREATE TABLE IF NOT EXISTS customers (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  customer_code VARCHAR(32) NOT NULL UNIQUE,
+  full_name VARCHAR(120) NOT NULL,
+  email VARCHAR(191) NOT NULL,
+  phone VARCHAR(32) NOT NULL,
+  tier ENUM('free','pro','enterprise') NOT NULL DEFAULT 'free',
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS orders (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  order_no VARCHAR(32) NOT NULL UNIQUE,
+  customer_id BIGINT UNSIGNED NOT NULL,
+  status ENUM('pending','paid','shipped','refunded') NOT NULL DEFAULT 'pending',
+  total_cents BIGINT NOT NULL,
+  legacy_coupon_code VARCHAR(32) NULL,
+  currency CHAR(3) NOT NULL DEFAULT 'USD',
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY idx_orders_customer (customer_id),
+  CONSTRAINT fk_stg_orders_customer FOREIGN KEY (customer_id) REFERENCES customers(id)
+) ENGINE=InnoDB;
+
+INSERT IGNORE INTO customers (id, customer_code, full_name, email, phone, tier) VALUES
+  (1, 'CUST-1001', 'Alice Chen', 'alice.chen@staging.test', '+1-415-555-0199', 'enterprise');
+INSERT IGNORE INTO orders (id, order_no, customer_id, status, total_cents, legacy_coupon_code, currency) VALUES
+  (101, 'ORD-STG-0001', 1, 'paid', 14900, 'LEGACY10', 'USD');
+SQL
+
+log "Seeding Engine 2/6: PostgreSQL 16 (analytics_demo with pg_stat_statements, >100k dead tuples / ~48% bloat, unused index & PII)..."
+compose exec -T -e "PGPASSWORD=${PG_SUPER_PASS}" demo-postgres psql -v ON_ERROR_STOP=1 -U postgres -d analytics_demo <<SQL
+CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+
+DO \$\$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ch_ro') THEN
+    CREATE ROLE ch_ro LOGIN PASSWORD '${PG_RO_PASS}';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ch_diag_ro') THEN
+    CREATE ROLE ch_diag_ro LOGIN PASSWORD '${PG_DIAG_PASS}';
+  END IF;
+END
+\$\$;
+
+GRANT CONNECT ON DATABASE analytics_demo TO ch_ro, ch_diag_ro;
+GRANT USAGE ON SCHEMA public TO ch_ro, ch_diag_ro;
+GRANT pg_monitor TO ch_diag_ro;
+
+CREATE TABLE IF NOT EXISTS public.orders (
+  id BIGSERIAL PRIMARY KEY,
+  order_no TEXT NOT NULL,
+  region TEXT NOT NULL,
+  status TEXT NOT NULL,
+  amount_cents BIGINT NOT NULL,
+  promo_code TEXT NOT NULL DEFAULT '',
+  customer_email TEXT NOT NULL,
+  customer_phone TEXT NOT NULL,
+  tax_id TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Disable autovacuum on orders so the demo consistently shows >100k dead tuples (~48% bloat)
+-- qualifying for PG Maintenance Advisor & pg_repack eligibility showcase.
+ALTER TABLE public.orders SET (autovacuum_enabled = false);
+CREATE INDEX IF NOT EXISTS idx_orders_region_status ON public.orders (region, status);
+CREATE INDEX IF NOT EXISTS idx_orders_unused_promo ON public.orders (promo_code);
+
+DO \$\$
+BEGIN
+  IF (SELECT count(*) FROM public.orders) = 0 THEN
+    INSERT INTO public.orders (order_no, region, status, amount_cents, promo_code, customer_email, customer_phone, tax_id)
+    SELECT
+      'PG-ORD-' || lpad(g::text, 6, '0'),
+      (ARRAY['us-east','eu-west','ap-sg'])[1 + (g % 3)],
+      (ARRAY['paid','shipped','pending'])[1 + (g % 3)],
+      1000 + (g * 37) % 50000,
+      'PROMO-' || (g % 25),
+      'user' || g || '@analytics.test',
+      '+1-650-555-' || lpad((g % 10000)::text, 4, '0'),
+      'TAX-' || lpad(g::text, 9, '0')
+    FROM generate_series(1, 120000) AS g;
+
+    -- Create ~110,000 dead tuples (~47.8% bloat, exceeding the 100k / 25% pg_repack threshold)
+    UPDATE public.orders
+       SET status = 'settled', amount_cents = amount_cents + 100
+     WHERE id <= 110000;
+  END IF;
+END
+\$\$;
+
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO ch_ro;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO ch_ro;
+SQL
+
+# Refresh PostgreSQL statistics in a separate psql session after the write transaction commits
+# so pg_stat_user_tables reports accurate n_live_tup and n_dead_tup to PG Maintenance Advisor.
+compose exec -T -e "PGPASSWORD=${PG_SUPER_PASS}" demo-postgres psql -v ON_ERROR_STOP=1 -U postgres -d analytics_demo <<SQL >/dev/null
+ANALYZE public.orders;
+SELECT count(*) FROM public.orders WHERE region = 'us-east' AND status = 'settled';
+SQL
+
+log "Seeding Engine 3/6: TiDB 8.5 unistore (ledger_demo)..."
+compose exec -T demo-mysql mysql -h demo-tidb -P 4000 -uroot <<SQL
+CREATE DATABASE IF NOT EXISTS ledger_demo;
+CREATE USER IF NOT EXISTS 'ch_ro'@'%' IDENTIFIED BY '${TIDB_RO_PASS}';
+GRANT SELECT ON ledger_demo.* TO 'ch_ro'@'%';
+FLUSH PRIVILEGES;
+
+USE ledger_demo;
+CREATE TABLE IF NOT EXISTS accounts (
+  id BIGINT PRIMARY KEY,
+  account_code VARCHAR(32) NOT NULL UNIQUE,
+  account_type VARCHAR(24) NOT NULL,
+  currency CHAR(3) NOT NULL DEFAULT 'USD',
+  balance_cents BIGINT NOT NULL DEFAULT 0,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS journal_entries (
+  id BIGINT PRIMARY KEY,
+  tx_ref VARCHAR(40) NOT NULL,
+  debit_account_id BIGINT NOT NULL,
+  credit_account_id BIGINT NOT NULL,
+  amount_cents BIGINT NOT NULL,
+  memo VARCHAR(160) NOT NULL DEFAULT '',
+  posted_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY idx_journal_debit (debit_account_id),
+  KEY idx_journal_credit (credit_account_id)
+);
+
+INSERT IGNORE INTO accounts (id, account_code, account_type, currency, balance_cents) VALUES
+  (1, 'CASH-USD-001', 'asset', 'USD', 8500000),
+  (2, 'REV-SAAS-001', 'revenue', 'USD', 4200000),
+  (3, 'ESCROW-PAY-001', 'liability', 'USD', 1250000);
+
+INSERT IGNORE INTO journal_entries (id, tx_ref, debit_account_id, credit_account_id, amount_cents, memo) VALUES
+  (1001, 'TX-2026-9001', 1, 2, 14900, 'Settlement for ORD-2026-0001'),
+  (1002, 'TX-2026-9002', 1, 3, 25900, 'Escrow hold for ORD-2026-0003');
+SQL
+
+log "Seeding Engine 4/6: Redis 8 TLS + least-privilege ACL ch_ro..."
+compose exec -T demo-redis redis-cli --tls --cacert /demo-ca/ca.crt -p 6379 -a "${REDIS_ADMIN_PASS}" --no-auth-warning <<REDIS >/dev/null
+ACL SETUSER ch_ro on >${REDIS_RO_PASS} -@all +multi +exec +discard +watch +unwatch +exists +getrange +hstrlen +hget +type +ttl +lrange +hscan +sscan +zrange +slowlog|get %R~demo:*
+SET demo:order:note:101 "priority-enterprise-order"
+SET demo:order:note:102 "pii-masked-delivery-note"
+HSET demo:order:101 status "paid" region "us-east" customer_email "alice.chen@acme.test"
+EXPIRE demo:order:101 86400
+DEL demo:order:events
+RPUSH demo:order:events "created:101" "paid:101" "packed:101"
+SADD demo:order:tags "vip" "fast-ship" "verified"
+ZADD demo:order:scores 98.5 "order:101" 84.0 "order:102" 71.2 "order:103"
+REDIS
+
+log "Seeding Engine 5/6: MongoDB 8 TLS + indexed collections + mongo_ro..."
+compose exec -T demo-mongo mongosh --quiet --tls --tlsCAFile /demo-ca/ca.crt \
+  --host demo-mongo -u root -p "${MONGO_ROOT_PASS}" --authenticationDatabase admin <<MONGO >/dev/null
+const dbRef = db.getSiblingDB("catalog_demo");
+dbRef.products.createIndex({ sku: 1 }, { unique: true });
+dbRef.products.createIndex({ category: 1, active: 1 });
+dbRef.orders.createIndex({ status: 1, region: 1 });
+dbRef.orders.createIndex({ orderNo: 1 }, { unique: true });
+
+dbRef.products.updateOne(
+  { sku: "SKU-CH-001" },
+  { \$set: { sku: "SKU-CH-001", name: "Enterprise Control Plane License", category: "platform", priceCents: 14900, active: true } },
+  { upsert: true }
+);
+dbRef.products.updateOne(
+  { sku: "SKU-CH-002" },
+  { \$set: { sku: "SKU-CH-002", name: "Managed Pull-Runner Pack", category: "database", priceCents: 8900, active: true } },
+  { upsert: true }
+);
+dbRef.orders.updateOne(
+  { orderNo: "ORD-2026-0001" },
+  { \$set: { orderNo: "ORD-2026-0001", status: "paid", region: "us-east", customerEmail: "alice.chen@acme.test", totalCents: 14900 } },
+  { upsert: true }
+);
+dbRef.orders.updateOne(
+  { orderNo: "ORD-2026-0002" },
+  { \$set: { orderNo: "ORD-2026-0002", status: "shipped", region: "eu-west", customerEmail: "bob.martinez@acme.test", totalCents: 8900 } },
+  { upsert: true }
+);
+
+if (!dbRef.getRole("controlhub_demo_find_ro")) {
+  dbRef.createRole({
+    role: "controlhub_demo_find_ro",
+    privileges: [
+      { resource: { db: "catalog_demo", collection: "products" }, actions: ["find"] },
+      { resource: { db: "catalog_demo", collection: "orders" }, actions: ["find"] }
+    ],
+    roles: []
+  });
+}
+if (!dbRef.getUser("mongo_ro")) {
+  dbRef.createUser({
+    user: "mongo_ro",
+    pwd: "${MONGO_RO_PASS}",
+    roles: [{ role: "controlhub_demo_find_ro", db: "catalog_demo" }]
+  });
+}
+MONGO
+
+log "Seeding Engine 6/6: ClickHouse 26 native TLS + budgeted ch_ro..."
+compose exec -T demo-clickhouse clickhouse-client --secure \
+  --config-file /etc/clickhouse-server/config.d/z_demo_tls.xml \
+  --host demo-clickhouse --port 9440 --user ch_admin --password "${CH_ADMIN_PASS}" --multiquery <<CHSQL
+CREATE DATABASE IF NOT EXISTS telemetry_demo;
+CREATE TABLE IF NOT EXISTS telemetry_demo.http_events (
+  event_date Date,
+  event_time DateTime,
+  service String,
+  route String,
+  status_code UInt32,
+  latency_ms UInt32,
+  caller_email String
+) ENGINE = MergeTree()
+ORDER BY (event_date, service, event_time);
+
+INSERT INTO telemetry_demo.http_events
+SELECT
+  today() - (number % 5),
+  now() - (number * 300),
+  ['shop-checkout-api', 'analytics-ingest-worker', 'ledger-settlement-api'][1 + (number % 3)],
+  ['/api/v1/orders', '/api/v1/checkout', '/api/v1/ledger/post'][1 + (number % 3)],
+  if(number % 11 = 0, 500, 200),
+  25 + (number * 17) % 450,
+  concat('caller', toString(number), '@telemetry.test')
+FROM numbers(60)
+WHERE (SELECT count() FROM telemetry_demo.http_events) = 0;
+CHSQL
+
+CH_TABLE_UUID="$(compose exec -T demo-clickhouse clickhouse-client --secure \
+  --config-file /etc/clickhouse-server/config.d/z_demo_tls.xml \
+  --host demo-clickhouse --port 9440 --user ch_admin --password "${CH_ADMIN_PASS}" \
+  --query "SELECT toString(uuid) FROM system.tables WHERE database='telemetry_demo' AND name='http_events'" | tr -d '\r\n')"
+if [ -z "${CH_TABLE_UUID}" ]; then
+  echo "Error: failed to read UUID for telemetry_demo.http_events in ClickHouse." >&2
+  exit 1
+fi
+log "ClickHouse http_events UUID: ${CH_TABLE_UUID}"
+
+# ------------------------------------------------------------------------------
+# 5. Register 7 live DB targets, services, topology, Vault secrets, workbooks,
+#    diagnostics, disclosure policies, dictionary notes, saved queries,
+#    pending approvals, incidents, schedules & on-call via ControlHub API
+# ------------------------------------------------------------------------------
+api_expect "200" GET /environments
+ENV_JSON="${API_RESP_BODY}"
+STAGING_ENV_ID="$(printf '%s' "${ENV_JSON}" | python3 -c '
+import json, sys
+items = json.load(sys.stdin).get("items")
+if not isinstance(items, list):
+    sys.exit("missing items list in /environments response")
+match = next((e["id"] for e in items if e.get("slug") == "staging"), None)
+if match is None:
+    sys.exit("required non-production environment slug \"staging\" not found")
+print(match)
+')"
+DEV_ENV_ID="$(printf '%s' "${ENV_JSON}" | python3 -c '
+import json, sys
+items = json.load(sys.stdin).get("items")
+if not isinstance(items, list):
+    sys.exit("missing items list in /environments response")
+match = next((e["id"] for e in items if e.get("slug") == "dev"), None)
+if match is None:
+    sys.exit("required non-production environment slug \"dev\" not found")
+print(match)
+')"
+
+api_expect "200" GET /owners
+OWNER_ID="$(printf '%s' "${API_RESP_BODY}" | python3 -c '
+import json, sys
+items = json.load(sys.stdin).get("items")
+if not isinstance(items, list) or len(items) == 0:
+    sys.exit("no CMDB owner exists in /owners response")
+print(items[0]["id"])
+')"
+
+ensure_resource() {
+  local name="$1" env_id="$2" payload="$3"
+  local existing
+  api_expect "200" GET "/resources?q=${name}&environmentId=${env_id}"
+  existing="$(printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; items=json.load(sys.stdin).get("items",[]); name=sys.argv[1]; print(next((str(i["id"]) for i in items if i.get("name")==name), ""))' "$name")"
+  if [ -n "${existing}" ]; then
+    echo "${existing}"
+    return 0
+  fi
+  api_expect "200,201" POST /resources "$payload"
+  printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])'
+}
+
+log "Registering 7 live database targets + 3 application services in CMDB..."
+RES_MYSQL_SHOP="$(ensure_resource "shop-demo-mysql" "${STAGING_ENV_ID}" "$(python3 -c 'import json,sys; print(json.dumps({"resourceType":"database_instance","resourceSubtype":"mysql","name":"shop-demo-mysql","displayName":"Shop Demo MySQL","environmentId":int(sys.argv[1]),"ownerId":int(sys.argv[2]),"lifecycleStatus":"running","healthStatus":"healthy","origin":"manual","labels":{"demo":"true","domain":"commerce","engine":"mysql"},"profile":{"engine":"mysql","version":"8.0","host":"demo-mysql","port":3306,"role":"primary"}}))' "${STAGING_ENV_ID}" "${OWNER_ID}")")"
+RES_MYSQL_STG="$(ensure_resource "shop-demo-mysql-staging" "${DEV_ENV_ID}" "$(python3 -c 'import json,sys; print(json.dumps({"resourceType":"database_instance","resourceSubtype":"mysql","name":"shop-demo-mysql-staging","displayName":"Shop Demo MySQL Staging","environmentId":int(sys.argv[1]),"ownerId":int(sys.argv[2]),"lifecycleStatus":"running","healthStatus":"healthy","origin":"manual","labels":{"demo":"true","domain":"commerce","drift":"schema-diff"},"profile":{"engine":"mysql","version":"8.0","host":"demo-mysql","port":3306,"role":"primary"}}))' "${DEV_ENV_ID}" "${OWNER_ID}")")"
+RES_PG_ANALYTICS="$(ensure_resource "analytics-demo-pg16" "${STAGING_ENV_ID}" "$(python3 -c 'import json,sys; print(json.dumps({"resourceType":"database_instance","resourceSubtype":"postgresql","name":"analytics-demo-pg16","displayName":"Analytics Demo PG 16","environmentId":int(sys.argv[1]),"ownerId":int(sys.argv[2]),"lifecycleStatus":"running","healthStatus":"warning","origin":"manual","labels":{"demo":"true","domain":"analytics","bloat":"48pct"},"profile":{"engine":"postgresql","version":"16","host":"demo-postgres","port":5432,"role":"primary"}}))' "${STAGING_ENV_ID}" "${OWNER_ID}")")"
+RES_TIDB_LEDGER="$(ensure_resource "ledger-demo-tidb85" "${STAGING_ENV_ID}" "$(python3 -c 'import json,sys; print(json.dumps({"resourceType":"database_instance","resourceSubtype":"tidb","name":"ledger-demo-tidb85","displayName":"Ledger Demo TiDB 8.5","environmentId":int(sys.argv[1]),"ownerId":int(sys.argv[2]),"lifecycleStatus":"running","healthStatus":"healthy","origin":"manual","labels":{"demo":"true","domain":"finance","engine":"tidb"},"profile":{"engine":"tidb","version":"8.5.0","host":"demo-tidb","port":4000,"role":"primary"}}))' "${STAGING_ENV_ID}" "${OWNER_ID}")")"
+RES_REDIS_CACHE="$(ensure_resource "cache-demo-redis8" "${STAGING_ENV_ID}" "$(python3 -c 'import json,sys; print(json.dumps({"resourceType":"database_instance","resourceSubtype":"redis","name":"cache-demo-redis8","displayName":"Cache Demo Redis 8","environmentId":int(sys.argv[1]),"ownerId":int(sys.argv[2]),"lifecycleStatus":"running","healthStatus":"healthy","origin":"manual","labels":{"demo":"true","domain":"commerce","engine":"redis"},"profile":{"engine":"redis","version":"8.10.3","host":"demo-redis","port":6379,"role":"primary"}}))' "${STAGING_ENV_ID}" "${OWNER_ID}")")"
+RES_MONGO_CATALOG="$(ensure_resource "catalog-demo-mongo8" "${STAGING_ENV_ID}" "$(python3 -c 'import json,sys; print(json.dumps({"resourceType":"database_instance","resourceSubtype":"mongodb","name":"catalog-demo-mongo8","displayName":"Catalog Demo MongoDB 8","environmentId":int(sys.argv[1]),"ownerId":int(sys.argv[2]),"lifecycleStatus":"running","healthStatus":"healthy","origin":"manual","labels":{"demo":"true","domain":"catalog","engine":"mongodb"},"profile":{"engine":"mongodb","version":"8.0.38","host":"demo-mongo","port":27017,"role":"primary"}}))' "${STAGING_ENV_ID}" "${OWNER_ID}")")"
+RES_CH_TELEMETRY="$(ensure_resource "telemetry-demo-ch26" "${STAGING_ENV_ID}" "$(python3 -c 'import json,sys; print(json.dumps({"resourceType":"database_instance","resourceSubtype":"clickhouse","name":"telemetry-demo-ch26","displayName":"Telemetry Demo ClickHouse 26","environmentId":int(sys.argv[1]),"ownerId":int(sys.argv[2]),"lifecycleStatus":"running","healthStatus":"healthy","origin":"manual","labels":{"demo":"true","domain":"observability","engine":"clickhouse"},"profile":{"engine":"clickhouse","version":"26.8.34.13","host":"demo-clickhouse","port":9440,"role":"primary"}}))' "${STAGING_ENV_ID}" "${OWNER_ID}")")"
+
+SVC_SHOP="$(ensure_resource "shop-checkout-api" "${STAGING_ENV_ID}" "$(python3 -c 'import json,sys; print(json.dumps({"resourceType":"service","resourceSubtype":"api","name":"shop-checkout-api","displayName":"Shop Checkout API","environmentId":int(sys.argv[1]),"ownerId":int(sys.argv[2]),"lifecycleStatus":"running","healthStatus":"healthy","origin":"manual","labels":{"demo":"true","tier":"critical"},"profile":{"systemName":"Shop Commerce","repositoryUrl":"https://github.com/example/shop-checkout-api","runtimeEnv":"staging"}}))' "${STAGING_ENV_ID}" "${OWNER_ID}")")"
+SVC_ANALYTICS="$(ensure_resource "analytics-ingest-worker" "${STAGING_ENV_ID}" "$(python3 -c 'import json,sys; print(json.dumps({"resourceType":"service","resourceSubtype":"worker","name":"analytics-ingest-worker","displayName":"Analytics Ingest Worker","environmentId":int(sys.argv[1]),"ownerId":int(sys.argv[2]),"lifecycleStatus":"running","healthStatus":"warning","origin":"manual","labels":{"demo":"true","tier":"analytics"},"profile":{"systemName":"Analytics Pipeline","repositoryUrl":"https://github.com/example/analytics-ingest","runtimeEnv":"staging"}}))' "${STAGING_ENV_ID}" "${OWNER_ID}")")"
+SVC_LEDGER="$(ensure_resource "ledger-settlement-api" "${STAGING_ENV_ID}" "$(python3 -c 'import json,sys; print(json.dumps({"resourceType":"service","resourceSubtype":"api","name":"ledger-settlement-api","displayName":"Ledger Settlement API","environmentId":int(sys.argv[1]),"ownerId":int(sys.argv[2]),"lifecycleStatus":"running","healthStatus":"healthy","origin":"manual","labels":{"demo":"true","tier":"finance"},"profile":{"systemName":"Ledger Core","repositoryUrl":"https://github.com/example/ledger-settlement","runtimeEnv":"staging"}}))' "${STAGING_ENV_ID}" "${OWNER_ID}")")"
+
+# Wire dependency topology edges
+for pair in \
+  "${SVC_SHOP}:${RES_MYSQL_SHOP}" \
+  "${SVC_SHOP}:${RES_REDIS_CACHE}" \
+  "${SVC_SHOP}:${RES_MONGO_CATALOG}" \
+  "${SVC_ANALYTICS}:${RES_PG_ANALYTICS}" \
+  "${SVC_ANALYTICS}:${RES_CH_TELEMETRY}" \
+  "${SVC_LEDGER}:${RES_TIDB_LEDGER}" \
+  "${SVC_SHOP}:${SVC_LEDGER}"; do
+  from_id="${pair%%:*}"
+  to_id="${pair##*:}"
+  api_expect "200,201,409" POST "/resources/${from_id}/relations" "{\"toResourceId\":${to_id},\"relationType\":\"depends_on\"}"
+done
+
+log "Sealing encrypted Managed Vault credentials and binding SQL + Workbook engines..."
+put_vault_secret() {
+  local ref="$1" dsn="$2"
+  api_expect "200,201" PUT "/admin/query-credential-secrets/${ref}" \
+    "$(python3 -c 'import json,sys; print(json.dumps({"dsn":sys.argv[1]}))' "$dsn")"
+}
+
+put_vault_secret "DEMO_MYSQL_SHOP_RO" "ch_ro:${MYSQL_RO_PASS}@tcp(demo-mysql:3306)/shop_demo?parseTime=true&charset=utf8mb4"
+put_vault_secret "DEMO_MYSQL_STAGING_RO" "ch_ro:${MYSQL_RO_PASS}@tcp(demo-mysql:3306)/shop_demo_staging?parseTime=true&charset=utf8mb4"
+put_vault_secret "DEMO_PG_ANALYTICS_RO" "postgres://ch_ro:${PG_RO_PASS}@demo-postgres:5432/analytics_demo?sslmode=disable"
+put_vault_secret "DEMO_TIDB_LEDGER_RO" "ch_ro:${TIDB_RO_PASS}@tcp(demo-tidb:4000)/ledger_demo?parseTime=true&charset=utf8mb4"
+put_vault_secret "DEMO_REDIS_RO" "rediss://ch_ro:${REDIS_RO_PASS}@demo-redis:6379/0"
+put_vault_secret "DEMO_MONGO_RO" "mongodb://mongo_ro:${MONGO_RO_PASS}@demo-mongo:27017/catalog_demo?authSource=catalog_demo"
+put_vault_secret "DEMO_CLICKHOUSE_RO" "clickhouses://ch_ro:${CH_RO_PASS}@demo-clickhouse:9440/telemetry_demo"
+
+# Bind SQL query targets (MySQL, PostgreSQL, TiDB). Redis, MongoDB, and ClickHouse
+# resolve their credentialRef directly via DB-managed /admin/workbook-engines/{id}.
+api_expect "200,201" PUT "/query-targets/${RES_MYSQL_SHOP}/credential" '{"credentialRef":"DEMO_MYSQL_SHOP_RO","enabled":true,"environmentPolicy":"non_prod_only"}'
+api_expect "200,201" PUT "/query-targets/${RES_MYSQL_STG}/credential" '{"credentialRef":"DEMO_MYSQL_STAGING_RO","enabled":true,"environmentPolicy":"non_prod_only"}'
+api_expect "200,201" PUT "/query-targets/${RES_PG_ANALYTICS}/credential?database=analytics_demo" '{"credentialRef":"DEMO_PG_ANALYTICS_RO","enabled":true,"environmentPolicy":"non_prod_only","defaultSchema":"public"}'
+api_expect "200,201" PUT "/query-targets/${RES_TIDB_LEDGER}/credential" '{"credentialRef":"DEMO_TIDB_LEDGER_RO","enabled":true,"environmentPolicy":"non_prod_only"}'
+
+# DB-managed Workbook Engine configurations (Redis 8, MongoDB 8, ClickHouse 26)
+REDIS_WB_PAYLOAD="$(python3 - "${TLS_DIR}/ca.crt" "${ADMIN_USER_ID}" "${DEV_USER_ID}" <<'PY'
+import json, sys
+ca_pem = open(sys.argv[1]).read()
+users = sorted({int(sys.argv[2]), int(sys.argv[3])})
+print(json.dumps({
+  "engine": "redis",
+  "credentialRef": "DEMO_REDIS_RO",
+  "environmentPolicy": "non_prod_only",
+  "enabled": True,
+  "config": {
+    "address": "demo-redis:6379",
+    "user": "ch_ro",
+    "serverName": "demo-redis",
+    "caPem": ca_pem,
+    "users": users,
+    "keys": {
+      "demo:order:note:101": "raw_copy_allowed",
+      "demo:order:note:102": "masked_no_copy"
+    },
+    "hashFields": {
+      "demo:order:101": {
+        "status": "raw_copy_allowed",
+        "region": "raw_copy_allowed",
+        "customer_email": "masked_no_copy"
+      }
+    },
+    "metadataKeys": ["demo:order:101", "demo:order:note:101"],
+    "listKeys": {"demo:order:events": "raw_copy_allowed"},
+    "setKeys": {"demo:order:tags": "raw_copy_allowed"},
+    "zsetKeys": {"demo:order:scores": "raw_copy_allowed"},
+    "allowSlowlog": True
+  }
+}))
+PY
+)"
+api_expect "200,201" PUT "/admin/workbook-engines/${RES_REDIS_CACHE}" "${REDIS_WB_PAYLOAD}"
+
+MONGO_WB_PAYLOAD="$(python3 - "${TLS_DIR}/ca.crt" "${ADMIN_USER_ID}" "${DEV_USER_ID}" <<'PY'
+import json, sys
+ca_pem = open(sys.argv[1]).read()
+users = sorted({int(sys.argv[2]), int(sys.argv[3])})
+print(json.dumps({
+  "engine": "mongodb",
+  "credentialRef": "DEMO_MONGO_RO",
+  "environmentPolicy": "non_prod_only",
+  "enabled": True,
+  "config": {
+    "address": "demo-mongo:27017",
+    "database": "catalog_demo",
+    "user": "mongo_ro",
+    "serverName": "demo-mongo",
+    "caPem": ca_pem,
+    "users": users,
+    "allowAggregate": True,
+    "maxTimeMS": 500,
+    "collections": {
+      "products": {
+        "sku": "raw_copy_allowed",
+        "name": "raw_copy_allowed",
+        "category": "raw_copy_allowed",
+        "priceCents": "raw_copy_allowed",
+        "active": "raw_copy_allowed"
+      },
+      "orders": {
+        "orderNo": "raw_copy_allowed",
+        "status": "raw_copy_allowed",
+        "region": "raw_copy_allowed",
+        "customerEmail": "masked_no_copy",
+        "totalCents": "raw_copy_allowed"
+      }
+    }
+  }
+}))
+PY
+)"
+api_expect "200,201" PUT "/admin/workbook-engines/${RES_MONGO_CATALOG}" "${MONGO_WB_PAYLOAD}"
+
+CH_WB_PAYLOAD="$(python3 - "${TLS_DIR}/ca.crt" "${ADMIN_USER_ID}" "${DEV_USER_ID}" "${CH_TABLE_UUID}" <<'PY'
+import json, sys
+ca_pem = open(sys.argv[1]).read()
+users = sorted({int(sys.argv[2]), int(sys.argv[3])})
+tbl_uuid = sys.argv[4]
+print(json.dumps({
+  "engine": "clickhouse",
+  "credentialRef": "DEMO_CLICKHOUSE_RO",
+  "environmentPolicy": "non_prod_only",
+  "enabled": True,
+  "config": {
+    "address": "demo-clickhouse:9440",
+    "database": "telemetry_demo",
+    "user": "ch_ro",
+    "remoteTLS": True,
+    "serverName": "demo-clickhouse",
+    "caPem": ca_pem,
+    "users": users,
+    "tables": {
+      "http_events": {
+        "uuid": tbl_uuid,
+        "columns": ["event_date", "event_time", "service", "route", "status_code", "latency_ms", "caller_email"],
+        "dailyCountColumns": ["event_date"],
+        "worksheet": True
+      }
+    }
+  }
+}))
+PY
+)"
+api_expect "200,201" PUT "/admin/workbook-engines/${RES_CH_TELEMETRY}" "${CH_WB_PAYLOAD}"
+
+log "Configuring column-level Disclosure Policies (leaving id_card_no & ext_contact_1 unconfigured for PII Auto-Discovery)..."
+add_policy() {
+  api_expect "200,201,409" POST /query-disclosure-policies "$1"
+}
+for col in id customer_code full_name tier created_at; do
+  add_policy "{\"targetResourceId\":${RES_MYSQL_SHOP},\"databaseName\":\"shop_demo\",\"objectName\":\"customers\",\"columnName\":\"${col}\",\"mode\":\"raw_copy_allowed\"}"
+done
+add_policy "{\"targetResourceId\":${RES_MYSQL_SHOP},\"databaseName\":\"shop_demo\",\"objectName\":\"customers\",\"columnName\":\"email\",\"mode\":\"masked_no_copy\"}"
+add_policy "{\"targetResourceId\":${RES_MYSQL_SHOP},\"databaseName\":\"shop_demo\",\"objectName\":\"customers\",\"columnName\":\"phone\",\"mode\":\"masked_no_copy\"}"
+for col in id order_no customer_id status total_cents discount_cents currency created_at; do
+  add_policy "{\"targetResourceId\":${RES_MYSQL_SHOP},\"databaseName\":\"shop_demo\",\"objectName\":\"orders\",\"columnName\":\"${col}\",\"mode\":\"raw_copy_allowed\"}"
+done
+for col in id order_no region status amount_cents promo_code created_at; do
+  add_policy "{\"targetResourceId\":${RES_PG_ANALYTICS},\"databaseName\":\"analytics_demo\",\"schemaName\":\"public\",\"objectName\":\"orders\",\"columnName\":\"${col}\",\"mode\":\"raw_copy_allowed\"}"
+done
+add_policy "{\"targetResourceId\":${RES_PG_ANALYTICS},\"databaseName\":\"analytics_demo\",\"schemaName\":\"public\",\"objectName\":\"orders\",\"columnName\":\"customer_email\",\"mode\":\"masked_no_copy\"}"
+for col in id account_code account_type currency balance_cents updated_at; do
+  add_policy "{\"targetResourceId\":${RES_TIDB_LEDGER},\"databaseName\":\"ledger_demo\",\"objectName\":\"accounts\",\"columnName\":\"${col}\",\"mode\":\"raw_copy_allowed\"}"
+done
+for col in id tx_ref debit_account_id credit_account_id amount_cents memo posted_at; do
+  add_policy "{\"targetResourceId\":${RES_TIDB_LEDGER},\"databaseName\":\"ledger_demo\",\"objectName\":\"journal_entries\",\"columnName\":\"${col}\",\"mode\":\"raw_copy_allowed\"}"
+done
+for col in event_date event_time service route status_code latency_ms; do
+  add_policy "{\"targetResourceId\":${RES_CH_TELEMETRY},\"databaseName\":\"telemetry_demo\",\"objectName\":\"http_events\",\"columnName\":\"${col}\",\"mode\":\"raw_copy_allowed\"}"
+done
+add_policy "{\"targetResourceId\":${RES_CH_TELEMETRY},\"databaseName\":\"telemetry_demo\",\"objectName\":\"http_events\",\"columnName\":\"caller_email\",\"mode\":\"masked_no_copy\"}"
+
+log "Binding live DB Diagnostics targets (MySQL 8.0 + PostgreSQL 16)..."
+ensure_diag_cred() {
+  local name="$1" engine="$2" dsn="$3"
+  local payload
+  payload="$(python3 -c 'import json,sys; print(json.dumps({"name":sys.argv[1],"engine":sys.argv[2],"credentialKind":"diagnostic_ro","dsn":sys.argv[3]}))' "$name" "$engine" "$dsn")"
+  api_expect "200,201,409" POST /admin/db-diagnostic-credentials "$payload"
+  if [ "${API_RESP_STATUS}" = "200" ] || [ "${API_RESP_STATUS}" = "201" ]; then
+    printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])'
+    return 0
+  fi
+  api_expect "200" GET /admin/db-diagnostic-credentials
+  printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; name=sys.argv[1]; items=json.load(sys.stdin).get("items",[]); match=next((str(c["id"]) for c in items if c.get("name")==name), ""); print(match)' "$name"
+}
+
+MYSQL_DIAG_CRED_ID="$(ensure_diag_cred "demo-mysql-diag-ro" "mysql" "ch_diag_ro:${MYSQL_DIAG_PASS}@tcp(demo-mysql:3306)/performance_schema?parseTime=true&charset=utf8mb4")"
+if [ -z "${MYSQL_DIAG_CRED_ID}" ]; then
+  echo "Error: failed to resolve MySQL diagnostic credential ID." >&2
+  exit 1
+fi
+api_expect "200,201,409" POST /admin/db-diagnostic-targets "{\"resourceId\":${RES_MYSQL_SHOP},\"engine\":\"mysql\",\"diagCredentialId\":${MYSQL_DIAG_CRED_ID},\"enabled\":true}"
+
+PG_DIAG_CRED_ID="$(ensure_diag_cred "demo-pg-diag-ro" "postgresql" "postgres://ch_diag_ro:${PG_DIAG_PASS}@demo-postgres:5432/analytics_demo?sslmode=disable")"
+if [ -z "${PG_DIAG_CRED_ID}" ]; then
+  echo "Error: failed to resolve PostgreSQL diagnostic credential ID." >&2
+  exit 1
+fi
+api_expect "200,201,409" POST /admin/db-diagnostic-targets "{\"resourceId\":${RES_PG_ANALYTICS},\"engine\":\"postgresql\",\"diagCredentialId\":${PG_DIAG_CRED_ID},\"enabled\":true}"
+
+log "Verifying live MySQL Diagnostics & PostgreSQL Maintenance Advisor endpoints..."
+api_expect "200" GET "/databases/${RES_MYSQL_SHOP}/diagnostics/overview"
+api_expect "200" GET "/databases/${RES_PG_ANALYTICS}/pg-maintenance-advisor"
+PG_ADVISOR_JSON="${API_RESP_BODY}"
+PG_BLOAT_PCT="$(printf '%s' "${PG_ADVISOR_JSON}" | python3 -c '
+import json, sys
+tables = json.load(sys.stdin).get("tables", [])
+row = next((t for t in tables if t.get("schemaName") == "public" and t.get("tableName") == "orders"), None)
+if not row:
+    sys.exit("public.orders missing from live PG Maintenance Advisor response")
+ratio = float(row.get("deadTupleRatioPct", 0))
+print(f"{ratio:.1f}")
+')"
+PG_REPACK_ELIGIBLE="$(printf '%s' "${PG_ADVISOR_JSON}" | python3 -c '
+import json, sys
+tables = json.load(sys.stdin).get("tables", [])
+row = next((t for t in tables if t.get("schemaName") == "public" and t.get("tableName") == "orders"), {})
+print("true" if row.get("repackEligible") else "false")
+')"
+log "Live PG Advisor verified for public.orders: deadTupleRatioPct=${PG_BLOAT_PCT}%, repackEligible=${PG_REPACK_ELIGIBLE}."
+
+log "Seeding Data Dictionary notes, Saved Queries, Pending Approvals, Incident, Schedules & On-Call..."
+api_expect "200,201" PUT /schema-catalog/notes "{\"resourceId\":${RES_MYSQL_SHOP},\"database\":\"shop_demo\",\"table\":\"customers\",\"column\":\"ext_contact_1\",\"businessNote\":\"用户手机号备用字段 (Backup customer mobile phone — PII)\",\"tags\":[\"PII\",\"legacy\"]}"
+api_expect "200,201" PUT /schema-catalog/notes "{\"resourceId\":${RES_PG_ANALYTICS},\"database\":\"analytics_demo\",\"schema\":\"public\",\"table\":\"orders\",\"businessNote\":\"Analytics order ledger with autovacuum paused to demonstrate PG bloat & pg_repack advisor\",\"tags\":[\"analytics\",\"bloat-demo\"]}"
+
+ensure_saved_statement() {
+  local target_id="$1" name="$2" payload="$3"
+  api_expect "200" GET "/query-targets/${target_id}/saved-statements"
+  local exists
+  exists="$(printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; name=sys.argv[1]; items=json.load(sys.stdin).get("items",[]); print("1" if any(s.get("name")==name for s in items) else "")' "$name")"
+  if [ -n "${exists}" ]; then
+    return 0
+  fi
+  api_expect "200,201" POST "/query-targets/${target_id}/saved-statements" "$payload"
+}
+
+ensure_saved_statement "${RES_MYSQL_SHOP}" "Recent Paid Orders" '{"name":"Recent Paid Orders","statement":"SELECT o.order_no, c.customer_code, c.email, o.status, o.total_cents FROM orders o JOIN customers c ON c.id = o.customer_id ORDER BY o.id DESC LIMIT 20","scope":"shared_template"}'
+ensure_saved_statement "${RES_PG_ANALYTICS}" "Orders by Region and Status" '{"name":"Orders by Region and Status","statement":"SELECT region, status, COUNT(*) AS order_count, SUM(amount_cents) AS gross_cents FROM public.orders GROUP BY region, status ORDER BY order_count DESC","scope":"shared_template","database":"analytics_demo","schema":"public"}'
+ensure_saved_statement "${RES_TIDB_LEDGER}" "Ledger Account Balances" '{"name":"Ledger Account Balances","statement":"SELECT account_code, account_type, currency, balance_cents FROM accounts ORDER BY id","scope":"shared_template"}'
+
+# Pending temporary disclosure reveal request submitted by dev@company.local
+api_expect "200,201,409" POST /query-access-requests "{\"kind\":\"disclosure_reveal\",\"targetResourceId\":${RES_MYSQL_SHOP},\"databaseName\":\"shop_demo\",\"objectName\":\"customers\",\"columnName\":\"email\",\"reason\":\"Investigating customer billing notification mismatch in staging\",\"requestedDurationMinutes\":60}" "${DEV_TOKEN}"
+
+# Pending SQL change request submitted by dev@company.local (idempotent by title)
+CHANGE_TITLE="Add orders.discount_cents to Shop Demo Staging"
+api_expect "200" GET "/changes?q=discount_cents" "" "${DEV_TOKEN}"
+EXISTING_CHANGE="$(printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; title=sys.argv[1]; items=json.load(sys.stdin).get("items",[]); print(next((str(c["id"]) for c in items if c.get("title")==title), ""))' "${CHANGE_TITLE}")"
+if [ -z "${EXISTING_CHANGE}" ]; then
+  api_expect "200,201" POST /changes "{\"title\":\"${CHANGE_TITLE}\",\"description\":\"Reconcile staging schema drift discovered via ControlHub Schema Diff\",\"changeType\":\"database_ddl\",\"executionKind\":\"manual\",\"riskLevel\":\"medium\",\"resourceId\":${RES_MYSQL_STG},\"scopeEnvironmentId\":${DEV_ENV_ID},\"scopeOwnerId\":${OWNER_ID},\"rollbackPlan\":\"ALTER TABLE shop_demo_staging.orders DROP COLUMN discount_cents;\"}" "${DEV_TOKEN}"
+  CHANGE_ID="$(printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+  api_expect "200,201" POST "/changes/${CHANGE_ID}/submit" '{}' "${DEV_TOKEN}"
+fi
+
+# Demo incident for PostgreSQL bloat alert (measured dynamically from live PG Advisor)
+INCIDENT_TITLE="Analytics Demo PG 16 orders table dead-tuple ratio at ${PG_BLOAT_PCT}%"
+api_expect "200" GET "/incidents?resourceId=${RES_PG_ANALYTICS}"
+EXISTING_INCIDENT="$(printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; items=json.load(sys.stdin).get("items",[]); print(next((str(i["id"]) for i in items if "Analytics Demo PG 16 orders table dead-tuple ratio" in i.get("title","")), ""))')"
+if [ -z "${EXISTING_INCIDENT}" ]; then
+  INCIDENT_PAYLOAD="$(python3 -c 'import json,sys; print(json.dumps({"title":sys.argv[1],"summary":sys.argv[2],"severity":"p2","resourceId":int(sys.argv[3]),"environmentId":int(sys.argv[4])}))' \
+    "${INCIDENT_TITLE}" \
+    "Autovacuum paused on public.orders (live dead-tuple ratio ${PG_BLOAT_PCT}%, repackEligible=${PG_REPACK_ELIGIBLE}); review PG Maintenance Advisor and schedule controlled pg_repack." \
+    "${RES_PG_ANALYTICS}" \
+    "${STAGING_ENV_ID}")"
+  api_expect "200,201" POST /incidents "${INCIDENT_PAYLOAD}"
+fi
+
+# Built-in HA schedules
+api_expect "200,201,409" POST /ops/schedules '{"name":"Demo DB Diagnostics Sweep","description":"Periodic snapshot collection across demo MySQL & PostgreSQL targets","jobKind":"db_diagnostics_sweep","cronExpr":"*/15 * * * *","timezone":"UTC","enabled":true,"isGlobal":true,"configJson":{}}'
+api_expect "200,201,409" POST /ops/schedules '{"name":"Demo Daily DB Health Digest","description":"Daily summary of DB health, slow queries, open incidents, and pending approvals","jobKind":"db_health_digest","cronExpr":"0 9 * * *","timezone":"UTC","enabled":true,"isGlobal":true,"configJson":{"topLimit":5}}'
+
+# Demo Team & On-Call Schedule
+api_expect "200,201,409" POST /admin/teams '{"slug":"platform-core","name":"Platform Core","description":"Demo SRE & DBA on-call team"}'
+if [ "${API_RESP_STATUS}" = "200" ] || [ "${API_RESP_STATUS}" = "201" ]; then
+  TEAM_ID="$(printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+else
+  api_expect "200" GET /teams
+  TEAM_ID="$(printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; items=json.load(sys.stdin).get("items",[]); print(next((str(t["id"]) for t in items if t.get("slug")=="platform-core"), ""))')"
+fi
+if [ -z "${TEAM_ID}" ]; then
+  echo "Error: unable to resolve demo team ID for platform-core." >&2
+  exit 1
+fi
+api_expect "200,201" PUT "/admin/teams/${TEAM_ID}/members/${ADMIN_USER_ID}" '{"role":"lead"}'
+api_expect "200,201" PUT "/admin/teams/${TEAM_ID}/members/${DEV_USER_ID}" '{"role":"member"}'
+
+api_expect "200" GET "/oncall/schedules?teamId=${TEAM_ID}"
+EXISTING_ONCALL="$(printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; items=json.load(sys.stdin).get("items",[]); print(next((str(s["id"]) for s in items if s.get("name")=="Platform Primary On-Call"), ""))')"
+if [ -z "${EXISTING_ONCALL}" ]; then
+  api_expect "200,201" POST /oncall/schedules "{\"teamId\":${TEAM_ID},\"name\":\"Platform Primary On-Call\",\"timezone\":\"UTC\",\"rotationStartDate\":\"2026-12-01\",\"handoffTime\":\"09:00\",\"shiftLengthDays\":7,\"active\":true,\"memberUserIds\":[${ADMIN_USER_ID},${DEV_USER_ID}]}"
+fi
+
+# ------------------------------------------------------------------------------
+# 6. Verify final seeded workspace state before declaring Ready
+# ------------------------------------------------------------------------------
+log "Verifying final seeded workspace counts via GET /admin/onboarding/summary..."
+api_expect "200" GET /admin/onboarding/summary
+printf '%s' "${API_RESP_BODY}" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assets = d.get("assets", {})
+integrations = d.get("integrations", {})
+checks = [
+    ("assets.totalActiveResources", assets.get("totalActiveResources", 0), 10),
+    ("assets.activeDatabaseInstances", assets.get("activeDatabaseInstances", 0), 7),
+    ("assets.readySqlQueryTargets", assets.get("readySqlQueryTargets", 0), 4),
+    ("assets.managedWorkbookEngines", assets.get("managedWorkbookEngines", 0), 3),
+    ("assets.enabledDiagnosticTargets", assets.get("enabledDiagnosticTargets", 0), 2),
+    ("integrations.activeSchedules", integrations.get("activeSchedules", 0), 2),
+]
+failed = [f"{k}={got} (< {want})" for k, got, want in checks if got < want]
+if failed:
+    sys.exit("Seed verification failed: " + ", ".join(failed))
+'
+
+for target_id in "${RES_MYSQL_SHOP}" "${RES_PG_ANALYTICS}" "${RES_TIDB_LEDGER}"; do
+  api_expect "200" GET "/query-targets/${target_id}/saved-statements"
+  printf '%s' "${API_RESP_BODY}" | python3 -c '
+import json, sys
+items = json.load(sys.stdin).get("items", [])
+if not any(s.get("scope") == "shared_template" for s in items):
+    sys.exit(f"missing shared_template saved statement for target {sys.argv[1]}")
+' "${target_id}"
+done
+
+api_expect "200" GET "/oncall/schedules?teamId=${TEAM_ID}"
+printf '%s' "${API_RESP_BODY}" | python3 -c '
+import json, sys
+items = json.load(sys.stdin).get("items", [])
+if not any(s.get("name") == "Platform Primary On-Call" for s in items):
+    sys.exit("missing Platform Primary On-Call schedule after seed")
+'
+
+cat <<SUMMARY
+
+================================================================================
+ ControlHub v1.20.0 — 6-Engine Local Playground Ready! (DEMO ONLY)
+================================================================================
+ Console URL:   http://localhost:${CONTROLHUB_PORT}
+ Admin login:   ${ADMIN_EMAIL}  /  ${ADMIN_PASSWORD}
+ Dev login:     ${DEV_EMAIL}    /  ${DEV_PASSWORD}
+
+ Live Seeded Targets (7):
+   1. Shop Demo MySQL              (MySQL 8.0, shop_demo, Diagnostics + PII)
+   2. Shop Demo MySQL Staging      (MySQL 8.0, shop_demo_staging, Schema Diff drift)
+   3. Analytics Demo PG 16         (PostgreSQL 16, pg_stat_statements, ${PG_BLOAT_PCT}% bloat, repackEligible=${PG_REPACK_ELIGIBLE})
+   4. Ledger Demo TiDB 8.5         (TiDB 8.5 unistore, ledger_demo)
+   5. Cache Demo Redis 8           (Redis 8.10.3 TLS + ACL ch_ro)
+   6. Catalog Demo MongoDB 8       (MongoDB 8.0.38 TLS + indexed collections)
+   7. Telemetry Demo ClickHouse 26 (ClickHouse 26.8 TLS 9440 + budgeted ch_ro)
+
+ Tear down (from deploy/demo):
+   docker compose down -v && rm -rf .demo-state
+================================================================================
+SUMMARY

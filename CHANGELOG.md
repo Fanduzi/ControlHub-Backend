@@ -4,6 +4,20 @@ All notable changes to ControlHub Backend are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.20.0] - 2026-12-22
+
+### Added
+- **Admin Workspace Onboarding Summary (`GET /admin/onboarding/summary`)**:
+  - Added fresh administrator operator-session-only `GET /admin/onboarding/summary` (`Cache-Control: no-store`; machine credentials rejected with `403 machine_scope_denied`, unauthenticated/stale sessions `401`, non-admin `403`), wired cleanly via `OnboardingSummaryRepository` (`internal/repository/mysql/onboarding_summary_repository.go`), consumer-owned `OnboardingSummaryStore` + `OnboardingSummaryService` (`internal/service/onboarding_summary_service.go`), `handleGetOnboardingSummary` (`internal/api/onboarding_summary_handler.go`), and `serverboot.Build`.
+  - Returns strictly non-secret `serverVersion`, `environmentMode` (`production` | `nonproduction`), 7 boolean `runtimeFlags` (`pgHttpEntries`, `metricsEnabled`, `deploymentInvestigation`, `builtinScheduler`, `personalQueryTokens`, `catalogCollectorConfigured`, `oidcConfigured`), and integer aggregate counts across active CMDB `assets` (partitioned deterministically by `byOrigin`: `manual`, `k8s`, `cloud`, `host`, `git`, `other`, plus `activeDatabaseInstances`, `readySqlQueryTargets`, `managedWorkbookEngines`, `enabledDiagnosticTargets`) and active `integrations` (`activeAlertIntegrations`, `activeImCallbacks`, `activeWebhooks`, `activeDdlRunners`, `activeMachinePrincipals`, `activeSchedules`). Zero secrets, DSNs, URLs with credentials, or hostnames are ever exposed.
+- **Turnkey 6-Engine Local Playground (`deploy/demo/`)**:
+  - Added local-evaluation-only `deploy/demo/docker-compose.yml`, `deploy/demo/seed.sh`, and `deploy/demo/README.md` running ControlHub (`v1.20.0` on port `18780`), metadata MySQL 8.0, and all 6 real database engines (MySQL 8.0 primary + deliberately drifted staging for live Schema Diff, PostgreSQL 16 with `pg_stat_statements` + dead-tuple bloat + unused index + PII columns, TiDB 8.5 unistore, Redis 8 with local TLS + least-privilege ACL, MongoDB 8 with local TLS + indexed collections, and ClickHouse 26 with native TLS + budgeted read-only profile).
+  - `deploy/demo/seed.sh` generates ephemeral local TLS certs under `./.demo-state/` (gitignored), seeds realistic schemas/rows across all 6 engines, and wires 7 live targets, Vault credentials, DB-managed workbook engines, disclosure policies, dictionary notes, saved queries, 2 operator accounts (`admin@company.local` & `dev@company.local`), pending approvals, incidents, schedules, on-call rotation, and dependency topology.
+- **Open-Source Documentation Refresh & Day-1 Enterprise Adoption Guide**:
+  - Added [`docs/company-onboarding.md`](docs/company-onboarding.md) covering Day-1 production deployment, OIDC/RBAC/MFA/KMS governance, automated CMDB discovery (`collect k8s` minimal RBAC + CronJob YAML, `collect cloud`, `collect host`, `controlhub-catalog-sync`), 6-engine database onboarding + diagnostics + PII discovery + `controlhub-ddl-runner`, Prometheus/Alertmanager/IM observability, and local BYOA AI rollout (`agent-bridge` + 36-tool `controlhub-mcp`).
+  - Refreshed root `README.md` capability tables, quickstart commands, and deployment links to `v1.20.0`.
+- **Zero-Migration Release Packaging (`1.20.0`)**: Zero new SQL migrations (`schemaVersion` remains `72`); updated OpenAPI (`1.20.0`, zero new error codes; `214` total), Helm chart, Compose, systemd, `opscli`, `ddl-runner`, `webhook`/`scheduler`, `netprobe`, and `agentbridge` release pins to `1.20.0` with zero new `go.mod` dependencies.
+
 ## [1.19.0] - 2026-12-17
 
 ### Added

@@ -126,6 +126,41 @@ func TestAuthenticatedActorRejectsInvalidBearerToken(t *testing.T) {
 	assertGeneric401Body(t, rec)
 }
 
+// TestAuthenticatedActorRejectsMachineTokenCaseInsensitiveScheme proves that
+// machine credentials (`chmp_*`) presented with lowercase or mixed-case Bearer
+// schemes return 403 machine_scope_denied consistently without falling through
+// to JWT verification and returning 401.
+func TestAuthenticatedActorRejectsMachineTokenCaseInsensitiveScheme(t *testing.T) {
+	svc := newMiddlewareAuthService("test-secret")
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	cfg := QueryExecutionAuthConfig{Clock: fixedClock(now)}
+
+	for _, header := range []string{
+		"Bearer chmp_case.secret",
+		"bearer chmp_case.secret",
+		"BEARER chmp_case.secret",
+		"bearer   chmp_case.secret",
+	} {
+		t.Run(header, func(t *testing.T) {
+			spy := &spyEmitter{}
+			h := requireFreshQueryActor(svc, cfg, spy)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Error("handler must not run for chmp_ machine token")
+			}))
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/admin/onboarding/summary", nil)
+			req.Header.Set("Authorization", header)
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `"machine_scope_denied"`) {
+				t.Fatalf("status = %d body=%s, want 403 machine_scope_denied", rec.Code, rec.Body.String())
+			}
+			if len(spy.events) != 0 {
+				t.Fatalf("emitted auth.bearer events = %d, want 0 for machine scope denial", len(spy.events))
+			}
+		})
+	}
+}
+
 func TestAuthenticatedActorStoresActorInContext(t *testing.T) {
 	svc := newMiddlewareAuthService("test-secret")
 	now := time.Date(2026, 6, 21, 8, 0, 0, 0, time.UTC)

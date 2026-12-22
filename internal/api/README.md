@@ -192,3 +192,6 @@ If routes, handlers, or Dependencies struct change, update this file and root RE
 
 ## v1.12.0 Governed Asynchronous Data Export Tickets
 - `data_export_handlers.go` serves fresh human operator-session-only `GET/POST /data-exports`, `GET /data-exports/{id}`, `POST /data-exports/{id}/{approve,reject,cancel,revoke}`, and requester-only binary ZIP `GET /data-exports/{id}/download`, enforcing strict JSON decoding, `Cache-Control: no-store`, admin-only approval/rejection, non-viewer write guards, and `application/zip` + `X-ControlHub-Export-SHA256` download headers.
+
+## v1.20.0 Admin Onboarding Summary
+- `onboarding_summary_handler.go` serves fresh administrator operator-session-only `GET /admin/onboarding/summary` (`Cache-Control: no-store`; machine credentials rejected with `403 machine_scope_denied`), returning strictly non-secret server version, environment mode, boolean runtime capability flags, and integer asset/integration aggregate counts via `Dependencies.OnboardingSummaryService`.
