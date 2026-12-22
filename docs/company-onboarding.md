@@ -50,7 +50,7 @@ docker compose exec controlhub /controlhub doctor --json
 
 ### Option B: Kubernetes OCI Helm Chart (`1.20.0`)
 
-First create the `controlhub-secrets` Kubernetes Secret containing `DATABASE_DSN`, `JWT_SECRET`, `CONTROLHUB_BFF_SESSION_KEY`, `CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY`, and optional `CONTROLHUB_METRICS_TOKEN` / `CONTROLHUB_OIDC_CLIENT_SECRET` (see [`charts/controlhub/README.md`](../charts/controlhub/README.md)), then install:
+First create the `controlhub-secrets` Kubernetes Secret containing `DATABASE_DSN`, `JWT_SECRET`, `CONTROLHUB_BFF_SESSION_KEY`, `CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY`, **required `CONTROLHUB_METRICS_TOKEN`** (when `metrics.enabled=true`, leaving `CONTROLHUB_METRICS_TOKEN` unset skips bearer authentication on `/metrics`), and optional `CONTROLHUB_OIDC_CLIENT_SECRET` (see [`charts/controlhub/README.md`](../charts/controlhub/README.md)), then install:
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
@@ -60,8 +60,11 @@ helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
   --set env.CONTROLHUB_ENVIRONMENT=production \
   --set env.CONTROLHUB_BFF_CONSOLE_ORIGIN=https://controlhub.example.com \
   --set env.CONTROLHUB_PG_HTTP_ENTRIES=on \
-  --set env.CONTROLHUB_METRICS_ENABLED=on
+  --set metrics.enabled=true \
+  --set metrics.serviceMonitor.bearerTokenSecret.name=controlhub-secrets
 ```
+
+> **Ingress & `/metrics` exposure**: The chart's default `ingress` (disabled by default; `path: /`, `pathType: Prefix` when enabled) forwards `/metrics` to the ControlHub service unless you explicitly block `/metrics` at your Ingress controller or WAF. Always populate `CONTROLHUB_METRICS_TOKEN` in `controlhub-secrets` when `metrics.enabled=true` (never use `env.CONTROLHUB_METRICS_ENABLED`, which duplicates the chart's `metrics.enabled` env entry), or set `--set metrics.enabled=false` if you do not scrape `/metrics`.
 
 Verify the Helm pre-upgrade migration hook succeeded and run `controlhub doctor`:
 
@@ -71,22 +74,46 @@ kubectl -n controlhub exec deploy/controlhub -- /controlhub doctor --json
 
 ### Option C: Hardened Linux VM (`deploy/systemd/`)
 
+Follow the same user/database/env provisioning sequence as [`deploy/systemd/README.md`](../deploy/systemd/README.md):
+
 ```bash
 VERSION="v1.20.0"
 gh attestation verify "controlhub_${VERSION}_linux_amd64.tar.gz" --repo Fanduzi/ControlHub-Backend
 tar -xzf "controlhub_${VERSION}_linux_amd64.tar.gz" controlhub
 sudo install -o root -g root -m 0755 controlhub /usr/local/bin/controlhub
 
-/usr/local/bin/controlhub init --mode systemd --out /etc/controlhub \
-  --console-origin https://controlhub.example.com
-set -a && source /etc/controlhub/controlhub.env && set +a
-/usr/local/bin/controlhub migrate up
-BOOTSTRAP_ADMIN_EMAIL="admin@example.com" BOOTSTRAP_ADMIN_PASSWORD="<strong-password>" \
+# 1. Create dedicated unprivileged system user and directories
+sudo useradd --system --home-dir /var/lib/controlhub --shell /usr/sbin/nologin controlhub
+sudo install -d -o controlhub -g controlhub -m 0750 /etc/controlhub /var/lib/controlhub
+
+# 2. Provision MySQL 8.0+ database & user before generating the env file:
+#    CREATE DATABASE controlhub CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+#    CREATE USER 'controlhub'@'127.0.0.1' IDENTIFIED BY '<strong-mysql-password>';
+#    GRANT ALL PRIVILEGES ON controlhub.* TO 'controlhub'@'127.0.0.1';
+#    FLUSH PRIVILEGES;
+
+# 3. Generate 0600 secrets + systemd unit with the matching --dsn, then install with strict ownership
+TMP_INIT="$(mktemp -d)"
+/usr/local/bin/controlhub init --mode systemd --out "$TMP_INIT" \
+  --console-origin https://controlhub.example.com \
+  --dsn 'controlhub:<strong-mysql-password>@tcp(127.0.0.1:3306)/controlhub?parseTime=true&charset=utf8mb4'
+sudo install -o controlhub -g controlhub -m 0600 "$TMP_INIT/controlhub.env" /etc/controlhub/controlhub.env
+sudo install -o root -g root -m 0644 "$TMP_INIT/controlhub.service" /etc/systemd/system/controlhub.service
+rm -rf "$TMP_INIT"
+
+# 4. Source /etc/controlhub/controlhub.env as user controlhub for migrate, bootstrap, and doctor
+sudo -u controlhub sh -c 'set -a && . /etc/controlhub/controlhub.env && set +a && /usr/local/bin/controlhub migrate up'
+sudo -u controlhub sh -c '
+  set -a && . /etc/controlhub/controlhub.env && set +a
+  BOOTSTRAP_ADMIN_EMAIL="admin@example.com" \
+  BOOTSTRAP_ADMIN_PASSWORD="<strong-password>" \
   /usr/local/bin/controlhub bootstrap-admin
-/usr/local/bin/controlhub doctor --json
+'
+sudo -u controlhub sh -c 'set -a && . /etc/controlhub/controlhub.env && set +a && /usr/local/bin/controlhub doctor --json'
+sudo systemctl daemon-reload && sudo systemctl enable --now controlhub.service
 ```
 
-See [`deploy/systemd/README.md`](../deploy/systemd/README.md) for the systemd unit installation and Caddy/Nginx reverse proxy setup.
+See [`deploy/systemd/README.md`](../deploy/systemd/README.md) for Caddy/Nginx reverse proxy setup and single-binary upgrades.
 
 ---
 
@@ -298,8 +325,23 @@ ControlHub enforces **fail-closed column disclosure**: unconfigured columns are 
 
 For large-table MySQL `gh-ost` online schema migrations, `binlogviz` flashback rollbacks, and PostgreSQL `pg_repack` bloat reclamation:
 
-1. Register a runner under **Settings → DB Execution → DDL Runners** (`POST /admin/db-ddl-runners`) scoped to explicit target `resourceIds` and `allowedModes` (`mysql_ghost`, `binlogviz_flashback`, `pg_repack`), and copy its one-time `chdr_` token.
-2. Run `ghcr.io/fanduzi/controlhub-ddl-runner:v1.20.0` (via `deploy/compose --profile ddl-runner` or Helm `ddlRunner.enabled=true`):
+1. Register a runner under **Settings → DB Execution → DDL Runners** (`POST /admin/db-ddl-runners`) scoped to explicit target `allowedResourceIds` and `allowedModes` (`mysql_ghost`, `binlogviz_flashback`, `pg_repack`), and copy its one-time `chdr_` token.
+2. For MySQL `gh-ost` and `binlogviz_flashback`, deploy the stock `ghcr.io/fanduzi/controlhub-ddl-runner:v1.20.0` image via `deploy/compose --profile ddl-runner` or Helm with a dedicated runner token Secret (never inside `existingSecret`):
+
+```bash
+kubectl create secret generic controlhub-ddl-runner-secret \
+  --namespace controlhub \
+  --from-literal=CONTROLHUB_DDL_RUNNER_TOKEN='chdr_<64-hex>'
+
+helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
+  --version 1.20.0 \
+  --namespace controlhub \
+  --set existingSecret=controlhub-secrets \
+  --set ddlRunner.enabled=true \
+  --set ddlRunner.tokenSecretName=controlhub-ddl-runner-secret
+```
+
+3. **PostgreSQL `pg_repack` binary requirement**: The stock `Dockerfile.ddl-runner` image bundles `gh-ost` and `binlogviz` only and intentionally omits `pg_repack` because the `pg_repack` client binary must match the target PostgreSQL server major version (PG 14–17). To run `pg_repack` jobs, build a custom runner image containing the version-matched `pg_repack` client or run `controlhub-ddl-runner` directly on a Linux host with `pg_repack` installed, and verify the runner heartbeat reports a non-empty `pg_repack` version before assigning `pg_repack` jobs:
 
 ```bash
 CONTROLHUB_URL="https://controlhub.example.com" \
@@ -316,7 +358,7 @@ CONTROLHUB_DDL_RUNNER_TOKEN="chdr_..." \
 
 ### 1. Prometheus `/metrics` & Pre-Built Grafana Dashboard
 
-- Enable `CONTROLHUB_METRICS_ENABLED=on` + `CONTROLHUB_METRICS_TOKEN=<secret>` for zero-DB-scrape exposition at `GET /metrics` (never expose `/metrics` publicly; Caddy and Ingress block external access by default).
+- Enable `CONTROLHUB_METRICS_ENABLED=on` + a non-empty `CONTROLHUB_METRICS_TOKEN=<secret>` for zero-DB-scrape exposition at `GET /metrics` (an empty `CONTROLHUB_METRICS_TOKEN` skips bearer authentication). Never expose `/metrics` publicly: `deploy/compose/Caddyfile` explicitly blocks external `/metrics` requests with `403`, whereas the Helm chart's default `Ingress` (`/` `Prefix`) routes `/metrics` to the ControlHub API unless explicitly denied at your Ingress controller or WAF.
 - Import `deploy/observability/prometheus-rules.yml` (or `prometheus-alerts.yaml` for PrometheusRule CRD) and `deploy/observability/grafana-dashboard.json` (`deploy/compose --profile observability` auto-provisions both).
 
 ### 2. Alertmanager Inbound Webhooks & Incidents
@@ -341,7 +383,7 @@ Create a CI/CD webhook channel (`POST /admin/ci-integrations`) for GitHub Action
 
 ### 4. Feishu / DingTalk / WeCom / Slack Webhooks, Interactive Approvals & Daily Digest
 
-- **Outbound Governance Webhooks**: Add Slack, Feishu, DingTalk, or WeCom channels under **Settings → Webhooks** (`POST /admin/webhooks`) subscribing to `incident.triggered`, `change.submitted`, `query_access.submitted`, `data_export.submitted`, and `db.health_digest`.
+- **Outbound Governance Webhooks**: Add Slack, Feishu, DingTalk, or WeCom channels under **Settings → Webhooks** (`POST /admin/webhooks`) subscribing to `incident.triggered`, `change.submitted`, `query_access_request.submitted`, `data_export.submitted`, and `db.health_digest`.
 - **Interactive Approval Cards (Non-Prod Closed Loop)**: Register a signed inbound callback channel (`POST /admin/im-callbacks` with mandatory `expectedTenantId`) and map verified operators (`POST /admin/im-identities`). Non-production low/medium approvals can be approved directly from Feishu/DingTalk/WeCom/Slack cards; production, global, and high/critical requests remain strictly Console + MFA only.
 - **Daily DB Health Digest**: Create a built-in HA schedule (`POST /ops/schedules` with `jobKind: "db_health_digest"`, e.g. `0 9 * * *` in your team's IANA timezone) to push daily DB health, top slow SQL, open incidents, and pending approvals to your DBA channel.
 
@@ -354,6 +396,6 @@ ControlHub **never hosts LLMs on the server** and **never exposes database crede
 1. **Enable Personal Tokens** (for non-production AI query & SRE workflows): Set `CONTROLHUB_PERSONAL_QUERY_TOKENS=on` on the ControlHub server (administrators can also self-host bridge/MCP binaries from `CONTROLHUB_AGENT_BRIDGE_BIN_DIR` for air-gapped environments).
 2. **Developer One-Click Install**: Each developer opens **AI Assistant → Connect Local Bridge** in the Console and runs the generated installer (`GET /agent-bridge/install.sh` on macOS/Linux or `GET /agent-bridge/install.ps1` on Windows), which co-installs `controlhub-agent-bridge` and `controlhub-mcp` as a loopback-only (`127.0.0.1:4318`) user daemon.
 3. **Scoped Personal Token**: Developers mint a short-lived personal `chmp_` token under **Profile → Personal Tokens** (`POST /me/machine-principals`, max 90 days) with only the scopes they need (`inventory:read`, `relations:read`, `governed-select`, `investigations:read`, `investigations:draft`, `ops:read`, `postmortem:draft`, `sql_change:draft`, `query_access:request`) and configure MCP live via the Console pairing dialog (`POST /v1/mcp/configure`).
-4. **Enforced Guardrails**: Every MCP tool call is authenticated as the developer's personal principal, bounded by per-owner call/row budgets, blocked on production SQL execution, strictly redacted on masked/unconfigured columns, and recorded in immutable `audit_events` + `GET /me/ai-query-executions`.
+4. **Enforced Guardrails**: Every MCP tool call is authenticated as the developer's personal principal, bounded by per-owner call/row budgets, blocked on production SQL execution, and strictly redacted on masked/unconfigured columns. Terminal personal SQL/workbook query executions appear in `GET /me/ai-query-executions`, while non-query governance operations (such as change drafts, access requests, or postmortem drafts) are recorded in operation-specific audit events (`/audits`); read-only inventory reads such as `list_resources` do not create query execution records.
 
 See [`docs/byoa-agent-bridge.md`](byoa-agent-bridge.md) and [`docs/personal-query-mcp.md`](personal-query-mcp.md) for detailed configuration and troubleshooting.

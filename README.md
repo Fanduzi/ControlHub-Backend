@@ -10,7 +10,7 @@ ControlHub ships as a single static pure-Go binary (`CGO_ENABLED=0`) and non-roo
 | --- | --- |
 | **Zero-Trust 6-Engine Query Workbench** | Governed read-only execution, Explain, schema autocomplete, selection statistics, column-level disclosure masking with provenance & time-boxed **Temporary Plaintext Reveal Grants** (`15m–4h`), multi-replica active-query monitoring & cross-replica Kill Query, governed asynchronous ZIP data export tickets, saved templates & team SQL snippets, and atomic history/audit across **MySQL, TiDB, PostgreSQL (14–17)**, **ClickHouse** (local & remote TLS, worksheet SQL, `IN`/`IS NULL`/aggregations, daily counts), **Redis** (TLS + ACL `GET`/`HGET`/`TYPE`/`TTL`/`SCAN`/`LRANGE`/bounded `HSCAN`+`SSCAN`/`ZRANGE`/redacted `SLOWLOG GET`), and **MongoDB** (TLS + index-gated `find` & bounded `aggregate`). |
 | **Data Dictionary, ER Diagram, Schema Diff & PII Discovery** | Global Data Dictionary search (`GET /schema-catalog/search`) with team business notes, tags, and personal favorite tables; live MySQL/TiDB & PostgreSQL database-wide ER diagrams with physical FK + inferred `*_id` edges and dialect-quoted JOIN snippets; cross-target **Schema Diff** with GitHub-style DDL snapshots & combined repair `ALTER` generation; and dictionary-enriched **PII Auto-Discovery** with one-click bulk `masked_no_copy` tightening. |
-| **Governed SQL Changes, Pull-Runner DDL & GitOps Rollouts** | Configurable per-environment **23-rule SQL Audit Engine** (`default`/`dev_relaxed`/`staging_standard`/`prod_strict`) + live two-tier read-only impact prechecks; managed SQL execution engine (bounded single-tx & batched throttled DML, MySQL `INSTANT`/`INPLACE`, PG `CONCURRENTLY`/two-phase constraints, TiDB native DDL) + pull-mode `controlhub-ddl-runner` (**`gh-ost`**, **`binlogviz flashback`**, and **`pg_repack`**); GitOps SQL PR intake (`github_actions`/`gitlab_ci`/`argocd`/`generic`) and progressive multi-stage **SQL Rollout Pipelines** with canary gates & production Step-Up TOTP. |
+| **Governed SQL Changes, Pull-Runner DDL & GitOps Rollouts** | Configurable per-environment **23-rule SQL Audit Engine** (`default`/`dev_relaxed`/`staging_standard`/`prod_strict`) + live two-tier read-only impact prechecks; managed SQL execution engine (bounded single-tx & batched throttled DML, MySQL `INSTANT`/`INPLACE`, PG `CONCURRENTLY`/two-phase constraints, TiDB native DDL) + pull-mode `controlhub-ddl-runner` (**`gh-ost`**, **`binlogviz flashback`**, and **`pg_repack`**); GitOps SQL PR intake (`github_actions`/`gitlab_ci`/`generic`) and progressive multi-stage **SQL Rollout Pipelines** with canary gates & production Step-Up TOTP. |
 | **Live DB Diagnostics & Daily Digest** | Isolated least-privilege live diagnostics across MySQL, TiDB, and PostgreSQL (sessions, locks, replication, optional BinlogServer & TiCDC feeds, controlled Step-Up kill remediation), **Top SQL Slow Query Digest** & index-change drafting, **PostgreSQL Maintenance Advisor** (table bloat, autovacuum, unused/missing indexes, **MultiXact wraparound**, per-table freeze age, and **`idle in transaction` depth**), and scheduled **Daily DB Health Digest** (`db_health_digest`). |
 | **Enterprise Auth, Governance & SRE Operations** | Local Argon2id + RFC 6238 TOTP MFA (8 recovery codes, enforceable admin/prod MFA policy, `controlhub reset-mfa`), OIDC/SSO (PKCE `S256` + JWKS + group-to-role & group-to-team sync), `admin`/`editor`/`viewer` + Teams Scoped RBAC, **10-table AES-256-GCM Credential Vault & External Envelope KMS** (`vault_transit`/`aws_kms`/`http_kms`), SOC2/ISO27001 Compliance Posture & signed Evidence Pack ZIP exports, SSRF-protected outbound webhooks & signed **IM Interactive Approval Cards** (Feishu, DingTalk, WeCom, Slack), built-in HA Scheduler, pure-Go TLS Cert Scanner & **Expiry Radar**, authenticated Internal Status Page, On-Call rotations, Escalations, Incidents, Change Freeze/Maintenance Windows, and Governed Runbooks. |
 | **CMDB, Auto-Discovery & Investigations** | Typed CI profiles (8 types), directed topology & blast-radius graph, bulk mutation preview/confirm, built-in read-only discovery collectors (`controlhub collect k8s`, `controlhub collect cloud` AWS/Aliyun/TencentCloud, `controlhub collect host`, `controlhub-catalog-sync`), deployment receipts, Prometheus latency/error-rate investigation runs, and admin Onboarding Hub readiness summary (`GET /admin/onboarding/summary`). |
@@ -88,12 +88,20 @@ cosign verify ghcr.io/fanduzi/controlhub:v1.20.0 \
   --certificate-identity-regexp='^https://github\.com/Fanduzi/ControlHub-Backend/\.github/workflows/release\.yml@' \
   --certificate-oidc-issuer='https://token.actions.githubusercontent.com'
 
-./controlhub init --mode systemd --out ./controlhub-deploy --console-origin https://controlhub.example.com
-DATABASE_DSN="controlhub:controlhub_dev@tcp(127.0.0.1:3306)/controlhub?parseTime=true&charset=utf8mb4" ./controlhub migrate up
-DATABASE_DSN="..." ./controlhub doctor
-DATABASE_DSN="..." BOOTSTRAP_ADMIN_EMAIL="admin@example.com" BOOTSTRAP_ADMIN_PASSWORD="<strong-password>" ./controlhub bootstrap-admin
-./controlhub
+# Provision the MySQL 8.0+ database & user first (see deploy/systemd/README.md), then pass the matching --dsn:
+./controlhub init --mode systemd --out ./controlhub-deploy \
+  --console-origin https://controlhub.example.com \
+  --dsn 'controlhub:<strong-mysql-password>@tcp(127.0.0.1:3306)/controlhub?parseTime=true&charset=utf8mb4'
+
+# Load the generated 0600 env file before running migrations, doctor, bootstrap-admin, and serve:
+set -a && . ./controlhub-deploy/controlhub.env && set +a
+./controlhub migrate up
+./controlhub doctor
+BOOTSTRAP_ADMIN_EMAIL="admin@example.com" BOOTSTRAP_ADMIN_PASSWORD="<strong-password>" ./controlhub bootstrap-admin
+./controlhub serve
 ```
+
+For production Linux hosts, install `/etc/controlhub/controlhub.env` (`0600`, `controlhub:controlhub`) and `/etc/systemd/system/controlhub.service` following [deploy/systemd/README.md](deploy/systemd/README.md).
 
 See [CHANGELOG.md](CHANGELOG.md) for release history, [docs/upgrading.md](docs/upgrading.md) for the GA compatibility policy, zero-downtime rolling upgrades, and emergency recovery (`controlhub doctor`, `controlhub reset-mfa`, `controlhub vault rewrap`, `controlhub audit prune`), [docs/deployment-production.md](docs/deployment-production.md) for full supply-chain verification and read-only health collector usage (`controlhub collect health`), and [docs/production-rollout-pg.md](docs/production-rollout-pg.md) for the human-gated PostgreSQL production rollout runbook.
 

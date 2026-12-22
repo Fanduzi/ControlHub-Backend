@@ -308,7 +308,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 				EnvironmentMode: model.EnvironmentModeNonProduction,
 			},
 			wallClock{},
-		),
+		).WithCredentialResolver(credentialResolver),
 		PersonalTableSchemaService:     queryExecutionSvc,
 		PGLockEvidenceService:          queryExecutionSvc,
 		QueryExecutionService:          queryExecutionSvc,

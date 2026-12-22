@@ -644,6 +644,7 @@ func NewRouter(deps Dependencies) *chi.Mux {
 	}
 	if deps.OnboardingSummaryService != nil {
 		router.Group(func(r chi.Router) {
+			r.Use(setNoStoreCacheControl)
 			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
 			r.Use(requireAdminActor(emitter))
 			r.Get("/admin/onboarding/summary", handleGetOnboardingSummary(deps.OnboardingSummaryService))

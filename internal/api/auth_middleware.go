@@ -203,10 +203,6 @@ func verifyBearer(authService *service.AuthService, emitter service.AuthAuditEmi
 	if len(values) == 1 {
 		header = values[0]
 	}
-	if strings.HasPrefix(header, prefix+"chmp_") {
-		writeMachineCredentialError(w, service.ErrMachineScopeDenied)
-		return nil, false
-	}
 	if header == "" {
 		// Missing Authorization is absence of a credential, not a rejected
 		// supplied credential (ADR 2026-08-15): the same controlled 401 with
@@ -223,6 +219,10 @@ func verifyBearer(authService *service.AuthService, emitter service.AuthAuditEmi
 	if token == "" {
 		emitter.EmitAuthAudit("auth.bearer", "rejected", nil, nil)
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized", controlledUnauthorizedMessage)
+		return nil, false
+	}
+	if strings.HasPrefix(token, "chmp_") {
+		writeMachineCredentialError(w, service.ErrMachineScopeDenied)
 		return nil, false
 	}
 	user, err := authService.VerifyTokenContext(r.Context(), token)

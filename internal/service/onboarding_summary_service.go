@@ -17,6 +17,7 @@ const DefaultOnboardingServerVersion = "v1.20.0"
 // plane database without exposing secrets, DSNs, URLs, or hostnames.
 type OnboardingSummaryStore interface {
 	GetOnboardingAssetSummary(ctx context.Context) (model.OnboardingAssetSummary, error)
+	ListEnabledSQLQueryTargetBindings(ctx context.Context) ([]model.OnboardingSQLTargetBinding, error)
 	GetOnboardingIntegrationSummary(ctx context.Context, nowUTC time.Time) (model.OnboardingIntegrationSummary, error)
 }
 
@@ -31,9 +32,10 @@ type OnboardingSummaryConfig struct {
 // OnboardingSummaryService aggregates non-secret version, runtime capability
 // flags, asset counts, and integration readiness for the admin onboarding hub.
 type OnboardingSummaryService struct {
-	store OnboardingSummaryStore
-	cfg   OnboardingSummaryConfig
-	clock Clock
+	store    OnboardingSummaryStore
+	resolver QueryCredentialResolver
+	cfg      OnboardingSummaryConfig
+	clock    Clock
 }
 
 // NewOnboardingSummaryService constructs an OnboardingSummaryService with
@@ -61,6 +63,17 @@ func NewOnboardingSummaryService(store OnboardingSummaryStore, cfg OnboardingSum
 	}
 }
 
+// WithCredentialResolver attaches the live credential resolver used to verify
+// that enabled SQL query target bindings actually resolve and bind to a valid
+// secret (matching the workbench readiness contract) without disclosing DSNs.
+func (s *OnboardingSummaryService) WithCredentialResolver(resolver QueryCredentialResolver) *OnboardingSummaryService {
+	if s == nil {
+		return nil
+	}
+	s.resolver = resolver
+	return s
+}
+
 // GetSummary returns the non-secret workspace onboarding summary.
 func (s *OnboardingSummaryService) GetSummary(ctx context.Context) (model.OnboardingSummaryResponse, error) {
 	if s == nil || s.store == nil {
@@ -70,6 +83,12 @@ func (s *OnboardingSummaryService) GetSummary(ctx context.Context) (model.Onboar
 	if err != nil {
 		return model.OnboardingSummaryResponse{}, err
 	}
+	readySQLTargets, err := s.countReadySQLQueryTargets(ctx)
+	if err != nil {
+		return model.OnboardingSummaryResponse{}, err
+	}
+	assets.ReadySQLQueryTargets = readySQLTargets
+
 	integrations, err := s.store.GetOnboardingIntegrationSummary(ctx, s.clock.Now().UTC())
 	if err != nil {
 		return model.OnboardingSummaryResponse{}, err
@@ -81,4 +100,36 @@ func (s *OnboardingSummaryService) GetSummary(ctx context.Context) (model.Onboar
 		Assets:          assets,
 		Integrations:    integrations,
 	}, nil
+}
+
+func (s *OnboardingSummaryService) countReadySQLQueryTargets(ctx context.Context) (int, error) {
+	if s.resolver == nil {
+		return 0, nil
+	}
+	bindings, err := s.store.ListEnabledSQLQueryTargetBindings(ctx)
+	if err != nil {
+		return 0, err
+	}
+	readyResourceIDs := make(map[uint64]struct{}, len(bindings))
+	for i := range bindings {
+		b := bindings[i]
+		if b.Target.ResourceID == 0 {
+			continue
+		}
+		if _, already := readyResourceIDs[b.Target.ResourceID]; already {
+			continue
+		}
+		engine := strings.ToLower(strings.TrimSpace(b.Target.ConnectionContext.Engine))
+		if !isCredentialManagedEngine(engine) {
+			continue
+		}
+		if isPGEngine(engine) && !s.cfg.RuntimeFlags.PGHTTPEntries {
+			continue
+		}
+		cred := b.Credential
+		if InspectCredentialRuntime(ctx, s.resolver, b.Target, &cred) == model.QueryCredentialRuntimeSecretResolved {
+			readyResourceIDs[b.Target.ResourceID] = struct{}{}
+		}
+	}
+	return len(readyResourceIDs), nil
 }

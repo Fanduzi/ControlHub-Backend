@@ -172,7 +172,7 @@ services:
       - --tls-key-file
       - /demo-certs/demo-redis.key
       - --tls-ca-cert-file
-      - /demo-certs/ca.crt
+      - /demo-ca/ca.crt
       - --tls-auth-clients
       - "no"
       - --requirepass
@@ -180,11 +180,12 @@ services:
       - --save
       - ""
     volumes:
-      - ./.demo-state/certs:/demo-certs:ro
+      - ./.demo-state/tls/redis:/demo-certs:ro
+      - ./.demo-state/tls/ca.crt:/demo-ca/ca.crt:ro
     networks:
       - demo_net
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli --tls --cacert /demo-certs/ca.crt -p 6379 -a ${DEMO_REDIS_ADMIN_PASSWORD:-demo_redis_admin_only} ping | grep -q PONG"]
+      test: ["CMD-SHELL", "redis-cli --tls --cacert /demo-ca/ca.crt -p 6379 -a ${DEMO_REDIS_ADMIN_PASSWORD:-demo_redis_admin_only} ping | grep -q PONG"]
       interval: 5s
       timeout: 3s
       retries: 20
@@ -204,18 +205,21 @@ services:
       - --tlsCertificateKeyFile
       - /demo-certs/demo-mongo.pem
       - --tlsCAFile
-      - /demo-certs/ca.crt
+      - /demo-ca/ca.crt
       - --tlsAllowConnectionsWithoutCertificates
     environment:
+      # Workaround for MongoDB SERVER-121912 on Docker Desktop LinuxKit 6.19.0-7.0.13 kernels.
+      GLIBC_TUNABLES: "glibc.pthread.rseq=1"
       MONGO_INITDB_ROOT_USERNAME: root
       MONGO_INITDB_ROOT_PASSWORD: "${DEMO_MONGO_ROOT_PASSWORD:-demo_mongo_root_only}"
     volumes:
-      - ./.demo-state/certs:/demo-certs:ro
+      - ./.demo-state/tls/mongo:/demo-certs:ro
+      - ./.demo-state/tls/ca.crt:/demo-ca/ca.crt:ro
       - demo_mongo_data:/data/db
     networks:
       - demo_net
     healthcheck:
-      test: ["CMD-SHELL", "mongosh --quiet --tls --tlsCAFile /demo-certs/ca.crt --host demo-mongo -u root -p ${DEMO_MONGO_ROOT_PASSWORD:-demo_mongo_root_only} --authenticationDatabase admin --eval 'db.adminCommand({ping:1}).ok' | grep -q 1"]
+      test: ["CMD-SHELL", "mongosh --quiet --tls --tlsCAFile /demo-ca/ca.crt --host demo-mongo -u root -p ${DEMO_MONGO_ROOT_PASSWORD:-demo_mongo_root_only} --authenticationDatabase admin --eval 'db.adminCommand({ping:1}).ok' | grep -q 1"]
       interval: 5s
       timeout: 5s
       retries: 25
@@ -232,7 +236,8 @@ services:
       CLICKHOUSE_PASSWORD: "${DEMO_CH_ADMIN_PASSWORD:-demo_ch_admin_only}"
       CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
     volumes:
-      - ./.demo-state/certs:/etc/clickhouse-server/demo-certs:ro
+      - ./.demo-state/tls/clickhouse:/etc/clickhouse-server/demo-certs:ro
+      - ./.demo-state/tls/ca.crt:/etc/clickhouse-server/demo-ca/ca.crt:ro
       - ./.demo-state/clickhouse/tls.xml:/etc/clickhouse-server/config.d/z_demo_tls.xml:ro
       - ./.demo-state/clickhouse/users.xml:/etc/clickhouse-server/users.d/z_demo_users.xml:ro
       - demo_ch_data:/var/lib/clickhouse

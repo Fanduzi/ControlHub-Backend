@@ -117,14 +117,17 @@ func TestOnboardingSummaryHandler_AccessControlHeadersAndPayload(t *testing.T) {
 		}
 	}
 
-	// Unauthenticated -> 401.
+	// Unauthenticated -> 401 with Cache-Control: no-store.
 	anonRec := httptest.NewRecorder()
 	router.ServeHTTP(anonRec, httptest.NewRequest(http.MethodGet, "/admin/onboarding/summary", nil))
 	if anonRec.Code != http.StatusUnauthorized {
 		t.Fatalf("anonymous GET = %d, want 401", anonRec.Code)
 	}
+	if got := anonRec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("anonymous Cache-Control = %q, want no-store", got)
+	}
 
-	// Stale admin (>8h) -> 401.
+	// Stale admin (>8h) -> 401 with Cache-Control: no-store.
 	staleReq := httptest.NewRequest(http.MethodGet, "/admin/onboarding/summary", nil)
 	staleReq.Header.Set("Authorization", "Bearer "+staleAdminToken)
 	staleRec := httptest.NewRecorder()
@@ -132,8 +135,11 @@ func TestOnboardingSummaryHandler_AccessControlHeadersAndPayload(t *testing.T) {
 	if staleRec.Code != http.StatusUnauthorized {
 		t.Fatalf("stale admin GET = %d, want 401", staleRec.Code)
 	}
+	if got := staleRec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("stale admin Cache-Control = %q, want no-store", got)
+	}
 
-	// Non-admin editor & viewer -> 403.
+	// Non-admin editor & viewer -> 403 with Cache-Control: no-store.
 	for name, tok := range map[string]string{"editor": editorToken, "viewer": viewerToken} {
 		nonAdminReq := httptest.NewRequest(http.MethodGet, "/admin/onboarding/summary", nil)
 		nonAdminReq.Header.Set("Authorization", "Bearer "+tok)
@@ -141,6 +147,27 @@ func TestOnboardingSummaryHandler_AccessControlHeadersAndPayload(t *testing.T) {
 		router.ServeHTTP(nonAdminRec, nonAdminReq)
 		if nonAdminRec.Code != http.StatusForbidden {
 			t.Fatalf("%s GET = %d, want 403", name, nonAdminRec.Code)
+		}
+		if got := nonAdminRec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("%s Cache-Control = %q, want no-store", name, got)
+		}
+	}
+
+	// Machine credentials (including lowercase bearer scheme) -> 403 machine_scope_denied with Cache-Control: no-store.
+	for name, authHeader := range map[string]string{
+		"canonical Bearer chmp_": "Bearer chmp_test.secret",
+		"lowercase bearer chmp_": "bearer chmp_test.secret",
+		"uppercase BEARER chmp_": "BEARER chmp_test.secret",
+	} {
+		mReq := httptest.NewRequest(http.MethodGet, "/admin/onboarding/summary", nil)
+		mReq.Header.Set("Authorization", authHeader)
+		mRec := httptest.NewRecorder()
+		router.ServeHTTP(mRec, mReq)
+		if mRec.Code != http.StatusForbidden || !strings.Contains(mRec.Body.String(), `"machine_scope_denied"`) {
+			t.Fatalf("%s GET = %d body=%s, want 403 machine_scope_denied", name, mRec.Code, mRec.Body.String())
+		}
+		if got := mRec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("%s Cache-Control = %q, want no-store", name, got)
 		}
 	}
 

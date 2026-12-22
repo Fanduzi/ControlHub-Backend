@@ -59,3 +59,12 @@ type OnboardingSummaryResponse struct {
 	Assets          OnboardingAssetSummary       `json:"assets"`
 	Integrations    OnboardingIntegrationSummary `json:"integrations"`
 }
+
+// OnboardingSQLTargetBinding pairs an active SQL database_instance target's
+// non-secret connection context with one enabled credential metadata row so
+// OnboardingSummaryService can evaluate workbench readiness without exposing
+// DSNs or secret material.
+type OnboardingSQLTargetBinding struct {
+	Target     QueryTarget
+	Credential QueryCredentialMetadata
+}

@@ -12,7 +12,7 @@ One script (`./seed.sh`) launches ControlHub (`ghcr.io/fanduzi/controlhub:v1.20.
 | --- | --- | --- | --- |
 | 1 | **Shop Demo MySQL** | `mysql:8.0` (`shop_demo`) | Governed SQL queries, masked `email`/`phone` + temporary plaintext reveal request, unconfigured `id_card_no` & annotated `ext_contact_1` for PII Auto-Discovery, live Diagnostics & Top SQL |
 | 2 | **Shop Demo MySQL Staging** | `mysql:8.0` (`shop_demo_staging`) | Deliberately drifted schema (missing `discount_cents` & `idx_orders_status_created`, extra `legacy_coupon_code`) for instant live **Schema Diff** |
-| 3 | **Analytics Demo PG 16** | `postgres:16-alpine` (`analytics_demo`) | `pg_stat_statements`, ~48.2% dead-tuple bloat on `public.orders` (autovacuum paused), unused `idx_orders_unused_promo` index, PII columns, and live **PG Maintenance Advisor** |
+| 3 | **Analytics Demo PG 16** | `postgres:16-alpine` (`analytics_demo`) | `pg_stat_statements`, ~48% dead-tuple bloat (>100k dead tuples on `public.orders`, autovacuum paused, `repackEligible: true`), unused `idx_orders_unused_promo` index, PII columns, and live **PG Maintenance Advisor** |
 | 4 | **Ledger Demo TiDB 8.5** | `pingcap/tidb:v8.5.0` (`--store=unistore`, `ledger_demo`) | Governed read-only SQL queries and Explain over `accounts` & `journal_entries` |
 | 5 | **Cache Demo Redis 8** | `redis:8.10.3-alpine` (ephemeral TLS + ACL `ch_ro`) | DB-managed Redis workbook: `GET demo:order:note:101`, `HGET demo:order:101 status`, `LRANGE demo:order:events 0 9`, `SMEMBERS demo:order:tags`, `ZRANGE demo:order:scores 0 9 WITHSCORES`, `SLOWLOG GET 10` |
 | 6 | **Catalog Demo MongoDB 8** | `mongo:8.0.38` (ephemeral TLS + `mongo_ro`) | DB-managed MongoDB workbook: index-gated `db.orders.find({"status": "paid"})` (with masked `customerEmail`) and bounded `db.orders.aggregate([...])` |
@@ -23,6 +23,7 @@ One script (`./seed.sh`) launches ControlHub (`ghcr.io/fanduzi/controlhub:v1.20.
 - Docker Desktop / Docker Engine with Compose v2 (`docker compose`)
 - `openssl`, `curl`, and `python3`
 - ~4–6 GB free RAM for running all 6 engines simultaneously
+- **LinuxKit `6.19.0`–`7.0.13` / MongoDB `SERVER-121912` compatibility**: `mongo:8.0.38` refuses to boot on Docker Desktop LinuxKit kernels `6.19.0` through `7.0.13` without a glibc rseq tunable (`SERVER-121912`). `deploy/demo/docker-compose.yml` sets `GLIBC_TUNABLES="glibc.pthread.rseq=1"` on `demo-mongo` (verified on `7.0.12-linuxkit`) so the stack starts cleanly out of the box; upgrade Docker Desktop / VM kernel when a newer fixed kernel is available.
 
 ## Start in One Command
 
@@ -44,12 +45,14 @@ Then open **http://localhost:18780** and sign in:
 2. **6-Engine Query Workbench**: Run saved queries across MySQL, PostgreSQL, and TiDB; inspect masked `email`/`phone` cells and approve `dev@company.local`'s pending temporary plaintext reveal request; then switch to **Cache Demo Redis 8**, **Catalog Demo MongoDB 8**, and **Telemetry Demo ClickHouse 26**.
 3. **Schema Diff & Data Dictionary**: Diff **Shop Demo MySQL** against **Shop Demo MySQL Staging** to inspect the missing `discount_cents` column and index; search `"手机号"` or `"bloat"` in Data Dictionary and open the ER Diagram.
 4. **PII Auto-Discovery**: Run PII Discovery on **Shop Demo MySQL** to catch both `id_card_no` (column-name heuristic) and `ext_contact_1` (matched via team Data Dictionary note `"用户手机号备用字段"`) and bulk-apply `masked_no_copy`.
-5. **Live DB Diagnostics & PG Advisor**: Open **Analytics Demo PG 16** diagnostics and **PG Maintenance Advisor** to inspect dead-tuple bloat on `public.orders`, unused index `idx_orders_unused_promo`, and `pg_repack` eligibility.
+5. **Live DB Diagnostics & PG Advisor**: Open **Analytics Demo PG 16** diagnostics and **PG Maintenance Advisor** to inspect live dead-tuple bloat on `public.orders` (>100k dead tuples, `repackEligible: true`, matching the seeded P2 incident), unused index `idx_orders_unused_promo`, and `pg_repack` eligibility.
 6. **Governance & Operations**: Review the pending SQL change request, open P2 bloat incident, built-in HA schedules (`db_diagnostics_sweep` & `db_health_digest`), and `Platform Primary On-Call` rotation.
 
 ## Tear Down
 
+From inside `deploy/demo`:
+
 ```bash
-docker compose -f deploy/demo/docker-compose.yml down -v
-rm -rf deploy/demo/.demo-state
+docker compose down -v
+rm -rf .demo-state
 ```

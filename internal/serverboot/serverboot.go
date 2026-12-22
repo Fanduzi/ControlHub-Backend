@@ -535,7 +535,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			},
 		},
 		RealClock{},
-	)
+	).WithCredentialResolver(credentialResolver)
 
 	return api.Dependencies{
 			RedisWorksheet:                 redisWorksheet,

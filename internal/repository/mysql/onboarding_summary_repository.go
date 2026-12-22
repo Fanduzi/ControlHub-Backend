@@ -22,7 +22,9 @@ func NewOnboardingSummaryRepository(db *sql.DB) *OnboardingSummaryRepository {
 
 // GetOnboardingAssetSummary returns non-archived CMDB resource totals,
 // deterministic origin counts, active database instance count, and enabled
-// SQL query target / managed workbook / diagnostic target counts.
+// managed workbook / diagnostic target counts. ReadySQLQueryTargets is
+// computed by OnboardingSummaryService from ListEnabledSQLQueryTargetBindings
+// using live credential resolution and workbench readiness rules.
 func (r *OnboardingSummaryRepository) GetOnboardingAssetSummary(ctx context.Context) (model.OnboardingAssetSummary, error) {
 	if r == nil || r.db == nil {
 		return model.OnboardingAssetSummary{}, fmt.Errorf("onboarding summary database is unavailable")
@@ -115,10 +117,6 @@ func (r *OnboardingSummaryRepository) GetOnboardingAssetSummary(ctx context.Cont
 
 	if err := r.db.QueryRowContext(ctx, `
 		SELECT
-			(SELECT COUNT(DISTINCT qtc.resource_id)
-			 FROM query_target_credentials qtc
-			 JOIN resources r ON r.id = qtc.resource_id
-			 WHERE qtc.enabled = 1 AND r.archived_at IS NULL),
 			(SELECT COUNT(*)
 			 FROM workbook_engine_configs wec
 			 JOIN resources r ON r.id = wec.resource_id
@@ -128,7 +126,6 @@ func (r *OnboardingSummaryRepository) GetOnboardingAssetSummary(ctx context.Cont
 			 JOIN resources r ON r.id = ddt.resource_id
 			 WHERE ddt.enabled = 1 AND r.archived_at IS NULL)
 	`).Scan(
-		&out.ReadySQLQueryTargets,
 		&out.ManagedWorkbookEngines,
 		&out.EnabledDiagnosticTargets,
 	); err != nil {
@@ -136,6 +133,120 @@ func (r *OnboardingSummaryRepository) GetOnboardingAssetSummary(ctx context.Cont
 	}
 
 	return out, nil
+}
+
+// ListEnabledSQLQueryTargetBindings returns enabled credential metadata rows
+// belonging to active non-archived SQL database_instance targets (MySQL, TiDB,
+// and PostgreSQL) paired with their connection/environment context so the
+// service can evaluate workbench readiness via QueryCredentialResolver.
+func (r *OnboardingSummaryRepository) ListEnabledSQLQueryTargetBindings(ctx context.Context) ([]model.OnboardingSQLTargetBinding, error) {
+	if r == nil || r.db == nil {
+		return nil, fmt.Errorf("onboarding summary database is unavailable")
+	}
+
+	const resolvedEngine = "LOWER(COALESCE(NULLIF(p.engine, ''), r.resource_subtype))"
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT
+			r.id,
+			r.environment_id,
+			r.owner_id,
+			r.name,
+			r.display_name,
+			e.name,
+			e.slug,
+			e.tier,
+			`+resolvedEngine+`,
+			p.host,
+			p.port,
+			qtc.database_name,
+			qtc.default_schema,
+			qtc.engine,
+			qtc.credential_ref,
+			qtc.enabled,
+			qtc.environment_policy
+		FROM query_target_credentials qtc
+		JOIN resources r ON r.id = qtc.resource_id
+		LEFT JOIN resource_profiles_database_instance p ON p.resource_id = r.id
+		LEFT JOIN environments e ON e.id = r.environment_id
+		WHERE qtc.enabled = 1
+		  AND r.archived_at IS NULL
+		  AND r.resource_type = 'database_instance'
+		  AND LOWER(qtc.engine) IN ('mysql', 'tidb', 'postgresql')
+		  AND `+resolvedEngine+` IN ('mysql', 'tidb', 'postgresql')
+		  AND LOWER(qtc.engine) = `+resolvedEngine+`
+		ORDER BY r.id ASC, qtc.database_name ASC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("onboarding summary list enabled sql bindings: %w", err)
+	}
+	defer rows.Close()
+
+	bindings := make([]model.OnboardingSQLTargetBinding, 0)
+	for rows.Next() {
+		var (
+			resID, envID, ownerID          uint64
+			resName, displayName           string
+			envName, envSlug, envTier      sql.NullString
+			engine                         sql.NullString
+			host                           sql.NullString
+			port                           sql.NullInt64
+			dbName, defaultSchema          string
+			credEngine, credRef, envPolicy string
+			enabled                        int
+		)
+		if err := rows.Scan(
+			&resID,
+			&envID,
+			&ownerID,
+			&resName,
+			&displayName,
+			&envName,
+			&envSlug,
+			&envTier,
+			&engine,
+			&host,
+			&port,
+			&dbName,
+			&defaultSchema,
+			&credEngine,
+			&credRef,
+			&enabled,
+			&envPolicy,
+		); err != nil {
+			return nil, fmt.Errorf("onboarding summary scan enabled sql binding: %w", err)
+		}
+		bindings = append(bindings, model.OnboardingSQLTargetBinding{
+			Target: model.QueryTarget{
+				ResourceID:      resID,
+				EnvironmentID:   envID,
+				OwnerID:         ownerID,
+				EnvironmentSlug: envSlug.String,
+				EnvironmentTier: envTier.String,
+				ResourceName:    resName,
+				DisplayName:     displayName,
+				ResourceType:    model.ResourceTypeDatabaseInstance,
+				ConnectionContext: model.QueryTargetConnectionContext{
+					Environment: envName.String,
+					Engine:      engine.String,
+					Host:        host.String,
+					Port:        int(port.Int64),
+				},
+			},
+			Credential: model.QueryCredentialMetadata{
+				ResourceID:        resID,
+				DatabaseName:      dbName,
+				DefaultSchema:     defaultSchema,
+				Engine:            credEngine,
+				CredentialRef:     credRef,
+				Enabled:           enabled != 0,
+				EnvironmentPolicy: model.QueryEnvironmentPolicy(envPolicy),
+			},
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("onboarding summary iterate enabled sql bindings: %w", err)
+	}
+	return bindings, nil
 }
 
 // GetOnboardingIntegrationSummary returns aggregate active counts across alert
@@ -160,7 +271,15 @@ func (r *OnboardingSummaryRepository) GetOnboardingIntegrationSummary(ctx contex
 			 LEFT JOIN users u ON u.id = mp.owner_user_id
 			 WHERE mpc.revoked_at IS NULL
 			   AND mpc.expires_at > ?
-			   AND (mp.owner_user_id IS NULL OR u.is_active = 1)),
+			   AND (
+			     mp.owner_user_id IS NULL
+			     OR (
+			       u.id IS NOT NULL
+			       AND u.is_active = 1
+			       AND mp.owner_authorization_version IS NOT NULL
+			       AND mp.owner_authorization_version = u.authorization_version
+			     )
+			   )),
 			(SELECT COUNT(*) FROM ops_scheduled_jobs WHERE enabled = 1)
 	`, nowUTC.UTC()).Scan(
 		&out.ActiveAlertIntegrations,

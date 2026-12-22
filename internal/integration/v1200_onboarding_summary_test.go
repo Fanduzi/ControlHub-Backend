@@ -58,6 +58,10 @@ func TestV1200OnboardingSummary(t *testing.T) {
 	if _, err := db.Exec(`UPDATE users SET is_active = 0 WHERE id = ?`, disabledOwnerID); err != nil {
 		t.Fatalf("disable owner user: %v", err)
 	}
+	revokedSessionOwnerID := insertAuthzTestUser(t, db, "onboard-revoked-session@example.com", "editor")
+	if _, err := db.Exec(`UPDATE users SET authorization_version = 2 WHERE id = ?`, revokedSessionOwnerID); err != nil {
+		t.Fatalf("bump revoked owner authorization_version: %v", err)
+	}
 
 	var stagingEnvID, ownerID uint64
 	if err := db.QueryRow(`SELECT id FROM environments WHERE slug = 'staging'`).Scan(&stagingEnvID); err != nil {
@@ -68,16 +72,19 @@ func TestV1200OnboardingSummary(t *testing.T) {
 	}
 
 	jwtSecret := authzIntegrationSecret
+	vaultKey := []byte("0123456789abcdef0123456789abcdef")
 	cfg := config.Config{
-		JWTSecret:               jwtSecret,
-		BuildVersion:            "v1.20.0",
-		EnvironmentMode:         model.EnvironmentModeNonProduction,
-		PGHTTPEntries:           true,
-		MetricsEnabled:          true,
-		DeploymentInvestigation: true,
-		PersonalQueryTokens:     true,
-		CatalogCollectorID:      99,
-		OIDCConfigured:          true,
+		JWTSecret:                 jwtSecret,
+		CredentialEncryptionKey:   vaultKey,
+		CredentialEncryptionKeyID: "it-k1",
+		BuildVersion:              "v1.20.0",
+		EnvironmentMode:           model.EnvironmentModeNonProduction,
+		PGHTTPEntries:             true,
+		MetricsEnabled:            true,
+		DeploymentInvestigation:   true,
+		PersonalQueryTokens:       true,
+		CatalogCollectorID:        99,
+		OIDCConfigured:            true,
 		Scheduler: config.SchedulerConfig{
 			Enabled:       true,
 			PollInterval:  10 * time.Second,
@@ -114,22 +121,46 @@ func TestV1200OnboardingSummary(t *testing.T) {
 		return rec
 	}
 
-	// 1. Access control matrix: 401 anonymous, 401 stale admin, 403 editor/viewer, 403 machine_scope_denied.
-	if rec := getSummary(""); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("anonymous status = %d, want 401", rec.Code)
+	// 1. Access control matrix: 401 anonymous, 401 stale admin, 403 editor/viewer, 403 machine_scope_denied
+	//    (including lowercase bearer scheme), ALL carrying Cache-Control: no-store.
+	for name, tok := range map[string]string{
+		"anonymous":   "",
+		"stale admin": staleAdminToken,
+	} {
+		rec := getSummary(tok)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s status = %d, want 401", name, rec.Code)
+		}
+		if rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("%s Cache-Control = %q, want no-store", name, rec.Header().Get("Cache-Control"))
+		}
 	}
-	if rec := getSummary(staleAdminToken); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("stale admin status = %d, want 401", rec.Code)
+	for name, tok := range map[string]string{
+		"editor": editorToken,
+		"viewer": viewerToken,
+	} {
+		rec := getSummary(tok)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s status = %d, want 403", name, rec.Code)
+		}
+		if rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("%s Cache-Control = %q, want no-store", name, rec.Header().Get("Cache-Control"))
+		}
 	}
-	if rec := getSummary(editorToken); rec.Code != http.StatusForbidden {
-		t.Fatalf("editor status = %d, want 403", rec.Code)
-	}
-	if rec := getSummary(viewerToken); rec.Code != http.StatusForbidden {
-		t.Fatalf("viewer status = %d, want 403", rec.Code)
-	}
-	machineRec := getSummary(machineCred.Secret)
-	if machineRec.Code != http.StatusForbidden || !strings.Contains(machineRec.Body.String(), `"machine_scope_denied"`) {
-		t.Fatalf("machine credential = %d body=%s, want 403 machine_scope_denied", machineRec.Code, machineRec.Body.String())
+	for name, authHeader := range map[string]string{
+		"Bearer machine": "Bearer " + machineCred.Secret,
+		"bearer machine": "bearer " + machineCred.Secret,
+	} {
+		mReq := httptest.NewRequest(http.MethodGet, "/admin/onboarding/summary", nil)
+		mReq.Header.Set("Authorization", authHeader)
+		mRec := httptest.NewRecorder()
+		router.ServeHTTP(mRec, mReq)
+		if mRec.Code != http.StatusForbidden || !strings.Contains(mRec.Body.String(), `"machine_scope_denied"`) {
+			t.Fatalf("%s = %d body=%s, want 403 machine_scope_denied", name, mRec.Code, mRec.Body.String())
+		}
+		if mRec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("%s Cache-Control = %q, want no-store", name, mRec.Header().Get("Cache-Control"))
+		}
 	}
 
 	// 2. Empty workspace baseline: zero assets, 1 active machine principal (from setup above), all flags truthful.
@@ -176,8 +207,9 @@ func TestV1200OnboardingSummary(t *testing.T) {
 		return uint64(id)
 	}
 
-	// Active resources (total = 8, database_instance = 4):
+	// Active resources (total = 9, database_instance = 5):
 	dbMySQL := insertRes("database_instance", "mysql", "onboard-mysql-01", "manual", false)
+	dbMySQLUnprovisioned := insertRes("database_instance", "mysql", "onboard-mysql-unprovisioned", "manual", false)
 	dbPG := insertRes("database_instance", "postgresql", "onboard-pg-01", "manual", false)
 	dbRedis := insertRes("database_instance", "redis", "onboard-redis-01", "discovered", false)
 	dbMongo := insertRes("database_instance", "mongodb", "onboard-mongo-01", "discovered", false)
@@ -189,6 +221,45 @@ func TestV1200OnboardingSummary(t *testing.T) {
 
 	// Archived resource (MUST be excluded from every asset & target count):
 	dbArchived := insertRes("database_instance", "mysql", "onboard-mysql-archived", "manual", true)
+
+	// Database instance connection profiles required for workbench readiness binding verification.
+	for _, prof := range []struct {
+		resID  uint64
+		engine string
+		host   string
+		port   int
+	}{
+		{dbMySQL, "mysql", "mysql-01.internal", 3306},
+		{dbMySQLUnprovisioned, "mysql", "mysql-unprov.internal", 3306},
+		{dbPG, "postgresql", "pg-01.internal", 5432},
+		{dbRedis, "redis", "redis-01.internal", 6379},
+		{dbMongo, "mongodb", "mongo-01.internal", 27017},
+		{dbArchived, "mysql", "mysql-archived.internal", 3306},
+	} {
+		if _, err := db.Exec(`
+			INSERT INTO resource_profiles_database_instance (resource_id, engine, version, host, port, role, spec)
+			VALUES (?, ?, '8.0', ?, ?, 'primary', '{}')
+		`, prof.resID, prof.engine, prof.host, prof.port); err != nil {
+			t.Fatalf("insert db profile %+v: %v", prof, err)
+		}
+	}
+
+	// Provision secrets across BOTH Managed Vault and env fallback so readiness proves real secret resolution.
+	putVaultSecret := func(ref, dsn string) {
+		req := httptest.NewRequest(http.MethodPut, "/admin/query-credential-secrets/"+ref, strings.NewReader(`{"dsn":"`+dsn+`"}`))
+		req.Header.Set("Authorization", "Bearer "+adminToken)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK && rec.Code != http.StatusCreated {
+			t.Fatalf("put vault secret %s = %d body=%s", ref, rec.Code, rec.Body.String())
+		}
+	}
+	putVaultSecret("ONBOARD_MYSQL_RO", "ch_ro:pw@tcp(mysql-01.internal:3306)/shop")
+	putVaultSecret("ONBOARD_PG_A_RO", "postgres://ch_ro:pw@pg-01.internal:5432/app_a?sslmode=disable")
+	putVaultSecret("ONBOARD_ARCHIVED_RO", "ch_ro:pw@tcp(mysql-archived.internal:3306)/shop")
+	t.Setenv("CONTROLHUB_QUERY_CREDENTIAL_ONBOARD_PG_B_RO", "postgres://ch_ro:pw@pg-01.internal:5432/app_b?sslmode=disable")
+	t.Setenv("CONTROLHUB_QUERY_CREDENTIAL_ONBOARD_REDIS_FILE_RO", "rediss://ch_ro:pw@redis-01.internal:6379/0")
 
 	// External identifiers defining k8s / cloud / host / git origins:
 	extRows := [][3]any{
@@ -205,27 +276,30 @@ func TestV1200OnboardingSummary(t *testing.T) {
 	}
 
 	// SQL query target credentials:
-	// - dbMySQL enabled (counts 1)
-	// - dbPG enabled with TWO databases (counts 1 distinct resource!)
-	// - dbArchived enabled (excluded because resource archived!)
-	// - dbRedis disabled (excluded because enabled = 0)
+	// - dbMySQL enabled + Vault secret bound (counts 1)
+	// - dbMySQLUnprovisioned enabled metadata ONLY, no secret (MUST NOT count!)
+	// - dbPG enabled with TWO ready databases (app_a via Vault, app_b via env -> counts 1 distinct resource!)
+	// - dbArchived enabled + Vault secret (excluded because resource archived!)
+	// - dbRedis enabled file-backed Redis row + env secret (MUST NOT count — non-SQL engine!)
 	for _, q := range []struct {
-		resID   uint64
-		dbName  string
-		engine  string
-		ref     string
-		enabled int
+		resID         uint64
+		dbName        string
+		defaultSchema string
+		engine        string
+		ref           string
+		enabled       int
 	}{
-		{dbMySQL, "", "mysql", "ONBOARD_MYSQL_RO", 1},
-		{dbPG, "app_a", "postgresql", "ONBOARD_PG_A_RO", 1},
-		{dbPG, "app_b", "postgresql", "ONBOARD_PG_B_RO", 1},
-		{dbArchived, "", "mysql", "ONBOARD_ARCHIVED_RO", 1},
-		{dbRedis, "", "mysql", "ONBOARD_DISABLED_RO", 0},
+		{dbMySQL, "", "", "mysql", "ONBOARD_MYSQL_RO", 1},
+		{dbMySQLUnprovisioned, "", "", "mysql", "ONBOARD_MYSQL_UNPROV_RO", 1},
+		{dbPG, "app_a", "public", "postgresql", "ONBOARD_PG_A_RO", 1},
+		{dbPG, "app_b", "public", "postgresql", "ONBOARD_PG_B_RO", 1},
+		{dbArchived, "", "", "mysql", "ONBOARD_ARCHIVED_RO", 1},
+		{dbRedis, "", "", "redis", "ONBOARD_REDIS_FILE_RO", 1},
 	} {
 		if _, err := db.Exec(`
 			INSERT INTO query_target_credentials (resource_id, database_name, default_schema, engine, credential_ref, enabled, environment_policy)
-			VALUES (?, ?, '', ?, ?, ?, 'non_prod_only')
-		`, q.resID, q.dbName, q.engine, q.ref, q.enabled); err != nil {
+			VALUES (?, ?, ?, ?, ?, ?, 'non_prod_only')
+		`, q.resID, q.dbName, q.defaultSchema, q.engine, q.ref, q.enabled); err != nil {
 			t.Fatalf("insert query_target_credentials %v: %v", q, err)
 		}
 	}
@@ -321,14 +395,19 @@ func TestV1200OnboardingSummary(t *testing.T) {
 	}
 
 	// Machine principals:
-	// - machinePrincipal (already created above, 1 valid credential -> counts 1)
-	// - 1 active personal principal (editorID -> counts 1)
+	// - machinePrincipal (already created above, service principal owner_user_id IS NULL -> counts 1)
+	// - 1 active personal principal (editorID, owner_authorization_version=1 matching users.authorization_version=1 -> counts 1)
 	// - 1 revoked-only principal (excluded)
 	// - 1 expired-only principal (excluded)
 	// - 1 personal principal owned by disabled user (excluded)
+	// - 1 personal principal with stale owner_authorization_version=1 vs owner's current version=2 (excluded!)
+	// - 1 personal principal with NULL owner_authorization_version (excluded!)
 	now := time.Now().UTC()
-	insertMP := func(name string, owner any, revokedAt, expiresAt any, lookup string) {
-		res, err := db.Exec(`INSERT INTO machine_principals (name, created_by_user_id, owner_user_id, created_at) VALUES (?, ?, ?, ?)`, name, adminID, owner, now.Add(-48*time.Hour))
+	insertMP := func(name string, owner any, ownerAuthzVersion any, revokedAt, expiresAt any, lookup string) {
+		res, err := db.Exec(`
+			INSERT INTO machine_principals (name, created_by_user_id, owner_user_id, owner_authorization_version, created_at)
+			VALUES (?, ?, ?, ?, ?)
+		`, name, adminID, owner, ownerAuthzVersion, now.Add(-48*time.Hour))
 		if err != nil {
 			t.Fatalf("insert machine_principals %s: %v", name, err)
 		}
@@ -341,10 +420,12 @@ func TestV1200OnboardingSummary(t *testing.T) {
 			t.Fatalf("insert machine_principal_credentials %s: %v", name, err)
 		}
 	}
-	insertMP("mp-personal-active", editorID, nil, now.Add(24*time.Hour), "lookup0000000001")
-	insertMP("mp-revoked", nil, now.Add(-1*time.Hour), now.Add(24*time.Hour), "lookup0000000002")
-	insertMP("mp-expired", nil, nil, now.Add(-1*time.Hour), "lookup0000000003")
-	insertMP("mp-disabled-owner", disabledOwnerID, nil, now.Add(24*time.Hour), "lookup0000000004")
+	insertMP("mp-personal-active", editorID, 1, nil, now.Add(24*time.Hour), "lookup0000000001")
+	insertMP("mp-revoked", nil, nil, now.Add(-1*time.Hour), now.Add(24*time.Hour), "lookup0000000002")
+	insertMP("mp-expired", nil, nil, nil, now.Add(-1*time.Hour), "lookup0000000003")
+	insertMP("mp-disabled-owner", disabledOwnerID, 1, nil, now.Add(24*time.Hour), "lookup0000000004")
+	insertMP("mp-stale-owner-version", revokedSessionOwnerID, 1, nil, now.Add(24*time.Hour), "lookup0000000005")
+	insertMP("mp-null-owner-version", editorID, nil, nil, now.Add(24*time.Hour), "lookup0000000006")
 
 	// Scheduled jobs (ops_scheduled_jobs): 2 enabled, 1 disabled.
 	for i, enabled := range []int{1, 1, 0} {
@@ -378,17 +459,17 @@ func TestV1200OnboardingSummary(t *testing.T) {
 	}
 
 	wantAssets := model.OnboardingAssetSummary{
-		TotalActiveResources: 8,
+		TotalActiveResources: 9,
 		ByOrigin: model.OnboardingAssetOriginCounts{
-			Manual: 2, // dbMySQL, dbPG
+			Manual: 3, // dbMySQL, dbMySQLUnprovisioned, dbPG
 			K8s:    1, // svcK8s
 			Cloud:  2, // dbRedis (aws-*), dbMongo (aliyun-*)
 			Host:   1, // hostNode
 			Git:    1, // svcGit
 			Other:  1, // svcImported
 		},
-		ActiveDatabaseInstances:  4, // dbMySQL, dbPG, dbRedis, dbMongo (excludes dbArchived)
-		ReadySQLQueryTargets:     2, // dbMySQL, dbPG (deduped across 2 PG DBs, excludes archived/disabled)
+		ActiveDatabaseInstances:  5, // dbMySQL, dbMySQLUnprovisioned, dbPG, dbRedis, dbMongo (excludes dbArchived)
+		ReadySQLQueryTargets:     2, // dbMySQL + dbPG (deduped across 2 PG DBs; excludes unprovisioned, redis, archived)
 		ManagedWorkbookEngines:   1, // dbRedis (excludes disabled dbMongo & archived dbArchived)
 		EnabledDiagnosticTargets: 1, // dbMySQL (excludes disabled dbPG & archived dbArchived)
 	}
@@ -405,10 +486,34 @@ func TestV1200OnboardingSummary(t *testing.T) {
 		ActiveIMCallbacks:       1,
 		ActiveWebhooks:          2,
 		ActiveDDLRunners:        1,
-		ActiveMachinePrincipals: 2, // machinePrincipal + mp-personal-active
+		ActiveMachinePrincipals: 2, // machinePrincipal + mp-personal-active (excludes stale/NULL owner_authorization_version, disabled owner, revoked, expired)
 		ActiveSchedules:         2,
 	}
 	if got.Integrations != wantIntegrations {
 		t.Fatalf("Integrations = %+v, want %+v", got.Integrations, wantIntegrations)
+	}
+
+	// 5. Verify PGHTTPEntries=false excludes PostgreSQL targets from readySqlQueryTargets.
+	cfgNoPG := cfg
+	cfgNoPG.PGHTTPEntries = false
+	depsNoPG, partsNoPG := serverboot.Build(db, cfgNoPG)
+	t.Cleanup(partsNoPG.Close)
+	routerNoPG := api.NewRouter(depsNoPG)
+	noPGReq := httptest.NewRequest(http.MethodGet, "/admin/onboarding/summary", nil)
+	noPGReq.Header.Set("Authorization", "Bearer "+adminToken)
+	noPGRec := httptest.NewRecorder()
+	routerNoPG.ServeHTTP(noPGRec, noPGReq)
+	if noPGRec.Code != http.StatusOK {
+		t.Fatalf("PG off GET = %d body=%s, want 200", noPGRec.Code, noPGRec.Body.String())
+	}
+	var gotNoPG model.OnboardingSummaryResponse
+	if err := json.Unmarshal(noPGRec.Body.Bytes(), &gotNoPG); err != nil {
+		t.Fatalf("unmarshal PG off summary: %v", err)
+	}
+	if gotNoPG.RuntimeFlags.PGHTTPEntries {
+		t.Fatalf("expected pgHttpEntries=false, got true")
+	}
+	if gotNoPG.Assets.ReadySQLQueryTargets != 1 {
+		t.Fatalf("ReadySQLQueryTargets with PGHTTPEntries=false = %d, want 1 (mysql only)", gotNoPG.Assets.ReadySQLQueryTargets)
 	}
 }
