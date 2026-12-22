@@ -304,7 +304,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 		OnboardingSummaryService: service.NewOnboardingSummaryService(
 			mysql.NewOnboardingSummaryRepository(db),
 			service.OnboardingSummaryConfig{
-				ServerVersion:   "v1.20.0",
+				ServerVersion:   "v1.20.1",
 				EnvironmentMode: model.EnvironmentModeNonProduction,
 			},
 			wallClock{},

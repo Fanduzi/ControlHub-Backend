@@ -1,5 +1,5 @@
 # ==============================================================================
-# ControlHub v1.20.0 — Turnkey 6-Engine Local Playground
+# ControlHub v1.20.1 — Turnkey 6-Engine Local Playground
 #
 # WARNING: LOCAL PLAYGROUND / DEMO ONLY — NOT FOR PRODUCTION.
 # Uses ephemeral local TLS certificates, local nonproduction runtime toggles,
@@ -34,7 +34,7 @@ services:
       retries: 20
 
   controlhub-migrate:
-    image: "${CONTROLHUB_IMAGE:-ghcr.io/fanduzi/controlhub:v1.20.0}"
+    image: "${CONTROLHUB_IMAGE:-ghcr.io/fanduzi/controlhub:v1.20.1}"
     restart: "no"
     command: ["migrate", "up"]
     environment:
@@ -46,7 +46,7 @@ services:
       - demo_net
 
   controlhub:
-    image: "${CONTROLHUB_IMAGE:-ghcr.io/fanduzi/controlhub:v1.20.0}"
+    image: "${CONTROLHUB_IMAGE:-ghcr.io/fanduzi/controlhub:v1.20.1}"
     restart: unless-stopped
     ports:
       - "127.0.0.1:${CONTROLHUB_DEMO_PORT:-18780}:8080"

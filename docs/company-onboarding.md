@@ -1,6 +1,6 @@
-# Day-1 Company Onboarding Playbook (`v1.20.0`)
+# Day-1 Company Onboarding Playbook (`v1.20.1`)
 
-This guide walks platform, SRE, and DBA teams through deploying ControlHub `v1.20.0` in production and onboarding an organization's real infrastructure, databases, alerts, and local AI assistants — step by step.
+This guide walks platform, SRE, and DBA teams through deploying ControlHub `v1.20.1` in production and onboarding an organization's real infrastructure, databases, alerts, and local AI assistants — step by step.
 
 > Looking for a 5-minute local evaluation first? Use the **non-production 6-engine local playground** under [`deploy/demo/`](../deploy/demo/README.md) before touching production credentials.
 
@@ -10,7 +10,7 @@ This guide walks platform, SRE, and DBA teams through deploying ControlHub `v1.2
 
 Administrators can track live workspace progress at any time in the Console Onboarding Hub or via `GET /admin/onboarding/summary` (fresh admin operator session only, `Cache-Control: no-store`, zero secrets returned):
 
-1. **Deploy Control Plane**: Production Compose, Kubernetes Helm (`1.20.0`), or Linux VM `systemd` + `controlhub doctor --json`.
+1. **Deploy Control Plane**: Production Compose, Kubernetes Helm (`1.20.1`), or Linux VM `systemd` + `controlhub doctor --json`.
 2. **Lock Down Identity & Governance**: OIDC/SSO, Teams & Scoped RBAC, MFA policy, and Managed Vault / External Envelope KMS.
 3. **Turn On Automated CMDB Discovery**: Kubernetes (`collect k8s`), Cloud (`collect cloud`), Linux Hosts (`collect host`), and Git Service Catalog (`controlhub-catalog-sync`).
 4. **Connect Databases & Governance**: MySQL, TiDB, PostgreSQL, Redis, MongoDB, ClickHouse + Live Diagnostics + PII Auto-Discovery + Pull-Mode `controlhub-ddl-runner`.
@@ -21,7 +21,7 @@ Administrators can track live workspace progress at any time in the Console Onbo
 
 ## Phase 1: Production Deployment
 
-ControlHub ships as a single static pure-Go binary (`CGO_ENABLED=0`) and non-root `FROM scratch` container image (`ghcr.io/fanduzi/controlhub:v1.20.0`) embedding the Console SPA, Go Console BFF, and Goose SQL migrations. **Migrations never run automatically on server startup.**
+ControlHub ships as a single static pure-Go binary (`CGO_ENABLED=0`) and non-root `FROM scratch` container image (`ghcr.io/fanduzi/controlhub:v1.20.1`) embedding the Console SPA, Go Console BFF, and Goose SQL migrations. **Migrations never run automatically on server startup.**
 
 ### Option A: Zero-K8s Production Docker Compose (`deploy/compose/`)
 
@@ -30,7 +30,7 @@ cd deploy/compose
 
 # 1. Generate 0600 CSPRNG secrets & prometheus-metrics.token (never prints secrets)
 docker run --rm -u "$(id -u):$(id -g)" -v "$(pwd):/out" \
-  ghcr.io/fanduzi/controlhub:v1.20.0 \
+  ghcr.io/fanduzi/controlhub:v1.20.1 \
   init --mode compose --out /out --console-origin https://controlhub.example.com
 
 # 2. Boot MySQL 8.0 + one-shot migrate + ControlHub + Caddy HTTPS
@@ -48,13 +48,13 @@ BOOTSTRAP_ADMIN_PASSWORD="<strong-unique-password>" \
 docker compose exec controlhub /controlhub doctor --json
 ```
 
-### Option B: Kubernetes OCI Helm Chart (`1.20.0`)
+### Option B: Kubernetes OCI Helm Chart (`1.20.1`)
 
 First create the `controlhub-secrets` Kubernetes Secret containing `DATABASE_DSN`, `JWT_SECRET`, `CONTROLHUB_BFF_SESSION_KEY`, `CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY`, **required `CONTROLHUB_METRICS_TOKEN`** (when `metrics.enabled=true`, leaving `CONTROLHUB_METRICS_TOKEN` unset skips bearer authentication on `/metrics`), and optional `CONTROLHUB_OIDC_CLIENT_SECRET` (see [`charts/controlhub/README.md`](../charts/controlhub/README.md)), then install:
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.20.0 \
+  --version 1.20.1 \
   --namespace controlhub --create-namespace \
   --set existingSecret=controlhub-secrets \
   --set env.CONTROLHUB_ENVIRONMENT=production \
@@ -77,7 +77,7 @@ kubectl -n controlhub exec deploy/controlhub -- /controlhub doctor --json
 Follow the same user/database/env provisioning sequence as [`deploy/systemd/README.md`](../deploy/systemd/README.md):
 
 ```bash
-VERSION="v1.20.0"
+VERSION="v1.20.1"
 gh attestation verify "controlhub_${VERSION}_linux_amd64.tar.gz" --repo Fanduzi/ControlHub-Backend
 tar -xzf "controlhub_${VERSION}_linux_amd64.tar.gz" controlhub
 sudo install -o root -g root -m 0755 controlhub /usr/local/bin/controlhub
@@ -214,7 +214,7 @@ spec:
           restartPolicy: Never
           containers:
             - name: collector
-              image: ghcr.io/fanduzi/controlhub:v1.20.0
+              image: ghcr.io/fanduzi/controlhub:v1.20.1
               args:
                 - collect
                 - k8s
@@ -326,7 +326,7 @@ ControlHub enforces **fail-closed column disclosure**: unconfigured columns are 
 For large-table MySQL `gh-ost` online schema migrations, `binlogviz` flashback rollbacks, and PostgreSQL `pg_repack` bloat reclamation:
 
 1. Register a runner under **Settings → DB Execution → DDL Runners** (`POST /admin/db-ddl-runners`) scoped to explicit target `allowedResourceIds` and `allowedModes` (`mysql_ghost`, `binlogviz_flashback`, `pg_repack`), and copy its one-time `chdr_` token.
-2. For MySQL `gh-ost` and `binlogviz_flashback`, deploy the stock `ghcr.io/fanduzi/controlhub-ddl-runner:v1.20.0` image via `deploy/compose --profile ddl-runner` or Helm with a dedicated runner token Secret (never inside `existingSecret`):
+2. For MySQL `gh-ost` and `binlogviz_flashback`, deploy the stock `ghcr.io/fanduzi/controlhub-ddl-runner:v1.20.1` image via `deploy/compose --profile ddl-runner` or Helm with a dedicated runner token Secret (never inside `existingSecret`):
 
 ```bash
 kubectl create secret generic controlhub-ddl-runner-secret \
@@ -334,7 +334,7 @@ kubectl create secret generic controlhub-ddl-runner-secret \
   --from-literal=CONTROLHUB_DDL_RUNNER_TOKEN='chdr_<64-hex>'
 
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.20.0 \
+  --version 1.20.1 \
   --namespace controlhub \
   --set existingSecret=controlhub-secrets \
   --set ddlRunner.enabled=true \
