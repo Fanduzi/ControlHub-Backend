@@ -100,6 +100,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		AIProxyService:               &boundaryAIProxyStub{},
 		QueryCredentialSecretService: &boundaryQueryCredentialSecretStub{},
 		WorkbookEngineConfigService:  &boundaryWorkbookEngineConfigStub{},
+		OnboardingSummaryService:     &boundaryOnboardingSummaryStub{},
 		EnvironmentService:           service.NewEnvironmentService(dictRepo),
 		OwnerService:                 service.NewOwnerService(dictRepo),
 		RoleService:                  service.NewRoleService(dictRepo),
@@ -1048,6 +1049,15 @@ func (*boundaryWorkbookEngineConfigStub) Upsert(_ context.Context, actor service
 
 func (*boundaryWorkbookEngineConfigStub) Delete(context.Context, service.AuthenticatedUser, uint64) error {
 	return nil
+}
+
+type boundaryOnboardingSummaryStub struct{}
+
+func (*boundaryOnboardingSummaryStub) GetSummary(context.Context) (model.OnboardingSummaryResponse, error) {
+	return model.OnboardingSummaryResponse{
+		ServerVersion:   "v1.20.0",
+		EnvironmentMode: model.EnvironmentModeProduction,
+	}, nil
 }
 
 type boundaryTeamStub struct{}

@@ -326,6 +326,7 @@ func All() []Operation {
 		{RouterAdmin, "GET", "/admin/workbook-engines/{resourceId}", "/admin/workbook-engines/22"},
 		{RouterAdmin, "PUT", "/admin/workbook-engines/{resourceId}", "/admin/workbook-engines/22"},
 		{RouterAdmin, "DELETE", "/admin/workbook-engines/{resourceId}", "/admin/workbook-engines/22"},
+		{RouterAdmin, "GET", "/admin/onboarding/summary", "/admin/onboarding/summary"},
 		// Investigation reads and personal draft creation (fresh human session or personal token);
 		// rerun mutations remain operator session only.
 		{FreshAnyRole, "GET", "/resources/{id}/deployment-investigation", "/resources/1/deployment-investigation"},

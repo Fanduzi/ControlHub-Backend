@@ -97,6 +97,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	deps.AIProxyService = &stubAIProxyBoundaryAPI{}
 	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 	deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
+	deps.OnboardingSummaryService = &stubOnboardingSummaryBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
 	deps.PersonalTableSchemaService = &stubQueryExec{}
 	deps.QueryExplainService = &stubExplainAPI{}
@@ -365,6 +366,7 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 	deps.AIProxyService = &stubAIProxyBoundaryAPI{}
 	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 	deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
+	deps.OnboardingSummaryService = &stubOnboardingSummaryBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
 	deps.PersonalTableSchemaService = &stubQueryExec{}
 	deps.QueryExplainService = &stubExplainAPI{}

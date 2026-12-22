@@ -31,6 +31,9 @@ func TestBuild_DefaultClosedProductionGates(t *testing.T) {
 	if deps.WorkbookEngineConfigService == nil {
 		t.Fatal("expected WorkbookEngineConfigService wired for DB-managed workbook configs")
 	}
+	if deps.OnboardingSummaryService == nil {
+		t.Fatal("expected OnboardingSummaryService wired for admin onboarding hub")
+	}
 	if deps.CHPreview == nil || deps.RedisWorksheet == nil || deps.MongoWorksheet == nil {
 		t.Fatal("expected workbook engines wired with DB-managed store even when file paths are empty")
 	}

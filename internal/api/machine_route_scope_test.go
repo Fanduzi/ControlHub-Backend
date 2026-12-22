@@ -181,6 +181,7 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"get workbook engine config stays operator session only", http.MethodGet, "/admin/workbook-engines/22", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"upsert workbook engine config stays operator session only", http.MethodPut, "/admin/workbook-engines/22", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"delete workbook engine config stays operator session only", http.MethodDelete, "/admin/workbook-engines/22", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
+		{"onboarding summary stays operator session only", http.MethodGet, "/admin/onboarding/summary", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"public teams directory stays operator session only", http.MethodGet, "/teams", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"my security policy stays operator session only", http.MethodGet, "/security-policy/me", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"admin security policy read stays operator session only", http.MethodGet, "/admin/security-policy", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
@@ -470,6 +471,7 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.SQLRolloutService = &stubSQLRolloutBoundaryAPI{}
 			server.deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 			server.deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
+			server.deps.OnboardingSummaryService = &stubOnboardingSummaryBoundaryAPI{}
 			server.deps.PresenceService = &stubPresenceBoundaryAPI{}
 			server.deps.AIProxyService = &stubAIProxyBoundaryAPI{}
 			req := httptest.NewRequest(tc.method, tc.path, nil)

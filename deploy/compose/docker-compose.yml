@@ -1,4 +1,4 @@
-# Turnkey Zero-K8s Production Stack for ControlHub (`v1.19.0`).
+# Turnkey Zero-K8s Production Stack for ControlHub (`v1.20.0`).
 #
 # Quick start:
 #   1. Generate 0600 CSPRNG secrets (NEVER prints secrets to stdout):
@@ -44,7 +44,7 @@ services:
 
   # Explicit one-shot migration service; ControlHub server NEVER auto-migrates on boot.
   migrate:
-    image: "${CONTROLHUB_IMAGE:-ghcr.io/fanduzi/controlhub:v1.19.0}"
+    image: "${CONTROLHUB_IMAGE:-ghcr.io/fanduzi/controlhub:v1.20.0}"
     restart: "no"
     depends_on:
       mysql:
@@ -62,7 +62,7 @@ services:
       - controlhub_internal
 
   controlhub:
-    image: "${CONTROLHUB_IMAGE:-ghcr.io/fanduzi/controlhub:v1.19.0}"
+    image: "${CONTROLHUB_IMAGE:-ghcr.io/fanduzi/controlhub:v1.20.0}"
     restart: unless-stopped
     depends_on:
       migrate:
@@ -319,7 +319,7 @@ services:
   # Optional pull-mode DDL runner companion (`--profile ddl-runner`) for governed
   # MySQL `gh-ost v1.1.11` online DDL and `binlogviz flashback` rollback jobs.
   ddl-runner:
-    image: "${CONTROLHUB_DDL_RUNNER_IMAGE:-ghcr.io/fanduzi/controlhub-ddl-runner:v1.19.0}"
+    image: "${CONTROLHUB_DDL_RUNNER_IMAGE:-ghcr.io/fanduzi/controlhub-ddl-runner:v1.20.0}"
     profiles: ["ddl-runner"]
     restart: unless-stopped
     depends_on:

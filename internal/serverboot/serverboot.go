@@ -14,6 +14,7 @@ import (
 	"github.com/fan/controlhub/internal/api"
 	"github.com/fan/controlhub/internal/config"
 	"github.com/fan/controlhub/internal/credvault"
+	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/outbox"
 	"github.com/fan/controlhub/internal/pgsql"
 	"github.com/fan/controlhub/internal/readmodel"
@@ -518,6 +519,23 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		Version: cfg.AgentBridgeReleaseVersion,
 		BinDir:  cfg.AgentBridgeBinDir,
 	}
+	onboardingSummarySvc := service.NewOnboardingSummaryService(
+		mysql.NewOnboardingSummaryRepository(db),
+		service.OnboardingSummaryConfig{
+			ServerVersion:   cfg.BuildVersion,
+			EnvironmentMode: cfg.EnvironmentMode,
+			RuntimeFlags: model.OnboardingRuntimeFlags{
+				PGHTTPEntries:              cfg.PGHTTPEntries,
+				MetricsEnabled:             cfg.MetricsEnabled,
+				DeploymentInvestigation:    cfg.DeploymentInvestigation,
+				BuiltinScheduler:           cfg.Scheduler.Enabled,
+				PersonalQueryTokens:        cfg.PersonalQueryTokens,
+				CatalogCollectorConfigured: cfg.CatalogCollectorID > 0,
+				OIDCConfigured:             cfg.OIDCConfigured,
+			},
+		},
+		RealClock{},
+	)
 
 	return api.Dependencies{
 			RedisWorksheet:                 redisWorksheet,
@@ -596,6 +614,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			QueryCredentialService:         queryCredentialSvc,
 			QueryCredentialSecretService:   queryCredentialSecretSvc,
 			WorkbookEngineConfigService:    workbookEngineConfigSvc,
+			OnboardingSummaryService:       onboardingSummarySvc,
 			PersonalTableSchemaService:     queryExecutionSvc,
 			PGLockEvidenceService:          queryExecutionSvc,
 			QueryExecutionService:          queryExecutionSvc,

@@ -1,6 +1,6 @@
 # Upgrading & Operations Recovery Guide
 
-This document defines ControlHub's `v1.x` General Availability (GA) compatibility policy, zero-downtime rolling upgrade procedure (`v0.8.0 -> ... -> v1.7.0 -> v1.8.0 -> v1.9.0 -> v1.10.0`), and break-glass operator recovery runbooks.
+This document defines ControlHub's `v1.x` General Availability (GA) compatibility policy, zero-downtime rolling upgrade procedure (`v0.8.0 -> ... -> v1.19.0 -> v1.20.0`), and break-glass operator recovery runbooks.
 
 ## 1. GA Compatibility Policy (`v1.x`)
 
@@ -27,9 +27,14 @@ Starting with `v1.0.0`, ControlHub adheres strictly to [Semantic Versioning 2.0.
 
 ---
 
-## 2. Zero-Downtime Rolling Upgrade Runbook (`v1.9.0 -> v1.10.0`)
+## 2. Zero-Downtime Rolling Upgrade Runbook (`v1.19.0 -> v1.20.0`)
 
-### What Changes in `v1.10.0` (`00064`)
+### What Changes in `v1.20.0` (Zero New Schema Migrations — Schema Remains `72`)
+- **Drop-In Rolling Upgrade from `v1.19.0`**: `v1.20.0` introduces **zero new SQL migrations** (`schemaVersion` stays at `72`) and zero breaking API, CLI, or Helm value changes. Replicas can roll forward or back cleanly between `v1.19.0` and `v1.20.0` without schema changes.
+- **Read-Only Admin Onboarding Hub Summary (`GET /admin/onboarding/summary`)**: Adds fresh global-administrator operator-session-only `GET /admin/onboarding/summary` (`Cache-Control: no-store`, rejecting machine credentials with `403 machine_scope_denied`) returning strictly non-secret `serverVersion`, `environmentMode`, boolean `runtimeFlags`, and aggregate `assets` / `integrations` counts.
+- **Enterprise Onboarding Guide & 6-Engine Local Playground**: Adds `docs/company-onboarding.md` for Day-1 production adoption and `deploy/demo/` for local-only 6-engine evaluation (never deploy `deploy/demo/` in production).
+
+### Historical Notes: `v1.10.0` (`00064`)
 - **Pre-Upgrade Backup Requirement (Non-Transactional MySQL DDL)**:
   - Migration `00064_gitops_rollout_pipelines_and_mcp_governance.sql` creates 8 tables (`gitops_sql_integrations`, `gitops_sql_deliveries`, `gitops_sql_revisions`, `sql_rollout_pipelines`, `sql_rollout_pipeline_stages`, `sql_rollout_pipeline_stage_targets`, `sql_rollout_runs`, `sql_rollout_run_targets`) and adds nullable `actor_machine_principal_id` columns on `change_requests`, `change_sql_prechecks`, and `query_access_requests`. Take a consistent logical/snapshot backup (`mysqldump --single-transaction --routines --triggers`) before running `controlhub migrate up`.
 - **10-Table Credential Vault & KMS Parity**:

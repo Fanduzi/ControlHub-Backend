@@ -15,8 +15,8 @@ func TestOpenAPIV1190PGDepthAndRepackContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse openapi.yaml: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.19.0" {
-		t.Fatalf("info.version = %v, want 1.19.0", doc.Info)
+	if doc.Info == nil || doc.Info.Version != "1.20.0" {
+		t.Fatalf("info.version = %v, want 1.20.0", doc.Info)
 	}
 
 	// Verify zero new controlled error codes (214 total).

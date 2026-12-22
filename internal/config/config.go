@@ -51,6 +51,8 @@ type Config struct {
 	Scheduler                       SchedulerConfig
 	DBDiagnostics                   DBDiagnosticsConfig
 	SQLExec                         SQLExecConfig
+	OIDCConfigured                  bool
+	EnvironmentMode                 string
 	OIDCGroupsClaim                 string
 	OIDCAdminGroups                 []string
 	OIDCEditorGroups                []string
@@ -243,7 +245,7 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 	}
 	agentBridgeVersion := strings.TrimSpace(getenv("CONTROLHUB_AGENT_BRIDGE_RELEASE_VERSION"))
 	if agentBridgeVersion == "" {
-		agentBridgeVersion = "v1.19.0"
+		agentBridgeVersion = "v1.20.0"
 	} else if !isValidReleaseVersion(agentBridgeVersion) {
 		return Config{}, errors.New("CONTROLHUB_AGENT_BRIDGE_RELEASE_VERSION must match ^[A-Za-z0-9._-]{1,64}$")
 	}
@@ -251,6 +253,11 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	environmentMode := "production"
+	if getenv("CONTROLHUB_ENVIRONMENT") == "nonproduction" {
+		environmentMode = "nonproduction"
+	}
+	oidcConfigured := strings.TrimSpace(getenv("CONTROLHUB_OIDC_ISSUER")) != ""
 	return Config{
 		CatalogCollectorID:              catalogCollectorID,
 		RedisWorksheetPath:              redisPath,
@@ -268,6 +275,8 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 		Scheduler:                       schedulerCfg,
 		DBDiagnostics:                   dbDiagCfg,
 		SQLExec:                         sqlExecCfg,
+		OIDCConfigured:                  oidcConfigured,
+		EnvironmentMode:                 environmentMode,
 		OIDCGroupsClaim:                 oidcGroupsClaim,
 		OIDCAdminGroups:                 oidcAdminGroups,
 		OIDCEditorGroups:                oidcEditorGroups,
