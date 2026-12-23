@@ -120,6 +120,7 @@ func registerOpsRoutes(
 			r.Post("/changes", handleCreateChange(deps.ChangeRequestService))
 			r.Patch("/changes/{id}", handlePatchChange(deps.ChangeRequestService))
 			r.Post("/changes/{id}/submit", handleSubmitChange(deps.ChangeRequestService))
+			r.Post("/changes/{id}/withdraw", handleWithdrawChange(deps.ChangeRequestService))
 			r.Post("/changes/{id}/approve", handleApproveChange(deps.ChangeRequestService))
 			r.Post("/changes/{id}/reject", handleRejectChange(deps.ChangeRequestService))
 			r.Post("/changes/{id}/start", handleStartChange(deps.ChangeRequestService))

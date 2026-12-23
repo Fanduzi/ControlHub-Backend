@@ -15,8 +15,8 @@ func TestOpenAPIV160Wave2StatusPageAndReleaseContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load openapi.yaml: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.20.1" {
-		t.Fatalf("info.version = %v, want 1.20.1", doc.Info)
+	if doc.Info == nil || doc.Info.Version != "1.20.2" {
+		t.Fatalf("info.version = %v, want 1.20.2", doc.Info)
 	}
 
 	// All 8 Wave 2 routes must exist and require strictly bearerAuth (operator session only).

@@ -128,6 +128,12 @@ func TestOperatorAccessBoundary(t *testing.T) {
 
 	requestPathFor := func(op operatoraccess.Operation, userID uint64) string {
 		switch op.Path {
+		case "/query-access-requests/{id}":
+			role := "editor"
+			if userID == 1 {
+				role = "admin"
+			}
+			return "/query-access-requests/" + strconv.FormatUint(seedPendingAccessReq(userID, role), 10)
 		case "/query-access-requests/{id}/cancel":
 			role := "editor"
 			if userID == 1 {
@@ -504,6 +510,7 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 		{http.MethodPost, "/changes", `{"title":"Viewer Change","description":"desc","changeType":"deployment","riskLevel":"low"}`},
 		{http.MethodPatch, "/changes/1", `{"title":"Viewer Change Patch"}`},
 		{http.MethodPost, "/changes/1/submit", ""},
+		{http.MethodPost, "/changes/1/withdraw", ""},
 		{http.MethodPost, "/changes/1/approve", `{}`},
 		{http.MethodPost, "/changes/1/reject", `{}`},
 		{http.MethodPost, "/changes/1/start", `{}`},
@@ -1469,6 +1476,9 @@ func (*stubChangeRequestBoundaryAPI) Patch(_ context.Context, _ service.Authenti
 }
 func (*stubChangeRequestBoundaryAPI) Submit(_ context.Context, _ service.AuthenticatedUser, id uint64) (model.ChangeRequest, error) {
 	return model.ChangeRequest{ID: id, ChangeKey: "CHG-000001", Status: model.ChangeStatusPendingApproval}, nil
+}
+func (*stubChangeRequestBoundaryAPI) Withdraw(_ context.Context, _ service.AuthenticatedUser, id uint64) (model.ChangeRequest, error) {
+	return model.ChangeRequest{ID: id, ChangeKey: "CHG-000001", Status: model.ChangeStatusDraft}, nil
 }
 func (*stubChangeRequestBoundaryAPI) Approve(_ context.Context, _ service.AuthenticatedUser, id uint64, _ model.ChangeRequestApproveRequest) (model.ChangeRequest, error) {
 	return model.ChangeRequest{ID: id, ChangeKey: "CHG-000001", Status: model.ChangeStatusApproved}, nil

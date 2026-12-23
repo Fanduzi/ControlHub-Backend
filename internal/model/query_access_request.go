@@ -115,12 +115,15 @@ type QueryAccessRequest struct {
 	TargetResourceID         uint64                            `json:"targetResourceId"`
 	TargetDisplayName        string                            `json:"targetDisplayName"`
 	TargetEngine             string                            `json:"targetEngine"`
+	TargetEnvironment        string                            `json:"targetEnvironment,omitempty"`
+	TargetTier               string                            `json:"targetTier,omitempty"`
 	DatabaseName             string                            `json:"databaseName"`
 	SchemaName               string                            `json:"schemaName"`
 	ObjectName               string                            `json:"objectName"`
 	ColumnName               string                            `json:"columnName"`
 	RequesterUserID          uint64                            `json:"requesterUserId"`
 	RequesterEmail           string                            `json:"requesterEmail"`
+	RequesterDisplayName     string                            `json:"requesterDisplayName,omitempty"`
 	ActorMachinePrincipalID  *uint64                           `json:"actorMachinePrincipalId,omitempty"`
 	Reason                   string                            `json:"reason"`
 	RequestedDurationMinutes int                               `json:"requestedDurationMinutes"`
@@ -128,6 +131,7 @@ type QueryAccessRequest struct {
 	EffectiveStatus          QueryAccessRequestEffectiveStatus `json:"effectiveStatus"`
 	ReviewerUserID           *uint64                           `json:"reviewerUserId"`
 	ReviewerEmail            *string                           `json:"reviewerEmail"`
+	ReviewerDisplayName      *string                           `json:"reviewerDisplayName,omitempty"`
 	DecisionNote             string                            `json:"decisionNote"`
 	ApprovedDurationMinutes  *int                              `json:"approvedDurationMinutes"`
 	ApprovedAt               *time.Time                        `json:"approvedAt"`

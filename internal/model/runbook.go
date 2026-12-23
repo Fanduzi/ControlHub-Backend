@@ -582,6 +582,18 @@ type RunbookExecution struct {
 	CompletedAt            *time.Time     `json:"completedAt"`
 	CreatedAt              time.Time      `json:"createdAt"`
 	UpdatedAt              time.Time      `json:"updatedAt"`
+	RequestedByDisplayName *string        `json:"requestedByDisplayName,omitempty"`
+	RequestedByEmail       *string        `json:"requestedByEmail,omitempty"`
+	ApprovedByDisplayName  *string        `json:"approvedByDisplayName,omitempty"`
+	RejectedByDisplayName  *string        `json:"rejectedByDisplayName,omitempty"`
+	ExecutedByDisplayName  *string        `json:"executedByDisplayName,omitempty"`
+	TargetName             *string        `json:"targetName,omitempty"`
+	TargetType             *string        `json:"targetType,omitempty"`
+	ResourceName           *string        `json:"resourceName,omitempty"`
+	ResourceDisplayName    *string        `json:"resourceDisplayName,omitempty"`
+	EnvironmentName        *string        `json:"environmentName,omitempty"`
+	EnvironmentTier        *string        `json:"environmentTier,omitempty"`
+	OwningTeamName         *string        `json:"owningTeamName,omitempty"`
 }
 
 // Scope returns the execution's ScopeTuple for freeze matching.

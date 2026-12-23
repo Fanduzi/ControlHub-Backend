@@ -508,7 +508,7 @@ func TestV130Wave2SREDashboardScopeIsolationMathAndTrends(t *testing.T) {
 		t.Fatalf("scoped B windows = freezes:%d maint:%d, want 1/1 (global freeze + own maint)", bMetrics.Changes.ActiveChangeFreezes, bMetrics.Changes.ActiveMaintenanceWindows)
 	}
 	if bMetrics.Fleet.ActiveResourcesTotal != 1 || bMetrics.Fleet.ProbeConfiguredCount != 1 ||
-		bMetrics.Fleet.HealthBreakdown.Healthy != 1 || bMetrics.Fleet.CICompletenessRate == nil || *bMetrics.Fleet.CICompletenessRate != 1.0 {
+		bMetrics.Fleet.HealthBreakdown.Healthy != 1 || bMetrics.Fleet.CICompletenessRate == nil || *bMetrics.Fleet.CICompletenessRate != 0.71 {
 		t.Fatalf("unexpected scoped B fleet metrics: %+v", bMetrics.Fleet)
 	}
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# ControlHub v1.20.1 — 6-Engine Local Playground Bootstrap & Seeder
+# ControlHub v1.20.2 — 6-Engine Local Playground Bootstrap & Seeder
 #
 # WARNING: LOCAL PLAYGROUND / DEMO ONLY — NOT FOR PRODUCTION.
 # Generates ephemeral local TLS certificates and local demo secrets under
@@ -31,6 +31,7 @@ DEV_PASSWORD="${DEMO_DEV_PASSWORD:-DemoDev!2026}"
 MYSQL_ROOT_PASS="${DEMO_DB_ROOT_PASSWORD:-demo_mysql_root_only}"
 MYSQL_RO_PASS="demo_mysql_ro_pass"
 MYSQL_DIAG_PASS="demo_mysql_diag_pass"
+MYSQL_EXEC_PASS="demo_mysql_exec_pass"
 PG_SUPER_PASS="${DEMO_PG_SUPER_PASSWORD:-demo_pg_super_only}"
 PG_RO_PASS="demo_pg_ro_pass"
 PG_DIAG_PASS="demo_pg_diag_pass"
@@ -230,7 +231,7 @@ fi
 # 2. Boot all containers and wait for readiness
 # ------------------------------------------------------------------------------
 prepare_state
-log "Starting ControlHub v1.20.1 + all 6 database engines via Docker Compose..."
+log "Starting ControlHub v1.20.2 + all 6 database engines via Docker Compose..."
 compose up -d --wait
 
 wait_http() {
@@ -352,7 +353,7 @@ log "Operators ready: admin(id=${ADMIN_USER_ID}) and dev(id=${DEV_USER_ID})."
 # 4. Seed all 6 real database engines
 # ------------------------------------------------------------------------------
 log "Seeding Engine 1/6: MySQL 8.0 (shop_demo + drifted shop_demo_staging)..."
-compose exec -T demo-mysql mysql -uroot "-p${MYSQL_ROOT_PASS}" <<SQL
+compose exec -T demo-mysql mysql --default-character-set=utf8mb4 -uroot "-p${MYSQL_ROOT_PASS}" <<SQL
 CREATE DATABASE IF NOT EXISTS shop_demo CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
 CREATE DATABASE IF NOT EXISTS shop_demo_staging CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
 
@@ -363,6 +364,10 @@ GRANT SELECT ON shop_demo_staging.* TO 'ch_ro'@'%';
 CREATE USER IF NOT EXISTS 'ch_diag_ro'@'%' IDENTIFIED BY '${MYSQL_DIAG_PASS}';
 GRANT PROCESS, REPLICATION CLIENT ON *.* TO 'ch_diag_ro'@'%';
 GRANT SELECT ON performance_schema.* TO 'ch_diag_ro'@'%';
+
+CREATE USER IF NOT EXISTS 'ch_exec'@'%' IDENTIFIED BY '${MYSQL_EXEC_PASS}';
+GRANT SELECT, INSERT, UPDATE, DELETE, ALTER, INDEX, CREATE, DROP, TRIGGER ON shop_demo_staging.* TO 'ch_exec'@'%';
+GRANT PROCESS, REPLICATION CLIENT ON *.* TO 'ch_exec'@'%';
 FLUSH PRIVILEGES;
 
 USE shop_demo;
@@ -510,7 +515,7 @@ SELECT count(*) FROM public.orders WHERE region = 'us-east' AND status = 'settle
 SQL
 
 log "Seeding Engine 3/6: TiDB 8.5 unistore (ledger_demo)..."
-compose exec -T demo-mysql mysql -h demo-tidb -P 4000 -uroot <<SQL
+compose exec -T demo-mysql mysql --default-character-set=utf8mb4 -h demo-tidb -P 4000 -uroot <<SQL
 CREATE DATABASE IF NOT EXISTS ledger_demo;
 CREATE USER IF NOT EXISTS 'ch_ro'@'%' IDENTIFIED BY '${TIDB_RO_PASS}';
 GRANT SELECT ON ledger_demo.* TO 'ch_ro'@'%';
@@ -726,6 +731,23 @@ for pair in \
   api_expect "200,201,409" POST "/resources/${from_id}/relations" "{\"toResourceId\":${to_id},\"relationType\":\"depends_on\"}"
 done
 
+log "Seeding initial fresh health observations for all 10 demo CIs..."
+NOW_UTC_ISO="$(python3 -c 'import datetime; print(datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')"
+for cid in \
+  "${RES_MYSQL_SHOP}" "${RES_MYSQL_STG}" "${RES_TIDB_LEDGER}" \
+  "${RES_REDIS_CACHE}" "${RES_MONGO_CATALOG}" "${RES_CH_TELEMETRY}" \
+  "${SVC_SHOP}" "${SVC_LEDGER}"; do
+  api_expect "200,204" POST "/resources/${cid}/health-observations" "{\"status\":\"healthy\",\"observer\":\"demo-seed\",\"observedAt\":\"${NOW_UTC_ISO}\"}"
+done
+for cid in "${RES_PG_ANALYTICS}" "${SVC_ANALYTICS}"; do
+  api_expect "200,204" POST "/resources/${cid}/health-observations" "{\"status\":\"warning\",\"observer\":\"demo-seed\",\"observedAt\":\"${NOW_UTC_ISO}\"}"
+done
+
+log "Registering Status Page components for the 3 demo services..."
+api_expect "200,201,409" POST /admin/status-page/components "{\"resourceId\":${SVC_SHOP},\"displayName\":\"Shop Checkout API\",\"componentGroup\":\"Commerce\",\"description\":\"Customer checkout and order processing API\",\"displayOrder\":1,\"isPublished\":true}"
+api_expect "200,201,409" POST /admin/status-page/components "{\"resourceId\":${SVC_ANALYTICS},\"displayName\":\"Analytics Ingest Worker\",\"componentGroup\":\"Data & Analytics\",\"description\":\"Order telemetry and PostgreSQL analytics ingestion pipeline\",\"displayOrder\":2,\"isPublished\":true}"
+api_expect "200,201,409" POST /admin/status-page/components "{\"resourceId\":${SVC_LEDGER},\"displayName\":\"Ledger Settlement API\",\"componentGroup\":\"Finance\",\"description\":\"Double-entry settlement ledger backed by TiDB\",\"displayOrder\":3,\"isPublished\":true}"
+
 log "Sealing encrypted Managed Vault credentials and binding SQL + Workbook engines..."
 put_vault_secret() {
   local ref="$1" dsn="$2"
@@ -913,8 +935,9 @@ if [ -z "${PG_DIAG_CRED_ID}" ]; then
 fi
 api_expect "200,201,409" POST /admin/db-diagnostic-targets "{\"resourceId\":${RES_PG_ANALYTICS},\"engine\":\"postgresql\",\"diagCredentialId\":${PG_DIAG_CRED_ID},\"enabled\":true}"
 
-log "Verifying live MySQL Diagnostics & PostgreSQL Maintenance Advisor endpoints..."
+log "Verifying live MySQL & PostgreSQL Diagnostics Overviews and PG Maintenance Advisor..."
 api_expect "200" GET "/databases/${RES_MYSQL_SHOP}/diagnostics/overview"
+api_expect "200" GET "/databases/${RES_PG_ANALYTICS}/diagnostics/overview"
 api_expect "200" GET "/databases/${RES_PG_ANALYTICS}/pg-maintenance-advisor"
 PG_ADVISOR_JSON="${API_RESP_BODY}"
 PG_BLOAT_PCT="$(printf '%s' "${PG_ADVISOR_JSON}" | python3 -c '
@@ -956,14 +979,97 @@ ensure_saved_statement "${RES_TIDB_LEDGER}" "Ledger Account Balances" '{"name":"
 # Pending temporary disclosure reveal request submitted by dev@company.local
 api_expect "200,201,409" POST /query-access-requests "{\"kind\":\"disclosure_reveal\",\"targetResourceId\":${RES_MYSQL_SHOP},\"databaseName\":\"shop_demo\",\"objectName\":\"customers\",\"columnName\":\"email\",\"reason\":\"Investigating customer billing notification mismatch in staging\",\"requestedDurationMinutes\":60}" "${DEV_TOKEN}"
 
-# Pending SQL change request submitted by dev@company.local (idempotent by title)
+log "Registering least-privilege staging SQL Execution Credential (ch_exec on shop_demo_staging)..."
+ensure_exec_cred() {
+  local name="$1" resource_id="$2" dsn="$3"
+  local payload
+  payload="$(python3 -c 'import json,sys; print(json.dumps({
+    "name": sys.argv[1],
+    "resourceId": int(sys.argv[2]),
+    "engine": "mysql",
+    "allowedDatabases": ["shop_demo_staging"],
+    "allowedModes": ["dml_single_tx", "dml_batched", "mysql_instant", "mysql_inplace"],
+    "dsn": sys.argv[3],
+    "enabled": True
+  }))' "$name" "$resource_id" "$dsn")"
+  api_expect "200,201,409" POST /admin/db-execution-credentials "$payload"
+  if [ "${API_RESP_STATUS}" = "200" ] || [ "${API_RESP_STATUS}" = "201" ]; then
+    printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])'
+    return 0
+  fi
+  api_expect "200" GET /admin/db-execution-credentials
+  printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; name=sys.argv[1]; items=json.load(sys.stdin).get("items",[]); print(next((str(c["id"]) for c in items if c.get("name")==name), ""))' "$name"
+}
+
+MYSQL_EXEC_CRED_ID="$(ensure_exec_cred "demo-mysql-staging-exec" "${RES_MYSQL_STG}" "ch_exec:${MYSQL_EXEC_PASS}@tcp(demo-mysql:3306)/shop_demo_staging?parseTime=true&charset=utf8mb4")"
+if [ -z "${MYSQL_EXEC_CRED_ID}" ]; then
+  echo "Error: failed to resolve staging MySQL execution credential ID." >&2
+  exit 1
+fi
+
+# Pending managed_sql DDL change request submitted by dev@company.local with live precheck + compiled mysql_instant plan (idempotent by title)
 CHANGE_TITLE="Add orders.discount_cents to Shop Demo Staging"
 api_expect "200" GET "/changes?q=discount_cents" "" "${DEV_TOKEN}"
 EXISTING_CHANGE="$(printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; title=sys.argv[1]; items=json.load(sys.stdin).get("items",[]); print(next((str(c["id"]) for c in items if c.get("title")==title), ""))' "${CHANGE_TITLE}")"
 if [ -z "${EXISTING_CHANGE}" ]; then
-  api_expect "200,201" POST /changes "{\"title\":\"${CHANGE_TITLE}\",\"description\":\"Reconcile staging schema drift discovered via ControlHub Schema Diff\",\"changeType\":\"database_ddl\",\"executionKind\":\"manual\",\"riskLevel\":\"medium\",\"resourceId\":${RES_MYSQL_STG},\"scopeEnvironmentId\":${DEV_ENV_ID},\"scopeOwnerId\":${OWNER_ID},\"rollbackPlan\":\"ALTER TABLE shop_demo_staging.orders DROP COLUMN discount_cents;\"}" "${DEV_TOKEN}"
+  CHANGE_CREATE_PAYLOAD="$(python3 -c 'import json,sys; print(json.dumps({
+    "title": sys.argv[1],
+    "description": "Reconcile staging schema drift discovered via ControlHub Schema Diff",
+    "changeType": "database_ddl",
+    "executionKind": "managed_sql",
+    "riskLevel": "medium",
+    "resourceId": int(sys.argv[2]),
+    "scopeEnvironmentId": int(sys.argv[3]),
+    "scopeOwnerId": int(sys.argv[4]),
+    "rollbackPlan": "ALTER TABLE shop_demo_staging.orders DROP COLUMN discount_cents;",
+    "sqlPrecheck": {
+      "engine": "mysql",
+      "sql": "ALTER TABLE orders ADD COLUMN discount_cents BIGINT NOT NULL DEFAULT 0 COMMENT '\''Applied promotional discount in cents'\''",
+      "targetResourceId": int(sys.argv[2]),
+      "database": "shop_demo_staging"
+    }
+  }))' "${CHANGE_TITLE}" "${RES_MYSQL_STG}" "${DEV_ENV_ID}" "${OWNER_ID}")"
+  api_expect "200,201" POST /changes "${CHANGE_CREATE_PAYLOAD}" "${DEV_TOKEN}"
   CHANGE_ID="$(printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+  PRECHECK_ID="$(printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; d=json.load(sys.stdin); print((d.get("latestSqlPrecheck") or {}).get("id", ""))')"
+  if [ -z "${PRECHECK_ID}" ]; then
+    echo "Error: expected inline sqlPrecheck ID on created managed_sql DDL change." >&2
+    exit 1
+  fi
+  api_expect "200,201" POST "/changes/${CHANGE_ID}/execution-plans" "{\"precheckId\":${PRECHECK_ID},\"execCredentialId\":${MYSQL_EXEC_CRED_ID},\"databaseName\":\"shop_demo_staging\",\"executionMode\":\"mysql_instant\"}" "${DEV_TOKEN}"
   api_expect "200,201" POST "/changes/${CHANGE_ID}/submit" '{}' "${DEV_TOKEN}"
+fi
+
+# Pending governed Data Export ticket submitted by dev@company.local (demonstrates maskedColumns + SQL preview)
+api_expect "200" GET "/data-exports?status=pending_approval" "" "${DEV_TOKEN}"
+EXISTING_EXPORT="$(printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; items=json.load(sys.stdin).get("items",[]); print(next((str(e["id"]) for e in items if e.get("databaseName")=="shop_demo"), ""))')"
+if [ -z "${EXISTING_EXPORT}" ]; then
+  EXPORT_PAYLOAD="$(python3 -c 'import json,sys; print(json.dumps({
+    "targetResourceId": int(sys.argv[1]),
+    "databaseName": "shop_demo",
+    "statement": "SELECT o.order_no, c.customer_code, c.email, o.status, o.total_cents FROM orders o JOIN customers c ON c.id = o.customer_id ORDER BY o.id DESC LIMIT 50",
+    "format": "csv",
+    "reason": "Monthly staging order audit reconciliation export (PII email masked)"
+  }))' "${RES_MYSQL_SHOP}")"
+  api_expect "200,201" POST /data-exports "${EXPORT_PAYLOAD}" "${DEV_TOKEN}"
+fi
+
+# Published SOP Runbook for PostgreSQL Table Bloat Triage (matches database_instance incidents)
+api_expect "200" GET "/runbooks?q=pg-bloat-triage-sop"
+EXISTING_RUNBOOK="$(printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; items=json.load(sys.stdin).get("items",[]); print(next((str(r["id"]) for r in items if r.get("slug")=="pg-bloat-triage-sop"), ""))')"
+if [ -z "${EXISTING_RUNBOOK}" ]; then
+  RUNBOOK_PAYLOAD="$(python3 -c 'import json; print(json.dumps({
+    "slug": "pg-bloat-triage-sop",
+    "name": "PostgreSQL Table Bloat Triage SOP",
+    "description": "Diagnose high dead-tuple bloat on PostgreSQL tables and plan controlled online pg_repack.",
+    "isGlobal": True,
+    "actionKind": "sop_only",
+    "resourceType": "database_instance",
+    "sopMarkdown": "## PostgreSQL Table Bloat Triage\n\n1. Open **PG Maintenance Advisor** for the affected database instance and confirm `deadTupleRatioPct` and `repackEligible`.\n2. Verify whether autovacuum was disabled (`reloptions`) or blocked by long-running transactions / replication slots.\n3. Check free disk headroom (>= 2x target table size) before drafting a governed `pg_repack` managed SQL change.\n4. Submit the `pg_repack` change for peer approval and monitor cutover telemetry."
+  }))')"
+  api_expect "200,201" POST /runbooks "${RUNBOOK_PAYLOAD}"
+  RUNBOOK_ID="$(printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+  api_expect "200,201" POST "/runbooks/${RUNBOOK_ID}/publish" '{}'
 fi
 
 # Demo incident for PostgreSQL bloat alert (measured dynamically from live PG Advisor)
@@ -1001,7 +1107,8 @@ api_expect "200,201" PUT "/admin/teams/${TEAM_ID}/members/${DEV_USER_ID}" '{"rol
 api_expect "200" GET "/oncall/schedules?teamId=${TEAM_ID}"
 EXISTING_ONCALL="$(printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; items=json.load(sys.stdin).get("items",[]); print(next((str(s["id"]) for s in items if s.get("name")=="Platform Primary On-Call"), ""))')"
 if [ -z "${EXISTING_ONCALL}" ]; then
-  api_expect "200,201" POST /oncall/schedules "{\"teamId\":${TEAM_ID},\"name\":\"Platform Primary On-Call\",\"timezone\":\"UTC\",\"rotationStartDate\":\"2026-12-01\",\"handoffTime\":\"09:00\",\"shiftLengthDays\":7,\"active\":true,\"memberUserIds\":[${ADMIN_USER_ID},${DEV_USER_ID}]}"
+  ONCALL_START_DATE="$(python3 -c 'import datetime; print((datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(days=1)).strftime("%Y-%m-%d"))')"
+  api_expect "200,201" POST /oncall/schedules "{\"teamId\":${TEAM_ID},\"name\":\"Platform Primary On-Call\",\"timezone\":\"UTC\",\"rotationStartDate\":\"${ONCALL_START_DATE}\",\"handoffTime\":\"09:00\",\"shiftLengthDays\":7,\"active\":true,\"memberUserIds\":[${ADMIN_USER_ID},${DEV_USER_ID}]}"
 fi
 
 # ------------------------------------------------------------------------------
@@ -1048,7 +1155,7 @@ if not any(s.get("name") == "Platform Primary On-Call" for s in items):
 cat <<SUMMARY
 
 ================================================================================
- ControlHub v1.20.1 — 6-Engine Local Playground Ready! (DEMO ONLY)
+ ControlHub v1.20.2 — 6-Engine Local Playground Ready! (DEMO ONLY)
 ================================================================================
  Console URL:   http://localhost:${CONTROLHUB_PORT}
  Admin login:   ${ADMIN_EMAIL}  /  ${ADMIN_PASSWORD}

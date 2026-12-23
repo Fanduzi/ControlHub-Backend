@@ -67,6 +67,7 @@ func buildSQLExecSubsystems(
 	gitopsRepo := mysql.NewGitOpsSQLRepository(db)
 	alertRateLimitRepo := mysql.NewAlertIngestRateLimitRepository(db)
 	gitopsSvc := service.NewGitOpsSQLService(gitopsRepo, alertRateLimitRepo, keyring, dsClient, RealClock{}).
+		WithSQLAuditRuleService(auditRules).
 		WithSSRFPolicy(cfg.SQLExec.SSRFPolicy(), false)
 	if cfg.ConsoleOrigin != "" {
 		gitopsSvc.WithConsoleBaseURL(cfg.ConsoleOrigin)

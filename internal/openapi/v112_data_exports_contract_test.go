@@ -13,8 +13,8 @@ func TestV112DataExportsOpenAPIContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse openapi.yaml: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.20.1" {
-		t.Fatalf("info.version = %v, want 1.20.1", doc.Info)
+	if doc.Info == nil || doc.Info.Version != "1.20.2" {
+		t.Fatalf("info.version = %v, want 1.20.2", doc.Info)
 	}
 
 	requiredPaths := map[string][]string{
@@ -64,8 +64,8 @@ func TestV112DataExportsOpenAPIContract(t *testing.T) {
 			codes = append(codes, s)
 		}
 	}
-	if len(codes) != 214 {
-		t.Fatalf("ErrorResponse.error.code enum count = %d, want 214", len(codes))
+	if len(codes) != 215 {
+		t.Fatalf("ErrorResponse.error.code enum count = %d, want 215", len(codes))
 	}
 	for _, want := range []string{
 		"data_export_not_found",

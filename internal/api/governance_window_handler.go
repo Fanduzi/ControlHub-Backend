@@ -243,6 +243,8 @@ func writeGovernanceError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusConflict, "change_freeze_active", err.Error())
 	case errors.Is(err, service.ErrChangeSQLCriticalAckRequired):
 		writeJSONError(w, http.StatusConflict, "change_sql_critical_ack_required", err.Error())
+	case errors.Is(err, service.ErrChangeSQLPrecheckRequired):
+		writeJSONError(w, http.StatusConflict, "change_sql_precheck_required", err.Error())
 	case errors.Is(err, service.ErrChangeManagedSQLUseExecutionAPI):
 		writeJSONError(w, http.StatusConflict, "change_managed_sql_use_execution_api", err.Error())
 	case errors.Is(err, service.ErrSQLExecPlanNotFound):

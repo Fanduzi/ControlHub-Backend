@@ -19,7 +19,7 @@ var DefaultSQLPrecheckDurationBuckets = []float64{
 // and Team SQL Snippets (ADR-6 / W1-P0-6). Sorted lexicographically for
 // deterministic Prometheus exposition.
 var (
-	sqlPrecheckEngines    = []string{"mysql", "postgresql"}
+	sqlPrecheckEngines    = []string{"mysql", "postgresql", "tidb"}
 	sqlPrecheckRiskLevels = []string{"critical", "high", "low", "medium"}
 	sqlPrecheckResults    = []string{"lint_only", "live_failed", "live_succeeded", "rejected"}
 	sqlPrecheckModes      = []string{"lint_only", "live_impact"}

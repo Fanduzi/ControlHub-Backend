@@ -78,6 +78,7 @@ type SchemaDiffService struct {
 	draftStore    ManagedSQLDraftStore
 	auditWriter   SchemaDiffAuditWriter
 	policies      schemaDiffDisclosureReader
+	auditRules    SQLAuditRulePolicyResolver
 	pgHTTPEntries bool
 	clock         Clock
 	onDiff        func(engineFamily, outcome string)
@@ -146,6 +147,14 @@ func (s *SchemaDiffService) WithPGHTTPEntries(enabled bool) *SchemaDiffService {
 func (s *SchemaDiffService) WithMetricsObserver(fn func(engineFamily, outcome string)) *SchemaDiffService {
 	if s != nil {
 		s.onDiff = fn
+	}
+	return s
+}
+
+// WithSQLAuditRuleService attaches the live per-environment SQL audit rule resolver.
+func (s *SchemaDiffService) WithSQLAuditRuleService(resolver SQLAuditRulePolicyResolver) *SchemaDiffService {
+	if s != nil {
+		s.auditRules = resolver
 	}
 	return s
 }
@@ -309,8 +318,16 @@ func (s *SchemaDiffService) CreateManagedChange(
 		selectedDescFragment = fmt.Sprintf("statement #%d: %s", selected.Ordinal, selected.OperationKind)
 	}
 
-	// Lint selected statement using mapped dialect (tidb -> mysql for sqllint).
-	lintRes, lErr := sqllint.Lint(sqlLintDialectForExecEngine(dstEP.engine), selectedSQL)
+	// Lint selected statement using mapped dialect and live per-environment SQL audit rules.
+	policy := sqllint.DefaultEffectivePolicy()
+	if s.auditRules != nil {
+		var pErr error
+		policy, pErr = s.auditRules.ResolveEffectivePolicy(ctx, dstEP.bound.Target.EnvironmentID)
+		if pErr != nil {
+			return empty, pErr
+		}
+	}
+	lintRes, lErr := sqllint.LintWithPolicy(sqlLintDialectForExecEngine(dstEP.engine), selectedSQL, policy)
 	if lErr != nil {
 		return empty, fmt.Errorf("%w: %v", ErrSchemaDiffStatementNotEligible, lErr)
 	}

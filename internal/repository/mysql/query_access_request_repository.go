@@ -19,18 +19,22 @@ const selectQueryAccessRequestSQL = `SELECT
 	qar.target_resource_id,
 	COALESCE(r.display_name, ''),
 	COALESCE(NULLIF(p.engine, ''), COALESCE(r.resource_subtype, '')),
+	COALESCE(e.name, ''),
+	COALESCE(e.tier, ''),
 	qar.database_name,
 	qar.schema_name,
 	qar.object_name,
 	qar.column_name,
 	qar.requester_user_id,
 	COALESCE(req_u.email, ''),
+	COALESCE(req_u.display_name, ''),
 	qar.actor_machine_principal_id,
 	qar.reason,
 	qar.requested_duration_minutes,
 	qar.status,
 	qar.reviewer_user_id,
 	rev_u.email,
+	rev_u.display_name,
 	qar.decision_note,
 	qar.approved_duration_minutes,
 	qar.approved_at,
@@ -40,6 +44,7 @@ const selectQueryAccessRequestSQL = `SELECT
 	qar.updated_at
 FROM query_access_requests qar
 LEFT JOIN resources r ON r.id = qar.target_resource_id
+LEFT JOIN environments e ON e.id = r.environment_id
 LEFT JOIN resource_profiles_database_instance p ON p.resource_id = qar.target_resource_id
 LEFT JOIN users req_u ON req_u.id = qar.requester_user_id
 LEFT JOIN users rev_u ON rev_u.id = qar.reviewer_user_id`
@@ -238,9 +243,16 @@ func (r *QueryAccessRequestRepository) Create(ctx context.Context, requesterUser
 	return r.GetByID(ctx, uint64(id))
 }
 
-// GetByID loads a single query access request with target and user projections.
+// GetByID loads a single query access request with target and user projections
+// while enforcing the caller's live AccessScope on the target resource.
 func (r *QueryAccessRequestRepository) GetByID(ctx context.Context, id uint64) (model.QueryAccessRequest, error) {
-	row := r.db.QueryRowContext(ctx, selectQueryAccessRequestSQL+` WHERE qar.id = ?`, id)
+	query := selectQueryAccessRequestSQL + ` WHERE qar.id = ?`
+	args := []any{id}
+	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
+		query += " AND (" + pred + ")"
+		args = append(args, predArgs...)
+	}
+	row := r.db.QueryRowContext(ctx, query, args...)
 	item, err := scanQueryAccessRequest(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.QueryAccessRequest{}, service.ErrQueryAccessRequestNotFound
@@ -820,6 +832,7 @@ func scanQueryAccessRequest(row queryAccessRequestScanner) (model.QueryAccessReq
 		actorMachineID          nullableUint64
 		reviewerUserID          nullableUint64
 		reviewerEmail           sql.NullString
+		reviewerDisplayName     sql.NullString
 		approvedDurationMinutes sql.NullInt64
 		approvedAt              sql.NullTime
 		expiresAt               sql.NullTime
@@ -831,18 +844,22 @@ func scanQueryAccessRequest(row queryAccessRequestScanner) (model.QueryAccessReq
 		&item.TargetResourceID,
 		&item.TargetDisplayName,
 		&item.TargetEngine,
+		&item.TargetEnvironment,
+		&item.TargetTier,
 		&item.DatabaseName,
 		&item.SchemaName,
 		&item.ObjectName,
 		&item.ColumnName,
 		&item.RequesterUserID,
 		&item.RequesterEmail,
+		&item.RequesterDisplayName,
 		&actorMachineID,
 		&item.Reason,
 		&item.RequestedDurationMinutes,
 		&status,
 		&reviewerUserID,
 		&reviewerEmail,
+		&reviewerDisplayName,
 		&item.DecisionNote,
 		&approvedDurationMinutes,
 		&approvedAt,
@@ -868,6 +885,10 @@ func scanQueryAccessRequest(row queryAccessRequestScanner) (model.QueryAccessReq
 	if reviewerEmail.Valid && reviewerEmail.String != "" {
 		email := reviewerEmail.String
 		item.ReviewerEmail = &email
+	}
+	if reviewerDisplayName.Valid && reviewerDisplayName.String != "" {
+		dn := reviewerDisplayName.String
+		item.ReviewerDisplayName = &dn
 	}
 	if approvedDurationMinutes.Valid {
 		mins := int(approvedDurationMinutes.Int64)

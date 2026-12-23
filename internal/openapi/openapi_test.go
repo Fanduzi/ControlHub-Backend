@@ -656,6 +656,7 @@ func TestOpenAPIErrorResponseErrorIsClosedControlledErrorCodeEnum(t *testing.T) 
 		"change_scope_mismatch",
 		"change_spec_changed",
 		"change_sql_critical_ack_required",
+		"change_sql_precheck_required",
 		"ci_correlation_failed",
 		"ci_integration_in_use",
 		"ci_integration_not_found",

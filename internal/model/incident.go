@@ -199,6 +199,10 @@ type Incident struct {
 	EnvironmentTier            *string    `json:"environmentTier,omitempty"`
 	OwningTeamSlug             *string    `json:"owningTeamSlug,omitempty"`
 	OwningTeamName             *string    `json:"owningTeamName,omitempty"`
+	ResourceName               *string    `json:"resourceName,omitempty"`
+	ResourceDisplayName        *string    `json:"resourceDisplayName,omitempty"`
+	AssigneeDisplayName        *string    `json:"assigneeDisplayName,omitempty"`
+	AssigneeEmail              *string    `json:"assigneeEmail,omitempty"`
 	AlertCount                 int        `json:"alertCount"`
 }
 

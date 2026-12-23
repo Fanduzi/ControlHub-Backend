@@ -165,6 +165,12 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	}
 	pathForActor := func(op operatoraccess.Operation, userID uint64) string {
 		switch op.Path {
+		case "/query-access-requests/{id}":
+			role := "editor"
+			if userID == adminID {
+				role = "admin"
+			}
+			return fmt.Sprintf("/query-access-requests/%d", seedPendingAccessReq(userID, role))
 		case "/query-access-requests/{id}/cancel":
 			role := "editor"
 			if userID == adminID {
@@ -1055,7 +1061,7 @@ type boundaryOnboardingSummaryStub struct{}
 
 func (*boundaryOnboardingSummaryStub) GetSummary(context.Context) (model.OnboardingSummaryResponse, error) {
 	return model.OnboardingSummaryResponse{
-		ServerVersion:   "v1.20.1",
+		ServerVersion:   "v1.20.2",
 		EnvironmentMode: model.EnvironmentModeProduction,
 	}, nil
 }
@@ -1307,6 +1313,9 @@ func (*boundaryChangeRequestStub) Patch(_ context.Context, _ service.Authenticat
 }
 func (*boundaryChangeRequestStub) Submit(_ context.Context, _ service.AuthenticatedUser, id uint64) (model.ChangeRequest, error) {
 	return model.ChangeRequest{ID: id, ChangeKey: "CHG-000001", Status: model.ChangeStatusPendingApproval}, nil
+}
+func (*boundaryChangeRequestStub) Withdraw(_ context.Context, _ service.AuthenticatedUser, id uint64) (model.ChangeRequest, error) {
+	return model.ChangeRequest{ID: id, ChangeKey: "CHG-000001", Status: model.ChangeStatusDraft}, nil
 }
 func (*boundaryChangeRequestStub) Approve(_ context.Context, _ service.AuthenticatedUser, id uint64, _ model.ChangeRequestApproveRequest) (model.ChangeRequest, error) {
 	return model.ChangeRequest{ID: id, ChangeKey: "CHG-000001", Status: model.ChangeStatusApproved}, nil

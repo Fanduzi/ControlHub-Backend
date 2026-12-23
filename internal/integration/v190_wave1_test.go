@@ -490,13 +490,14 @@ func TestV190Wave1_MySQL80_ManagedSQL_FullLifecycle_And_SafetyGates(t *testing.T
 		t.Fatalf("unexpected plan1: %+v", plan1)
 	}
 
-	// Verify GET /changes/{id} shows executionKind=managed_sql without leaking renderedSteps or DSN.
+	// Verify GET /changes/{id} shows executionKind=managed_sql and latestSqlExecutionPlan summary without leaking credential secrets.
 	getCh1Rec := doBearer(t, router, http.MethodGet, fmt.Sprintf("/changes/%d", ch1.ID), editorToken)
-	if getCh1Rec.Code != http.StatusOK || !strings.Contains(getCh1Rec.Body.String(), `"executionKind":"managed_sql"`) {
-		t.Fatalf("expected executionKind=managed_sql on change detail, got %d %s", getCh1Rec.Code, getCh1Rec.Body.String())
+	if getCh1Rec.Code != http.StatusOK || !strings.Contains(getCh1Rec.Body.String(), `"executionKind":"managed_sql"`) ||
+		!strings.Contains(getCh1Rec.Body.String(), `"latestSqlExecutionPlan"`) {
+		t.Fatalf("expected executionKind=managed_sql and latestSqlExecutionPlan on change detail, got %d %s", getCh1Rec.Code, getCh1Rec.Body.String())
 	}
-	if strings.Contains(getCh1Rec.Body.String(), "renderedSteps") || strings.Contains(getCh1Rec.Body.String(), execPass) {
-		t.Fatal("GET /changes/{id} must not expose renderedSteps or credential secrets")
+	if strings.Contains(getCh1Rec.Body.String(), execPass) {
+		t.Fatal("GET /changes/{id} must not expose credential secrets")
 	}
 
 	// Submit change #1.

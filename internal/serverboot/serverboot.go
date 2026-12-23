@@ -460,6 +460,12 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		db, cfg, queryGuard, accessResolver, targetPools,
 		queryExecutionSvc.ActiveQueryRegistry(), metricsRegistry,
 	)
+	if ops.changeReqSvc != nil {
+		ops.changeReqSvc.WithSQLPrecheckPreparer(phase3.sqlPrecheckSvc)
+	}
+	if dbDiagnosticsSvc != nil {
+		dbDiagnosticsSvc.WithSQLAuditRuleService(phase3.sqlAuditRuleSvc)
+	}
 	sqlExec := buildSQLExecSubsystems(db, cfg, credKeyring, userMFASvc, phase3.sqlAuditRuleSvc, replicaID, metricsRegistry)
 
 	expectedSchemaVersion, _ := migrations.LatestVersion()
@@ -473,6 +479,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	).WithTargetPoolCache(targetPools).
 		WithActiveQueryRegistry(queryExecutionSvc.ActiveQueryRegistry()).
 		WithDisclosurePolicyReader(queryDisclosureRepo).
+		WithSQLAuditRuleService(phase3.sqlAuditRuleSvc).
 		WithPGHTTPEntries(cfg.PGHTTPEntries)
 	disclosureDiscoverySvc := service.NewDisclosureDiscoveryService(
 		accessResolver,
@@ -489,7 +496,9 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		mysql.NewChangeRequestRepository(db),
 		queryDisclosureRepo,
 		RealClock{},
-	).WithTargetPoolCache(targetPools).WithPGHTTPEntries(cfg.PGHTTPEntries)
+	).WithTargetPoolCache(targetPools).
+		WithSQLAuditRuleService(phase3.sqlAuditRuleSvc).
+		WithPGHTTPEntries(cfg.PGHTTPEntries)
 
 	dataExportRepo := mysql.NewDataExportRepository(db)
 	dataExportRunner := service.NewDefaultDataExportRunner(accessResolver, queryDisclosureSvc, queryDisclosureRepo, targetPools)

@@ -46,7 +46,28 @@ const (
 	MaxLiveExplainStatements   = 5
 	MaxLiveTableIndexes        = 64
 	MaxSQLPrecheckIdentifier   = 128
+	MaxSQLPrecheckPreviewChars = 240
 )
+
+// BuildSQLPreview collapses runs of whitespace/newlines into a single line
+// bounded to at most maxRunes runes (appending "..." when truncated).
+func BuildSQLPreview(sqlText string, maxRunes int) string {
+	if maxRunes <= 0 {
+		maxRunes = MaxSQLPrecheckPreviewChars
+	}
+	collapsed := strings.Join(strings.Fields(sqlText), " ")
+	if collapsed == "" {
+		return ""
+	}
+	runes := []rune(collapsed)
+	if len(runes) <= maxRunes {
+		return collapsed
+	}
+	if maxRunes <= 3 {
+		return string(runes[:maxRunes])
+	}
+	return string(runes[:maxRunes-3]) + "..."
+}
 
 // ValidatePlainTextInput validates UTF-8 plain text rejecting C0/C1 control
 // characters, invisible Unicode Cf format characters, and combining-mark-only
@@ -173,19 +194,26 @@ type ChangeSQLPrecheck struct {
 	CreatedAt               time.Time            `json:"createdAt"`
 }
 
-// ChangeSQLPrecheckSummary is the compact latest precheck projection embedded on GET /changes/{id}.
+// ChangeSQLPrecheckSummary is the compact latest precheck projection embedded on
+// GET /changes (sqlPreview only) and GET /changes/{id} (sqlPreview + full sqlText).
 type ChangeSQLPrecheckSummary struct {
-	ID                  uint64    `json:"id"`
-	Engine              string    `json:"engine"`
-	SQLSHA256           string    `json:"sqlSha256"`
-	StatementCount      int       `json:"statementCount"`
-	RiskLevel           string    `json:"riskLevel"`
-	HasCriticalFindings bool      `json:"hasCriticalFindings"`
-	FindingCount        int       `json:"findingCount"`
-	LiveCheckStatus     string    `json:"liveCheckStatus"`
-	TargetResourceID    *uint64   `json:"targetResourceId"`
-	CreatedByUserID     uint64    `json:"createdByUserId"`
-	CreatedAt           time.Time `json:"createdAt"`
+	ID                   uint64    `json:"id"`
+	Engine               string    `json:"engine"`
+	SQLSHA256            string    `json:"sqlSha256"`
+	StatementCount       int       `json:"statementCount"`
+	RiskLevel            string    `json:"riskLevel"`
+	HasCriticalFindings  bool      `json:"hasCriticalFindings"`
+	FindingCount         int       `json:"findingCount"`
+	LiveCheckStatus      string    `json:"liveCheckStatus"`
+	TargetResourceID     *uint64   `json:"targetResourceId"`
+	DatabaseName         string    `json:"databaseName,omitempty"`
+	SchemaName           string    `json:"schemaName,omitempty"`
+	SQLPreview           string    `json:"sqlPreview,omitempty"`
+	SQLText              string    `json:"sqlText,omitempty"`
+	ChangeSpecSHA256     string    `json:"changeSpecSha256,omitempty"`
+	CreatedByUserID      uint64    `json:"createdByUserId"`
+	CreatedByDisplayName *string   `json:"createdByDisplayName,omitempty"`
+	CreatedAt            time.Time `json:"createdAt"`
 }
 
 // ChangeSQLPrecheckCreateRequest is the payload for POST /changes/{id}/sql-prechecks.

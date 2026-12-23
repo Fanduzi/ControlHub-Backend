@@ -36,14 +36,20 @@ const incidentSelectColumns = `
 	i.created_by_user_id, i.acknowledged_by_user_id, i.resolved_by_user_id,
 	i.version, i.created_at, i.updated_at,
 	e.name, e.tier, t.slug, t.name,
+	r.name, r.display_name, r.environment_id, r.owner_id,
+	u_asg.display_name, u_asg.email,
 	(select count(*) from alerts a where a.incident_id = i.id) as alert_count
 `
 
 // Notice: NO join to resources for scope filtering (ADR-2 / [W1-P0-9]).
+// The optional LEFT JOIN to resources projects display names strictly when the
+// resource is permitted by the caller's live AccessScope (see scanIncident).
 const incidentBaseFrom = `
 	from incidents i
 	left join environments e on e.id = i.scope_environment_id
 	left join teams t on t.id = i.owning_team_id
+	left join resources r on r.id = i.resource_id
+	left join users u_asg on u_asg.id = i.assignee_user_id
 `
 
 func (r *IncidentRepository) ListIncidents(ctx context.Context, q model.IncidentListQuery) ([]model.Incident, int, error) {
@@ -118,7 +124,7 @@ func (r *IncidentRepository) ListIncidents(ctx context.Context, q model.Incident
 
 	items := make([]model.Incident, 0, min(q.PageSize, total))
 	for rows.Next() {
-		item, err := scanIncident(rows)
+		item, err := scanIncident(ctx, rows)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -134,7 +140,7 @@ func (r *IncidentRepository) GetIncidentByID(ctx context.Context, id uint64) (*m
 		query += " and (" + pred + ")"
 		args = append(args, predArgs...)
 	}
-	item, err := scanIncident(r.db.QueryRowContext(ctx, query, args...))
+	item, err := scanIncident(ctx, r.db.QueryRowContext(ctx, query, args...))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, service.ErrIncidentNotFound
@@ -345,7 +351,7 @@ func (r *IncidentRepository) GetVisibleSharedInvestigation(ctx context.Context, 
 	}, true, nil
 }
 
-func scanIncident(s alertRowScanner) (model.Incident, error) {
+func scanIncident(ctx context.Context, s alertRowScanner) (model.Incident, error) {
 	var item model.Incident
 	var (
 		integrationID, suppByID, resID, scopeEnvID, scopeOwnerID, teamID, assigneeID sql.Null[uint64]
@@ -354,6 +360,9 @@ func scanIncident(s alertRowScanner) (model.Incident, error) {
 		suppKind, pmSummary, pmRoot, pmAction                                        sql.NullString
 		pmUpdated, ackAt, mitAt, resAt                                               sql.NullTime
 		envName, envTier, tSlug, tName                                               sql.NullString
+		resName, resDisplayName                                                      sql.NullString
+		resEnvID, resOwnerID                                                         sql.Null[uint64]
+		assigneeName, assigneeEmail                                                  sql.NullString
 	)
 	if err := s.Scan(
 		&item.ID, &item.IncidentKey, &integrationID, &item.Title, &item.Summary, &item.Severity, &item.Status, &item.Source,
@@ -364,7 +373,10 @@ func scanIncident(s alertRowScanner) (model.Incident, error) {
 		&item.TriggeredAt, &ackAt, &mitAt, &resAt,
 		&createdBy, &ackBy, &resolvedBy,
 		&item.Version, &item.CreatedAt, &item.UpdatedAt,
-		&envName, &envTier, &tSlug, &tName, &item.AlertCount,
+		&envName, &envTier, &tSlug, &tName,
+		&resName, &resDisplayName, &resEnvID, &resOwnerID,
+		&assigneeName, &assigneeEmail,
+		&item.AlertCount,
 	); err != nil {
 		return model.Incident{}, err
 	}
@@ -394,6 +406,21 @@ func scanIncident(s alertRowScanner) (model.Incident, error) {
 	item.EnvironmentTier = nullStringToPtr(envTier)
 	item.OwningTeamSlug = nullStringToPtr(tSlug)
 	item.OwningTeamName = nullStringToPtr(tName)
+	scope, hasScope := model.AccessScopeFromContext(ctx)
+	resourceAllowed := !hasScope || !scope.IsRestricted()
+	if !resourceAllowed && resEnvID.Valid {
+		var ownerVal uint64
+		if resOwnerID.Valid {
+			ownerVal = resOwnerID.V
+		}
+		resourceAllowed = scope.Allows(resEnvID.V, ownerVal)
+	}
+	if resourceAllowed {
+		item.ResourceName = nullStringToPtr(resName)
+		item.ResourceDisplayName = nullStringToPtr(resDisplayName)
+	}
+	item.AssigneeDisplayName = nullStringToPtr(assigneeName)
+	item.AssigneeEmail = nullStringToPtr(assigneeEmail)
 	item.TriggeredAt = item.TriggeredAt.UTC()
 	item.CreatedAt = item.CreatedAt.UTC()
 	item.UpdatedAt = item.UpdatedAt.UTC()

@@ -20,6 +20,7 @@ type changeRequestAPI interface {
 	Create(ctx context.Context, actor service.AuthenticatedUser, req model.ChangeRequestCreateRequest) (model.ChangeRequest, error)
 	Patch(ctx context.Context, actor service.AuthenticatedUser, id uint64, req model.ChangeRequestPatchRequest) (model.ChangeRequest, error)
 	Submit(ctx context.Context, actor service.AuthenticatedUser, id uint64) (model.ChangeRequest, error)
+	Withdraw(ctx context.Context, actor service.AuthenticatedUser, id uint64) (model.ChangeRequest, error)
 	Approve(ctx context.Context, actor service.AuthenticatedUser, id uint64, req model.ChangeRequestApproveRequest) (model.ChangeRequest, error)
 	Reject(ctx context.Context, actor service.AuthenticatedUser, id uint64, req model.ChangeRequestRejectRequest) (model.ChangeRequest, error)
 	Start(ctx context.Context, actor service.AuthenticatedUser, id uint64, req model.ChangeRequestStartRequest) (model.ChangeRequest, error)
@@ -138,6 +139,28 @@ func handleSubmitChange(svc changeRequestAPI) http.HandlerFunc {
 			return
 		}
 		updated, err := svc.Submit(r.Context(), actor, id)
+		if err != nil {
+			writeGovernanceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, updated)
+	}
+}
+
+func handleWithdrawChange(svc changeRequestAPI) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		actor, ok := actorFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusInternalServerError, "internal_error", "authenticated actor missing")
+			return
+		}
+		id, err := parseUint64IDParam(chi.URLParam(r, "id"), "change id")
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+			return
+		}
+		updated, err := svc.Withdraw(r.Context(), actor, id)
 		if err != nil {
 			writeGovernanceError(w, err)
 			return

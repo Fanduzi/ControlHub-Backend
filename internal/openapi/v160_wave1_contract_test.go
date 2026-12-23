@@ -15,8 +15,8 @@ func TestOpenAPIV160Wave1SchedulerAndExpiryRadarContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load openapi.yaml: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.20.1" {
-		t.Fatalf("info.version = %v, want 1.20.1", doc.Info)
+	if doc.Info == nil || doc.Info.Version != "1.20.2" {
+		t.Fatalf("info.version = %v, want 1.20.2", doc.Info)
 	}
 
 	// Verify all 8 Wave 1 routes exist and stay strictly operator-session-only (bearerAuth only).

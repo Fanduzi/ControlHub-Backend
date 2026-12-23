@@ -246,7 +246,7 @@ func (r *SQLExecPlanRepository) SaveExecutionPlanWithAudit(
 				has_critical_findings, findings_truncated, findings_json,
 				live_check_status, impact_json, created_by_user_id, created_at
 			) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, cur.ID, cur.SpecSHA256, in.AutoPrecheck.Engine,
+		`, cur.ID, cur.SpecSHA256, storagePrecheckEngine(in.AutoPrecheck.Engine),
 			nullableUint64Ptr(in.AutoPrecheck.TargetResourceID), nullableStringPtr(in.AutoPrecheck.TargetEnvironmentTier),
 			in.AutoPrecheck.DatabaseName, in.AutoPrecheck.SchemaName,
 			in.AutoPrecheck.SQLText, in.AutoPrecheck.SQLSHA256, in.AutoPrecheck.StatementCount, in.AutoPrecheck.RiskLevel,
@@ -429,6 +429,59 @@ func loadLatestSQLExecPlanForShareTx(ctx context.Context, tx *sql.Tx, changeID u
 		}
 	}
 	return &row, nil
+}
+
+func loadLatestChangeSQLExecutionPlanSummary(ctx context.Context, q sqlQuerier, changeID uint64) (*model.ChangeSQLExecutionPlanSummary, error) {
+	var (
+		sum        model.ChangeSQLExecutionPlanSummary
+		stepsRaw   []byte
+		extRaw     []byte
+		createdRaw string
+	)
+	err := q.QueryRowContext(ctx, `
+		select id, precheck_id, plan_sha256, execution_mode, database_name, schema_name,
+		       rendered_steps_json, external_audit_json,
+		       date_format(created_at, '%Y-%m-%d %H:%i:%s.%f')
+		from change_sql_execution_plans
+		where change_request_id = ?
+		order by id desc
+		limit 1
+	`, changeID).Scan(
+		&sum.ID, &sum.PrecheckID, &sum.PlanSHA256, &sum.ExecutionMode,
+		&sum.DatabaseName, &sum.SchemaName, &stepsRaw, &extRaw, &createdRaw,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("load latest sql execution plan summary: %w", err)
+	}
+	createdAt, err := parseMySQLUTCString(createdRaw)
+	if err != nil {
+		return nil, err
+	}
+	sum.CreatedAt = createdAt
+	if len(stepsRaw) > 0 {
+		var steps []model.SQLExecPlanStep
+		if json.Unmarshal(stepsRaw, &steps) == nil && len(steps) > 0 {
+			rendered := make([]string, 0, len(steps))
+			for _, st := range steps {
+				if st.RenderedSQL != "" {
+					rendered = append(rendered, st.RenderedSQL)
+				}
+			}
+			if len(rendered) > 0 {
+				sum.RenderedSteps = rendered
+			}
+		}
+	}
+	if len(extRaw) > 0 && string(extRaw) != "null" {
+		var ext model.SQLExecExternalAudit
+		if json.Unmarshal(extRaw, &ext) == nil {
+			sum.ExternalAuditVerdict = ext.Verdict
+		}
+	}
+	return &sum, nil
 }
 
 func scanSQLExecPlan(s interface{ Scan(...any) error }) (model.ChangeSQLExecutionPlan, error) {

@@ -598,6 +598,21 @@ func (r *GitOpsSQLRepository) IngestGitOpsWebhookTx(ctx context.Context, in serv
 	revID64, _ := res.LastInsertId()
 	revID := uint64(revID64)
 	revKey := fmt.Sprintf("GSR-%06d", revID)
+
+	// Mark prior pending_adoption revisions for the same (integration_id, git_branch, git_file_path)
+	// and a different commit SHA as superseded so operators cannot accidentally adopt stale PR commits.
+	if _, err := tx.ExecContext(ctx, `
+		update gitops_sql_revisions
+		set status = 'superseded', version = version + 1, updated_at = ?
+		where integration_id = ?
+		  and git_branch = ?
+		  and git_file_path = ?
+		  and status = 'pending_adoption'
+		  and git_commit_sha <> ?
+		  and id <> ?
+	`, nowStr, in.Integration.ID, in.Payload.Branch, in.Payload.FilePath, in.Payload.CommitSHA, revID); err != nil {
+		return model.GitOpsSQLRevision{}, false, fmt.Errorf("supersede prior pending gitops sql revisions: %w", err)
+	}
 	if _, err := tx.ExecContext(ctx, `update gitops_sql_revisions set revision_key = ? where id = ?`, revKey, revID); err != nil {
 		return model.GitOpsSQLRevision{}, false, err
 	}

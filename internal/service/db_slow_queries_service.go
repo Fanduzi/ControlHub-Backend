@@ -38,6 +38,14 @@ func (s *DBDiagnosticsService) WithDraftStore(store ManagedSQLDraftStore) *DBDia
 	return s
 }
 
+// WithSQLAuditRuleService attaches the live per-environment SQL audit rule resolver.
+func (s *DBDiagnosticsService) WithSQLAuditRuleService(resolver SQLAuditRulePolicyResolver) *DBDiagnosticsService {
+	if s != nil {
+		s.auditRules = resolver
+	}
+	return s
+}
+
 func computeLiveDelta(prev, cur model.DBDiagSlowDigestItem) DBSlowQueryDelta {
 	if cur.CountStar < prev.CountStar ||
 		cur.TotalLatencyMs+0.01 < prev.TotalLatencyMs ||
@@ -489,7 +497,15 @@ func (s *DBDiagnosticsService) CreateSlowQueryIndexDraft(
 		return empty, fmt.Errorf("%w: %v", ErrValidationFailed, vErr)
 	}
 
-	lintRes, lErr := sqllint.Lint(sqlLintDialectForExecEngine(engine), sqlText)
+	policy := sqllint.DefaultEffectivePolicy()
+	if s.auditRules != nil {
+		var pErr error
+		policy, pErr = s.auditRules.ResolveEffectivePolicy(ctx, state.Live.EnvironmentID)
+		if pErr != nil {
+			return empty, pErr
+		}
+	}
+	lintRes, lErr := sqllint.LintWithPolicy(sqlLintDialectForExecEngine(engine), sqlText, policy)
 	if lErr != nil {
 		if errors.Is(lErr, sqllint.ErrInvalidInput) {
 			return empty, fmt.Errorf("%w: %v", ErrValidationFailed, lErr)

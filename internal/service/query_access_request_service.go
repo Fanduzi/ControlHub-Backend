@@ -255,6 +255,11 @@ func (s *QueryAccessRequestService) Submit(ctx context.Context, caller Authentic
 		}
 		resolvedEnvTier = tier
 		eng := strings.ToLower(strings.TrimSpace(targetEngine))
+		switch eng {
+		case "mysql", "percona", "mariadb", "tidb", "postgresql":
+		default:
+			return model.QueryAccessRequest{}, fmt.Errorf("%w: disclosure_reveal is only supported for MySQL, TiDB, and PostgreSQL targets", ErrValidationFailed)
+		}
 		if eng == "postgresql" {
 			if schemaName == "" {
 				if defStore, ok := s.store.(pgDefaultSchemaStore); ok {
@@ -455,6 +460,24 @@ func (s *QueryAccessRequestService) List(ctx context.Context, caller Authenticat
 	return items, nil
 }
 
+// Get returns a single query access request visible to caller (requester sees
+// own requests; admins see any request within their live AccessScope).
+// Foreign or missing request IDs resolve to ErrQueryAccessRequestNotFound.
+func (s *QueryAccessRequestService) Get(ctx context.Context, caller AuthenticatedUser, id uint64) (model.QueryAccessRequest, error) {
+	if caller.ID == 0 || id == 0 {
+		return model.QueryAccessRequest{}, fmt.Errorf("%w: invalid request id", ErrValidationFailed)
+	}
+	item, err := s.store.GetByID(ctx, id)
+	if err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	if caller.Role != "admin" && item.RequesterUserID != caller.ID {
+		return model.QueryAccessRequest{}, ErrQueryAccessRequestNotFound
+	}
+	item.EffectiveStatus = model.ComputeQueryAccessEffectiveStatus(item.Status, item.ExpiresAt, s.now())
+	return item, nil
+}
+
 // Cancel lets the submitting operator cancel their own pending request.
 // Foreign or missing request IDs resolve to the same ErrQueryAccessRequestNotFound.
 func (s *QueryAccessRequestService) Cancel(ctx context.Context, caller AuthenticatedUser, id uint64) (model.QueryAccessRequest, error) {
@@ -622,6 +645,18 @@ func (s *QueryAccessRequestService) Reject(ctx context.Context, caller Authentic
 	if existing.RequesterUserID == caller.ID {
 		return model.QueryAccessRequest{}, ErrQueryAccessSelfApprovalForbidden
 	}
+	if tierStore, ok := s.store.(queryTargetTierStore); ok {
+		exists, envTier, err := tierStore.GetQueryTargetTier(ctx, existing.TargetResourceID)
+		if err != nil {
+			return model.QueryAccessRequest{}, err
+		}
+		if !exists {
+			return model.QueryAccessRequest{}, ErrQueryAccessRequestNotFound
+		}
+		if err := RequireMFAForProductionTier(ctx, envTier); err != nil {
+			return model.QueryAccessRequest{}, err
+		}
+	}
 	if existing.Status != model.QueryAccessRequestStatusPending {
 		return model.QueryAccessRequest{}, ErrQueryAccessRequestConflict
 	}
@@ -676,6 +711,18 @@ func (s *QueryAccessRequestService) Revoke(ctx context.Context, caller Authentic
 	existing, err := s.store.GetByID(ctx, id)
 	if err != nil {
 		return model.QueryAccessRequest{}, err
+	}
+	if tierStore, ok := s.store.(queryTargetTierStore); ok {
+		exists, envTier, err := tierStore.GetQueryTargetTier(ctx, existing.TargetResourceID)
+		if err != nil {
+			return model.QueryAccessRequest{}, err
+		}
+		if !exists {
+			return model.QueryAccessRequest{}, ErrQueryAccessRequestNotFound
+		}
+		if err := RequireMFAForProductionTier(ctx, envTier); err != nil {
+			return model.QueryAccessRequest{}, err
+		}
 	}
 	now := s.now()
 	if existing.Status != model.QueryAccessRequestStatusApproved || existing.ExpiresAt == nil || !existing.ExpiresAt.After(now) {

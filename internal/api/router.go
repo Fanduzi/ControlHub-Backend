@@ -516,6 +516,7 @@ func NewRouter(deps Dependencies) *chi.Mux {
 		router.With(observePersonalMCPAction(deps.MetricsRegistry, "query_access_request"), qarPersonalOrHuman).Get("/query-access-requests", handleListQueryAccessRequests(deps.QueryAccessRequestService, deps.PersonalQueryBudget))
 		router.Group(func(r chi.Router) {
 			r.Use(fresh)
+			r.Get("/query-access-requests/{id}", handleGetQueryAccessRequest(deps.QueryAccessRequestService))
 			r.Post("/query-access-requests/{id}/cancel", handleCancelQueryAccessRequest(deps.QueryAccessRequestService))
 			r.Group(func(r chi.Router) {
 				r.Use(requireAdminActor(emitter))

@@ -254,29 +254,31 @@ type OncallOverrideCreateRequest struct {
 
 // EscalationStep is one ordered step in an EscalationPolicy.
 type EscalationStep struct {
-	ID           uint64  `json:"id"`
-	PolicyID     uint64  `json:"policyId"`
-	StepOrder    uint32  `json:"stepOrder"`
-	DelayMinutes uint32  `json:"delayMinutes"`
-	TargetType   string  `json:"targetType"`
-	TargetID     *uint64 `json:"targetId"`
+	ID                uint64  `json:"id"`
+	PolicyID          uint64  `json:"policyId"`
+	StepOrder         uint32  `json:"stepOrder"`
+	DelayMinutes      uint32  `json:"delayMinutes"`
+	TargetType        string  `json:"targetType"`
+	TargetID          *uint64 `json:"targetId"`
+	TargetDisplayName *string `json:"targetDisplayName,omitempty"`
 }
 
 // EscalationPolicy is the API representation of a team's multi-tier escalation policy.
 type EscalationPolicy struct {
-	ID                uint64           `json:"id"`
-	TeamID            uint64           `json:"teamId"`
-	TeamSlug          string           `json:"teamSlug,omitempty"`
-	TeamName          string           `json:"teamName,omitempty"`
-	Name              string           `json:"name"`
-	RepeatCount       uint32           `json:"repeatCount"`
-	IsDefault         bool             `json:"isDefault"`
-	Active            bool             `json:"active"`
-	FallbackWebhookID *uint64          `json:"fallbackWebhookId"`
-	Steps             []EscalationStep `json:"steps"`
-	CreatedBy         uint64           `json:"createdBy"`
-	CreatedAt         time.Time        `json:"createdAt"`
-	UpdatedAt         time.Time        `json:"updatedAt"`
+	ID                  uint64           `json:"id"`
+	TeamID              uint64           `json:"teamId"`
+	TeamSlug            string           `json:"teamSlug,omitempty"`
+	TeamName            string           `json:"teamName,omitempty"`
+	Name                string           `json:"name"`
+	RepeatCount         uint32           `json:"repeatCount"`
+	IsDefault           bool             `json:"isDefault"`
+	Active              bool             `json:"active"`
+	FallbackWebhookID   *uint64          `json:"fallbackWebhookId"`
+	FallbackWebhookName *string          `json:"fallbackWebhookName,omitempty"`
+	Steps               []EscalationStep `json:"steps"`
+	CreatedBy           uint64           `json:"createdBy"`
+	CreatedAt           time.Time        `json:"createdAt"`
+	UpdatedAt           time.Time        `json:"updatedAt"`
 }
 
 // EscalationPolicyListResponse wraps GET /escalation-policies.

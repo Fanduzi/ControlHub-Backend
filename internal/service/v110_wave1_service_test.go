@@ -265,7 +265,7 @@ func TestSchemaDiffService_TwoSidedAuthzMFACrossFamilyAndStaleTOCTOU(t *testing.
 		t.Fatalf("governance description must not embed raw SQL: %q", created.Change.Description)
 	}
 
-	// Verify reverse direction (target = TiDB #10) creates a draft with tidb -> mysql lint dialect and tidb_native_ddl mode!
+	// Verify reverse direction (target = TiDB #10) creates a draft with tidb lint dialect and tidb_native_ddl mode!
 	diffToTiDB, err := svc.Compare(mfaCtx, editor, model.SchemaDiffRequest{
 		SourceTargetID: 20, SourceDatabase: "appdb", TargetTargetID: 10, TargetDatabase: "appdb", IncludeDestructive: true,
 	})
@@ -291,7 +291,7 @@ func TestSchemaDiffService_TwoSidedAuthzMFACrossFamilyAndStaleTOCTOU(t *testing.
 	if err != nil {
 		t.Fatalf("CreateManagedChange -> TiDB failed: %v", err)
 	}
-	if createdTiDB.Precheck.Engine != "mysql" || createdTiDB.SuggestedExecutionMode != model.SQLExecModeTiDBNative {
+	if createdTiDB.Precheck.Engine != "tidb" || createdTiDB.SuggestedExecutionMode != model.SQLExecModeTiDBNative {
 		t.Fatalf("unexpected TiDB precheck/mode: %+v", createdTiDB)
 	}
 

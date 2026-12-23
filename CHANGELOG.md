@@ -4,6 +4,27 @@ All notable changes to ControlHub Backend are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.20.2] - 2026-12-23
+
+### Added
+- **Cohesive SQL Change Authoring, Submit Guard, Withdraw & Approver Context**:
+  - Added controlled error code `change_sql_precheck_required` (`HTTP 409`, advancing `ErrorResponse.error` to `215` codes) and tightened `SubmitChangeRequestWithAudit` so `database_ddl` and `database_dml` changes can no longer enter `pending_approval` without an attached SQL precheck.
+  - Added optional atomic inline `sqlPrecheck` on `POST /changes` (`ChangeRequestCreateRequest`) — runs static lint with live per-environment `SQLAuditRulePolicyResolver` and optional read-only inspection outside the DB transaction before atomically persisting `change_requests` + `change_sql_prechecks` + audit.
+  - Added `POST /changes/{id}/withdraw` (`pending_approval -> draft`, requester or global admin, `change.withdrawn` audit) and extended draft `PATCH /changes/{id}` with optional `executionKind`, `resourceId`, and `clearResourceId` (guarded against existing compiled execution plans).
+  - Expanded `SQLPrecheckEngine` to `[mysql, tidb, postgresql]`: TiDB static lint skips MySQL-only `ALGORITHM=INPLACE/INSTANT` + `LOCK=NONE` (`DDL_LOCK_RISK`) checks while preserving destructive/safety rules, and TiDB live precheck inspection uses the MySQL protocol adapter.
+  - Enriched `ChangeSQLPrecheckSummary` (`databaseName`, `schemaName`, `sqlPreview`, `sqlText`, `changeSpecSha256`, `createdByDisplayName`), batch-hydrated `latestSqlPrecheck` on `GET /changes` in a single query (zero N+1), and added `ChangeSQLExecutionPlanSummary` (`latestSqlExecutionPlan`) plus `rejectedByDisplayName`/`rejectedByEmail` on `ChangeRequest`.
+- **Scoped `GET /query-access-requests/{id}` & Approver Decision Enrichments**:
+  - Added operator-session-only `GET /query-access-requests/{id}` with requester/admin `AccessScope` isolation, and added human-readable projections across `QueryAccessRequest` (`targetEnvironment`, `targetTier`, `requesterDisplayName`, `reviewerDisplayName`), `RunbookExecution` (12 actor/target/resource/env/team fields), `Incident` (`resourceName`, `resourceDisplayName`, `assigneeDisplayName`, `assigneeEmail`), `EscalationStep`/`EscalationPolicy` (`targetDisplayName`, `fallbackWebhookName`), `SQLRolloutRun`/`SQLRolloutPipelineStageTarget` (`rollbackPlan`, `pipelineName`, `owningTeamName`, `createdByDisplayName`, `targetDisplayName`), and `GitOpsSQLLintSummary.findings`.
+
+### Fixed
+- **Per-Environment SQL Audit Rules Consistency**: Wired `SQLAuditRulePolicyResolver` (`sqllint.LintWithPolicy`) across all 4 previously static-only SQL authoring/ingest paths (`MCPGovernanceService`, `SchemaDiffService`, `DBDiagnosticsService.CreateSlowQueryIndexDraft`, `GitOpsSQLService`).
+- **`runbook_executions` UTC Correctness**: Replaced all `now(6)` calls in `runbook_execution_repository.go` and `runbook_execution_dispatch_repository.go` with `utc_timestamp(6)` / `queryDBUTCNowTx`.
+- **Query Access & Reveal Governance**: Rejected `kind: "disclosure_reveal"` on engines without reveal enforcement (only `mysql`, `percona`, `mariadb`, `tidb`, `postgresql` allowed), enforced `AccessScope` in `QueryAccessRequestRepository.GetByID`, and enforced `RequireMFAForProductionTier` consistently on `Reject` and `Revoke`.
+- **GitOps SQL Superseded Revisions & Rollout Audit Comment**: Transitioned older `pending_adoption` revisions for the same `(integration_id, git_branch, git_file_path)` to `superseded` on new commits and recorded `SQLRolloutStageApproveRequest.Comment` in `sql_rollout.stage.approved` audit changes.
+- **SRE Fleet Completeness, ClickHouse SQL Guard & Topology Node Role**: Aligned `SREMetricsRepository` `ciCompletenessRate` with `service.DeriveCompleteness`, added concise actionable reasons to ClickHouse `validation_failed` guard errors (such as `SELECT *` and disallowed functions like `version()`), and fixed `TopologyService.classifyNodeRole` so primary/standalone `database_instance` CIs without `replicates_to` edges honor their profile/label role (`primary`) instead of defaulting to `replica`.
+- **6-Engine Demo Playground (`deploy/demo/seed.sh`)**: Enforced `--default-character-set=utf8mb4` on MySQL/TiDB seed commands, provisioned least-privilege staging write user `ch_exec` + `/admin/db-execution-credentials`, replaced the hollow manual DDL ticket with a real `managed_sql` DDL change (live precheck + compiled `mysql_instant` plan + submit), computed dynamic yesterday-UTC `rotationStartDate`, fetched PG diagnostics overview snapshot immediately, and seeded fresh health observations for all 10 CIs, Status Page components for the 3 demo services, 1 pending Data Export ticket, and 1 published PostgreSQL Bloat Triage SOP runbook.
+- **Zero-Migration Release Packaging (`1.20.2`)**: Zero new SQL migrations (`schemaVersion` remains `72`); updated OpenAPI (`1.20.2`, `215` controlled error codes), Helm chart, Compose, demo playground, systemd, docs, and runtime pins to `1.20.2` with zero new `go.mod` dependencies.
+
 ## [1.20.1] - 2026-12-22
 
 ### Changed

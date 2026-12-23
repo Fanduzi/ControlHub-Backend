@@ -364,14 +364,25 @@ func (p GitOpsSQLWebhookPayload) Validate(expectedRepo, normalizedPrefix string)
 	return nil
 }
 
+// GitOpsSQLLintFinding captures one bounded, sanitized static SQL lint finding
+// preserved on a GitOps SQL revision summary for human reviewers.
+type GitOpsSQLLintFinding struct {
+	RuleCode       string `json:"ruleCode"`
+	Severity       string `json:"severity"`
+	StatementIndex int    `json:"statementIndex"`
+	Message        string `json:"message"`
+	Suggestion     string `json:"suggestion,omitempty"`
+}
+
 // GitOpsSQLLintSummary captures sanitized static lint metrics for a GitOps revision.
 type GitOpsSQLLintSummary struct {
-	Dialect        string `json:"dialect"`
-	StatementCount int    `json:"statementCount"`
-	CriticalCount  int    `json:"criticalCount"`
-	WarningCount   int    `json:"warningCount"`
-	InfoCount      int    `json:"infoCount"`
-	HasErrors      bool   `json:"hasErrors"`
+	Dialect        string                 `json:"dialect"`
+	StatementCount int                    `json:"statementCount"`
+	CriticalCount  int                    `json:"criticalCount"`
+	WarningCount   int                    `json:"warningCount"`
+	InfoCount      int                    `json:"infoCount"`
+	HasErrors      bool                   `json:"hasErrors"`
+	Findings       []GitOpsSQLLintFinding `json:"findings,omitempty"`
 }
 
 // GitOpsSQLRevision is an immutable verified SQL PR revision awaiting explicit human adoption.

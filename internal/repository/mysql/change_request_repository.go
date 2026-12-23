@@ -41,6 +41,7 @@ const changeRequestSelectCols = `
 	e.name, e.tier, t.slug, t.name,
 	u_req.email, u_req.display_name,
 	u_app.email, u_app.display_name,
+	u_rej.email, u_rej.display_name,
 	r.name, r.display_name
 `
 
@@ -50,6 +51,7 @@ const changeRequestBaseFrom = `
 	left join teams t on t.id = c.owning_team_id
 	left join users u_req on u_req.id = c.requester_user_id
 	left join users u_app on u_app.id = c.approved_by_user_id
+	left join users u_rej on u_rej.id = c.rejected_by_user_id
 	left join resources r on r.id = c.resource_id
 `
 
@@ -131,14 +133,30 @@ func (r *ChangeRequestRepository) ListChangeRequests(ctx context.Context, q mode
 	defer rows.Close()
 
 	items := make([]model.ChangeRequest, 0, min(q.PageSize, total))
+	ids := make([]uint64, 0, min(q.PageSize, total))
 	for rows.Next() {
 		item, _, scanErr := scanChangeRequest(rows)
 		if scanErr != nil {
 			return nil, 0, scanErr
 		}
 		items = append(items, item)
+		ids = append(ids, item.ID)
 	}
-	return items, total, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	if len(ids) > 0 {
+		prechecksByChange, pErr := loadLatestChangeSQLPrecheckSummariesBatch(ctx, r.db, ids)
+		if pErr != nil {
+			return nil, 0, pErr
+		}
+		for i := range items {
+			if sum, ok := prechecksByChange[items[i].ID]; ok {
+				items[i].LatestSQLPrecheck = sum
+			}
+		}
+	}
+	return items, total, nil
 }
 
 func (r *ChangeRequestRepository) GetChangeRequestByID(ctx context.Context, id uint64) (*model.ChangeRequest, error) {
@@ -155,11 +173,16 @@ func (r *ChangeRequestRepository) GetChangeRequestByID(ctx context.Context, id u
 		}
 		return nil, fmt.Errorf("get change request: %w", err)
 	}
-	latestPrecheck, pErr := loadLatestChangeSQLPrecheckSummary(ctx, r.db, item.ID)
+	latestPrecheck, pErr := loadLatestChangeSQLPrecheckSummary(ctx, r.db, item.ID, true)
 	if pErr != nil {
 		return nil, pErr
 	}
 	item.LatestSQLPrecheck = latestPrecheck
+	latestPlan, plErr := loadLatestChangeSQLExecutionPlanSummary(ctx, r.db, item.ID)
+	if plErr != nil {
+		return nil, plErr
+	}
+	item.LatestSQLExecutionPlan = latestPlan
 	return &item, nil
 }
 
@@ -167,6 +190,16 @@ func (r *ChangeRequestRepository) CreateChangeRequestWithAudit(
 	ctx context.Context,
 	actor service.AuthenticatedUser,
 	req model.ChangeRequestCreateRequest,
+	now time.Time,
+) (model.ChangeRequest, error) {
+	return r.CreateChangeRequestWithPrecheckAndAudit(ctx, actor, req, nil, now)
+}
+
+func (r *ChangeRequestRepository) CreateChangeRequestWithPrecheckAndAudit(
+	ctx context.Context,
+	actor service.AuthenticatedUser,
+	req model.ChangeRequestCreateRequest,
+	precheck *service.AttachSQLPrecheckInput,
 	now time.Time,
 ) (model.ChangeRequest, error) {
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
@@ -185,6 +218,19 @@ func (r *ChangeRequestRepository) CreateChangeRequestWithAudit(
 	if req.LinkedIncidentID != nil {
 		if err := verifyScopedIncidentExistsTx(ctx, tx, *req.LinkedIncidentID); err != nil {
 			return model.ChangeRequest{}, err
+		}
+	}
+	if precheck != nil {
+		if err := service.RequireMFAForProductionTier(ctx, resolved.EnvironmentTier); err != nil {
+			return model.ChangeRequest{}, err
+		}
+		if precheck.TargetResourceID != nil {
+			if err := validatePrecheckTargetBindingQ(ctx, tx, resolved.ResourceID, resolved.EnvironmentID, resolved.OwnerID, resolved.EnvironmentTier, *precheck.TargetResourceID); err != nil {
+				return model.ChangeRequest{}, err
+			}
+			if err := service.RequireMFAForProductionTier(ctx, precheck.TargetEnvironmentTier); err != nil {
+				return model.ChangeRequest{}, err
+			}
 		}
 	}
 
@@ -257,9 +303,67 @@ func (r *ChangeRequestRepository) CreateChangeRequestWithAudit(
 		return model.ChangeRequest{}, err
 	}
 
+	if precheck != nil {
+		specHex := hex.EncodeToString(specHash[:])
+		var impactArg any
+		if len(precheck.ImpactJSON) > 0 {
+			impactArg = string(precheck.ImpactJSON)
+		}
+		targetTier := precheck.TargetEnvironmentTier
+		if targetTier == nil && precheck.TargetResourceID != nil && resolved.ResourceID != nil && *precheck.TargetResourceID == *resolved.ResourceID {
+			targetTier = resolved.EnvironmentTier
+		}
+		preRes, pErr := tx.ExecContext(ctx, `
+			insert into change_sql_prechecks (
+				change_request_id, change_spec_sha256, engine,
+				target_resource_id, target_environment_tier, database_name, schema_name,
+				sql_text, sql_sha256, statement_count, risk_level,
+				has_critical_findings, findings_truncated, findings_json,
+				live_check_status, impact_json, created_by_user_id, actor_machine_principal_id, created_at
+			) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, changeID, specHex, storagePrecheckEngine(precheck.Engine),
+			nullableUint64Ptr(precheck.TargetResourceID), nullableStringPtr(targetTier),
+			precheck.DatabaseName, precheck.SchemaName,
+			precheck.SQLText, precheck.SQLSHA256, precheck.StatementCount, precheck.RiskLevel,
+			boolToTinyInt(precheck.HasCriticalFindings), boolToTinyInt(precheck.FindingsTruncated), string(precheck.FindingsJSON),
+			precheck.LiveCheckStatus, impactArg, actor.ID, nullableUint64Ptr(precheck.ActorMachinePrincipalID), formatMySQLUTC(nowUTC))
+		if pErr != nil {
+			return model.ChangeRequest{}, fmt.Errorf("insert initial change sql precheck: %w", pErr)
+		}
+		preID64, pErr := preRes.LastInsertId()
+		if pErr != nil {
+			return model.ChangeRequest{}, pErr
+		}
+		auditTarget := resolved.ResourceID
+		if auditTarget == nil {
+			auditTarget = precheck.TargetResourceID
+		}
+		preAudit := []model.AuditChange{
+			{Field: "change.id", Operation: model.AuditChangeAdd, After: changeID},
+			{Field: "precheck.id", Operation: model.AuditChangeAdd, After: uint64(preID64)},
+			{Field: "precheck.engine", Operation: model.AuditChangeAdd, After: precheck.Engine},
+			{Field: "precheck.riskLevel", Operation: model.AuditChangeAdd, After: precheck.RiskLevel},
+			{Field: "precheck.sqlSha256", Operation: model.AuditChangeAdd, After: precheck.SQLSHA256},
+			{Field: "precheck.liveCheckStatus", Operation: model.AuditChangeAdd, After: precheck.LiveCheckStatus},
+		}
+		if err := insertOperationalAuditTx(ctx, tx, actor.ID, auditTarget, "change.sql_precheck.attached", preAudit); err != nil {
+			return model.ChangeRequest{}, err
+		}
+	}
+
 	created, err := loadChangeRequestTx(ctx, tx, changeID)
 	if err != nil {
 		return model.ChangeRequest{}, err
+	}
+	if precheck != nil {
+		latestPre, lErr := loadLatestChangeSQLPrecheckSummary(ctx, tx, changeID, true)
+		if lErr != nil {
+			return model.ChangeRequest{}, lErr
+		}
+		if latestPre != nil && strings.EqualFold(strings.TrimSpace(precheck.Engine), "tidb") {
+			latestPre.Engine = "tidb"
+		}
+		created.LatestSQLPrecheck = latestPre
 	}
 	if err := tx.Commit(); err != nil {
 		return model.ChangeRequest{}, fmt.Errorf("commit create change request tx: %w", err)
@@ -301,10 +405,58 @@ func (r *ChangeRequestRepository) PatchChangeRequestWithAudit(
 	if req.ChangeType != nil {
 		nextType = *req.ChangeType
 	}
-	if cur.ExecutionKind == model.ChangeExecutionKindManagedSQL &&
+	nextExecKind := cur.ExecutionKind
+	if nextExecKind == "" {
+		nextExecKind = model.ChangeExecutionKindManual
+	}
+	if req.ExecutionKind != nil {
+		nextExecKind = *req.ExecutionKind
+	}
+	if nextExecKind == model.ChangeExecutionKindManagedSQL &&
 		nextType != model.ChangeTypeDatabaseDML && nextType != model.ChangeTypeDatabaseDDL {
 		return model.ChangeRequest{}, fmt.Errorf("%w: managed_sql changes require changeType database_dml or database_ddl", service.ErrValidationFailed)
 	}
+	if cur.ExecutionKind == model.ChangeExecutionKindManagedSQL && nextExecKind != model.ChangeExecutionKindManagedSQL {
+		var planCount int
+		if err := tx.QueryRowContext(ctx, `select count(*) from change_sql_execution_plans where change_request_id = ? for share`, cur.ID).Scan(&planCount); err != nil {
+			return model.ChangeRequest{}, fmt.Errorf("check execution plans before executionKind switch: %w", err)
+		}
+		if planCount > 0 {
+			return model.ChangeRequest{}, service.ErrChangeInvalidTransition
+		}
+	}
+
+	nextResourceID := cur.ResourceID
+	nextScopeEnvID := cur.ScopeEnvironmentID
+	nextScopeOwnerID := cur.ScopeOwnerID
+	nextOwningTeamID := cur.OwningTeamID
+	if req.ClearResourceID {
+		var planCount int
+		if err := tx.QueryRowContext(ctx, `select count(*) from change_sql_execution_plans where change_request_id = ? for share`, cur.ID).Scan(&planCount); err != nil {
+			return model.ChangeRequest{}, fmt.Errorf("check execution plans before clearing resourceId: %w", err)
+		}
+		if planCount > 0 {
+			return model.ChangeRequest{}, service.ErrChangeInvalidTransition
+		}
+		nextResourceID = nil
+	} else if req.ResourceID != nil && (cur.ResourceID == nil || *cur.ResourceID != *req.ResourceID) {
+		var otherPlanCount int
+		if err := tx.QueryRowContext(ctx, `select count(*) from change_sql_execution_plans where change_request_id = ? and target_resource_id <> ? for share`, cur.ID, *req.ResourceID).Scan(&otherPlanCount); err != nil {
+			return model.ChangeRequest{}, fmt.Errorf("check execution plans before changing resourceId: %w", err)
+		}
+		if otherPlanCount > 0 {
+			return model.ChangeRequest{}, service.ErrChangeInvalidTransition
+		}
+		resolved, rErr := resolveAndValidateGovernanceScopeTx(ctx, tx, req.ResourceID, nil, nil, cur.OwningTeamID, service.ErrResourceNotFound)
+		if rErr != nil {
+			return model.ChangeRequest{}, rErr
+		}
+		nextResourceID = resolved.ResourceID
+		nextScopeEnvID = resolved.EnvironmentID
+		nextScopeOwnerID = resolved.OwnerID
+		nextOwningTeamID = resolved.TeamID
+	}
+
 	nextRisk := cur.RiskLevel
 	if req.RiskLevel != nil {
 		nextRisk = *req.RiskLevel
@@ -333,10 +485,10 @@ func (r *ChangeRequestRepository) PatchChangeRequestWithAudit(
 		Description:        nextDesc,
 		ChangeType:         nextType,
 		RiskLevel:          nextRisk,
-		ResourceID:         cur.ResourceID,
-		ScopeEnvironmentID: cur.ScopeEnvironmentID,
-		ScopeOwnerID:       cur.ScopeOwnerID,
-		OwningTeamID:       cur.OwningTeamID,
+		ResourceID:         nextResourceID,
+		ScopeEnvironmentID: nextScopeEnvID,
+		ScopeOwnerID:       nextScopeOwnerID,
+		OwningTeamID:       nextOwningTeamID,
 		PlannedStartAt:     nextStart,
 		PlannedEndAt:       nextEnd,
 		RollbackPlan:       nextRollback,
@@ -346,11 +498,14 @@ func (r *ChangeRequestRepository) PatchChangeRequestWithAudit(
 	nowUTC := now.UTC().Truncate(time.Microsecond)
 	if _, err := tx.ExecContext(ctx, `
 		update change_requests
-		set title = ?, description = ?, change_type = ?, risk_level = ?,
+		set title = ?, description = ?, change_type = ?, execution_kind = ?, risk_level = ?,
+		    resource_id = ?, scope_environment_id = ?, scope_owner_id = ?, owning_team_id = ?,
 		    planned_start_at = ?, planned_end_at = ?, rollback_plan = ?,
 		    spec_sha256 = ?, version = version + 1, updated_at = ?
 		where id = ?
-	`, nextTitle, nextDesc, nextType, nextRisk,
+	`, nextTitle, nextDesc, nextType, nextExecKind, nextRisk,
+		nullableUint64Ptr(nextResourceID), nullableUint64Ptr(nextScopeEnvID),
+		nullableUint64Ptr(nextScopeOwnerID), nullableUint64Ptr(nextOwningTeamID),
 		nullableTimePtr(nextStart), nullableTimePtr(nextEnd), nullableStringPtr(nextRollback),
 		specHash[:], nowUTC, cur.ID); err != nil {
 		return model.ChangeRequest{}, fmt.Errorf("patch change request: %w", err)
@@ -361,13 +516,29 @@ func (r *ChangeRequestRepository) PatchChangeRequestWithAudit(
 		{Field: "change.key", Operation: model.AuditChangeUpdate, After: cur.ChangeKey},
 		{Field: "change.riskLevel", Operation: model.AuditChangeUpdate, Before: cur.RiskLevel, After: nextRisk},
 	}
-	if err := insertOperationalAuditTx(ctx, tx, actor.ID, cur.ResourceID, "change.updated", changes); err != nil {
+	if cur.ExecutionKind != nextExecKind {
+		changes = append(changes, model.AuditChange{Field: "change.executionKind", Operation: model.AuditChangeUpdate, Before: cur.ExecutionKind, After: nextExecKind})
+	}
+	if req.ClearResourceID || req.ResourceID != nil {
+		changes = append(changes, model.AuditChange{Field: "change.resourceId", Operation: model.AuditChangeUpdate, Before: cur.ResourceID, After: nextResourceID})
+	}
+	if err := insertOperationalAuditTx(ctx, tx, actor.ID, nextResourceID, "change.updated", changes); err != nil {
 		return model.ChangeRequest{}, err
 	}
 
 	updated, err := loadChangeRequestTx(ctx, tx, cur.ID)
 	if err != nil {
 		return model.ChangeRequest{}, err
+	}
+	if lp, pErr := loadLatestChangeSQLPrecheckSummary(ctx, tx, cur.ID, true); pErr != nil {
+		return model.ChangeRequest{}, pErr
+	} else {
+		updated.LatestSQLPrecheck = lp
+	}
+	if lpl, plErr := loadLatestChangeSQLExecutionPlanSummary(ctx, tx, cur.ID); plErr != nil {
+		return model.ChangeRequest{}, plErr
+	} else {
+		updated.LatestSQLExecutionPlan = lpl
 	}
 	if err := tx.Commit(); err != nil {
 		return model.ChangeRequest{}, fmt.Errorf("commit patch change request tx: %w", err)
@@ -393,6 +564,9 @@ func (r *ChangeRequestRepository) SubmitChangeRequestWithAudit(ctx context.Conte
 	latestPrecheck, lErr := loadLatestChangeSQLPrecheckForShareTx(ctx, tx, cur.ID)
 	if lErr != nil {
 		return model.ChangeRequest{}, lErr
+	}
+	if (cur.ChangeType == model.ChangeTypeDatabaseDDL || cur.ChangeType == model.ChangeTypeDatabaseDML) && latestPrecheck == nil {
+		return model.ChangeRequest{}, service.ErrChangeSQLPrecheckRequired
 	}
 	if cur.ExecutionKind == model.ChangeExecutionKindManagedSQL {
 		latestPlan, pErr := loadLatestSQLExecPlanForShareTx(ctx, tx, cur.ID)
@@ -468,6 +642,16 @@ func (r *ChangeRequestRepository) SubmitChangeRequestWithAudit(ctx context.Conte
 	if err := insertOutboxEventWithTypeTx(ctx, tx, "change_request", model.WebhookEventChangeSubmitted, updated.ID, updated.Version, dedupeKey, updated.OwningTeamID, payloadJSON); err != nil {
 		return model.ChangeRequest{}, err
 	}
+	if lp, pErr := loadLatestChangeSQLPrecheckSummary(ctx, tx, cur.ID, true); pErr != nil {
+		return model.ChangeRequest{}, pErr
+	} else {
+		updated.LatestSQLPrecheck = lp
+	}
+	if lpl, plErr := loadLatestChangeSQLExecutionPlanSummary(ctx, tx, cur.ID); plErr != nil {
+		return model.ChangeRequest{}, plErr
+	} else {
+		updated.LatestSQLExecutionPlan = lpl
+	}
 	if err := tx.Commit(); err != nil {
 		return model.ChangeRequest{}, fmt.Errorf("commit submit change request tx: %w", err)
 	}
@@ -512,6 +696,7 @@ func scanChangeRequest(s alertRowScanner) (model.ChangeRequest, []byte, error) {
 		envName, envTier, teamSlug, teamName           sql.NullString
 		reqEmail, reqDisplayName                       sql.NullString
 		appEmail, appDisplayName                       sql.NullString
+		rejEmail, rejDisplayName                       sql.NullString
 		resName, resDisplayName                        sql.NullString
 		specHash                                       []byte
 		freezeOverrideInt                              int
@@ -530,6 +715,7 @@ func scanChangeRequest(s alertRowScanner) (model.ChangeRequest, []byte, error) {
 		&envName, &envTier, &teamSlug, &teamName,
 		&reqEmail, &reqDisplayName,
 		&appEmail, &appDisplayName,
+		&rejEmail, &rejDisplayName,
 		&resName, &resDisplayName,
 	); err != nil {
 		return model.ChangeRequest{}, nil, err
@@ -567,6 +753,8 @@ func scanChangeRequest(s alertRowScanner) (model.ChangeRequest, []byte, error) {
 	c.RequesterDisplayName = nullStringToPtr(reqDisplayName)
 	c.ApproverEmail = nullStringToPtr(appEmail)
 	c.ApproverDisplayName = nullStringToPtr(appDisplayName)
+	c.RejectedByEmail = nullStringToPtr(rejEmail)
+	c.RejectedByDisplayName = nullStringToPtr(rejDisplayName)
 	c.ResourceName = nullStringToPtr(resName)
 	c.ResourceDisplayName = nullStringToPtr(resDisplayName)
 	c.CreatedAt = c.CreatedAt.UTC()

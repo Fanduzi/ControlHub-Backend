@@ -412,6 +412,157 @@ func (s *SQLPrecheckService) Attach(
 	return saved, nil
 }
 
+// PrepareInitialPrecheck runs static SQL lint (via live per-environment
+// SQLAuditRulePolicyResolver) and optional strictly read-only live target
+// inspection OUTSIDE any control-plane DB transaction, producing an
+// AttachSQLPrecheckInput that CreateChangeRequestWithPrecheckAndAudit persists
+// atomically with the new draft change request.
+func (s *SQLPrecheckService) PrepareInitialPrecheck(
+	ctx context.Context,
+	actor AuthenticatedUser,
+	scopeEnvID, scopeOwnerID, parentResourceID *uint64,
+	req model.ChangeSQLPrecheckCreateRequest,
+	explicitTarget bool,
+) (AttachSQLPrecheckInput, error) {
+	if err := validateOptionalPositiveID("targetResourceId", req.TargetResourceID); err != nil {
+		return AttachSQLPrecheckInput{}, err
+	}
+	var dbName, schemaName string
+	if req.Database != nil {
+		v, err := model.ValidatePlainTextInput("database", *req.Database, 0, model.MaxSQLPrecheckIdentifier, false)
+		if err != nil {
+			return AttachSQLPrecheckInput{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
+		}
+		dbName = v
+	}
+	if req.Schema != nil {
+		v, err := model.ValidatePlainTextInput("schema", *req.Schema, 0, model.MaxSQLPrecheckIdentifier, false)
+		if err != nil {
+			return AttachSQLPrecheckInput{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
+		}
+		schemaName = v
+	}
+
+	envID := uint64(0)
+	if scopeEnvID != nil {
+		envID = *scopeEnvID
+	}
+	if envID == 0 && req.TargetResourceID != nil && s.inspector != nil && s.inspector.access != nil {
+		if target, err := s.inspector.access.ResolveTarget(ctx, *req.TargetResourceID); err == nil && target.EnvironmentID > 0 {
+			envID = target.EnvironmentID
+		}
+	}
+	if req.TargetResourceID != nil && s.repo != nil {
+		dummyParent := ChangePrecheckParent{
+			ResourceID:         parentResourceID,
+			ScopeEnvironmentID: scopeEnvID,
+			ScopeOwnerID:       scopeOwnerID,
+		}
+		if err := s.repo.ValidatePrecheckTargetBinding(ctx, dummyParent, *req.TargetResourceID); err != nil {
+			return AttachSQLPrecheckInput{}, err
+		}
+	}
+
+	policy, err := s.resolveAuditPolicy(ctx, envID)
+	if err != nil {
+		return AttachSQLPrecheckInput{}, err
+	}
+
+	lintRes, err := sqllint.LintWithPolicy(req.Engine, req.SQL, policy)
+	if err != nil {
+		if errors.Is(err, sqllint.ErrInvalidInput) {
+			return AttachSQLPrecheckInput{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
+		}
+		return AttachSQLPrecheckInput{}, err
+	}
+
+	liveStatus := model.LiveCheckStatusNotRequested
+	var (
+		targetTierPtr *string
+		impactPtr     *model.SQLPrecheckImpact
+		allFindings   = append([]sqllint.Finding(nil), lintRes.Findings...)
+	)
+
+	if req.TargetResourceID != nil {
+		if s.inspector == nil {
+			if explicitTarget {
+				return AttachSQLPrecheckInput{}, ErrSQLPrecheckTargetUnsupported
+			}
+		} else if !(lintRes.Engine == sqllint.EnginePostgreSQL && !explicitTarget && dbName == "") {
+			highRowsEnabled := policy.IsEnabled(sqllint.RuleLiveImpactHighRows)
+			outcome, inspErr := s.inspector.Inspect(ctx, SQLPrecheckInspectionInput{
+				Actor:             actor,
+				LintResult:        lintRes,
+				TargetResourceID:  *req.TargetResourceID,
+				Database:          dbName,
+				Schema:            schemaName,
+				HighRowsThreshold: int64(policy.Threshold(sqllint.RuleLiveImpactHighRows)),
+				HighRowsEnabled:   &highRowsEnabled,
+			})
+			if inspErr != nil {
+				// Always fail closed on explicit target requests, MFA policy, or rate limits.
+				if explicitTarget || errors.Is(inspErr, ErrMFAEnrollmentRequired) || errors.Is(inspErr, ErrQueryRateLimited) {
+					return AttachSQLPrecheckInput{}, inspErr
+				}
+				// Inherited resourceId without a configured/eligible read-only query target
+				// falls back cleanly to static lint-only precheck while retaining targetResourceId.
+			} else {
+				liveStatus = outcome.LiveCheckStatus
+				if outcome.TargetEnvironmentTier != "" {
+					tier := outcome.TargetEnvironmentTier
+					targetTierPtr = &tier
+				}
+				dbName = outcome.DatabaseName
+				schemaName = outcome.SchemaName
+				impactPtr = outcome.Impact
+				if len(outcome.LiveFindings) > 0 {
+					allFindings = append(allFindings, outcome.LiveFindings...)
+				}
+			}
+		}
+	}
+
+	finalFindings, riskLevel, hasCritical, truncated := policy.ApplyFindings(allFindings)
+	if lintRes.HasCriticalFindings {
+		hasCritical = true
+		riskLevel = sqllint.SeverityCritical
+	}
+	if lintRes.FindingsTruncated {
+		truncated = true
+	}
+
+	modelFindings := toModelFindings(finalFindings)
+	findingsBytes, err := json.Marshal(modelFindings)
+	if err != nil {
+		return AttachSQLPrecheckInput{}, fmt.Errorf("marshal sql precheck findings: %w", err)
+	}
+	var impactBytes json.RawMessage
+	if impactPtr != nil {
+		b, mErr := json.Marshal(impactPtr)
+		if mErr != nil {
+			return AttachSQLPrecheckInput{}, fmt.Errorf("marshal sql precheck impact: %w", mErr)
+		}
+		impactBytes = b
+	}
+
+	return AttachSQLPrecheckInput{
+		Engine:                lintRes.Engine,
+		TargetResourceID:      req.TargetResourceID,
+		TargetEnvironmentTier: targetTierPtr,
+		DatabaseName:          dbName,
+		SchemaName:            schemaName,
+		SQLText:               req.SQL,
+		SQLSHA256:             lintRes.SQLSHA256,
+		StatementCount:        lintRes.StatementCount,
+		RiskLevel:             riskLevel,
+		HasCriticalFindings:   hasCritical,
+		FindingsTruncated:     truncated,
+		FindingsJSON:          findingsBytes,
+		LiveCheckStatus:       liveStatus,
+		ImpactJSON:            impactBytes,
+	}, nil
+}
+
 func toModelFindings(in []sqllint.Finding) []model.SQLPrecheckFinding {
 	out := make([]model.SQLPrecheckFinding, len(in))
 	for i, f := range in {

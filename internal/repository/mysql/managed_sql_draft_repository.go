@@ -135,7 +135,7 @@ func CreateManagedSQLDraftWithPrecheckTx(
 			has_critical_findings, findings_truncated, findings_json,
 			live_check_status, impact_json, created_by_user_id, actor_machine_principal_id, created_at
 		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, changeID, specHex, precheck.Engine,
+	`, changeID, specHex, storagePrecheckEngine(precheck.Engine),
 		nullableUint64Ptr(resolved.ResourceID), nullableStringPtr(envTier),
 		precheck.DatabaseName, precheck.SchemaName,
 		precheck.SQLText, precheck.SQLSHA256, precheck.StatementCount, precheck.RiskLevel,
@@ -181,19 +181,28 @@ func CreateManagedSQLDraftWithPrecheckTx(
 	if err != nil {
 		return model.ChangeRequest{}, model.ChangeSQLPrecheck{}, fmt.Errorf("reload draft sql precheck: %w", err)
 	}
+	if strings.EqualFold(strings.TrimSpace(precheck.Engine), "tidb") {
+		savedPrecheck.Engine = "tidb"
+	}
 	if createdChg.LatestSQLPrecheck == nil {
 		sum := model.ChangeSQLPrecheckSummary{
-			ID:                  savedPrecheck.ID,
-			Engine:              savedPrecheck.Engine,
-			SQLSHA256:           savedPrecheck.SQLSHA256,
-			StatementCount:      savedPrecheck.StatementCount,
-			RiskLevel:           savedPrecheck.RiskLevel,
-			HasCriticalFindings: savedPrecheck.HasCriticalFindings,
-			FindingCount:        len(savedPrecheck.Findings),
-			LiveCheckStatus:     savedPrecheck.LiveCheckStatus,
-			TargetResourceID:    savedPrecheck.TargetResourceID,
-			CreatedByUserID:     savedPrecheck.CreatedByUserID,
-			CreatedAt:           savedPrecheck.CreatedAt,
+			ID:                   savedPrecheck.ID,
+			Engine:               savedPrecheck.Engine,
+			SQLSHA256:            savedPrecheck.SQLSHA256,
+			StatementCount:       savedPrecheck.StatementCount,
+			RiskLevel:            savedPrecheck.RiskLevel,
+			HasCriticalFindings:  savedPrecheck.HasCriticalFindings,
+			FindingCount:         len(savedPrecheck.Findings),
+			LiveCheckStatus:      savedPrecheck.LiveCheckStatus,
+			TargetResourceID:     savedPrecheck.TargetResourceID,
+			DatabaseName:         savedPrecheck.DatabaseName,
+			SchemaName:           savedPrecheck.SchemaName,
+			SQLPreview:           model.BuildSQLPreview(savedPrecheck.SQLText, model.MaxSQLPrecheckPreviewChars),
+			SQLText:              savedPrecheck.SQLText,
+			ChangeSpecSHA256:     savedPrecheck.ChangeSpecSHA256,
+			CreatedByUserID:      savedPrecheck.CreatedByUserID,
+			CreatedByDisplayName: createdChg.RequesterDisplayName,
+			CreatedAt:            savedPrecheck.CreatedAt,
 		}
 		createdChg.LatestSQLPrecheck = &sum
 	}
