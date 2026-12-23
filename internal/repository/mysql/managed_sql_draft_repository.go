@@ -127,6 +127,10 @@ func CreateManagedSQLDraftWithPrecheckTx(
 	}
 
 	precheck := in.Precheck
+	storedEngine, impactArg, err := preparePrecheckStorage(precheck.Engine, precheck.ImpactJSON)
+	if err != nil {
+		return model.ChangeRequest{}, model.ChangeSQLPrecheck{}, err
+	}
 	preRes, err := tx.ExecContext(ctx, `
 		insert into change_sql_prechecks (
 			change_request_id, change_spec_sha256, engine,
@@ -135,12 +139,12 @@ func CreateManagedSQLDraftWithPrecheckTx(
 			has_critical_findings, findings_truncated, findings_json,
 			live_check_status, impact_json, created_by_user_id, actor_machine_principal_id, created_at
 		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, changeID, specHex, precheck.Engine,
+	`, changeID, specHex, storedEngine,
 		nullableUint64Ptr(resolved.ResourceID), nullableStringPtr(envTier),
 		precheck.DatabaseName, precheck.SchemaName,
 		precheck.SQLText, precheck.SQLSHA256, precheck.StatementCount, precheck.RiskLevel,
 		boolToTinyInt(precheck.HasCriticalFindings), boolToTinyInt(precheck.FindingsTruncated), string(precheck.FindingsJSON),
-		precheck.LiveCheckStatus, nil, in.Requester.ID, nullableUint64Ptr(in.AuditMachineID), formatMySQLUTC(nowUTC))
+		precheck.LiveCheckStatus, impactArg, in.Requester.ID, nullableUint64Ptr(in.AuditMachineID), formatMySQLUTC(nowUTC))
 	if err != nil {
 		return model.ChangeRequest{}, model.ChangeSQLPrecheck{}, fmt.Errorf("insert draft sql precheck: %w", err)
 	}
@@ -183,17 +187,24 @@ func CreateManagedSQLDraftWithPrecheckTx(
 	}
 	if createdChg.LatestSQLPrecheck == nil {
 		sum := model.ChangeSQLPrecheckSummary{
-			ID:                  savedPrecheck.ID,
-			Engine:              savedPrecheck.Engine,
-			SQLSHA256:           savedPrecheck.SQLSHA256,
-			StatementCount:      savedPrecheck.StatementCount,
-			RiskLevel:           savedPrecheck.RiskLevel,
-			HasCriticalFindings: savedPrecheck.HasCriticalFindings,
-			FindingCount:        len(savedPrecheck.Findings),
-			LiveCheckStatus:     savedPrecheck.LiveCheckStatus,
-			TargetResourceID:    savedPrecheck.TargetResourceID,
-			CreatedByUserID:     savedPrecheck.CreatedByUserID,
-			CreatedAt:           savedPrecheck.CreatedAt,
+			ID:                    savedPrecheck.ID,
+			Engine:                savedPrecheck.Engine,
+			SQLSHA256:             savedPrecheck.SQLSHA256,
+			StatementCount:        savedPrecheck.StatementCount,
+			RiskLevel:             savedPrecheck.RiskLevel,
+			HasCriticalFindings:   savedPrecheck.HasCriticalFindings,
+			FindingCount:          len(savedPrecheck.Findings),
+			LiveCheckStatus:       savedPrecheck.LiveCheckStatus,
+			TargetResourceID:      savedPrecheck.TargetResourceID,
+			TargetEnvironmentTier: savedPrecheck.TargetEnvironmentTier,
+			DatabaseName:          savedPrecheck.DatabaseName,
+			SchemaName:            savedPrecheck.SchemaName,
+			SQLPreview:            model.BuildSQLPreview(savedPrecheck.SQLText, model.MaxSQLPrecheckPreviewChars),
+			SQLText:               savedPrecheck.SQLText,
+			ChangeSpecSHA256:      savedPrecheck.ChangeSpecSHA256,
+			CreatedByUserID:       savedPrecheck.CreatedByUserID,
+			CreatedByDisplayName:  createdChg.RequesterDisplayName,
+			CreatedAt:             savedPrecheck.CreatedAt,
 		}
 		createdChg.LatestSQLPrecheck = &sum
 	}

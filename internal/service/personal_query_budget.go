@@ -39,8 +39,7 @@ func isNonProductionSQLTarget(t model.QueryTarget) bool {
 	if !isNonProductionTargetTier(t) {
 		return false
 	}
-	engine := t.ConnectionContext.Engine
-	return engine == "mysql" || engine == "tidb" || isPGEngine(engine)
+	return isCredentialManagedEngine(t.ConnectionContext.Engine)
 }
 
 // isNonProductionWorkbookTarget widens the SQL engines to the other approved

@@ -15,14 +15,14 @@ func TestOpenAPIV1190PGDepthAndRepackContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse openapi.yaml: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.20.1" {
-		t.Fatalf("info.version = %v, want 1.20.1", doc.Info)
+	if doc.Info == nil || doc.Info.Version != "1.20.2" {
+		t.Fatalf("info.version = %v, want 1.20.2", doc.Info)
 	}
 
-	// Verify zero new controlled error codes (214 total).
+	// Verify zero new controlled error codes (215 total).
 	errEnum := doc.Components.Schemas["ErrorResponse"].Value.Properties["error"].Value.Enum
-	if len(errEnum) != 214 {
-		t.Fatalf("ErrorResponse.error enum count = %d, want 214", len(errEnum))
+	if len(errEnum) != 215 {
+		t.Fatalf("ErrorResponse.error enum count = %d, want 215", len(errEnum))
 	}
 
 	// 1. PostgreSQL MultiXact, per-table freeze age, and idle-in-tx diagnostics schemas.

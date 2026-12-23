@@ -1,6 +1,7 @@
 package service
 
 import (
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -38,34 +39,66 @@ type chSelect struct {
 	hasLimit   bool
 }
 
+func chValidationError(reason string) error {
+	return fmt.Errorf("%w: %s", ErrQueryValidationFailed, reason)
+}
+
+func isCHWildcardExpr(expr ast.Expr) bool {
+	if id, ok := expr.(*ast.Ident); ok && id != nil && id.Name == "*" {
+		return true
+	}
+	if col, ok := expr.(*ast.ColumnExpr); ok && col != nil {
+		return isCHWildcardExpr(col.Expr)
+	}
+	return false
+}
+
 func parseCHSelect(statement string) (chSelect, error) {
 	var q chSelect
 	statements, err := ast.NewParser(statement).ParseStmts()
-	if err != nil || len(statements) != 1 {
-		return q, ErrQueryValidationFailed
+	if err != nil {
+		return q, chValidationError("invalid ClickHouse SELECT syntax")
+	}
+	if len(statements) != 1 {
+		return q, chValidationError("only a single SELECT statement is allowed")
 	}
 	s, ok := statements[0].(*ast.SelectQuery)
-	if !ok || s.From == nil || len(s.SelectItems) == 0 || len(s.SelectItems) > 8 {
-		return q, ErrQueryValidationFailed
+	if !ok {
+		return q, chValidationError("only single-table SELECT statements are supported")
+	}
+	if s.From == nil {
+		return q, chValidationError("FROM table clause is required")
+	}
+	if len(s.SelectItems) == 0 || len(s.SelectItems) > 8 {
+		return q, chValidationError("SELECT must specify between 1 and 8 explicit columns or aggregates")
 	}
 	// Fail closed on clauses that add sources, change cardinality, or change target settings.
 	if s.InnerQuery != nil || s.With != nil || s.Top != nil || s.HasDistinct || s.DistinctOn != nil ||
 		s.Window != nil || s.Prewhere != nil || s.WithTotal || s.Having != nil || s.LimitBy != nil ||
 		s.Settings != nil || s.Format != nil || s.UnionAll != nil || s.UnionDistinct != nil || s.Except != nil || s.Intersect != nil {
-		return q, ErrQueryValidationFailed
+		return q, chValidationError("unsupported ClickHouse clause (WITH, DISTINCT, PREWHERE, HAVING, WINDOW, LIMIT BY, SETTINGS, FORMAT, and set operations are not allowed)")
 	}
 	source, ok := s.From.Expr.(*ast.JoinTableExpr)
 	if !ok || source.Table == nil || source.HasFinal || source.SampleRatio != nil || source.Table.HasFinal || source.Table.Alias != nil {
-		return q, ErrQueryValidationFailed
+		return q, chValidationError("FROM must reference a single approved table without JOIN, FINAL, SAMPLE, or alias")
 	}
 	table, ok := source.Table.Expr.(*ast.TableIdentifier)
-	if !ok || table.Database != nil || table.Table == nil || !chIdentifier.MatchString(table.Table.Name) {
-		return q, ErrQueryValidationFailed
+	if !ok || table.Table == nil {
+		return q, chValidationError("FROM must reference a single approved table name")
+	}
+	if table.Database != nil {
+		return q, chValidationError("omit database prefix in FROM and use the bare approved table name")
+	}
+	if !chIdentifier.MatchString(table.Table.Name) {
+		return q, chValidationError("FROM table name contains unsupported characters")
 	}
 	q.table = table.Table.Name
 	for _, item := range s.SelectItems {
 		if len(item.Modifiers) != 0 {
-			return q, ErrQueryValidationFailed
+			return q, chValidationError("SELECT item modifiers are not supported")
+		}
+		if isCHWildcardExpr(item.Expr) {
+			return q, chValidationError("SELECT * is forbidden; specify explicit approved columns")
 		}
 		var name string
 		if agg, ok, err := chParseAggregate(item.Expr, item.Alias); err != nil {
@@ -78,12 +111,15 @@ func parseCHSelect(statement string) (chSelect, error) {
 			q.aggregates[name] = agg
 		} else {
 			if item.Alias != nil {
-				return q, ErrQueryValidationFailed
+				return q, chValidationError("column aliases are only supported on aggregate expressions")
 			}
 			name = chColumnName(item.Expr)
 		}
-		if name == "" || slices.Contains(q.columns, name) {
-			return q, ErrQueryValidationFailed
+		if name == "" {
+			return q, chValidationError("SELECT items must be bare approved columns or supported aggregates (count, sum, min, max, avg, uniqExact)")
+		}
+		if slices.Contains(q.columns, name) {
+			return q, chValidationError("duplicate column or alias in SELECT list")
 		}
 		q.columns = append(q.columns, name)
 	}
@@ -92,18 +128,18 @@ func parseCHSelect(statement string) (chSelect, error) {
 	}
 	if g := s.GroupBy; g != nil {
 		if g.AggregateType != "" || g.WithCube || g.WithRollup || g.WithTotals {
-			return q, ErrQueryValidationFailed
+			return q, chValidationError("GROUP BY modifiers (WITH CUBE, WITH ROLLUP, WITH TOTALS) are not supported")
 		}
 		list, ok := g.Expr.(*ast.ColumnExprList)
 		if !ok {
-			return q, ErrQueryValidationFailed
+			return q, chValidationError("GROUP BY must reference a single selected non-aggregate column")
 		}
 		q.group = chColumnName(chSingleItem(list))
 		if q.group == "" || len(q.aggregates) == 0 || !slices.Contains(q.columns, q.group) {
-			return q, ErrQueryValidationFailed
+			return q, chValidationError("GROUP BY requires a single selected non-aggregate column paired with at least one aggregate")
 		}
 		if _, isAgg := q.aggregates[q.group]; isAgg {
-			return q, ErrQueryValidationFailed
+			return q, chValidationError("GROUP BY cannot reference an aggregate alias")
 		}
 	}
 	if len(q.aggregates) > 0 {
@@ -114,37 +150,40 @@ func parseCHSelect(statement string) (chSelect, error) {
 			if q.group != "" && name == q.group {
 				continue
 			}
-			return q, ErrQueryValidationFailed
+			return q, chValidationError("non-aggregate columns in SELECT must appear in GROUP BY when using aggregates")
 		}
 	}
 	if o := s.OrderBy; o != nil {
 		if len(o.Items) != 1 || o.Interpolate != nil {
-			return q, ErrQueryValidationFailed
+			return q, chValidationError("ORDER BY supports a single selected column or aggregate without INTERPOLATE")
 		}
 		item, ok := o.Items[0].(*ast.OrderExpr)
 		if !ok || item.Fill != nil || item.Alias != nil {
-			return q, ErrQueryValidationFailed
+			return q, chValidationError("ORDER BY modifiers (WITH FILL or aliases) are not supported")
 		}
 		q.order = chColumnName(item.Expr)
 		if q.order == "" || !slices.Contains(q.columns, q.order) {
-			return q, ErrQueryValidationFailed
+			return q, chValidationError("ORDER BY must reference a column or aggregate alias present in SELECT")
 		}
 		switch item.Direction {
 		case ast.OrderDirectionAsc, ast.OrderDirectionNone:
 		case ast.OrderDirectionDesc:
 			q.descending = true
 		default:
-			return q, ErrQueryValidationFailed
+			return q, chValidationError("unsupported ORDER BY direction")
 		}
 	}
 	if l := s.Limit; l != nil {
+		if l.Offset != nil {
+			return q, chValidationError("OFFSET is not allowed in ClickHouse SQL; use pagination controls instead")
+		}
 		n, ok := l.Limit.(*ast.NumberLiteral)
-		if !ok || l.Offset != nil || n.Base != 10 {
-			return q, ErrQueryValidationFailed
+		if !ok || n.Base != 10 {
+			return q, chValidationError("LIMIT must be a non-negative base-10 integer")
 		}
 		q.limit, err = strconv.ParseUint(n.Literal, 10, 64)
 		if err != nil {
-			return q, ErrQueryValidationFailed
+			return q, chValidationError("LIMIT must be a valid non-negative integer")
 		}
 		q.hasLimit = true
 	}
@@ -176,11 +215,14 @@ func chParseAggregate(expr ast.Expr, aliasExpr *ast.Ident) (chAggregate, bool, e
 		return chAggregate{}, false, nil
 	}
 	if f.Name == nil || f.Params == nil || f.Params.ColumnArgList != nil {
-		return chAggregate{}, false, ErrQueryValidationFailed
+		return chAggregate{}, false, chValidationError("unsupported function call syntax in governed ClickHouse query")
 	}
 	args := f.Params.Items
-	if args == nil || args.HasDistinct {
-		return chAggregate{}, false, ErrQueryValidationFailed
+	if args == nil {
+		return chAggregate{}, false, chValidationError("unsupported function call arguments in governed ClickHouse query")
+	}
+	if args.HasDistinct {
+		return chAggregate{}, false, chValidationError("DISTINCT inside aggregate functions is not supported")
 	}
 	var agg chAggregate
 	switch strings.ToLower(f.Name.Name) {
@@ -188,7 +230,7 @@ func chParseAggregate(expr ast.Expr, aliasExpr *ast.Ident) (chAggregate, bool, e
 		if len(args.Items) != 0 {
 			star, ok := chSingleItem(args).(*ast.Ident)
 			if !ok || star.Name != "*" || star.QuoteType != 0 {
-				return chAggregate{}, false, ErrQueryValidationFailed
+				return chAggregate{}, false, chValidationError("count() accepts no arguments or *")
 			}
 		}
 		agg.fn = "count"
@@ -196,7 +238,7 @@ func chParseAggregate(expr ast.Expr, aliasExpr *ast.Ident) (chAggregate, bool, e
 	case "sum", "min", "max", "avg", "uniqexact":
 		col := chColumnName(chSingleItem(args))
 		if col == "" {
-			return chAggregate{}, false, ErrQueryValidationFailed
+			return chAggregate{}, false, chValidationError("aggregate functions require a single bare column identifier")
 		}
 		agg.fn = strings.ToLower(f.Name.Name)
 		if agg.fn == "uniqexact" {
@@ -205,13 +247,16 @@ func chParseAggregate(expr ast.Expr, aliasExpr *ast.Ident) (chAggregate, bool, e
 		agg.col = col
 		agg.alias = agg.fn + "_" + col
 	default:
-		return chAggregate{}, false, ErrQueryValidationFailed
+		if chIdentifier.MatchString(f.Name.Name) && len(f.Name.Name) <= 64 {
+			return chAggregate{}, false, chValidationError(fmt.Sprintf("function %s() is not allowed in governed ClickHouse queries (supported: count, sum, min, max, avg, uniqExact)", f.Name.Name))
+		}
+		return chAggregate{}, false, chValidationError("function is not allowed in governed ClickHouse queries (supported: count, sum, min, max, avg, uniqExact)")
 	}
 	if aliasExpr != nil {
 		agg.alias = chColumnName(aliasExpr)
 	}
 	if agg.alias == "" || !chIdentifier.MatchString(agg.alias) {
-		return chAggregate{}, false, ErrQueryValidationFailed
+		return chAggregate{}, false, chValidationError("aggregate alias must be a valid identifier")
 	}
 	return agg, true, nil
 }

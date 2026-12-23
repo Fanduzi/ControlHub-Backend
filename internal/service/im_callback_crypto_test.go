@@ -331,3 +331,56 @@ func FuzzVerifyAndParseIMCallback(f *testing.F) {
 		_, _ = VerifyAndParseIMCallback(p, secret, secret, tenant, h, rawBody, now)
 	})
 }
+
+func TestVerifyAndParseIMCallback_EntityVersionBinding(t *testing.T) {
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	tsSec := strconv.FormatInt(now.Unix(), 10)
+	tsMs := strconv.FormatInt(now.UnixMilli(), 10)
+
+	// 1. Slack JSON value with entityVersion=5.
+	slackPayload := `{"type":"block_actions","trigger_id":"trig-v5","team":{"id":"T_CORP_1"},"user":{"id":"U_OP_1"},"actions":[{"action_id":"controlhub_approve","action_ts":"1797000001.001","value":"{\"entityType\":\"change_request\",\"entityId\":42,\"entityVersion\":5,\"action\":\"approve\"}"}]}`
+	slackRaw := []byte(url.Values{"payload": {slackPayload}}.Encode())
+	slackGot, err := VerifyAndParseIMCallback(model.IMProviderSlack, "slack-sec", "", "T_CORP_1", IMCallbackHeaders{
+		ContentType:    "application/x-www-form-urlencoded",
+		SlackTimestamp: tsSec,
+		SlackSignature: signSlackForTest("slack-sec", tsSec, slackRaw),
+	}, slackRaw, now)
+	if err != nil || slackGot.ExpectedVersion != 5 || slackGot.EntityID != 42 {
+		t.Fatalf("slack versioned parse = (%+v, %v), want ExpectedVersion=5", slackGot, err)
+	}
+
+	// 2. Feishu action object with entityVersion=7.
+	feishuRaw := []byte(`{"header":{"event_id":"ev_v7","tenant_key":"tenant_f","token":"ver_tok"},"event":{"operator":{"open_id":"ou_1"},"action":{"value":{"entityType":"change_request","entityId":42,"entityVersion":7,"action":"approve"}}}}`)
+	feishuGot, err := VerifyAndParseIMCallback(model.IMProviderFeishu, "feishu-key", "ver_tok", "tenant_f", IMCallbackHeaders{
+		LarkTimestamp: tsSec,
+		LarkNonce:     "nonce-v7",
+		LarkSignature: signFeishuForTest("feishu-key", tsSec, "nonce-v7", feishuRaw),
+	}, feishuRaw, now)
+	if err != nil || feishuGot.ExpectedVersion != 7 {
+		t.Fatalf("feishu versioned parse = (%+v, %v), want ExpectedVersion=7", feishuGot, err)
+	}
+
+	// 3. WeCom 5-part compact key ch:change_request:42:9:approve AND invalid version=0 rejection.
+	act5, err := parseIMActionValue("ch:change_request:42:9:approve")
+	if err != nil || act5.EntityID != 42 || act5.EntityVersion != 9 || act5.Action != "approve" {
+		t.Fatalf("parseIMActionValue 5-part = (%+v, %v)", act5, err)
+	}
+	act4, err := parseIMActionValue("ch:change_request:42:approve")
+	if err != nil || act4.EntityID != 42 || act4.EntityVersion != 0 || act4.Action != "approve" {
+		t.Fatalf("parseIMActionValue 4-part legacy = (%+v, %v)", act4, err)
+	}
+	if _, err := parseIMActionValue("ch:change_request:42:0:approve"); !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("parseIMActionValue version=0 err = %v, want ErrValidationFailed", err)
+	}
+
+	// 4. DingTalk JSON payload with entityVersion=11.
+	dingBody := []byte(`{"corpId":"ding_c","userId":"dt_1","outTrackId":"trk_v11","value":{"entityType":"change_request","entityId":42,"entityVersion":11,"action":"reject","reason":"stale"}}`)
+	dingGot, err := VerifyAndParseIMCallback(model.IMProviderDingTalk, "ding-sec", "", "ding_c", IMCallbackHeaders{
+		DingTalkTimestamp:     tsMs,
+		DingTalkSign:          signDingTalkForTest("ding-sec", tsMs),
+		DingTalkBodySignature: signDingTalkBodyForTest("ding-sec", tsMs, dingBody),
+	}, dingBody, now)
+	if err != nil || dingGot.ExpectedVersion != 11 || dingGot.Action != model.IMCallbackActionReject {
+		t.Fatalf("dingtalk versioned parse = (%+v, %v), want ExpectedVersion=11", dingGot, err)
+	}
+}

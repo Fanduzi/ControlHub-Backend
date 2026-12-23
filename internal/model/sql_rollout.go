@@ -42,14 +42,15 @@ func IsValidSQLRolloutStageMode(m string) bool {
 
 // SQLRolloutPipelineStageTarget is one normalized target slot inside a pipeline stage.
 type SQLRolloutPipelineStageTarget struct {
-	ID               uint64 `json:"id,omitempty"`
-	TargetOrdinal    uint32 `json:"targetOrdinal"`
-	TargetResourceID uint64 `json:"targetResourceId"`
-	DatabaseName     string `json:"databaseName"`
-	SchemaName       string `json:"schemaName,omitempty"`
-	CanonicalDBKey   string `json:"canonicalDbKey,omitempty"`
-	ExecCredentialID uint64 `json:"execCredentialId"`
-	ExecutionMode    string `json:"executionMode"`
+	ID                uint64 `json:"id,omitempty"`
+	TargetOrdinal     uint32 `json:"targetOrdinal"`
+	TargetResourceID  uint64 `json:"targetResourceId"`
+	TargetDisplayName string `json:"targetDisplayName,omitempty"`
+	DatabaseName      string `json:"databaseName"`
+	SchemaName        string `json:"schemaName,omitempty"`
+	CanonicalDBKey    string `json:"canonicalDbKey,omitempty"`
+	ExecCredentialID  uint64 `json:"execCredentialId"`
+	ExecutionMode     string `json:"executionMode"`
 }
 
 // SQLRolloutPipelineStage is one ordered stage inside a rollout pipeline template.
@@ -264,33 +265,37 @@ type SQLRolloutStageView struct {
 
 // SQLRolloutRun is the full progressive rollout run projection.
 type SQLRolloutRun struct {
-	ID                  uint64                `json:"id"`
-	RunKey              string                `json:"runKey"`
-	PipelineID          uint64                `json:"pipelineId"`
-	OwningTeamID        uint64                `json:"owningTeamId"`
-	Title               string                `json:"title"`
-	Description         string                `json:"description"`
-	ChangeType          string                `json:"changeType"`
-	RiskLevel           string                `json:"riskLevel"`
-	SQLText             string                `json:"sqlText,omitempty"`
-	SQLSHA256           string                `json:"sqlSha256"`
-	SourceKind          string                `json:"sourceKind"`
-	GitOpsRevisionID    *uint64               `json:"gitopsRevisionId,omitempty"`
-	GitRepo             *string               `json:"gitRepo,omitempty"`
-	GitBranch           *string               `json:"gitBranch,omitempty"`
-	GitCommitSHA        *string               `json:"gitCommitSha,omitempty"`
-	GitPRNumber         *uint32               `json:"gitPrNumber,omitempty"`
-	GitPRURL            *string               `json:"gitPrUrl,omitempty"`
-	GitFilePath         *string               `json:"gitFilePath,omitempty"`
-	Status              string                `json:"status"`
-	CurrentStageOrdinal uint32                `json:"currentStageOrdinal"`
-	StageCount          uint32                `json:"stageCount"`
-	PausedReason        *string               `json:"pausedReason,omitempty"`
-	CreatedByUserID     uint64                `json:"createdByUserId"`
-	Version             uint32                `json:"version"`
-	CreatedAt           time.Time             `json:"createdAt"`
-	UpdatedAt           time.Time             `json:"updatedAt"`
-	Stages              []SQLRolloutStageView `json:"stages,omitempty"`
+	ID                   uint64                `json:"id"`
+	RunKey               string                `json:"runKey"`
+	PipelineID           uint64                `json:"pipelineId"`
+	PipelineName         string                `json:"pipelineName,omitempty"`
+	OwningTeamID         uint64                `json:"owningTeamId"`
+	OwningTeamName       string                `json:"owningTeamName,omitempty"`
+	Title                string                `json:"title"`
+	Description          string                `json:"description"`
+	RollbackPlan         *string               `json:"rollbackPlan,omitempty"`
+	ChangeType           string                `json:"changeType"`
+	RiskLevel            string                `json:"riskLevel"`
+	SQLText              string                `json:"sqlText,omitempty"`
+	SQLSHA256            string                `json:"sqlSha256"`
+	SourceKind           string                `json:"sourceKind"`
+	GitOpsRevisionID     *uint64               `json:"gitopsRevisionId,omitempty"`
+	GitRepo              *string               `json:"gitRepo,omitempty"`
+	GitBranch            *string               `json:"gitBranch,omitempty"`
+	GitCommitSHA         *string               `json:"gitCommitSha,omitempty"`
+	GitPRNumber          *uint32               `json:"gitPrNumber,omitempty"`
+	GitPRURL             *string               `json:"gitPrUrl,omitempty"`
+	GitFilePath          *string               `json:"gitFilePath,omitempty"`
+	Status               string                `json:"status"`
+	CurrentStageOrdinal  uint32                `json:"currentStageOrdinal"`
+	StageCount           uint32                `json:"stageCount"`
+	PausedReason         *string               `json:"pausedReason,omitempty"`
+	CreatedByUserID      uint64                `json:"createdByUserId"`
+	CreatedByDisplayName string                `json:"createdByDisplayName,omitempty"`
+	Version              uint32                `json:"version"`
+	CreatedAt            time.Time             `json:"createdAt"`
+	UpdatedAt            time.Time             `json:"updatedAt"`
+	Stages               []SQLRolloutStageView `json:"stages,omitempty"`
 }
 
 // SQLRolloutRunListResponse wraps scoped rollout runs.

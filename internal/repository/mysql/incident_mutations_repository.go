@@ -560,7 +560,7 @@ func lockScopedIncidentTx(ctx context.Context, tx *sql.Tx, incidentID uint64) (l
 }
 
 func loadIncidentTx(ctx context.Context, tx *sql.Tx, incidentID uint64) (model.Incident, error) {
-	return scanIncident(tx.QueryRowContext(ctx, `select `+incidentSelectColumns+incidentBaseFrom+` where i.id = ?`, incidentID))
+	return scanIncident(ctx, tx.QueryRowContext(ctx, `select `+incidentSelectColumns+incidentBaseFrom+` where i.id = ?`, incidentID))
 }
 
 func manualIncidentEnvAllowedByScope(scope model.AccessScope, envID uint64, ownerID *uint64) bool {

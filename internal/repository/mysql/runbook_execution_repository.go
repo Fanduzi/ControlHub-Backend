@@ -36,13 +36,27 @@ const runbookExecSelectCols = `
 	x.freeze_override, x.freeze_override_window_id, x.freeze_override_by_user_id,
 	x.freeze_override_reason, x.freeze_override_at,
 	x.lease_expires_at, x.http_status, x.output_summary, x.error_code,
-	x.started_at, x.completed_at, x.created_at, x.updated_at
+	x.started_at, x.completed_at, x.created_at, x.updated_at,
+	u_req.display_name, u_req.email,
+	u_app.display_name, u_rej.display_name, u_exe.display_name,
+	rt.name, rt.target_type,
+	r.name, r.display_name, r.environment_id, r.owner_id,
+	e.name, e.tier,
+	t.name
 `
 
 const runbookExecBaseFrom = `
 	from runbook_executions x
 	join runbooks rb on rb.id = x.runbook_id
 	join runbook_versions rv on rv.runbook_id = x.runbook_id and rv.version = x.runbook_version
+	left join users u_req on u_req.id = x.requested_by_user_id
+	left join users u_app on u_app.id = x.approved_by_user_id
+	left join users u_rej on u_rej.id = x.rejected_by_user_id
+	left join users u_exe on u_exe.id = x.executed_by_user_id
+	left join runbook_targets rt on rt.id = x.target_id
+	left join resources r on r.id = x.resource_id
+	left join environments e on e.id = x.scope_environment_id
+	left join teams t on t.id = x.owning_team_id
 `
 
 // ReapStaleRunningExecutions transitions abandoned running leases past
@@ -52,12 +66,12 @@ func (r *RunbookExecutionRepository) ReapStaleRunningExecutions(ctx context.Cont
 		update runbook_executions
 		set status = 'unknown',
 		    error_code = 'execution_lease_expired',
-		    completed_at = now(6),
+		    completed_at = utc_timestamp(6),
 		    lease_expires_at = null,
-		    updated_at = now(6)
+		    updated_at = utc_timestamp(6)
 		where status = 'running'
 		  and lease_expires_at is not null
-		  and lease_expires_at < now(6)
+		  and lease_expires_at < utc_timestamp(6)
 	`)
 	return err
 }
@@ -115,7 +129,7 @@ func (r *RunbookExecutionRepository) ListRunbookExecutions(ctx context.Context, 
 
 	items := make([]model.RunbookExecution, 0, min(q.PageSize, total))
 	for rows.Next() {
-		item, _, scanErr := scanRunbookExecution(rows)
+		item, _, scanErr := scanRunbookExecution(ctx, rows)
 		if scanErr != nil {
 			return nil, 0, scanErr
 		}
@@ -132,7 +146,7 @@ func (r *RunbookExecutionRepository) GetRunbookExecutionByID(ctx context.Context
 		query += " and (" + pred + ")"
 		args = append(args, predArgs...)
 	}
-	item, _, err := scanRunbookExecution(r.db.QueryRowContext(ctx, query, args...))
+	item, _, err := scanRunbookExecution(ctx, r.db.QueryRowContext(ctx, query, args...))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, service.ErrRunbookExecutionNotFound
@@ -300,7 +314,7 @@ func (r *RunbookExecutionRepository) CreateRunbookExecutionWithAudit(
 				linked_incident_id, linked_change_id, dry_run,
 				params_json, params_sha256, status, requested_by_user_id,
 				approval_expires_at, created_at, updated_at
-			) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, date_add(now(6), interval ? second), now(6), now(6))
+			) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, date_add(utc_timestamp(6), interval ? second), utc_timestamp(6), utc_timestamp(6))
 		`, tmpKey, rb.ID, ver.Version, nullableUint64Ptr(ver.TargetID), nullableUint64Ptr(pinnedTargetVer),
 			nullableUint64Ptr(resolved.ResourceID), nullableUint64Ptr(resolved.EnvironmentID),
 			nullableUint64Ptr(resolved.OwnerID), nullableUint64Ptr(resolved.TeamID),
@@ -463,9 +477,9 @@ func (r *RunbookExecutionRepository) ApproveRunbookExecutionWithAudit(
 		update runbook_executions
 		set status = 'approved',
 		    approved_by_user_id = ?,
-		    approved_at = now(6),
-		    approval_expires_at = date_add(now(6), interval ? second),
-		    updated_at = now(6)
+		    approved_at = utc_timestamp(6),
+		    approval_expires_at = date_add(utc_timestamp(6), interval ? second),
+		    updated_at = utc_timestamp(6)
 		where id = ?
 	`, actor.ID, ttlSeconds, cur.ID); err != nil {
 		return model.RunbookExecution{}, fmt.Errorf("approve runbook execution: %w", err)
@@ -627,7 +641,7 @@ func lockScopedRunbookExecutionTx(ctx context.Context, tx *sql.Tx, id uint64) (m
 		args = append(args, predArgs...)
 	}
 	query += " for update of x"
-	item, hash, err := scanRunbookExecution(tx.QueryRowContext(ctx, query, args...))
+	item, hash, err := scanRunbookExecution(ctx, tx.QueryRowContext(ctx, query, args...))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return model.RunbookExecution{}, nil, service.ErrRunbookExecutionNotFound
@@ -638,11 +652,11 @@ func lockScopedRunbookExecutionTx(ctx context.Context, tx *sql.Tx, id uint64) (m
 }
 
 func loadRunbookExecutionTx(ctx context.Context, q sqlQuerier, id uint64) (model.RunbookExecution, error) {
-	item, _, err := scanRunbookExecution(q.QueryRowContext(ctx, `select `+runbookExecSelectCols+runbookExecBaseFrom+` where x.id = ?`, id))
+	item, _, err := scanRunbookExecution(ctx, q.QueryRowContext(ctx, `select `+runbookExecSelectCols+runbookExecBaseFrom+` where x.id = ?`, id))
 	return item, err
 }
 
-func scanRunbookExecution(s alertRowScanner) (model.RunbookExecution, []byte, error) {
+func scanRunbookExecution(ctx context.Context, s alertRowScanner) (model.RunbookExecution, []byte, error) {
 	var x model.RunbookExecution
 	var (
 		targetID, targetVer, resID, envID, ownerID, teamID sql.Null[uint64]
@@ -654,6 +668,12 @@ func scanRunbookExecution(s alertRowScanner) (model.RunbookExecution, []byte, er
 		startedAt, completedAt                             sql.NullTime
 		rejReason, freezeReason, outSum, errCode           sql.NullString
 		httpStatus                                         sql.NullInt64
+		reqName, reqEmail                                  sql.NullString
+		appName, rejName, exeName                          sql.NullString
+		tgtName, tgtType                                   sql.NullString
+		resName, resDisplayName                            sql.NullString
+		resEnvID, resOwnerID                               sql.Null[uint64]
+		envName, envTier, teamName                         sql.NullString
 	)
 	if err := s.Scan(
 		&x.ID, &x.ExecutionKey, &x.RunbookID, &x.RunbookSlug, &x.RunbookName, &x.ActionKind, &x.RunbookVersion,
@@ -665,6 +685,12 @@ func scanRunbookExecution(s alertRowScanner) (model.RunbookExecution, []byte, er
 		&freezeReason, &freezeAt,
 		&leaseExp, &httpStatus, &outSum, &errCode,
 		&startedAt, &completedAt, &x.CreatedAt, &x.UpdatedAt,
+		&reqName, &reqEmail,
+		&appName, &rejName, &exeName,
+		&tgtName, &tgtType,
+		&resName, &resDisplayName, &resEnvID, &resOwnerID,
+		&envName, &envTier,
+		&teamName,
 	); err != nil {
 		return model.RunbookExecution{}, nil, err
 	}
@@ -704,5 +730,19 @@ func scanRunbookExecution(s alertRowScanner) (model.RunbookExecution, []byte, er
 	x.CompletedAt = nullTimeToPtr(completedAt)
 	x.CreatedAt = x.CreatedAt.UTC()
 	x.UpdatedAt = x.UpdatedAt.UTC()
+	x.RequestedByDisplayName = nullStringToPtr(reqName)
+	x.RequestedByEmail = nullStringToPtr(reqEmail)
+	x.ApprovedByDisplayName = nullStringToPtr(appName)
+	x.RejectedByDisplayName = nullStringToPtr(rejName)
+	x.ExecutedByDisplayName = nullStringToPtr(exeName)
+	x.TargetName = nullStringToPtr(tgtName)
+	x.TargetType = nullStringToPtr(tgtType)
+	if liveResourceNameVisible(ctx, resEnvID, resOwnerID) {
+		x.ResourceName = nullStringToPtr(resName)
+		x.ResourceDisplayName = nullStringToPtr(resDisplayName)
+	}
+	x.EnvironmentName = nullStringToPtr(envName)
+	x.EnvironmentTier = nullStringToPtr(envTier)
+	x.OwningTeamName = nullStringToPtr(teamName)
 	return x, paramsHash, nil
 }

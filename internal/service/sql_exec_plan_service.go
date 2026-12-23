@@ -270,7 +270,7 @@ func (s *SQLExecPlanService) CompileAndAttach(
 			if parent.Precheck.ChangeSpecSHA256 != parent.ChangeSpecSHA256 {
 				return model.ChangeSQLExecutionPlan{}, ErrChangeSpecChanged
 			}
-			if !strings.EqualFold(parent.Precheck.Engine, lintDialect) {
+			if !sqlPrecheckEngineMatchesExecEngine(parent.Precheck.Engine, cred.Engine) {
 				return model.ChangeSQLExecutionPlan{}, ErrSQLExecPlanMismatch
 			}
 			if parent.Precheck.TargetResourceID != nil && *parent.Precheck.TargetResourceID != cred.ResourceID {
@@ -431,7 +431,7 @@ func (s *SQLExecPlanService) CompileAndAttach(
 			if parent.Precheck.ChangeSpecSHA256 != parent.ChangeSpecSHA256 {
 				return model.ChangeSQLExecutionPlan{}, ErrChangeSpecChanged
 			}
-			if !strings.EqualFold(parent.Precheck.Engine, lintDialect) {
+			if !sqlPrecheckEngineMatchesExecEngine(parent.Precheck.Engine, cred.Engine) {
 				return model.ChangeSQLExecutionPlan{}, ErrSQLExecPlanMismatch
 			}
 			if parent.Precheck.TargetResourceID != nil && *parent.Precheck.TargetResourceID != cred.ResourceID {
@@ -550,12 +550,29 @@ func containsFold(items []string, target string) bool {
 
 func sqlLintDialectForExecEngine(engine string) string {
 	switch strings.ToLower(strings.TrimSpace(engine)) {
-	case model.DBExecEngineMySQL, model.DBExecEngineTiDB:
+	case model.DBExecEngineMySQL:
 		return sqllint.EngineMySQL
+	case model.DBExecEngineTiDB:
+		return sqllint.EngineTiDB
 	case model.DBExecEnginePostgreSQL:
 		return sqllint.EnginePostgreSQL
 	default:
 		return strings.ToLower(strings.TrimSpace(engine))
+	}
+}
+
+func sqlPrecheckEngineMatchesExecEngine(precheckEngine, execEngine string) bool {
+	pe := strings.ToLower(strings.TrimSpace(precheckEngine))
+	ee := strings.ToLower(strings.TrimSpace(execEngine))
+	switch ee {
+	case model.DBExecEnginePostgreSQL:
+		return pe == sqllint.EnginePostgreSQL
+	case model.DBExecEngineTiDB:
+		return pe == sqllint.EngineTiDB || pe == sqllint.EngineMySQL
+	case model.DBExecEngineMySQL:
+		return pe == sqllint.EngineMySQL
+	default:
+		return pe == ee
 	}
 }
 

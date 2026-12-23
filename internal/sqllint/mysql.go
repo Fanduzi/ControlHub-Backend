@@ -21,7 +21,7 @@ func getMySQLParser() (*sqlparser.Parser, error) {
 	return mysqlParserInst, mysqlParserErr
 }
 
-func analyzeMySQLStatement(stmtSQL string, idx int, policy EffectivePolicy) (StatementSummary, []Finding) {
+func analyzeMySQLStatement(stmtSQL, engine string, idx int, policy EffectivePolicy) (StatementSummary, []Finding) {
 	summary := StatementSummary{
 		Index: idx,
 		Kind:  StatementKindOther,
@@ -49,8 +49,8 @@ func analyzeMySQLStatement(stmtSQL string, idx int, policy EffectivePolicy) (Sta
 
 	stmt, parseErr := parser.Parse(stmtSQL)
 	if parseErr != nil {
-		summary.Kind = inferStatementKindFromTokens(stmtSQL, EngineMySQL)
-		findings := scanFallbackTokens(stmtSQL, EngineMySQL, idx)
+		summary.Kind = inferStatementKindFromTokens(stmtSQL, engine)
+		findings := scanFallbackTokens(stmtSQL, engine, idx)
 		findings = append(findings, Finding{
 			RuleCode:       RuleSQLParseError,
 			Severity:       SeverityHigh,
@@ -112,7 +112,7 @@ func analyzeMySQLStatement(stmtSQL string, idx int, policy EffectivePolicy) (Sta
 		summary.Candidate.SkipReason = ExplainSkipDDL
 		summary.Tables = appendMySQLTableRef(summary.Tables, s.Table, idx, true, true)
 		if !s.IsFullyParsed() && policyHasMySQLSchemaInspection(policy) {
-			findings = append(findings, scanFallbackTokens(stmtSQL, EngineMySQL, idx)...)
+			findings = append(findings, scanFallbackTokens(stmtSQL, engine, idx)...)
 			findings = append(findings, Finding{
 				RuleCode:       RuleSQLParseError,
 				Severity:       SeverityHigh,
@@ -122,7 +122,7 @@ func analyzeMySQLStatement(stmtSQL string, idx int, policy EffectivePolicy) (Sta
 				Suggestion:     "Remove unsupported vendor DDL options or review manually so schema governance rules can inspect the full AST.",
 			})
 		} else {
-			findings = append(findings, inspectMySQLAlterTable(s, idx, policy)...)
+			findings = append(findings, inspectMySQLAlterTable(s, engine, idx, policy)...)
 		}
 
 	case *sqlparser.CreateTable:
@@ -133,7 +133,7 @@ func analyzeMySQLStatement(stmtSQL string, idx int, policy EffectivePolicy) (Sta
 			summary.Tables = append(summary.Tables, collectMySQLTableStatementRefs(s.Select, idx, nil)...)
 		}
 		if !s.IsFullyParsed() && policyHasMySQLSchemaInspection(policy) {
-			findings = append(findings, scanFallbackTokens(stmtSQL, EngineMySQL, idx)...)
+			findings = append(findings, scanFallbackTokens(stmtSQL, engine, idx)...)
 			findings = append(findings, Finding{
 				RuleCode:       RuleSQLParseError,
 				Severity:       SeverityHigh,
@@ -160,7 +160,7 @@ func analyzeMySQLStatement(stmtSQL string, idx int, policy EffectivePolicy) (Sta
 				Suggestion:     "Use SQL SECURITY INVOKER and omit privileged DEFINER accounts on views.",
 			})
 		}
-		findings = append(findings, scanFallbackSecurityOnly(stmtSQL, EngineMySQL, idx)...)
+		findings = append(findings, scanFallbackSecurityOnly(stmtSQL, engine, idx)...)
 
 	case *sqlparser.AlterView:
 		summary.Kind = StatementKindDDL
@@ -176,7 +176,7 @@ func analyzeMySQLStatement(stmtSQL string, idx int, policy EffectivePolicy) (Sta
 				Suggestion:     "Use SQL SECURITY INVOKER and omit privileged DEFINER accounts on views.",
 			})
 		}
-		findings = append(findings, scanFallbackSecurityOnly(stmtSQL, EngineMySQL, idx)...)
+		findings = append(findings, scanFallbackSecurityOnly(stmtSQL, engine, idx)...)
 
 	case *sqlparser.DropView:
 		summary.Kind = StatementKindDDL
@@ -348,9 +348,9 @@ func analyzeMySQLStatement(stmtSQL string, idx int, policy EffectivePolicy) (Sta
 		})
 
 	default:
-		summary.Kind = inferStatementKindFromTokens(stmtSQL, EngineMySQL)
+		summary.Kind = inferStatementKindFromTokens(stmtSQL, engine)
 		summary.Tables = collectMySQLAliasedTablesOnly(stmt, idx, nil, false, true)
-		findings = append(findings, scanFallbackTokens(stmtSQL, EngineMySQL, idx)...)
+		findings = append(findings, scanFallbackTokens(stmtSQL, engine, idx)...)
 	}
 
 	return summary, findings
@@ -656,7 +656,7 @@ func findMySQLNonUTF8MB4InColumns(cols []*sqlparser.ColumnDefinition) string {
 	return ""
 }
 
-func inspectMySQLAlterTable(alt *sqlparser.AlterTable, idx int, policy EffectivePolicy) []Finding {
+func inspectMySQLAlterTable(alt *sqlparser.AlterTable, engine string, idx int, policy EffectivePolicy) []Finding {
 	var (
 		findings          []Finding
 		algOnline         bool
@@ -785,24 +785,27 @@ func inspectMySQLAlterTable(alt *sqlparser.AlterTable, idx int, policy Effective
 		}
 	}
 
-	if hasLockDDL {
-		findings = append(findings, Finding{
-			RuleCode:       RuleDDLLockRisk,
-			Severity:       SeverityHigh,
-			Category:       CategoryAvailability,
-			StatementIndex: idx,
-			Message:        lockReason,
-			Suggestion:     "Use online DDL (ALGORITHM=INPLACE/INSTANT, LOCK=NONE) or an external online schema migration tool.",
-		})
-	} else if hasAddIdx && !(algOnline && lockNone) {
-		findings = append(findings, Finding{
-			RuleCode:       RuleDDLLockRisk,
-			Severity:       SeverityHigh,
-			Category:       CategoryAvailability,
-			StatementIndex: idx,
-			Message:        "ALTER TABLE ADD INDEX omits explicit ALGORITHM=INPLACE/INSTANT and LOCK=NONE",
-			Suggestion:     "Specify ALGORITHM=INPLACE, LOCK=NONE to fail fast instead of taking a blocking table lock.",
-		})
+	// TiDB executes DDL online natively without MySQL's ALGORITHM=INPLACE/INSTANT + LOCK=NONE syntax.
+	if engine != EngineTiDB {
+		if hasLockDDL {
+			findings = append(findings, Finding{
+				RuleCode:       RuleDDLLockRisk,
+				Severity:       SeverityHigh,
+				Category:       CategoryAvailability,
+				StatementIndex: idx,
+				Message:        lockReason,
+				Suggestion:     "Use online DDL (ALGORITHM=INPLACE/INSTANT, LOCK=NONE) or an external online schema migration tool.",
+			})
+		} else if hasAddIdx && !(algOnline && lockNone) {
+			findings = append(findings, Finding{
+				RuleCode:       RuleDDLLockRisk,
+				Severity:       SeverityHigh,
+				Category:       CategoryAvailability,
+				StatementIndex: idx,
+				Message:        "ALTER TABLE ADD INDEX omits explicit ALGORITHM=INPLACE/INSTANT and LOCK=NONE",
+				Suggestion:     "Specify ALGORITHM=INPLACE, LOCK=NONE to fail fast instead of taking a blocking table lock.",
+			})
+		}
 	}
 
 	if len(missingColComment) > 0 && policy.IsEnabled(RuleDDLRequireColumnComment) {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/fan/controlhub/internal/model"
 )
@@ -400,6 +401,16 @@ func databaseProxyRole(res *model.Resource) string {
 	return ""
 }
 
+func databaseInstanceRole(res *model.Resource) string {
+	if res.ProfileSummary != nil && res.ProfileSummary.Role != "" {
+		return strings.ToLower(strings.TrimSpace(res.ProfileSummary.Role))
+	}
+	if res.Labels != nil {
+		return strings.ToLower(strings.TrimSpace(res.Labels["role"]))
+	}
+	return ""
+}
+
 func classifyNodeRole(res *model.Resource, edgeSet map[uint64]model.ResourceRelation) model.TopologyRole {
 	switch res.ResourceType {
 	case model.ResourceTypeService:
@@ -432,7 +443,19 @@ func classifyNodeRole(res *model.Resource, edgeSet map[uint64]model.ResourceRela
 		if hasOutgoing && hasIncoming {
 			return model.TopologyRoleReplicaIntermediate
 		}
-		return model.TopologyRoleReplica
+		if hasIncoming {
+			return model.TopologyRoleReplica
+		}
+		// Standalone or primary instance with no replicates_to edges in view:
+		// honor profile/label role instead of defaulting to replica.
+		switch databaseInstanceRole(res) {
+		case "replica", "secondary", "standby", "read_replica":
+			return model.TopologyRoleReplica
+		case "replica_intermediate", "intermediate":
+			return model.TopologyRoleReplicaIntermediate
+		default:
+			return model.TopologyRolePrimary
+		}
 	case model.ResourceTypeHost:
 		return model.TopologyRoleHost
 	case model.ResourceTypeControlPlaneComponent:

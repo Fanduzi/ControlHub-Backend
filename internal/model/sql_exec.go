@@ -433,6 +433,22 @@ type ChangeSQLExecutionPlan struct {
 	CreatedAt                   time.Time             `json:"createdAt"`
 }
 
+// ChangeSQLExecutionPlanSummary is the compact latest compiled SQL execution plan
+// projection embedded on GET /changes/{id} so approvers can review rendered SQL
+// and obtain planSha256 without extra round-trips.
+type ChangeSQLExecutionPlanSummary struct {
+	ID                    uint64    `json:"id"`
+	PrecheckID            uint64    `json:"precheckId,omitempty"`
+	PlanSHA256            string    `json:"planSha256"`
+	ExecutionMode         string    `json:"executionMode"`
+	DatabaseName          string    `json:"databaseName"`
+	SchemaName            string    `json:"schemaName,omitempty"`
+	RenderedSteps         []string  `json:"renderedSteps,omitempty"`
+	ExternalAuditVerdict  string    `json:"externalAuditVerdict,omitempty"`
+	TargetEnvironmentTier string    `json:"-"`
+	CreatedAt             time.Time `json:"createdAt"`
+}
+
 // ChangeSQLExecutionPlanCreateRequest is the payload for POST /changes/{id}/execution-plans.
 type ChangeSQLExecutionPlanCreateRequest struct {
 	PrecheckID          *uint64                 `json:"precheckId,omitempty"`

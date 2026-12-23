@@ -83,7 +83,7 @@ type IMApprovalAuditContext struct {
 // IMApprovalRepository performs transactional non-production approval/rejection
 // strictly re-verifying DB tier, risk, scope, status, and two-person separation.
 type IMApprovalRepository interface {
-	ProcessIMChangeDecision(ctx context.Context, actor AuthenticatedUser, changeID uint64, action, reason string, auditCtx IMApprovalAuditContext, now time.Time) (string, error)
+	ProcessIMChangeDecision(ctx context.Context, actor AuthenticatedUser, changeID, expectedVersion uint64, action, reason string, auditCtx IMApprovalAuditContext, now time.Time) (string, error)
 	ProcessIMRunbookExecutionDecision(ctx context.Context, actor AuthenticatedUser, execID uint64, action, reason string, auditCtx IMApprovalAuditContext, now time.Time) (string, error)
 	ProcessIMQueryAccessDecision(ctx context.Context, actor AuthenticatedUser, reqID uint64, action, reason string, auditCtx IMApprovalAuditContext, now time.Time) (string, error)
 	ProcessIMDataExportDecision(ctx context.Context, actor AuthenticatedUser, ticketID uint64, action, reason string, auditCtx IMApprovalAuditContext, now time.Time) (string, error)
@@ -607,7 +607,7 @@ func (s *IMCallbackService) ProcessCallback(
 	var outcome string
 	switch parsed.EntityType {
 	case model.IMCallbackEntityChangeRequest:
-		outcome, err = s.approvals.ProcessIMChangeDecision(scopedCtx, actor, parsed.EntityID, parsed.Action, parsed.Reason, auditCtx, now)
+		outcome, err = s.approvals.ProcessIMChangeDecision(scopedCtx, actor, parsed.EntityID, parsed.ExpectedVersion, parsed.Action, parsed.Reason, auditCtx, now)
 	case model.IMCallbackEntityRunbookExecution:
 		outcome, err = s.approvals.ProcessIMRunbookExecutionDecision(scopedCtx, actor, parsed.EntityID, parsed.Action, parsed.Reason, auditCtx, now)
 	case model.IMCallbackEntityQueryAccessRequest:

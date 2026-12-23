@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ControlHub API
-  version: 1.20.1
+  version: 1.20.2
   description: >
     The Operator Access Boundary requires a Backend Bearer Credential for all
     operational APIs. Authenticated editors can read Inventory and use governed
@@ -2785,6 +2785,58 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "502":
           description: Fail-closed personal budget or audit storage failure
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /query-access-requests/{id}:
+    get:
+      summary: Get one query access request by ID
+      operationId: getQueryAccessRequest
+      description: >
+        Returns a single query access, export exception, or temporary column
+        disclosure reveal request. Non-admin operators can only fetch their own
+        requests; administrators can fetch any request within their live
+        AccessScope. Missing or out-of-scope IDs resolve to 404 not_found.
+        Machine credentials cannot call this endpoint.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Query access request ID.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Scoped query access request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QueryAccessRequest"
+        "400":
+          description: Invalid request ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale operator session token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Machine credentials cannot read individual query access requests
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Query access request not found or outside caller scope
           content:
             application/json:
               schema:
@@ -13852,7 +13904,62 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "409":
-          description: Invalid lifecycle transition
+          description: Invalid lifecycle transition, missing SQL precheck (change_sql_precheck_required) for database_ddl/database_dml, or stale managed SQL execution plan
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /changes/{id}/withdraw:
+    post:
+      summary: Withdraw a pending change request back to draft
+      description: >
+        Transitions a pending_approval change request back to draft so the
+        requester (or a global administrator) can revise SQL, prechecks, or
+        execution plans without cancelling and recreating the ticket.
+      operationId: withdrawChange
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Change request withdrawn back to draft
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeRequest"
+        "400":
+          description: Invalid change ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Action forbidden by requester ownership or role policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Change request not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Change request is not in pending_approval status
           content:
             application/json:
               schema:
@@ -24719,6 +24826,7 @@ components:
             - change_scope_mismatch
             - change_spec_changed
             - change_sql_critical_ack_required
+            - change_sql_precheck_required
             - ci_correlation_failed
             - ci_integration_in_use
             - ci_integration_not_found
@@ -25789,6 +25897,12 @@ components:
           type: string
         targetEngine:
           type: string
+        targetEnvironment:
+          type: string
+          description: Target resource environment name when available.
+        targetTier:
+          type: string
+          description: Target resource environment tier (for example production, staging, development).
         databaseName:
           type: string
           maxLength: 128
@@ -25810,6 +25924,9 @@ components:
           minimum: 1
         requesterEmail:
           type: string
+        requesterDisplayName:
+          type: string
+          description: Requester human display name when available.
         actorMachinePrincipalId:
           description: Personal machine principal ID when submitted via an agent token; omitted for human sessions.
           oneOf:
@@ -25834,6 +25951,11 @@ components:
               minimum: 1
             - $ref: "#/components/schemas/QueryAccessNullableValue"
         reviewerEmail:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        reviewerDisplayName:
+          description: Reviewer human display name when reviewed and available.
           oneOf:
             - type: string
             - $ref: "#/components/schemas/QueryAccessNullableValue"
@@ -27958,6 +28080,18 @@ components:
         owningTeamName:
           type: string
           nullable: true
+        resourceName:
+          type: string
+          nullable: true
+        resourceDisplayName:
+          type: string
+          nullable: true
+        assigneeDisplayName:
+          type: string
+          nullable: true
+        assigneeEmail:
+          type: string
+          nullable: true
         alertCount:
           type: integer
     IncidentListResponse:
@@ -28591,6 +28725,9 @@ components:
           type: integer
           format: int64
           nullable: true
+        targetDisplayName:
+          type: string
+          nullable: true
     EscalationStepInput:
       type: object
       required: [stepOrder, delayMinutes, targetType]
@@ -28639,6 +28776,9 @@ components:
         fallbackWebhookId:
           type: integer
           format: int64
+          nullable: true
+        fallbackWebhookName:
+          type: string
           nullable: true
         steps:
           type: array
@@ -29193,6 +29333,11 @@ components:
           oneOf:
             - $ref: "#/components/schemas/ChangeSQLPrecheckSummary"
             - $ref: "#/components/schemas/QueryAccessNullableValue"
+        latestSqlExecutionPlan:
+          description: Compact summary of the latest compiled managed SQL execution plan (populated on GET /changes/{id}).
+          oneOf:
+            - $ref: "#/components/schemas/ChangeSQLExecutionPlanSummary"
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
         requesterUserId:
           type: integer
           format: int64
@@ -29287,6 +29432,12 @@ components:
         approverDisplayName:
           type: string
           nullable: true
+        rejectedByEmail:
+          type: string
+          nullable: true
+        rejectedByDisplayName:
+          type: string
+          nullable: true
         resourceName:
           type: string
           nullable: true
@@ -29357,6 +29508,31 @@ components:
           type: integer
           format: int64
           minimum: 1
+        sqlPrecheck:
+          type: object
+          additionalProperties: false
+          required: [engine, sql]
+          description: >
+            Optional inline SQL precheck to lint, optionally live-inspect, and
+            atomically attach during change creation (allowed only when
+            changeType is database_ddl or database_dml).
+          properties:
+            engine:
+              $ref: "#/components/schemas/SQLPrecheckEngine"
+            sql:
+              type: string
+              minLength: 1
+              maxLength: 65536
+            targetResourceId:
+              type: integer
+              format: int64
+              minimum: 1
+            database:
+              type: string
+              maxLength: 128
+            schema:
+              type: string
+              maxLength: 128
     ChangeRequestPatchRequest:
       type: object
       additionalProperties: false
@@ -29372,9 +29548,21 @@ components:
         changeType:
           type: string
           enum: [deployment, config, database_ddl, database_dml, infrastructure, runbook, other]
+        executionKind:
+          type: string
+          enum: [manual, managed_sql]
+          description: Allowed only in draft status; rejected with 409 if compiled SQL execution plans already exist when switching away from managed_sql.
         riskLevel:
           type: string
           enum: [low, medium, high, critical]
+        resourceId:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Allowed only in draft status; rejected with 409 if compiled SQL execution plans already exist for a different resource.
+        clearResourceId:
+          type: boolean
+          description: Clears resourceId while in draft status (mutually exclusive with resourceId).
         plannedStartAt:
           type: string
           format: date-time
@@ -30167,6 +30355,42 @@ components:
         updatedAt:
           type: string
           format: date-time
+        requestedByDisplayName:
+          type: string
+          nullable: true
+        requestedByEmail:
+          type: string
+          nullable: true
+        approvedByDisplayName:
+          type: string
+          nullable: true
+        rejectedByDisplayName:
+          type: string
+          nullable: true
+        executedByDisplayName:
+          type: string
+          nullable: true
+        targetName:
+          type: string
+          nullable: true
+        targetType:
+          type: string
+          nullable: true
+        resourceName:
+          type: string
+          nullable: true
+        resourceDisplayName:
+          type: string
+          nullable: true
+        environmentName:
+          type: string
+          nullable: true
+        environmentTier:
+          type: string
+          nullable: true
+        owningTeamName:
+          type: string
+          nullable: true
     RunbookExecutionCreateRequest:
       type: object
       additionalProperties: false
@@ -30473,9 +30697,11 @@ components:
           minimum: 0
         ciCompletenessRate:
           description: >
-            Operational completeness ratio (0..1, or null when activeResourcesTotal is 0)
-            computed as the fraction of active in-scope CIs that satisfy
-            environment + displayName + profile + fresh health observation.
+            Mean CMDB completeness ratio (0..1, or null when activeResourcesTotal is 0)
+            aligned with DeriveCompleteness across the 7 equally weighted CMDB
+            attributes (name, displayName, environment, owner, minimumIdentity,
+            aliasOrExternalCIIdentifier, structuralRelationship); health freshness
+            is reported independently in healthBreakdown.
           oneOf:
             - type: number
               minimum: 0
@@ -32858,7 +33084,7 @@ components:
             $ref: "#/components/schemas/StatusOverviewMaintenanceWindow"
     SQLPrecheckEngine:
       type: string
-      enum: [mysql, postgresql]
+      enum: [mysql, tidb, postgresql]
     SQLPrecheckRiskLevel:
       type: string
       enum: [low, medium, high, critical]
@@ -33207,10 +33433,63 @@ components:
               format: int64
               minimum: 1
             - $ref: "#/components/schemas/QueryAccessNullableValue"
+        databaseName:
+          type: string
+          description: Target database name when specified.
+        schemaName:
+          type: string
+          description: Target schema name when specified (for example PostgreSQL schema).
+        sqlPreview:
+          type: string
+          maxLength: 240
+          description: Single-line bounded preview of the attached SQL (populated on both list and detail responses).
+        sqlText:
+          type: string
+          description: Full attached SQL script (populated on GET /changes/{id}, omitted on list responses).
+        changeSpecSha256:
+          type: string
+          minLength: 64
+          maxLength: 64
+          description: Parent change spec SHA-256 captured when this precheck was attached so clients can detect draft staleness.
         createdByUserId:
           type: integer
           format: int64
           minimum: 1
+        createdByDisplayName:
+          type: string
+          description: Human display name of the operator who attached this SQL precheck.
+        createdAt:
+          type: string
+          format: date-time
+    ChangeSQLExecutionPlanSummary:
+      type: object
+      additionalProperties: false
+      required: [id, planSha256, executionMode, databaseName, createdAt]
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        precheckId:
+          type: integer
+          format: int64
+          minimum: 1
+        planSha256:
+          type: string
+          minLength: 64
+          maxLength: 64
+        executionMode:
+          $ref: "#/components/schemas/SQLExecMode"
+        databaseName:
+          type: string
+        schemaName:
+          type: string
+        renderedSteps:
+          type: array
+          items:
+            type: string
+        externalAuditVerdict:
+          type: string
         createdAt:
           type: string
           format: date-time
@@ -38083,6 +38362,19 @@ components:
         warningCount: {type: integer}
         infoCount: {type: integer}
         hasErrors: {type: boolean}
+        findings:
+          type: array
+          description: Bounded sanitized static lint findings captured at webhook ingest.
+          items:
+            type: object
+            additionalProperties: false
+            required: [ruleCode, severity, statementIndex, message]
+            properties:
+              ruleCode: {type: string}
+              severity: {type: string}
+              statementIndex: {type: integer, minimum: 0}
+              message: {type: string}
+              suggestion: {type: string}
     GitOpsSQLWebhookReceiptResponse:
       type: object
       additionalProperties: false
@@ -38156,6 +38448,7 @@ components:
         id: {type: integer, format: int64}
         targetOrdinal: {type: integer, format: int32, minimum: 1, maximum: 50}
         targetResourceId: {type: integer, format: int64, minimum: 1}
+        targetDisplayName: {type: string}
         databaseName: {type: string, minLength: 1, maxLength: 128}
         schemaName: {type: string, maxLength: 128}
         canonicalDbKey: {type: string}
@@ -38306,9 +38599,12 @@ components:
         id: {type: integer, format: int64}
         runKey: {type: string}
         pipelineId: {type: integer, format: int64}
+        pipelineName: {type: string}
         owningTeamId: {type: integer, format: int64}
+        owningTeamName: {type: string}
         title: {type: string}
         description: {type: string}
+        rollbackPlan: {type: string, nullable: true}
         changeType: {type: string}
         riskLevel: {type: string}
         sqlText: {type: string}
@@ -38326,6 +38622,7 @@ components:
         stageCount: {type: integer, format: int32}
         pausedReason: {type: string, nullable: true}
         createdByUserId: {type: integer, format: int64}
+        createdByDisplayName: {type: string}
         version: {type: integer, format: int32}
         createdAt: {type: string, format: date-time}
         updatedAt: {type: string, format: date-time}

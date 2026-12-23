@@ -22,6 +22,7 @@ const queryAccessRequestMaxBodyBytes = 8192
 type queryAccessRequestAPI interface {
 	Submit(ctx context.Context, caller service.AuthenticatedUser, input model.QueryAccessRequestCreateInput) (model.QueryAccessRequest, error)
 	List(ctx context.Context, caller service.AuthenticatedUser, filter model.QueryAccessRequestListFilter) ([]model.QueryAccessRequest, error)
+	Get(ctx context.Context, caller service.AuthenticatedUser, id uint64) (model.QueryAccessRequest, error)
 	Cancel(ctx context.Context, caller service.AuthenticatedUser, id uint64) (model.QueryAccessRequest, error)
 	Approve(ctx context.Context, caller service.AuthenticatedUser, id uint64, input model.QueryAccessRequestApproveInput) (model.QueryAccessRequest, error)
 	Reject(ctx context.Context, caller service.AuthenticatedUser, id uint64, input model.QueryAccessRequestRejectInput) (model.QueryAccessRequest, error)
@@ -164,6 +165,28 @@ func handleListQueryAccessRequests(svc queryAccessRequestAPI, budget ...service.
 			items = []model.QueryAccessRequest{}
 		}
 		writeJSON(w, http.StatusOK, model.QueryAccessRequestListResponse{Items: items})
+	}
+}
+
+func handleGetQueryAccessRequest(svc queryAccessRequestAPI) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		caller, ok := activeQueryCallerFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusInternalServerError, "internal_error", "authenticated actor missing")
+			return
+		}
+		id, err := parseUint64IDParam(chi.URLParam(r, "id"), "request id")
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+			return
+		}
+		item, err := svc.Get(r.Context(), caller, id)
+		if err != nil {
+			writeQueryAccessRequestError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, item)
 	}
 }
 

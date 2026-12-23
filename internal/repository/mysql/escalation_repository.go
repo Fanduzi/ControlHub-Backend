@@ -52,10 +52,11 @@ func (r *EscalationRepository) ListEscalationPolicies(ctx context.Context, teamI
 	}
 	rows, err := r.db.QueryContext(ctx, `
 		select p.id, p.team_id, coalesce(t.slug, ''), coalesce(t.name, ''),
-		       p.name, p.repeat_count, p.is_default, p.active, p.fallback_webhook_id,
+		       p.name, p.repeat_count, p.is_default, p.active, p.fallback_webhook_id, fw.name,
 		       p.created_by, p.created_at, p.updated_at
 		from escalation_policies p
 		left join teams t on t.id = p.team_id
+		left join governance_webhooks fw on fw.id = p.fallback_webhook_id
 	`+whereClause+`
 		order by p.team_id asc, p.is_default desc, p.name asc, p.id asc
 	`, args...)
@@ -96,10 +97,11 @@ func (r *EscalationRepository) ListEscalationPolicies(ctx context.Context, teamI
 func (r *EscalationRepository) GetEscalationPolicyByID(ctx context.Context, id uint64) (*model.EscalationPolicy, error) {
 	query := `
 		select p.id, p.team_id, coalesce(t.slug, ''), coalesce(t.name, ''),
-		       p.name, p.repeat_count, p.is_default, p.active, p.fallback_webhook_id,
+		       p.name, p.repeat_count, p.is_default, p.active, p.fallback_webhook_id, fw.name,
 		       p.created_by, p.created_at, p.updated_at
 		from escalation_policies p
 		left join teams t on t.id = p.team_id
+		left join governance_webhooks fw on fw.id = p.fallback_webhook_id
 		where p.id = ?
 	`
 	args := []any{id}
@@ -513,10 +515,19 @@ func loadEscalationStepsBatch(ctx context.Context, q sqlQuerier, policyIDs []uin
 		return out, nil
 	}
 	rows, err := q.QueryContext(ctx, `
-		select id, policy_id, step_order, delay_minutes, target_type, target_id
-		from escalation_steps
-		where policy_id in (`+buildInClause(len(policyIDs))+`)
-		order by policy_id asc, step_order asc, id asc
+		select s.id, s.policy_id, s.step_order, s.delay_minutes, s.target_type, s.target_id,
+		       case s.target_type
+		           when 'user' then coalesce(nullif(u.display_name, ''), u.email)
+		           when 'oncall_schedule' then os.name
+		           when 'team_webhook' then w.name
+		           else null
+		       end as target_display_name
+		from escalation_steps s
+		left join users u on s.target_type = 'user' and u.id = s.target_id
+		left join oncall_schedules os on s.target_type = 'oncall_schedule' and os.id = s.target_id
+		left join governance_webhooks w on s.target_type = 'team_webhook' and w.id = s.target_id
+		where s.policy_id in (`+buildInClause(len(policyIDs))+`)
+		order by s.policy_id asc, s.step_order asc, s.id asc
 	`, uint64Args(policyIDs)...)
 	if err != nil {
 		return nil, fmt.Errorf("load escalation steps: %w", err)
@@ -525,10 +536,12 @@ func loadEscalationStepsBatch(ctx context.Context, q sqlQuerier, policyIDs []uin
 	for rows.Next() {
 		var st model.EscalationStep
 		var targetID sql.Null[uint64]
-		if err := rows.Scan(&st.ID, &st.PolicyID, &st.StepOrder, &st.DelayMinutes, &st.TargetType, &targetID); err != nil {
+		var targetDisplayName sql.NullString
+		if err := rows.Scan(&st.ID, &st.PolicyID, &st.StepOrder, &st.DelayMinutes, &st.TargetType, &targetID, &targetDisplayName); err != nil {
 			return nil, err
 		}
 		st.TargetID = nullUint64ToPtr(targetID)
+		st.TargetDisplayName = nullStringToPtr(targetDisplayName)
 		out[st.PolicyID] = append(out[st.PolicyID], st)
 	}
 	return out, rows.Err()
@@ -537,10 +550,11 @@ func loadEscalationStepsBatch(ctx context.Context, q sqlQuerier, policyIDs []uin
 func loadPolicyWithStepsTx(ctx context.Context, tx *sql.Tx, policyID uint64) (model.EscalationPolicy, error) {
 	policy, err := scanEscalationPolicy(tx.QueryRowContext(ctx, `
 		select p.id, p.team_id, coalesce(t.slug, ''), coalesce(t.name, ''),
-		       p.name, p.repeat_count, p.is_default, p.active, p.fallback_webhook_id,
+		       p.name, p.repeat_count, p.is_default, p.active, p.fallback_webhook_id, fw.name,
 		       p.created_by, p.created_at, p.updated_at
 		from escalation_policies p
 		left join teams t on t.id = p.team_id
+		left join governance_webhooks fw on fw.id = p.fallback_webhook_id
 		where p.id = ?
 	`, policyID))
 	if err != nil {
@@ -560,9 +574,10 @@ func scanEscalationPolicy(s teamRowScanner) (model.EscalationPolicy, error) {
 	var item model.EscalationPolicy
 	var isDefInt, activeInt int
 	var fallbackWH sql.Null[uint64]
+	var fallbackWHName sql.NullString
 	if err := s.Scan(
 		&item.ID, &item.TeamID, &item.TeamSlug, &item.TeamName,
-		&item.Name, &item.RepeatCount, &isDefInt, &activeInt, &fallbackWH,
+		&item.Name, &item.RepeatCount, &isDefInt, &activeInt, &fallbackWH, &fallbackWHName,
 		&item.CreatedBy, &item.CreatedAt, &item.UpdatedAt,
 	); err != nil {
 		return model.EscalationPolicy{}, err
@@ -570,6 +585,7 @@ func scanEscalationPolicy(s teamRowScanner) (model.EscalationPolicy, error) {
 	item.IsDefault = isDefInt != 0
 	item.Active = activeInt != 0
 	item.FallbackWebhookID = nullUint64ToPtr(fallbackWH)
+	item.FallbackWebhookName = nullStringToPtr(fallbackWHName)
 	item.Steps = []model.EscalationStep{}
 	item.CreatedAt = item.CreatedAt.UTC()
 	item.UpdatedAt = item.UpdatedAt.UTC()

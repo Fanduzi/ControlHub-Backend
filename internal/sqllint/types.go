@@ -15,6 +15,7 @@ import (
 
 const (
 	EngineMySQL      = "mysql"
+	EngineTiDB       = "tidb"
 	EnginePostgreSQL = "postgresql"
 
 	MaxSQLPrecheckBytes      = 65536
@@ -22,6 +23,10 @@ const (
 	MaxSQLPrecheckFindings   = 64
 	MaxReferencedTables      = 16
 )
+
+func isMySQLDialect(engine string) bool {
+	return engine == EngineMySQL || engine == EngineTiDB
+}
 
 // Closed severity enum ordered low < medium < high < critical.
 const (
@@ -160,15 +165,17 @@ func SeverityRank(sev string) int {
 	}
 }
 
-// NormalizeEngine validates and normalizes the SQL lint engine ("mysql" | "postgresql").
+// NormalizeEngine validates and normalizes the SQL lint engine ("mysql" | "tidb" | "postgresql").
 func NormalizeEngine(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case EngineMySQL:
 		return EngineMySQL, nil
+	case EngineTiDB:
+		return EngineTiDB, nil
 	case EnginePostgreSQL:
 		return EnginePostgreSQL, nil
 	default:
-		return "", fmt.Errorf("%w: engine must be mysql or postgresql", ErrInvalidInput)
+		return "", fmt.Errorf("%w: engine must be mysql, tidb, or postgresql", ErrInvalidInput)
 	}
 }
 
@@ -242,8 +249,8 @@ func LintWithPolicy(rawEngine, sqlText string, policy EffectivePolicy) (Result, 
 			stFindings []Finding
 			summary    StatementSummary
 		)
-		if engine == EngineMySQL {
-			summary, stFindings = analyzeMySQLStatement(st.effectiveSQL, idx, policy)
+		if isMySQLDialect(engine) {
+			summary, stFindings = analyzeMySQLStatement(st.effectiveSQL, engine, idx, policy)
 		} else {
 			summary, stFindings = analyzePGStatement(st.effectiveSQL, idx, policy)
 		}
@@ -295,7 +302,7 @@ func LintWithPolicy(rawEngine, sqlText string, policy EffectivePolicy) (Result, 
 		// from every completed prefix statement so trailing syntax errors never
 		// suppress critical findings in earlier statements.
 		tailIdx := len(stmts) + 1
-		if engine == EngineMySQL && containsExecutableComment(tail) {
+		if isMySQLDialect(engine) && containsExecutableComment(tail) {
 			allFindings = append(allFindings, Finding{
 				RuleCode:       RuleMySQLExecutableComment,
 				Severity:       SeverityHigh,
@@ -418,7 +425,7 @@ func isSystemTableRef(engine string, ref TableRef) bool {
 	if schema == "" {
 		return false
 	}
-	if engine == EngineMySQL {
+	if isMySQLDialect(engine) {
 		switch schema {
 		case "mysql", "information_schema", "performance_schema", "sys":
 			return true

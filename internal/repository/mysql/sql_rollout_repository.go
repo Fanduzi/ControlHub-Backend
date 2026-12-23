@@ -170,10 +170,13 @@ func loadPipelineStages(ctx context.Context, q sqlQueryer, pipelineID uint64) ([
 
 	tRows, err := q.QueryContext(ctx, `
 		select t.id, t.stage_id, t.target_ordinal, t.target_resource_id,
+		       coalesce(nullif(res.display_name, ''), res.name, ''),
+		       res.environment_id, res.owner_id,
 		       t.database_name, t.schema_name, t.canonical_db_key,
 		       t.exec_credential_id, t.execution_mode
 		from sql_rollout_pipeline_stage_targets t
 		join sql_rollout_pipeline_stages s on s.id = t.stage_id
+		left join resources res on res.id = t.target_resource_id
 		where s.pipeline_id = ?
 		order by s.stage_ordinal asc, t.target_ordinal asc
 	`, pipelineID)
@@ -183,15 +186,22 @@ func loadPipelineStages(ctx context.Context, q sqlQueryer, pipelineID uint64) ([
 	defer tRows.Close()
 	for tRows.Next() {
 		var (
-			tgt     model.SQLRolloutPipelineStageTarget
-			stageID uint64
+			tgt           model.SQLRolloutPipelineStageTarget
+			stageID       uint64
+			targetDisplay string
+			resEnvID      sql.Null[uint64]
+			resOwnerID    sql.Null[uint64]
 		)
 		if err := tRows.Scan(
 			&tgt.ID, &stageID, &tgt.TargetOrdinal, &tgt.TargetResourceID,
+			&targetDisplay, &resEnvID, &resOwnerID,
 			&tgt.DatabaseName, &tgt.SchemaName, &tgt.CanonicalDBKey,
 			&tgt.ExecCredentialID, &tgt.ExecutionMode,
 		); err != nil {
 			return nil, err
+		}
+		if liveResourceNameVisible(ctx, resEnvID, resOwnerID) {
+			tgt.TargetDisplayName = targetDisplay
 		}
 		if idx, ok := stageByID[stageID]; ok {
 			stages[idx].Targets = append(stages[idx].Targets, tgt)
@@ -659,35 +669,57 @@ func createRolloutRunWithChildrenInTx(
 }
 
 const rolloutRunSelectCols = `
-	r.id, r.run_key, r.pipeline_id, r.owning_team_id, r.title, r.description,
+	r.id, r.run_key, r.pipeline_id, coalesce(p.name, ''),
+	r.owning_team_id, coalesce(tm.name, ''),
+	r.title, r.description,
+	(
+		select c.rollback_plan
+		from sql_rollout_run_targets rt
+		join change_requests c on c.id = rt.change_request_id
+		where rt.rollout_run_id = r.id and c.rollback_plan is not null and c.rollback_plan <> ''
+		order by rt.stage_ordinal asc, rt.target_ordinal asc
+		limit 1
+	),
 	r.change_type, r.risk_level, r.sql_text, r.sql_sha256, r.source_kind,
 	r.gitops_revision_id, r.git_repo, r.git_branch, r.git_commit_sha,
 	r.git_pr_number, r.git_pr_url, r.git_file_path,
 	r.status, r.current_stage_ordinal, r.stage_count, r.paused_reason,
-	r.created_by_user_id, r.version, r.created_at, r.updated_at
+	r.created_by_user_id, coalesce(nullif(u.display_name, ''), u.email, ''),
+	r.version, r.created_at, r.updated_at
+`
+
+const rolloutRunFromSQL = `
+	from sql_rollout_runs r
+	left join sql_rollout_pipelines p on p.id = r.pipeline_id
+	left join teams tm on tm.id = r.owning_team_id
+	left join users u on u.id = r.created_by_user_id
 `
 
 func scanRolloutRunHeader(row interface{ Scan(...any) error }, includeSQL bool) (model.SQLRolloutRun, error) {
 	var (
-		run                                                         model.SQLRolloutRun
-		sqlText                                                     string
-		revID                                                       sql.Null[uint64]
-		gitRepo, gitBranch, gitSHA, gitPRURL, gitPath, pausedReason sql.NullString
-		gitPRNum                                                    sql.Null[uint32]
+		run                                                                       model.SQLRolloutRun
+		sqlText                                                                   string
+		revID                                                                     sql.Null[uint64]
+		rollbackPlan, gitRepo, gitBranch, gitSHA, gitPRURL, gitPath, pausedReason sql.NullString
+		gitPRNum                                                                  sql.Null[uint32]
 	)
 	if err := row.Scan(
-		&run.ID, &run.RunKey, &run.PipelineID, &run.OwningTeamID, &run.Title, &run.Description,
+		&run.ID, &run.RunKey, &run.PipelineID, &run.PipelineName,
+		&run.OwningTeamID, &run.OwningTeamName,
+		&run.Title, &run.Description, &rollbackPlan,
 		&run.ChangeType, &run.RiskLevel, &sqlText, &run.SQLSHA256, &run.SourceKind,
 		&revID, &gitRepo, &gitBranch, &gitSHA,
 		&gitPRNum, &gitPRURL, &gitPath,
 		&run.Status, &run.CurrentStageOrdinal, &run.StageCount, &pausedReason,
-		&run.CreatedByUserID, &run.Version, &run.CreatedAt, &run.UpdatedAt,
+		&run.CreatedByUserID, &run.CreatedByDisplayName,
+		&run.Version, &run.CreatedAt, &run.UpdatedAt,
 	); err != nil {
 		return model.SQLRolloutRun{}, err
 	}
 	if includeSQL {
 		run.SQLText = sqlText
 	}
+	run.RollbackPlan = nullStringToPtr(rollbackPlan)
 	run.GitOpsRevisionID = nullUint64ToPtr(revID)
 	run.GitRepo = nullStringToPtr(gitRepo)
 	run.GitBranch = nullStringToPtr(gitBranch)
@@ -717,7 +749,7 @@ func (r *SQLRolloutRepository) ListRuns(ctx context.Context, status string, pipe
 		conds = append(conds, "r.pipeline_id = ?")
 		args = append(args, pipelineID)
 	}
-	q := `select ` + rolloutRunSelectCols + ` from sql_rollout_runs r`
+	q := `select ` + rolloutRunSelectCols + rolloutRunFromSQL
 	if len(conds) > 0 {
 		q += " where " + strings.Join(conds, " and ")
 	}
@@ -745,14 +777,14 @@ func (r *SQLRolloutRepository) GetRunDetail(ctx context.Context, id uint64) (*mo
 }
 
 func loadScopedRolloutRunDetail(ctx context.Context, q sqlQueryer, id uint64, forUpdate bool) (*model.SQLRolloutRun, error) {
-	stmt := `select ` + rolloutRunSelectCols + ` from sql_rollout_runs r where r.id = ?`
+	stmt := `select ` + rolloutRunSelectCols + rolloutRunFromSQL + ` where r.id = ?`
 	args := []any{id}
 	if pred, predArgs, restricted := teamScopePredicate(ctx, "r.owning_team_id"); restricted {
 		stmt += " and " + pred
 		args = append(args, predArgs...)
 	}
 	if forUpdate {
-		stmt += " for update"
+		stmt += " for update of r"
 	}
 	run, err := scanRolloutRunHeader(q.QueryRowContext(ctx, stmt, args...), true)
 	if err != nil {
@@ -817,7 +849,8 @@ func planMatchesRolloutBinding(
 func loadRolloutRunStages(ctx context.Context, q sqlQueryer, runID uint64, runSQLSHA256 string) ([]model.SQLRolloutStageView, error) {
 	rows, err := q.QueryContext(ctx, `
 		select t.id, t.stage_ordinal, t.stage_name, t.stage_mode, t.target_ordinal,
-		       t.target_resource_id, coalesce(res.display_name, res.name, ''), env.tier,
+		       t.target_resource_id, coalesce(nullif(res.display_name, ''), res.name, ''),
+		       res.environment_id, res.owner_id, env.tier,
 		       t.database_name, t.schema_name, t.canonical_db_key,
 		       t.exec_credential_id, t.execution_mode,
 		       t.change_request_id, c.change_key, c.status, lower(hex(c.spec_sha256)),
@@ -850,6 +883,9 @@ func loadRolloutRunStages(ctx context.Context, q sqlQueryer, runID uint64, runSQ
 		var (
 			tv             model.SQLRolloutRunTargetView
 			stName, stMode string
+			targetDisplay  string
+			resEnvID       sql.Null[uint64]
+			resOwnerID     sql.Null[uint64]
 			specSHA        string
 			envTier        sql.NullString
 			appPlID        sql.Null[uint64]
@@ -858,7 +894,7 @@ func loadRolloutRunStages(ctx context.Context, q sqlQueryer, runID uint64, runSQ
 		)
 		if err := rows.Scan(
 			&tv.ID, &tv.StageOrdinal, &stName, &stMode, &tv.TargetOrdinal,
-			&tv.TargetResourceID, &tv.TargetDisplayName, &envTier,
+			&tv.TargetResourceID, &targetDisplay, &resEnvID, &resOwnerID, &envTier,
 			&tv.DatabaseName, &tv.SchemaName, &tv.CanonicalDBKey,
 			&tv.ExecCredentialID, &tv.ExecutionMode,
 			&tv.ChangeRequestID, &tv.ChangeKey, &tv.ChangeStatus, &specSHA,
@@ -867,6 +903,9 @@ func loadRolloutRunStages(ctx context.Context, q sqlQueryer, runID uint64, runSQ
 			&canaryBy, &canaryAt,
 		); err != nil {
 			return nil, err
+		}
+		if liveResourceNameVisible(ctx, resEnvID, resOwnerID) {
+			tv.TargetDisplayName = targetDisplay
 		}
 		tv.EnvironmentTier = nullStringToPtr(envTier)
 		tv.ApprovedPlanID = nullUint64ToPtr(appPlID)
@@ -1341,11 +1380,19 @@ func (r *SQLRolloutRepository) ApproveStageTx(
 		}
 	}
 
-	if err := insertOperationalAuditTx(ctx, tx, actor.ID, nil, "sql_rollout.stage.approved", []model.AuditChange{
+	stageAuditChanges := []model.AuditChange{
 		{Field: "rollout.runId", Operation: model.AuditChangeUpdate, After: run.ID},
 		{Field: "rollout.stageOrdinal", Operation: model.AuditChangeAdd, After: stageOrdinal},
 		{Field: "rollout.stagePlansDigestSha256", Operation: model.AuditChangeAdd, After: liveDigest},
-	}); err != nil {
+	}
+	if comment := strings.TrimSpace(req.Comment); comment != "" {
+		stageAuditChanges = append(stageAuditChanges, model.AuditChange{
+			Field:     "rollout.approvalComment",
+			Operation: model.AuditChangeAdd,
+			After:     comment,
+		})
+	}
+	if err := insertOperationalAuditTx(ctx, tx, actor.ID, nil, "sql_rollout.stage.approved", stageAuditChanges); err != nil {
 		return model.SQLRolloutRun{}, err
 	}
 	updated, err := loadScopedRolloutRunDetail(ctx, tx, runID, false)

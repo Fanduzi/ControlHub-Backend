@@ -34,7 +34,7 @@ func (s *CHPreview) runWorksheet(ctx context.Context, identity model.QueryExecut
 			return err
 		}
 		if req.Database != "" || req.Schema != "" || req.ClientExecutionID != "" {
-			return ErrQueryValidationFailed
+			return chValidationError("database, schema, and clientExecutionId overrides are not supported for ClickHouse worksheets")
 		}
 		return s.sessionWithLease(attempt, lease, target, user, func(conn ch.Conn, a chApproval, c chCatalog) error {
 			if a.generation != req.ClickHouseGeneration {
@@ -160,14 +160,14 @@ func compileCHWorksheet(a chApproval, c chCatalog, generation, statement string,
 		return nil, ErrQueryNotAllowed
 	}
 	if template == nil && len(statement) > chWorksheetMaxSQLBytes {
-		return nil, ErrQueryValidationFailed
+		return nil, chValidationError(fmt.Sprintf("statement exceeds maximum length of %d bytes", chWorksheetMaxSQLBytes))
 	}
 	q, err := parseCHSelect(statement)
 	if err != nil {
 		return nil, err
 	}
 	if !a.Tables[q.table].Worksheet {
-		return nil, ErrQueryNotAllowed
+		return nil, fmt.Errorf("%w: table is not approved for ClickHouse worksheet queries", ErrQueryNotAllowed)
 	}
 	if len(c.types[q.table]) == 0 {
 		return nil, ErrQueryDisclosureBlocked
@@ -216,12 +216,12 @@ func (q chSelect) compile(db string, c chCatalog, maxRows int, page *model.Query
 				switch agg.fn {
 				case "sum":
 					if colType != "UInt32" && colType != "UInt64" {
-						return nil, ErrQueryValidationFailed
+						return nil, chValidationError("sum() requires a UInt32 or UInt64 column")
 					}
 					typ = "UInt64"
 				case "avg":
 					if colType != "UInt32" && colType != "UInt64" {
-						return nil, ErrQueryValidationFailed
+						return nil, chValidationError("avg() requires a UInt32 or UInt64 column")
 					}
 					typ = "Float64"
 					nullable = true
@@ -231,7 +231,7 @@ func (q chSelect) compile(db string, c chCatalog, maxRows int, page *model.Query
 					typ = colType
 					nullable = colType == "Nullable(String)"
 				default:
-					return nil, ErrQueryValidationFailed
+					return nil, chValidationError("unsupported aggregate function")
 				}
 				mode = model.ResultDisclosureRawCopyAllowed
 			}
@@ -261,7 +261,7 @@ func (q chSelect) compile(db string, c chCatalog, maxRows int, page *model.Query
 		query += " WHERE " + expr
 	}
 	if q.template != nil && q.template.used != len(q.template.markers) {
-		return nil, ErrQueryValidationFailed
+		return nil, chValidationError("all declared template parameters must be bound in WHERE predicates")
 	}
 	if q.group != "" {
 		query += " GROUP BY src.`" + q.group + "`"
@@ -295,7 +295,7 @@ func (q chSelect) compile(db string, c chCatalog, maxRows int, page *model.Query
 		}
 	} else {
 		if err := model.ValidatePagination(page.Page, page.PageSize); err != nil {
-			return nil, ErrQueryValidationFailed
+			return nil, chValidationError(err.Error())
 		}
 		result.offset = (page.Page - 1) * page.PageSize
 		if page.Page > 1 && result.offset >= result.limit {
@@ -321,15 +321,15 @@ func chFilterValue(name, typ, value string, quoted bool) (string, string, error)
 		}
 		n, err := strconv.ParseUint(value, 10, bits)
 		if quoted || err != nil {
-			return "", "", ErrQueryValidationFailed
+			return "", "", chValidationError(fmt.Sprintf("filter literal must be an unquoted %s integer", typ))
 		}
 		return "{" + name + ":" + typ + "}", strconv.FormatUint(n, 10), nil
 	}
 	if !quoted {
-		return "", "", ErrQueryValidationFailed
+		return "", "", chValidationError(fmt.Sprintf("filter literal for %s column must be single-quoted", typ))
 	}
 	if len(value) > 1024 {
-		return "", "", ErrQueryValidationFailed
+		return "", "", chValidationError("filter string literal exceeds maximum length of 1024 bytes")
 	}
 	switch {
 	case typ == "String" || typ == "Nullable(String)":
@@ -344,5 +344,5 @@ func chFilterValue(name, typ, value string, quoted bool) (string, string, error)
 			return "toDateTime({" + name + ":UInt32},'UTC')", strconv.FormatInt(t.Unix(), 10), nil
 		}
 	}
-	return "", "", ErrQueryValidationFailed
+	return "", "", chValidationError(fmt.Sprintf("filter literal does not match ClickHouse column type %s", typ))
 }

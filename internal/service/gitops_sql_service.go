@@ -135,6 +135,7 @@ type GitOpsSQLService struct {
 	rateLimiter    AlertIngestRateLimitStore
 	keyring        *credvault.Keyring
 	deltaScope     SQLExecDeltaScopeAuditor
+	auditRules     SQLAuditRulePolicyResolver
 	statusClient   GitOpsCommitStatusClient
 	ssrfPolicy     netprobe.SSRFPolicy
 	consoleBaseURL string
@@ -203,6 +204,14 @@ func (s *GitOpsSQLService) WithMetricsObserver(fn func(provider, outcome string)
 func (s *GitOpsSQLService) WithRolloutMetricsObserver(fn func(outcome string)) *GitOpsSQLService {
 	if s != nil {
 		s.onRollout = fn
+	}
+	return s
+}
+
+// WithSQLAuditRuleService attaches the live SQL audit rule policy resolver (global scope).
+func (s *GitOpsSQLService) WithSQLAuditRuleService(resolver SQLAuditRulePolicyResolver) *GitOpsSQLService {
+	if s != nil {
+		s.auditRules = resolver
 	}
 	return s
 }
@@ -594,8 +603,16 @@ func (s *GitOpsSQLService) ProcessWebhook(
 	bodySum := sha256.Sum256(rawBody)
 	payloadSHA := hex.EncodeToString(bodySum[:])
 
-	// Pure-Go deterministic SQL lint + optional DeltaScope Server audit (zero DB writes).
-	lintRes, lErr := sqllint.Lint(payload.SQLDialect, payload.SQL)
+	// Pure-Go deterministic SQL lint (using live global SQL audit rules when wired) + optional DeltaScope Server audit (zero DB writes).
+	policy := sqllint.DefaultEffectivePolicy()
+	if s.auditRules != nil {
+		if resolvedPolicy, pErr := s.auditRules.ResolveEffectivePolicy(ctx, 0); pErr == nil {
+			policy = resolvedPolicy
+		} else {
+			return res, pErr
+		}
+	}
+	lintRes, lErr := sqllint.LintWithPolicy(payload.SQLDialect, payload.SQL, policy)
 	summary := model.GitOpsSQLLintSummary{
 		Dialect: payload.SQLDialect,
 	}
@@ -603,7 +620,14 @@ func (s *GitOpsSQLService) ProcessWebhook(
 		summary.HasErrors = true
 	} else {
 		summary.StatementCount = lintRes.StatementCount
-		for _, f := range lintRes.Findings {
+		if len(lintRes.Findings) > 0 {
+			capFindings := len(lintRes.Findings)
+			if capFindings > sqllint.MaxSQLPrecheckFindings {
+				capFindings = sqllint.MaxSQLPrecheckFindings
+			}
+			summary.Findings = make([]model.GitOpsSQLLintFinding, 0, capFindings)
+		}
+		for i, f := range lintRes.Findings {
 			if f.RuleCode == sqllint.RuleSQLParseError {
 				summary.HasErrors = true
 			}
@@ -614,6 +638,15 @@ func (s *GitOpsSQLService) ProcessWebhook(
 				summary.WarningCount++
 			default:
 				summary.InfoCount++
+			}
+			if i < sqllint.MaxSQLPrecheckFindings {
+				summary.Findings = append(summary.Findings, model.GitOpsSQLLintFinding{
+					RuleCode:       f.RuleCode,
+					Severity:       f.Severity,
+					StatementIndex: f.StatementIndex,
+					Message:        f.Message,
+					Suggestion:     f.Suggestion,
+				})
 			}
 		}
 		if lintRes.HasCriticalFindings || summary.CriticalCount > 0 || summary.StatementCount == 0 {

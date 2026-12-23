@@ -15,8 +15,8 @@ func TestV1130OpenAPIContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse openapi.yaml: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.20.1" {
-		t.Fatalf("info.version = %v, want 1.20.1", doc.Info)
+	if doc.Info == nil || doc.Info.Version != "1.20.2" {
+		t.Fatalf("info.version = %v, want 1.20.2", doc.Info)
 	}
 
 	// Protected human-operator-session-only endpoints (no machineCredential).
@@ -108,7 +108,7 @@ func TestV1130OpenAPIContract(t *testing.T) {
 		t.Fatal("AIProxyChatRequest.apiKey must be writeOnly")
 	}
 
-	// ErrorResponse.error enum count = 214 including the 3 new AI proxy codes.
+	// ErrorResponse.error enum count = 215 including the 3 new AI proxy codes.
 	errSchema := doc.Components.Schemas["ErrorResponse"]
 	codeProp := errSchema.Value.Properties["error"].Value
 	codes := make([]string, 0, len(codeProp.Enum))
@@ -117,8 +117,8 @@ func TestV1130OpenAPIContract(t *testing.T) {
 			codes = append(codes, s)
 		}
 	}
-	if len(codes) != 214 {
-		t.Fatalf("ErrorResponse.error enum count = %d, want 214", len(codes))
+	if len(codes) != 215 {
+		t.Fatalf("ErrorResponse.error enum count = %d, want 215", len(codes))
 	}
 	for _, want := range []string{"ai_proxy_auth_failed", "ai_proxy_ssrf_blocked", "ai_proxy_upstream_error"} {
 		if !slices.Contains(codes, want) {

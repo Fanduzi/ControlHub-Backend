@@ -50,22 +50,25 @@ type IMCallbackHeaders struct {
 // requester fields are NEVER trusted from this struct; they are always reloaded
 // fresh from MySQL under FOR UPDATE.
 type ParsedIMCallback struct {
-	IsChallenge    bool
-	Challenge      string
-	TenantID       string
-	ExternalUserID string
-	EntityType     string
-	EntityID       uint64
-	Action         string
-	Reason         string
-	NonceSeed      string
+	IsChallenge     bool
+	Challenge       string
+	TenantID        string
+	ExternalUserID  string
+	EntityType      string
+	EntityID        uint64
+	ExpectedVersion uint64
+	Action          string
+	Reason          string
+	NonceSeed       string
 }
 
 type imActionPayload struct {
-	EntityType string `json:"entityType"`
-	EntityID   uint64 `json:"entityId"`
-	Action     string `json:"action"`
-	Reason     string `json:"reason,omitempty"`
+	EntityType    string `json:"entityType"`
+	EntityID      uint64 `json:"entityId"`
+	EntityVersion uint64 `json:"entityVersion,omitempty"`
+	Version       uint64 `json:"version,omitempty"`
+	Action        string `json:"action"`
+	Reason        string `json:"reason,omitempty"`
 }
 
 // VerifyAndParseIMCallback cryptographically verifies the inbound callback on
@@ -197,7 +200,14 @@ func verifyAndParseSlackCallback(signingSecret, expectedTenantID string, headers
 	if err != nil {
 		return ParsedIMCallback{}, err
 	}
+	expectedVer := act.EntityVersion
+	if expectedVer == 0 {
+		expectedVer = act.Version
+	}
 	nonceParts := []string{"slack", tsStr, strings.TrimSpace(env.TriggerID), strings.TrimSpace(env.Actions[0].ActionTS), strings.TrimSpace(env.Container.MessageTS), strings.TrimSpace(env.User.ID), act.EntityType, strconv.FormatUint(act.EntityID, 10), act.Action}
+	if expectedVer > 0 {
+		nonceParts = append(nonceParts, "v"+strconv.FormatUint(expectedVer, 10))
+	}
 	if strings.TrimSpace(env.TriggerID) == "" && strings.TrimSpace(env.Actions[0].ActionTS) == "" {
 		sum := sha256.Sum256(rawBody)
 		nonceParts = append(nonceParts, hex.EncodeToString(sum[:]))
@@ -594,7 +604,8 @@ func parseIMActionRaw(raw json.RawMessage) (imActionPayload, error) {
 }
 
 // parseIMActionValue parses either a JSON object string or compact
-// "ch:<entityType>:<entityId>:<action>" token emitted on WeCom/DingTalk cards.
+// "ch:<entityType>:<entityId>:<action>" / "ch:<entityType>:<entityId>:<version>:<action>"
+// token emitted on WeCom/DingTalk cards.
 func parseIMActionValue(raw string) (imActionPayload, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -609,18 +620,35 @@ func parseIMActionValue(raw string) (imActionPayload, error) {
 	}
 	if strings.HasPrefix(s, "ch:") {
 		parts := strings.Split(s, ":")
-		if len(parts) != 4 {
+		switch len(parts) {
+		case 4:
+			id, err := strconv.ParseUint(parts[2], 10, 64)
+			if err != nil || id == 0 {
+				return imActionPayload{}, fmt.Errorf("%w: invalid entityId in callback action key", ErrValidationFailed)
+			}
+			return imActionPayload{
+				EntityType: parts[1],
+				EntityID:   id,
+				Action:     parts[3],
+			}, nil
+		case 5:
+			id, err := strconv.ParseUint(parts[2], 10, 64)
+			if err != nil || id == 0 {
+				return imActionPayload{}, fmt.Errorf("%w: invalid entityId in callback action key", ErrValidationFailed)
+			}
+			ver, err := strconv.ParseUint(parts[3], 10, 64)
+			if err != nil || ver == 0 {
+				return imActionPayload{}, fmt.Errorf("%w: invalid entityVersion in callback action key", ErrValidationFailed)
+			}
+			return imActionPayload{
+				EntityType:    parts[1],
+				EntityID:      id,
+				EntityVersion: ver,
+				Action:        parts[4],
+			}, nil
+		default:
 			return imActionPayload{}, fmt.Errorf("%w: malformed callback action key", ErrValidationFailed)
 		}
-		id, err := strconv.ParseUint(parts[2], 10, 64)
-		if err != nil || id == 0 {
-			return imActionPayload{}, fmt.Errorf("%w: invalid entityId in callback action key", ErrValidationFailed)
-		}
-		return imActionPayload{
-			EntityType: parts[1],
-			EntityID:   id,
-			Action:     parts[3],
-		}, nil
 	}
 	return imActionPayload{}, fmt.Errorf("%w: unsupported callback action format", ErrValidationFailed)
 }
@@ -657,13 +685,18 @@ func finalizeParsedIMCallback(tenantID, extUser string, act imActionPayload, non
 	if utf8.RuneCountInString(reason) > model.MaxIMRejectionReasonRunes {
 		return ParsedIMCallback{}, fmt.Errorf("%w: reason exceeds %d characters", ErrValidationFailed, model.MaxIMRejectionReasonRunes)
 	}
+	expectedVersion := act.EntityVersion
+	if expectedVersion == 0 {
+		expectedVersion = act.Version
+	}
 	return ParsedIMCallback{
-		TenantID:       tenantID,
-		ExternalUserID: extUser,
-		EntityType:     entityType,
-		EntityID:       act.EntityID,
-		Action:         action,
-		Reason:         reason,
-		NonceSeed:      nonceSeed,
+		TenantID:        tenantID,
+		ExternalUserID:  extUser,
+		EntityType:      entityType,
+		EntityID:        act.EntityID,
+		ExpectedVersion: expectedVersion,
+		Action:          action,
+		Reason:          reason,
+		NonceSeed:       nonceSeed,
 	}, nil
 }

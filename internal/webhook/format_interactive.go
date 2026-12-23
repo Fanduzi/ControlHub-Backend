@@ -13,12 +13,13 @@ import (
 )
 
 type interactiveApprovalMeta struct {
-	Eligible    bool
-	IsApproval  bool
-	EntityType  string
-	EntityID    uint64
-	EntityKey   string
-	ConsolePath string
+	Eligible      bool
+	IsApproval    bool
+	EntityType    string
+	EntityID      uint64
+	EntityVersion uint64
+	EntityKey     string
+	ConsolePath   string
 }
 
 type approvalHighlight struct {
@@ -46,12 +47,17 @@ func resolveInteractiveApprovalMeta(ev model.GovernanceWebhookEvent) interactive
 		ev.EventType == model.WebhookEventRunbookApprovalRequested ||
 		ev.EventType == model.WebhookEventQueryAccessSubmitted ||
 		ev.EventType == model.WebhookEventDataExportSubmitted
+	entityVersion := summaryUint64(ev.Summary, "entityVersion")
+	if entityVersion == 0 {
+		entityVersion = summaryUint64(ev.Summary, "version")
+	}
 	meta := interactiveApprovalMeta{
-		IsApproval:  isApproval,
-		EntityType:  summaryString(ev.Summary, "entityType"),
-		EntityID:    summaryUint64(ev.Summary, "entityId"),
-		EntityKey:   summaryString(ev.Summary, "entityKey"),
-		ConsolePath: summaryString(ev.Summary, "consolePath"),
+		IsApproval:    isApproval,
+		EntityType:    summaryString(ev.Summary, "entityType"),
+		EntityID:      summaryUint64(ev.Summary, "entityId"),
+		EntityVersion: entityVersion,
+		EntityKey:     summaryString(ev.Summary, "entityKey"),
+		ConsolePath:   summaryString(ev.Summary, "consolePath"),
 	}
 	if !isApproval {
 		return meta
@@ -335,12 +341,16 @@ func resolveRevealColumnPath(summary map[string]any) string {
 	return strings.Join(parts, ".")
 }
 
-func interactiveButtonValueJSON(entityType string, entityID uint64, action string) string {
-	raw, _ := json.Marshal(map[string]any{
+func interactiveButtonValueJSON(entityType string, entityID, entityVersion uint64, action string) string {
+	payload := map[string]any{
 		"entityType": entityType,
 		"entityId":   entityID,
 		"action":     action,
-	})
+	}
+	if entityVersion > 0 {
+		payload["entityVersion"] = entityVersion
+	}
+	raw, _ := json.Marshal(payload)
 	return string(raw)
 }
 
@@ -375,14 +385,14 @@ func appendSlackInteractiveBlocks(blocks []map[string]any, ev model.GovernanceWe
 				"action_id": "controlhub_approve",
 				"style":     "primary",
 				"text":      map[string]any{"type": "plain_text", "text": "Approve"},
-				"value":     interactiveButtonValueJSON(meta.EntityType, meta.EntityID, model.IMCallbackActionApprove),
+				"value":     interactiveButtonValueJSON(meta.EntityType, meta.EntityID, meta.EntityVersion, model.IMCallbackActionApprove),
 			},
 			{
 				"type":      "button",
 				"action_id": "controlhub_reject",
 				"style":     "danger",
 				"text":      map[string]any{"type": "plain_text", "text": "Reject"},
-				"value":     interactiveButtonValueJSON(meta.EntityType, meta.EntityID, model.IMCallbackActionReject),
+				"value":     interactiveButtonValueJSON(meta.EntityType, meta.EntityID, meta.EntityVersion, model.IMCallbackActionReject),
 			},
 		}
 		if opts.ConsoleOrigin != "" && consoleLink != "" {
@@ -426,26 +436,29 @@ func appendFeishuInteractiveElements(elements []map[string]any, ev model.Governa
 		})
 	}
 	if meta.Eligible {
+		feishuValue := func(action string) map[string]any {
+			v := map[string]any{
+				"entityType": meta.EntityType,
+				"entityId":   meta.EntityID,
+				"action":     action,
+			}
+			if meta.EntityVersion > 0 {
+				v["entityVersion"] = meta.EntityVersion
+			}
+			return v
+		}
 		actions := []map[string]any{
 			{
-				"tag":  "button",
-				"type": "primary",
-				"text": map[string]any{"tag": "plain_text", "content": "Approve"},
-				"value": map[string]any{
-					"entityType": meta.EntityType,
-					"entityId":   meta.EntityID,
-					"action":     model.IMCallbackActionApprove,
-				},
+				"tag":   "button",
+				"type":  "primary",
+				"text":  map[string]any{"tag": "plain_text", "content": "Approve"},
+				"value": feishuValue(model.IMCallbackActionApprove),
 			},
 			{
-				"tag":  "button",
-				"type": "danger",
-				"text": map[string]any{"tag": "plain_text", "content": "Reject"},
-				"value": map[string]any{
-					"entityType": meta.EntityType,
-					"entityId":   meta.EntityID,
-					"action":     model.IMCallbackActionReject,
-				},
+				"tag":   "button",
+				"type":  "danger",
+				"text":  map[string]any{"tag": "plain_text", "content": "Reject"},
+				"value": feishuValue(model.IMCallbackActionReject),
 			},
 		}
 		if opts.ConsoleOrigin != "" && consoleLink != "" {
@@ -475,6 +488,12 @@ func formatWeComInteractivePayload(deliveryID, occurredAt string, ev model.Gover
 		return nil, false, nil
 	}
 	subTitle := fmt.Sprintf("Event: %s | Occurred: %s | Delivery: %s", ev.EventType, occurredAt, deliveryID)
+	wecomActionKey := func(action string) string {
+		if meta.EntityVersion > 0 {
+			return fmt.Sprintf("ch:%s:%d:%d:%s", meta.EntityType, meta.EntityID, meta.EntityVersion, action)
+		}
+		return fmt.Sprintf("ch:%s:%d:%s", meta.EntityType, meta.EntityID, action)
+	}
 	card := map[string]any{
 		"card_type": "button_interaction",
 		"main_title": map[string]any{
@@ -486,12 +505,12 @@ func formatWeComInteractivePayload(deliveryID, occurredAt string, ev model.Gover
 			{
 				"text":  "Approve",
 				"style": 1,
-				"key":   fmt.Sprintf("ch:%s:%d:%s", meta.EntityType, meta.EntityID, model.IMCallbackActionApprove),
+				"key":   wecomActionKey(model.IMCallbackActionApprove),
 			},
 			{
 				"text":  "Reject",
 				"style": 3,
-				"key":   fmt.Sprintf("ch:%s:%d:%s", meta.EntityType, meta.EntityID, model.IMCallbackActionReject),
+				"key":   wecomActionKey(model.IMCallbackActionReject),
 			},
 		},
 	}

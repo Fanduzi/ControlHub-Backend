@@ -484,7 +484,7 @@ func querySafetyNoteFor(readiness model.QueryTargetReadiness) string {
 // visible instead of vanishing.
 func classifyQueryKind(engine string) model.QueryKind {
 	switch strings.ToLower(strings.TrimSpace(engine)) {
-	case "mysql", "tidb", "postgresql", "clickhouse":
+	case "mysql", "mariadb", "percona", "tidb", "postgresql", "clickhouse":
 		return model.QueryKindSQL
 	case "redis":
 		return model.QueryKindRedis
@@ -658,7 +658,7 @@ func completeQueryTargetWithRuntime(in model.QueryTarget, cred *model.QueryCrede
 // keeping it out of this set is the execution fail-closed boundary.
 func isExecutableEngine(engine string) bool {
 	switch strings.ToLower(strings.TrimSpace(engine)) {
-	case "mysql", "tidb":
+	case "mysql", "mariadb", "percona", "tidb":
 		return true
 	}
 	return false
@@ -670,7 +670,7 @@ func isExecutableEngine(engine string) bool {
 // isExecutableEngine so no execution path opens early.
 func isCredentialManagedEngine(engine string) bool {
 	switch strings.ToLower(strings.TrimSpace(engine)) {
-	case "mysql", "tidb", "postgresql":
+	case "mysql", "mariadb", "percona", "tidb", "postgresql":
 		return true
 	}
 	return false

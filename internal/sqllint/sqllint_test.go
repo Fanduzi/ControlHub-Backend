@@ -883,3 +883,54 @@ func TestLint_ReviewAuditRedTeamAndParserRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestLint_TiDBSkipsMySQLDDLLockRiskButPreservesSafetyRules(t *testing.T) {
+	if got, err := NormalizeEngine("TiDB"); err != nil || got != EngineTiDB {
+		t.Fatalf("NormalizeEngine(TiDB) = (%q, %v), want (%q, nil)", got, err, EngineTiDB)
+	}
+
+	// MySQL flags DDL_LOCK_RISK when ALGORITHM/LOCK clauses are omitted; TiDB runs
+	// online schema changes natively and must skip the MySQL-only DDL_LOCK_RISK rule.
+	alterSQL := "ALTER TABLE orders ADD COLUMN discount_cents BIGINT NOT NULL DEFAULT 0, ADD INDEX idx_status (status)"
+	mysqlRes, err := Lint(EngineMySQL, alterSQL)
+	if err != nil {
+		t.Fatalf("Lint MySQL ALTER: %v", err)
+	}
+	if !hasRule(mysqlRes, RuleDDLLockRisk) {
+		t.Fatalf("expected MySQL ALTER to flag %s, got %+v", RuleDDLLockRisk, mysqlRes.Findings)
+	}
+	tidbRes, err := Lint(EngineTiDB, alterSQL)
+	if err != nil {
+		t.Fatalf("Lint TiDB ALTER: %v", err)
+	}
+	if tidbRes.Engine != EngineTiDB {
+		t.Fatalf("tidbRes.Engine = %q, want %q", tidbRes.Engine, EngineTiDB)
+	}
+	if hasRule(tidbRes, RuleDDLLockRisk) {
+		t.Fatalf("TiDB ALTER must skip MySQL-only %s, got %+v", RuleDDLLockRisk, tidbRes.Findings)
+	}
+
+	// Safety and destructive rules MUST remain enforced on TiDB.
+	for _, tc := range []struct {
+		name     string
+		sql      string
+		wantRule string
+	}{
+		{"drop_table", "DROP TABLE orders", RuleDestructiveDropOrTruncate},
+		{"truncate_table", "TRUNCATE TABLE orders", RuleDestructiveDropOrTruncate},
+		{"delete_missing_where", "DELETE FROM orders", RuleDMLMissingWhere},
+		{"update_tautology", "UPDATE orders SET status = 'cancelled' WHERE 1 = 1", RuleDMLTautologyWhere},
+		{"rce_outfile", "SELECT * FROM orders INTO OUTFILE '/tmp/dump.csv'", RuleRCEFileExfil},
+		{"privilege_escalation", "GRANT ALL PRIVILEGES ON *.* TO 'attacker'@'%'", RulePrivilegeEscalation},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := Lint(EngineTiDB, tc.sql)
+			if err != nil {
+				t.Fatalf("Lint TiDB %s: %v", tc.name, err)
+			}
+			if !res.HasCriticalFindings || !hasRule(res, tc.wantRule) {
+				t.Fatalf("TiDB %s expected critical %s, got risk=%s findings=%+v", tc.name, tc.wantRule, res.RiskLevel, res.Findings)
+			}
+		})
+	}
+}

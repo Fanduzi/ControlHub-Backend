@@ -32,11 +32,10 @@ func (r *RunbookExecutionRepository) ClaimExecutionForDispatch(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var dbNow time.Time
-	if err := tx.QueryRowContext(ctx, `select now(6)`).Scan(&dbNow); err != nil {
-		return nil, fmt.Errorf("read db now(6): %w", err)
+	dbNow, err := queryDBUTCNowTx(ctx, tx)
+	if err != nil {
+		return nil, err
 	}
-	dbNow = dbNow.UTC()
 
 	cur, storedParamsHash, err := lockScopedRunbookExecutionTx(ctx, tx, id)
 	if err != nil {
@@ -166,7 +165,7 @@ func (r *RunbookExecutionRepository) ClaimExecutionForDispatch(
 		    freeze_override_reason = ?,
 		    freeze_override_at = ?,
 		    started_at = ?,
-		    lease_expires_at = date_add(now(6), interval ? second),
+		    lease_expires_at = date_add(utc_timestamp(6), interval ? second),
 		    updated_at = ?
 		where id = ? and status = 'approved'
 	`, actor.ID, boolToTinyInt(usedOverride), nullableUint64Ptr(overrideWinID),
@@ -249,13 +248,12 @@ func (r *RunbookExecutionRepository) FinalizeExecutionDispatch(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var dbNow time.Time
-	if err := tx.QueryRowContext(ctx, `select now(6)`).Scan(&dbNow); err != nil {
+	dbNow, err := queryDBUTCNowTx(ctx, tx)
+	if err != nil {
 		return model.RunbookExecution{}, err
 	}
-	dbNow = dbNow.UTC()
 
-	cur, _, err := scanRunbookExecution(tx.QueryRowContext(ctx, `select `+runbookExecSelectCols+runbookExecBaseFrom+` where x.id = ? for update of x`, execID))
+	cur, _, err := scanRunbookExecution(ctx, tx.QueryRowContext(ctx, `select `+runbookExecSelectCols+runbookExecBaseFrom+` where x.id = ? for update of x`, execID))
 	if err != nil {
 		return model.RunbookExecution{}, err
 	}

@@ -32,6 +32,7 @@ var (
 	ErrSQLPrecheckNotFound          = errors.New("sql precheck not found")
 	ErrSQLPrecheckTargetUnsupported = errors.New("sql precheck target engine is unsupported")
 	ErrChangeSQLCriticalAckRequired = errors.New("explicit admin acknowledgement of critical SQL findings is required")
+	ErrChangeSQLPrecheckRequired    = errors.New("a SQL precheck must be attached before submitting a database DDL or DML change request")
 	ErrTeamSnippetNotFound          = errors.New("team sql snippet not found")
 	ErrTeamSnippetConflict          = errors.New("team sql snippet conflict")
 )
@@ -180,7 +181,11 @@ func (s *SQLPrecheckInspector) Inspect(ctx context.Context, in SQLPrecheckInspec
 	targetEngine := normalizeEngineName(target.ConnectionContext.Engine)
 	switch in.LintResult.Engine {
 	case sqllint.EngineMySQL:
-		if targetEngine != "mysql" && targetEngine != "tidb" {
+		if targetEngine != "mysql" && targetEngine != "mariadb" && targetEngine != "percona" && targetEngine != "tidb" {
+			return SQLPrecheckInspectionOutcome{}, ErrSQLPrecheckTargetUnsupported
+		}
+	case sqllint.EngineTiDB:
+		if targetEngine != "tidb" {
 			return SQLPrecheckInspectionOutcome{}, ErrSQLPrecheckTargetUnsupported
 		}
 	case sqllint.EnginePostgreSQL:

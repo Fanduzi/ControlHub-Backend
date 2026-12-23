@@ -26,6 +26,7 @@ func TestOpenAPIQueryAccessRequestContract(t *testing.T) {
 	}{
 		{"/query-access-requests", "POST", []string{"201", "400", "401", "403", "404", "409", "429", "502"}, "query_access:request"},
 		{"/query-access-requests", "GET", []string{"200", "400", "401", "403", "429", "502"}, "query_access:request"},
+		{"/query-access-requests/{id}", "GET", []string{"200", "400", "401", "403", "404"}, ""},
 		{"/query-access-requests/{id}/cancel", "POST", []string{"200", "400", "401", "403", "404", "409"}, ""},
 		{"/query-access-requests/{id}/approve", "POST", []string{"200", "400", "401", "403", "404", "409"}, ""},
 		{"/query-access-requests/{id}/reject", "POST", []string{"200", "400", "401", "403", "404", "409"}, ""},

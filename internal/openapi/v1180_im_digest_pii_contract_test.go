@@ -18,8 +18,8 @@ func TestOpenAPIV1180IMDigestAndPIIDiscoveryContract(t *testing.T) {
 	if err := doc.Validate(loader.Context); err != nil {
 		t.Fatalf("openapi validation failed: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.20.1" {
-		t.Fatalf("info.version = %v, want 1.20.1", doc.Info)
+	if doc.Info == nil || doc.Info.Version != "1.20.2" {
+		t.Fatalf("info.version = %v, want 1.20.2", doc.Info)
 	}
 
 	// 1. GET /ops/db-health-digest/preview must exist and be strictly operator-session-only.
@@ -120,9 +120,9 @@ func TestOpenAPIV1180IMDigestAndPIIDiscoveryContract(t *testing.T) {
 		t.Fatal("DisclosureDiscoveryApplyResponse missing optional createdMaskedCount")
 	}
 
-	// 7. Zero new controlled error codes (214 total preserved).
+	// 7. Zero new controlled error codes (215 total preserved).
 	errEnum := doc.Components.Schemas["ErrorResponse"].Value.Properties["error"].Value.Enum
-	if len(errEnum) != 214 {
-		t.Fatalf("ErrorResponse.error enum count = %d, want 214", len(errEnum))
+	if len(errEnum) != 215 {
+		t.Fatalf("ErrorResponse.error enum count = %d, want 215", len(errEnum))
 	}
 }

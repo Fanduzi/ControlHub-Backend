@@ -234,9 +234,9 @@ func TestV170Wave1_SQLPrecheck_LiveMySQLReadOnly_AndCriticalApprovalGate(t *test
 	}
 
 	// 2. Create Change A (filtered non-critical UPDATE), attach LIVE MySQL read-only precheck using SELECT-only DB user!
-	createChange := func(title string) model.ChangeRequest {
+	createChangeWithType := func(title, changeType string) model.ChangeRequest {
 		t.Helper()
-		payload := fmt.Sprintf(`{"title":%q,"description":"SQL change","changeType":"database_ddl","riskLevel":"medium","resourceId":%d,"scopeEnvironmentId":%d,"scopeOwnerId":%d}`, title, targetID, stagingEnvID, ownerID)
+		payload := fmt.Sprintf(`{"title":%q,"description":"SQL change","changeType":%q,"riskLevel":"medium","resourceId":%d,"scopeEnvironmentId":%d,"scopeOwnerId":%d}`, title, changeType, targetID, stagingEnvID, ownerID)
 		r := doBearerWithBody(t, router, http.MethodPost, "/changes", editorReqTok, payload)
 		if r.Code != http.StatusCreated {
 			t.Fatalf("create change %q = %d; body=%s", title, r.Code, r.Body.String())
@@ -246,6 +246,10 @@ func TestV170Wave1_SQLPrecheck_LiveMySQLReadOnly_AndCriticalApprovalGate(t *test
 			t.Fatalf("decode change: %v", err)
 		}
 		return cr
+	}
+	createChange := func(title string) model.ChangeRequest {
+		t.Helper()
+		return createChangeWithType(title, "database_ddl")
 	}
 
 	changeA := createChange("Live Read-Only Precheck Filtered Update")
@@ -362,6 +366,7 @@ func TestV170Wave1_SQLPrecheck_LiveMySQLReadOnly_AndCriticalApprovalGate(t *test
 		context.Background(),
 		service.AuthenticatedUser{ID: adminID, Role: "admin"},
 		changeB.ID,
+		0,
 		"approve",
 		"",
 		service.IMApprovalAuditContext{
@@ -401,9 +406,10 @@ func TestV170Wave1_SQLPrecheck_LiveMySQLReadOnly_AndCriticalApprovalGate(t *test
 		t.Fatalf("expected critical ack metadata in change.approved audit, got %s", approvedAuditDetails)
 	}
 
-	// 4. Change C with ZERO prechecks approves 100% unchanged (v1.3.0 backward compatibility),
-	// and attempting to attach a FIRST precheck post-submit (pending_approval) is refused with 409!
-	changeC := createChange("Zero Precheck Standard Change")
+	// 4. Change C with ZERO prechecks approves 100% unchanged (v1.3.0 backward compatibility
+	// for standard non-SQL change types), and attempting to attach a FIRST precheck post-submit
+	// (pending_approval) is refused with 409!
+	changeC := createChangeWithType("Zero Precheck Standard Change", "config")
 	if rec := doBearer(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/submit", changeC.ID), editorReqTok); rec.Code != http.StatusOK {
 		t.Fatalf("submit change C = %d", rec.Code)
 	}
@@ -428,7 +434,7 @@ func TestV170Wave1_SQLPrecheck_LiveMySQLReadOnly_AndCriticalApprovalGate(t *test
 	if _, err := imRepo.ProcessIMChangeDecision(
 		context.Background(),
 		service.AuthenticatedUser{ID: editorRevID, Role: "editor"},
-		changeD.ID, "approve", "",
+		changeD.ID, 0, "approve", "",
 		service.IMApprovalAuditContext{Provider: "slack", CallbackConfigID: 1, ExternalUserIDHash: strings.Repeat("d", 64)},
 		time.Now().UTC(),
 	); !errors.Is(err, service.ErrSelfApprovalForbidden) {
@@ -457,7 +463,7 @@ func TestV170Wave1_SQLPrecheck_LiveMySQLReadOnly_AndCriticalApprovalGate(t *test
 	if _, err := imRepo.ProcessIMChangeDecision(
 		context.Background(),
 		service.AuthenticatedUser{ID: editorRevID, Role: "editor"},
-		changeE.ID, "approve", "",
+		changeE.ID, 0, "approve", "",
 		service.IMApprovalAuditContext{Provider: "slack", CallbackConfigID: 1, ExternalUserIDHash: strings.Repeat("e", 64)},
 		time.Now().UTC(),
 	); !errors.Is(err, service.ErrChangeSQLCriticalAckRequired) {

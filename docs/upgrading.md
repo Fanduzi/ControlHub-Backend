@@ -1,6 +1,6 @@
 # Upgrading & Operations Recovery Guide
 
-This document defines ControlHub's `v1.x` General Availability (GA) compatibility policy, zero-downtime rolling upgrade procedure (`v0.8.0 -> ... -> v1.19.0 -> v1.20.0 -> v1.20.1`), and break-glass operator recovery runbooks.
+This document defines ControlHub's `v1.x` General Availability (GA) compatibility policy, zero-downtime rolling upgrade procedure (`v0.8.0 -> ... -> v1.20.0 -> v1.20.1 -> v1.20.2`), and break-glass operator recovery runbooks.
 
 ## 1. GA Compatibility Policy (`v1.x`)
 
@@ -27,11 +27,14 @@ Starting with `v1.0.0`, ControlHub adheres strictly to [Semantic Versioning 2.0.
 
 ---
 
-## 2. Zero-Downtime Rolling Upgrade Runbook (`v1.20.0 -> v1.20.1`)
+## 2. Zero-Downtime Rolling Upgrade Runbook (`v1.20.1 -> v1.20.2`)
 
-### What Changes in `v1.20.1` (Zero New Schema Migrations — Schema Remains `72`)
-- **Drop-In Rolling Upgrade from `v1.20.0`**: `v1.20.1` introduces **zero new SQL migrations** (`schemaVersion` stays at `72`) and zero breaking API, CLI, or Helm value changes. Replicas can roll forward or back cleanly between `v1.20.0` and `v1.20.1` without schema changes.
-- **Console Dual Workspace Switcher (`ControlHub-Frontend v1.20.1`)**: Pairs the embedded single-binary Console SPA with `v1.20.1`'s Dual Workspace Switcher separating **Database Studio** and **SRE & Ops** workflows in the Console sidebar.
+### What Changes in `v1.20.2` (Zero New Schema Migrations — Schema Remains `72`)
+- **Drop-In Rolling Upgrade from `v1.20.1`**: `v1.20.2` introduces **zero new SQL migrations** (`schemaVersion` stays at `72`) and zero breaking CLI or Helm value changes. Replicas can roll forward or back cleanly between `v1.20.1` and `v1.20.2` without schema changes.
+- **SQL Change Authoring Guard & Approver Context (`215` Error Codes)**: Adds `409 change_sql_precheck_required` on `POST /changes/{id}/submit` for `database_ddl`/`database_dml` changes lacking an attached precheck, optional inline `sqlPrecheck` on `POST /changes`, `POST /changes/{id}/withdraw`, draft `executionKind`/`resourceId` editing on `PATCH /changes/{id}`, TiDB precheck support, scoped `GET /query-access-requests/{id}`, per-environment SQL audit rules across all authoring/ingest paths, UTC timestamp normalization on `runbook_executions`, aligned CMDB `ciCompletenessRate`, actionable ClickHouse guard messages, standalone/primary DB topology role classification, and refreshed `deploy/demo/seed.sh`.
+
+### Historical Notes: `v1.20.1` (Zero New Schema Migrations — Schema Remained `72`)
+- **Console Dual Workspace Switcher (`ControlHub-Frontend v1.20.1`)**: Paired the embedded single-binary Console SPA with `v1.20.1`'s Dual Workspace Switcher separating **Database Studio** and **SRE & Ops** workflows in the Console sidebar.
 
 ### Historical Notes: `v1.20.0` (Zero New Schema Migrations — Schema Remained `72`)
 - **Drop-In Rolling Upgrade from `v1.19.0`**: `v1.20.0` introduced **zero new SQL migrations** (`schemaVersion` stayed at `72`) and zero breaking API, CLI, or Helm value changes.
@@ -188,16 +191,16 @@ ControlHub supports direct sequential schema upgrades across versions (`v0.8.0` 
 
 ```bash
 # Verify GHCR container image SLSA provenance, SPDX SBOM, and keyless Cosign signature
-gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.20.1 --repo Fanduzi/ControlHub-Backend
-gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.20.1 \
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.20.2 --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.20.2 \
   --repo Fanduzi/ControlHub-Backend \
   --predicate-type https://spdx.dev/Document/v2.3
-cosign verify ghcr.io/fanduzi/controlhub:v1.20.1 \
+cosign verify ghcr.io/fanduzi/controlhub:v1.20.2 \
   --certificate-identity-regexp='^https://github\.com/Fanduzi/ControlHub-Backend/\.github/workflows/release\.yml@' \
   --certificate-oidc-issuer='https://token.actions.githubusercontent.com'
 
 # Verify OCI Helm chart SLSA provenance
-gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.20.1 --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.20.2 --repo Fanduzi/ControlHub-Backend
 ```
 
 ### Step 2: Back Up the ControlHub Metadata MySQL Database
@@ -214,13 +217,13 @@ controlhub doctor
 controlhub doctor --json
 ```
 
-When upgrading from `v1.20.0` to `v1.20.1`, the schema is already at `72/72`, so `doctor` reports `schema` as `OK` immediately. When upgrading from an earlier `v1.x` release, `doctor` reports `schema` as `FAIL` (`applied=<old> expected=72`) until pending migrations through `00072_pg_repack_runner_mode.sql` are applied. Fix any non-schema configuration errors (e.g., `jwt_secret`, `credential_vault`, `console_bff`) before proceeding.
+When upgrading from `v1.20.1` to `v1.20.2`, the schema is already at `72/72`, so `doctor` reports `schema` as `OK` immediately. When upgrading from an earlier `v1.x` release, `doctor` reports `schema` as `FAIL` (`applied=<old> expected=72`) until pending migrations through `00072_pg_repack_runner_mode.sql` are applied. Fix any non-schema configuration errors (e.g., `jwt_secret`, `credential_vault`, `console_bff`) before proceeding.
 
 > **Multi-replica HA note:** Set a unique `CONTROLHUB_REPLICA_ID` per pod/instance (the Helm chart injects the pod name automatically when configured, or falls back to an ephemeral replica ID with a `WARN` in `doctor`).
 
 ### Step 4: Verify or Apply Explicit Schema Migrations
 
-When upgrading from `v1.20.0` to `v1.20.1`, **zero new SQL migrations are added** (`controlhub migrate status` reports `72/72` and `controlhub migrate up` is a safe no-op). Operators upgrading from earlier `v1.x` releases can inspect and apply pending migrations while existing replicas remain online:
+When upgrading from `v1.20.1` to `v1.20.2`, **zero new SQL migrations are added** (`controlhub migrate status` reports `72/72` and `controlhub migrate up` is a safe no-op). Operators upgrading from earlier `v1.x` releases can inspect and apply pending migrations while existing replicas remain online:
 
 ```bash
 controlhub migrate status
@@ -242,11 +245,11 @@ controlhub migrate up
 - `00062` adds database diagnostics & controlled remediation tables (`db_diagnostic_credentials`, `db_diagnostic_targets`, `db_diagnostic_runs`, `db_diagnostic_remediations`).
 - `00063` adds managed SQL change execution & DDL runner tables (`db_execution_credentials`, `db_ddl_runners`, `change_sql_execution_plans`, `change_sql_executions`, `change_sql_execution_steps`, `change_sql_execution_artifacts`, plus `change_requests.execution_kind` and `approved_sql_execution_plan_id`).
 - `00064` adds 8 tables (`gitops_sql_integrations`, `gitops_sql_deliveries`, `gitops_sql_revisions`, `sql_rollout_pipelines`, `sql_rollout_pipeline_stages`, `sql_rollout_pipeline_stage_targets`, `sql_rollout_runs`, `sql_rollout_run_targets`), nullable `actor_machine_principal_id` columns on `change_requests`, `change_sql_prechecks`, and `query_access_requests`, and guarded rollback procedure `guard_v110_down`.
-- `00065`..`00072` advance the schema through `v1.19.0` (current migration head: `00072_pg_repack_runner_mode.sql`). `v1.20.0` and `v1.20.1` add zero new migrations and remain on schema `72`.
+- `00065`..`00072` advance the schema through `v1.19.0` (current migration head: `00072_pg_repack_runner_mode.sql`). `v1.20.0`, `v1.20.1`, and `v1.20.2` add zero new migrations and remain on schema `72`.
 
 All prior tables and encrypted ciphertexts (`users`, `query_credential_secrets`, `audit_events`, `governance_webhooks`, `user_mfa_totp`, `user_mfa_recovery_codes`, `active_query_leases`) remain untouched.
 
-### Step 5: Roll Out `v1.20.1` Application Replicas
+### Step 5: Roll Out `v1.20.2` Application Replicas
 
 #### Kubernetes (OCI Helm Chart — Recommended)
 
@@ -254,7 +257,7 @@ The default `migrationJob.enabled=true` runs `/controlhub migrate up` as a `pre-
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.20.1 \
+  --version 1.20.2 \
   --namespace controlhub --create-namespace \
   --set existingSecret=controlhub-secrets \
   --set env.CONTROLHUB_BFF_CONSOLE_ORIGIN=https://controlhub.example.com
@@ -262,7 +265,7 @@ helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
 
 #### Docker Compose / Single Binary (`systemd`)
 
-Update `CONTROLHUB_IMAGE=ghcr.io/fanduzi/controlhub:v1.20.1` (and `CONTROLHUB_DDL_RUNNER_IMAGE=ghcr.io/fanduzi/controlhub-ddl-runner:v1.20.1` when using `--profile ddl-runner`) in `deploy/compose/.env` (or replace `/usr/local/bin/controlhub` for `deploy/systemd/`), restart replicas one by one, and wait for readiness on each node.
+Update `CONTROLHUB_IMAGE=ghcr.io/fanduzi/controlhub:v1.20.2` (and `CONTROLHUB_DDL_RUNNER_IMAGE=ghcr.io/fanduzi/controlhub-ddl-runner:v1.20.2` when using `--profile ddl-runner`) in `deploy/compose/.env` (or replace `/usr/local/bin/controlhub` for `deploy/systemd/`), restart replicas one by one, and wait for readiness on each node.
 
 ### Step 6: Verify Post-Upgrade Health
 
@@ -271,10 +274,10 @@ Update `CONTROLHUB_IMAGE=ghcr.io/fanduzi/controlhub:v1.20.1` (and `CONTROLHUB_DD
 3. Run `controlhub vault rewrap` (or invoke `POST /admin/security/vault/rewrap` as a fresh global administrator) to re-encrypt any secrets sealed under legacy vault keys across all 10 secret tables.
 4. Apply the updated observability rules (`deploy/observability/prometheus-alerts.yaml` / `deploy/observability/prometheus-rules.yml`, 11 groups / 35 rules) and import `deploy/observability/grafana-dashboard.json` (`version: 7`, 39 panels).
 
-### Application Rollback Procedure (`v1.20.1 -> v1.20.0`)
+### Application Rollback Procedure (`v1.20.2 -> v1.20.1`)
 
-1. Roll the `Deployment`, Compose image, or Linux binary back to `v1.20.0` (`helm rollback controlhub <revision>` or pin `ghcr.io/fanduzi/controlhub:v1.20.0` / chart `1.20.0`).
-2. **Do NOT run `controlhub migrate down-one` when rolling back `v1.20.1 -> v1.20.0`**: both `v1.20.0` and `v1.20.1` share identical schema version `72` (`00072_pg_repack_runner_mode.sql`), so rolling back only the application image/chart requires zero schema changes. Confirm `GET /readyz` returns `200 OK` (`schemaVersion: 72` / `expectedSchemaVersion: 72`) and `controlhub doctor --json` exits `0`.
+1. Roll the `Deployment`, Compose image, or Linux binary back to `v1.20.1` (`helm rollback controlhub <revision>` or pin `ghcr.io/fanduzi/controlhub:v1.20.1` / chart `1.20.1`).
+2. **Do NOT run `controlhub migrate down-one` when rolling back `v1.20.2 -> v1.20.1`**: both `v1.20.1` and `v1.20.2` share identical schema version `72` (`00072_pg_repack_runner_mode.sql`), so rolling back only the application image/chart requires zero schema changes. Confirm `GET /readyz` returns `200 OK` (`schemaVersion: 72` / `expectedSchemaVersion: 72`) and `controlhub doctor --json` exits `0`.
 
 ---
 

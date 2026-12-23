@@ -25,6 +25,7 @@ type MCPGovernanceService struct {
 	access        *TargetAccessResolver
 	draftStore    ManagedSQLDraftStore
 	policies      schemaDiffDisclosureReader
+	auditRules    SQLAuditRulePolicyResolver
 	poolCache     *TargetPoolCache
 	pgHTTPEntries bool
 	clock         Clock
@@ -65,6 +66,14 @@ func (s *MCPGovernanceService) WithTargetPoolCache(cache *TargetPoolCache) *MCPG
 func (s *MCPGovernanceService) WithPGHTTPEntries(enabled bool) *MCPGovernanceService {
 	if s != nil {
 		s.pgHTTPEntries = enabled
+	}
+	return s
+}
+
+// WithSQLAuditRuleService attaches the live per-environment SQL audit rule resolver.
+func (s *MCPGovernanceService) WithSQLAuditRuleService(resolver SQLAuditRulePolicyResolver) *MCPGovernanceService {
+	if s != nil {
+		s.auditRules = resolver
 	}
 	return s
 }
@@ -133,7 +142,15 @@ func (s *MCPGovernanceService) CreateSQLDraft(
 		}
 	}
 
-	lintRes, lErr := sqllint.Lint(sqlLintDialectForExecEngine(reqEngine), req.SQL)
+	policy := sqllint.DefaultEffectivePolicy()
+	if s.auditRules != nil {
+		var pErr error
+		policy, pErr = s.auditRules.ResolveEffectivePolicy(ctx, target.EnvironmentID)
+		if pErr != nil {
+			return empty, pErr
+		}
+	}
+	lintRes, lErr := sqllint.LintWithPolicy(sqlLintDialectForExecEngine(reqEngine), req.SQL, policy)
 	if lErr != nil {
 		if errors.Is(lErr, sqllint.ErrInvalidInput) {
 			return empty, fmt.Errorf("%w: %v", ErrValidationFailed, lErr)

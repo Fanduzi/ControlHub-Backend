@@ -205,6 +205,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 	sqlAuditRuleSvc := service.NewSQLAuditRuleService(mysql.NewSQLAuditRuleRepository(db))
 	sqlPrecheckSvc := service.NewSQLPrecheckService(mysql.NewSQLPrecheckRepository(db), sqlPrecheckInspector, wallClock{}).
 		WithSQLAuditRuleService(sqlAuditRuleSvc)
+	changeReqSvc.WithSQLPrecheckPreparer(sqlPrecheckSvc)
 	teamSnippetSvc := service.NewTeamSQLSnippetService(mysql.NewTeamSQLSnippetRepository(db), phase3Guard)
 	dbDiagRepo := mysql.NewDBDiagnosticsRepository(db)
 	dbDiagnosticsSvc := service.NewDBDiagnosticsService(
@@ -217,7 +218,8 @@ func TestOpenAPIFuzz(t *testing.T) {
 		WithRemediationRepo(dbDiagRepo).
 		WithSweepRepo(dbDiagRepo).
 		WithSlowQueryRepo(dbDiagRepo).
-		WithDraftStore(mysql.NewChangeRequestRepository(db))
+		WithDraftStore(mysql.NewChangeRequestRepository(db)).
+		WithSQLAuditRuleService(sqlAuditRuleSvc)
 	sqlExecCredRepo := mysql.NewDBExecCredentialRepository(db)
 	sqlExecRunnerRepo := mysql.NewDBDDLRunnerRepository(db)
 	sqlExecPlanRepo := mysql.NewSQLExecPlanRepository(db)
@@ -229,7 +231,8 @@ func TestOpenAPIFuzz(t *testing.T) {
 		WithSQLAuditRuleService(sqlAuditRuleSvc)
 	sqlExecSvc := service.NewSQLExecService(sqlExecRepo, userMFAService, wallClock{}).WithRollbackSupport(credKeyring, sqlExecCfg)
 	gitopsSQLSvc := service.NewGitOpsSQLService(mysql.NewGitOpsSQLRepository(db), alertRateLimitRepo, credKeyring, nil, wallClock{}).
-		WithSSRFPolicy(sqlExecCfg.SSRFPolicy(), false)
+		WithSSRFPolicy(sqlExecCfg.SSRFPolicy(), false).
+		WithSQLAuditRuleService(sqlAuditRuleSvc)
 	sqlRolloutSvc := service.NewSQLRolloutService(mysql.NewSQLRolloutRepository(db, 0), sqlExecPlanSvc, sqlExecSvc, wallClock{})
 	personalBudget := mysql.NewPersonalQueryBudget(db, 30, 1000)
 	presenceSvc := service.NewPresenceService(mysql.NewPresenceRepository(db), wallClock{})
@@ -304,7 +307,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 		OnboardingSummaryService: service.NewOnboardingSummaryService(
 			mysql.NewOnboardingSummaryRepository(db),
 			service.OnboardingSummaryConfig{
-				ServerVersion:   "v1.20.1",
+				ServerVersion:   "v1.20.2",
 				EnvironmentMode: model.EnvironmentModeNonProduction,
 			},
 			wallClock{},
@@ -334,7 +337,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 			mysql.NewChangeRequestRepository(db),
 			queryExecutionRepo,
 			wallClock{},
-		).WithTargetPoolCache(targetPools).WithActiveQueryRegistry(queryExecutionSvc.ActiveQueryRegistry()).WithDisclosurePolicyReader(queryDisclosureRepo),
+		).WithTargetPoolCache(targetPools).WithActiveQueryRegistry(queryExecutionSvc.ActiveQueryRegistry()).WithDisclosurePolicyReader(queryDisclosureRepo).WithSQLAuditRuleService(sqlAuditRuleSvc),
 		DisclosureDiscoveryService: service.NewDisclosureDiscoveryService(
 			accessResolver,
 			queryDisclosureRepo,
@@ -345,7 +348,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 			mysql.NewChangeRequestRepository(db),
 			queryDisclosureRepo,
 			wallClock{},
-		).WithTargetPoolCache(targetPools),
+		).WithTargetPoolCache(targetPools).WithSQLAuditRuleService(sqlAuditRuleSvc),
 		DataExportService: service.NewDataExportService(
 			mysql.NewDataExportRepository(db),
 			service.NewDefaultDataExportRunner(

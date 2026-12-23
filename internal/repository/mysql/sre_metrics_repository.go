@@ -476,31 +476,13 @@ func (r *SREMetricsRepository) queryFleetMetrics(
 	where, args = appendResourceFilters(where, args, filters, q, "r", "r.environment_id", "e")
 	whereSQL := strings.Join(where, " and ")
 
-	// LEFT JOIN owners (handles discovered CIs with owner_id = 0) and typed profile tables in 1 bounded query.
+	// LEFT JOIN owners (handles discovered CIs with owner_id = 0) and probe configs in 1 bounded query.
 	rows, err := r.db.QueryContext(ctx, `
-		select r.id, r.resource_type, r.environment_id, r.display_name, r.health_status,
-		       case r.resource_type
-		           when 'database_instance' then dpi.resource_id is not null
-		           when 'database_cluster' then dpc.resource_id is not null
-		           when 'service' then sp.resource_id is not null
-		           when 'host' then hp.resource_id is not null
-		           when 'domain_name' then dnp.resource_id is not null
-		           when 'database_proxy' then dpp.resource_id is not null
-		           when 'virtual_ip' then vip.resource_id is not null
-		           when 'control_plane_component' then cpp.resource_id is not null
-		           else 0 end as has_profile,
+		select r.id, r.resource_type, r.name, r.display_name, r.environment_id, r.owner_id, r.origin, r.health_status,
 		       (pc.resource_id is not null and pc.enabled = 1) as probe_enabled
 		from resources r
 		left join owners o on o.id = r.owner_id
 		left join environments e on e.id = r.environment_id
-		left join resource_profiles_database_instance dpi on dpi.resource_id = r.id
-		left join resource_profiles_database_cluster dpc on dpc.resource_id = r.id
-		left join resource_profiles_service sp on sp.resource_id = r.id
-		left join resource_profiles_host hp on hp.resource_id = r.id
-		left join resource_profiles_domain_name dnp on dnp.resource_id = r.id
-		left join resource_profiles_database_proxy dpp on dpp.resource_id = r.id
-		left join resource_profiles_virtual_ip vip on vip.resource_id = r.id
-		left join resource_profiles_control_plane_component cpp on cpp.resource_id = r.id
 		left join resource_probe_configs pc on pc.resource_id = r.id
 		where `+whereSQL, args...)
 	if err != nil {
@@ -508,45 +490,45 @@ func (r *SREMetricsRepository) queryFleetMetrics(
 	}
 	defer rows.Close()
 
-	type fleetRow struct {
-		id             uint64
-		resourceType   model.ResourceType
-		environmentID  uint64
-		displayName    string
-		manualOverride *model.HealthStatus
-		hasProfile     bool
-		probeEnabled   bool
-	}
-	var items []fleetRow
+	var (
+		resources       []model.Resource
+		ids             []uint64
+		manualOverrides []*model.HealthStatus
+		probeEnabled    []bool
+	)
 	for rows.Next() {
 		var (
-			it           fleetRow
+			res          model.Resource
 			manualHealth sql.NullString
-			hasProfInt   int
 			probeInt     int
 		)
-		if err := rows.Scan(&it.id, &it.resourceType, &it.environmentID, &it.displayName, &manualHealth, &hasProfInt, &probeInt); err != nil {
+		if err := rows.Scan(
+			&res.ID, &res.ResourceType, &res.Name, &res.DisplayName,
+			&res.EnvironmentID, &res.OwnerID, &res.Origin, &manualHealth, &probeInt,
+		); err != nil {
 			return model.SREFleetMetrics{}, fmt.Errorf("scan sre fleet row: %w", err)
 		}
+		var override *model.HealthStatus
 		if manualHealth.Valid && manualHealth.String != "" {
 			hs := model.HealthStatus(manualHealth.String)
-			it.manualOverride = &hs
+			override = &hs
 		}
-		it.hasProfile = hasProfInt != 0
-		it.probeEnabled = probeInt != 0
-		items = append(items, it)
+		resources = append(resources, res)
+		ids = append(ids, res.ID)
+		manualOverrides = append(manualOverrides, override)
+		probeEnabled = append(probeEnabled, probeInt != 0)
 	}
 	if err := rows.Err(); err != nil {
 		return model.SREFleetMetrics{}, fmt.Errorf("iterate sre fleet rows: %w", err)
 	}
 
 	var out model.SREFleetMetrics
-	out.ActiveResourcesTotal = len(items)
-	if len(items) == 0 {
+	out.ActiveResourcesTotal = len(resources)
+	if len(resources) == 0 {
 		return out, nil
 	}
 
-	obsByID := make(map[uint64][]model.HealthObservation, len(items))
+	obsByID := make(map[uint64][]model.HealthObservation, len(resources))
 	obsRows, err := r.db.QueryContext(ctx, `
 		select obs.resource_id, obs.health_status, obs.observed_at, obs.observer
 		from resource_health_observations obs
@@ -569,16 +551,30 @@ func (r *SREMetricsRepository) queryFleetMetrics(
 		return model.SREFleetMetrics{}, fmt.Errorf("iterate sre fleet observations: %w", err)
 	}
 
-	completeCount := 0
-	for _, it := range items {
-		if it.probeEnabled {
+	// Align CMDB completeness with service.DeriveCompleteness (7 equally weighted
+	// CMDB attributes; health freshness is tracked separately in HealthBreakdown).
+	if err := attachResourceIdentities(ctx, r.db, resources); err != nil {
+		return model.SREFleetMetrics{}, fmt.Errorf("sre fleet resource identities: %w", err)
+	}
+	profiles, err := NewResourceRepository(r.db).GetResourceProfiles(ctx, ids)
+	if err != nil {
+		return model.SREFleetMetrics{}, fmt.Errorf("sre fleet resource profiles: %w", err)
+	}
+	relsByID, err := loadStructuralRelationsBatch(ctx, r.db, ids)
+	if err != nil {
+		return model.SREFleetMetrics{}, fmt.Errorf("sre fleet structural relations: %w", err)
+	}
+
+	totalCompletenessScore := 0
+	for i, res := range resources {
+		if probeEnabled[i] {
 			out.ProbeConfiguredCount++
 		}
-		status, freshness, _, _ := model.ResolveHealth(
+		status, _, _, _ := model.ResolveHealth(
 			now,
-			r.healthThresholds.For(it.resourceType),
-			it.manualOverride,
-			obsByID[it.id],
+			r.healthThresholds.For(res.ResourceType),
+			manualOverrides[i],
+			obsByID[res.ID],
 		)
 		switch status {
 		case model.HealthStatusHealthy:
@@ -590,10 +586,92 @@ func (r *SREMetricsRepository) queryFleetMetrics(
 		default:
 			out.HealthBreakdown.Unknown++
 		}
-		if it.environmentID > 0 && strings.TrimSpace(it.displayName) != "" && it.hasProfile && freshness == model.HealthFreshnessFresh {
-			completeCount++
+		comp := service.DeriveCompleteness(res, profiles[res.ID], relsByID[res.ID])
+		totalCompletenessScore += comp.Score
+	}
+	out.CICompletenessRate = model.ComputeRatioPtr(totalCompletenessScore, out.ActiveResourcesTotal*100)
+	return out, nil
+}
+
+const resourceIDLookupBatchSize = 4000
+
+func loadStructuralRelationsBatch(ctx context.Context, db *sql.DB, ids []uint64) (map[uint64][]model.ResourceRelationView, error) {
+	out := make(map[uint64][]model.ResourceRelationView, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	idSet := make(map[uint64]struct{}, len(ids))
+	for _, id := range ids {
+		idSet[id] = struct{}{}
+	}
+	type relKey struct {
+		fromID  uint64
+		toID    uint64
+		relType model.RelationType
+	}
+	seen := make(map[relKey]struct{})
+
+	scanRelRows := func(rows *sql.Rows) error {
+		defer rows.Close()
+		for rows.Next() {
+			var fromID, toID uint64
+			var relType model.RelationType
+			if err := rows.Scan(&fromID, &toID, &relType); err != nil {
+				return err
+			}
+			key := relKey{fromID: fromID, toID: toID, relType: relType}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			view := model.ResourceRelationView{
+				FromResourceID: fromID,
+				ToResourceID:   toID,
+				RelationType:   relType,
+			}
+			if _, ok := idSet[fromID]; ok {
+				out[fromID] = append(out[fromID], view)
+			}
+			if toID != fromID {
+				if _, ok := idSet[toID]; ok {
+					out[toID] = append(out[toID], view)
+				}
+			}
+		}
+		return rows.Err()
+	}
+
+	for start := 0; start < len(ids); start += resourceIDLookupBatchSize {
+		end := min(start+resourceIDLookupBatchSize, len(ids))
+		chunk := ids[start:end]
+		inClause := buildInClause(len(chunk))
+		chunkArgs := uint64Args(chunk)
+
+		fromRows, err := db.QueryContext(ctx, `
+			select from_resource_id, to_resource_id, relation_type
+			from resource_relations
+			where relation_type in ('member_of', 'runs_on', 'fronts', 'replicates_to')
+			  and from_resource_id in (`+inClause+`)
+		`, chunkArgs...)
+		if err != nil {
+			return nil, err
+		}
+		if err := scanRelRows(fromRows); err != nil {
+			return nil, err
+		}
+
+		toRows, err := db.QueryContext(ctx, `
+			select from_resource_id, to_resource_id, relation_type
+			from resource_relations
+			where relation_type in ('member_of', 'runs_on', 'fronts', 'replicates_to')
+			  and to_resource_id in (`+inClause+`)
+		`, chunkArgs...)
+		if err != nil {
+			return nil, err
+		}
+		if err := scanRelRows(toRows); err != nil {
+			return nil, err
 		}
 	}
-	out.CICompletenessRate = model.ComputeRatioPtr(completeCount, out.ActiveResourcesTotal)
 	return out, nil
 }

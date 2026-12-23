@@ -558,6 +558,69 @@ func (r *ChangeRequestRepository) CancelChangeRequestWithAudit(
 	return updated, nil
 }
 
+// WithdrawChangeRequestWithAudit transitions pending_approval -> draft so the
+// requester (or a global admin) can revise SQL/precheck/plan without cancelling.
+func (r *ChangeRequestRepository) WithdrawChangeRequestWithAudit(
+	ctx context.Context,
+	actor service.AuthenticatedUser,
+	id uint64,
+	now time.Time,
+) (model.ChangeRequest, error) {
+	_ = now
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return model.ChangeRequest{}, fmt.Errorf("begin withdraw change request tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	cur, _, err := lockScopedChangeRequestTx(ctx, tx, id)
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	scope, hasScope := model.AccessScopeFromContext(ctx)
+	isGlobalAdmin := actor.Role == "admin" && (!hasScope || scope.Unrestricted)
+	if cur.RequesterUserID != actor.ID && !isGlobalAdmin {
+		return model.ChangeRequest{}, service.ErrQueryCredentialForbidden
+	}
+	if cur.Status != model.ChangeStatusPendingApproval {
+		return model.ChangeRequest{}, service.ErrChangeInvalidTransition
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		update change_requests
+		set status = 'draft', version = version + 1, updated_at = utc_timestamp(6)
+		where id = ?
+	`, cur.ID); err != nil {
+		return model.ChangeRequest{}, fmt.Errorf("withdraw change request: %w", err)
+	}
+	changes := []model.AuditChange{
+		{Field: "change.id", Operation: model.AuditChangeUpdate, After: cur.ID},
+		{Field: "change.key", Operation: model.AuditChangeUpdate, After: cur.ChangeKey},
+		{Field: "change.status", Operation: model.AuditChangeUpdate, Before: cur.Status, After: model.ChangeStatusDraft},
+	}
+	if err := insertOperationalAuditTx(ctx, tx, actor.ID, cur.ResourceID, "change.withdrawn", changes); err != nil {
+		return model.ChangeRequest{}, err
+	}
+	updated, err := loadChangeRequestTx(ctx, tx, cur.ID)
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	if lp, pErr := loadLatestChangeSQLPrecheckSummary(ctx, tx, cur.ID, true); pErr != nil {
+		return model.ChangeRequest{}, pErr
+	} else {
+		updated.LatestSQLPrecheck = lp
+	}
+	if lpl, plErr := loadLatestChangeSQLExecutionPlanSummary(ctx, tx, cur.ID); plErr != nil {
+		return model.ChangeRequest{}, plErr
+	} else {
+		updated.LatestSQLExecutionPlan = lpl
+	}
+	if err := tx.Commit(); err != nil {
+		return model.ChangeRequest{}, fmt.Errorf("commit withdraw change request tx: %w", err)
+	}
+	return updated, nil
+}
+
 func authorizeChangeReviewer(ctx context.Context, actor service.AuthenticatedUser, cur model.ChangeRequest) error {
 	isProdOrGlobal := cur.EnvironmentTier == nil || *cur.EnvironmentTier == "" || *cur.EnvironmentTier == model.EnvironmentTierProduction
 	isHighRisk := cur.RiskLevel == model.ChangeRiskHigh || cur.RiskLevel == model.ChangeRiskCritical

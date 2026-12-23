@@ -19,7 +19,7 @@ type chPredicate struct {
 
 func (p chPredicate) compile(expr ast.Expr, depth int) (string, error) {
 	if depth > 32 {
-		return "", ErrQueryValidationFailed
+		return "", chValidationError("WHERE predicate nesting exceeds maximum depth")
 	}
 	switch n := expr.(type) {
 	case *ast.ParamExprList: // One parenthesized predicate.
@@ -28,7 +28,7 @@ func (p chPredicate) compile(expr ast.Expr, depth int) (string, error) {
 		}
 	case *ast.BinaryOperation:
 		if n.HasGlobal || n.HasNot {
-			return "", ErrQueryValidationFailed
+			return "", chValidationError("GLOBAL and NOT prefix operators are not supported in WHERE predicates")
 		}
 		switch op := strings.ToUpper(string(n.Operation)); op {
 		case "AND", "OR":
@@ -52,7 +52,7 @@ func (p chPredicate) compile(expr ast.Expr, depth int) (string, error) {
 			col := chColumnName(n.LeftExpr)
 			list, ok := n.RightExpr.(*ast.ParamExprList)
 			if !ok || list.ColumnArgList != nil || list.Items == nil || list.Items.HasDistinct || len(list.Items.Items) == 0 {
-				return "", ErrQueryValidationFailed
+				return "", chValidationError("IN / NOT IN predicates require a non-empty list of literal values")
 			}
 			if _, err := p.checkRawColumn(col); err != nil {
 				return "", err
@@ -61,7 +61,7 @@ func (p chPredicate) compile(expr ast.Expr, depth int) (string, error) {
 			for _, rawItem := range list.Items.Items {
 				ce, ok := rawItem.(*ast.ColumnExpr)
 				if !ok || ce.Alias != nil {
-					return "", ErrQueryValidationFailed
+					return "", chValidationError("IN / NOT IN list items must be plain literal values")
 				}
 				value, err := p.bind(col, ce.Expr)
 				if err != nil {
@@ -99,12 +99,12 @@ func (p chPredicate) compile(expr ast.Expr, depth int) (string, error) {
 		}
 		return "(src.`" + col + "`" + op + low + " AND " + high + ")", nil
 	}
-	return "", ErrQueryValidationFailed
+	return "", chValidationError("unsupported expression in WHERE clause")
 }
 
 func (p chPredicate) checkRawColumn(col string) (string, error) {
 	if col == "" || p.aggAliases[col] {
-		return "", ErrQueryValidationFailed
+		return "", chValidationError("WHERE predicates must reference bare approved columns (not aggregate aliases)")
 	}
 	typ := p.types[col]
 	if typ == "" || p.modes[col] != model.ResultDisclosureRawCopyAllowed {
@@ -115,7 +115,7 @@ func (p chPredicate) checkRawColumn(col string) (string, error) {
 
 func (p chPredicate) bind(col string, literal ast.Expr) (string, error) {
 	if len(p.params) >= 32 {
-		return "", ErrQueryValidationFailed
+		return "", chValidationError("WHERE clause exceeds the maximum of 32 bound filter values")
 	}
 	typ, err := p.checkRawColumn(col)
 	if err != nil {
@@ -138,17 +138,17 @@ func (p chPredicate) bind(col string, literal ast.Expr) (string, error) {
 	switch v := literal.(type) {
 	case *ast.NumberLiteral:
 		if v.Base != 10 {
-			return "", ErrQueryValidationFailed
+			return "", chValidationError("numeric filter literals must be base-10")
 		}
 		text = v.Literal
 	case *ast.StringLiteral:
 		if strings.ContainsAny(v.Literal, "\\\r\n\x00") {
-			return "", ErrQueryValidationFailed
+			return "", chValidationError("string filter literals must not contain backslashes, newlines, or NUL bytes")
 		}
 		text = strings.ReplaceAll(v.Literal, "''", "'")
 		quoted = true
 	default:
-		return "", ErrQueryValidationFailed
+		return "", chValidationError("WHERE predicates must compare approved columns against literal values")
 	}
 	expr, value, err := chFilterValue(name, typ, text, quoted)
 	if err != nil {

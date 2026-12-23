@@ -96,9 +96,9 @@ func TestEscalationRepository_InactiveAndEmptyPolicyEmitExhaustedWithoutDispatch
 			WithArgs(service.DefaultEscalationBatchSize).
 			WillReturnRows(sqlmock.NewRows([]string{"incident_id"}).AddRow(uint64(43)))
 		expectLockIncidentAndState(mock, 43, 8, 1, 1)
-		mock.ExpectQuery(`select id, policy_id, step_order, delay_minutes, target_type, target_id\s+from escalation_steps`).
+		mock.ExpectQuery(`select s\.id, s\.policy_id, s\.step_order, s\.delay_minutes, s\.target_type, s\.target_id`).
 			WithArgs(uint64(8)).
-			WillReturnRows(sqlmock.NewRows([]string{"id", "policy_id", "step_order", "delay_minutes", "target_type", "target_id"}))
+			WillReturnRows(sqlmock.NewRows([]string{"id", "policy_id", "step_order", "delay_minutes", "target_type", "target_id", "target_display_name"}))
 		mock.ExpectExec(`update incident_escalation_state\s+set active = 0`).
 			WithArgs(uint64(43)).
 			WillReturnResult(sqlmock.NewResult(0, 1))
@@ -140,10 +140,10 @@ func TestEscalationRepository_InactiveAndEmptyPolicyEmitExhaustedWithoutDispatch
 			WithArgs(service.DefaultEscalationBatchSize).
 			WillReturnRows(sqlmock.NewRows([]string{"incident_id"}).AddRow(uint64(44)))
 		expectLockIncidentAndState(mock, 44, 9, 5, 1)
-		mock.ExpectQuery(`select id, policy_id, step_order, delay_minutes, target_type, target_id\s+from escalation_steps`).
+		mock.ExpectQuery(`select s\.id, s\.policy_id, s\.step_order, s\.delay_minutes, s\.target_type, s\.target_id`).
 			WithArgs(uint64(9)).
-			WillReturnRows(sqlmock.NewRows([]string{"id", "policy_id", "step_order", "delay_minutes", "target_type", "target_id"}).
-				AddRow(uint64(1), uint64(9), uint32(1), uint32(5), "team_webhook", nil))
+			WillReturnRows(sqlmock.NewRows([]string{"id", "policy_id", "step_order", "delay_minutes", "target_type", "target_id", "target_display_name"}).
+				AddRow(uint64(1), uint64(9), uint32(1), uint32(5), "team_webhook", nil, nil))
 		mock.ExpectExec(`update incident_escalation_state\s+set active = 0`).
 			WithArgs(uint64(44)).
 			WillReturnResult(sqlmock.NewResult(0, 1))

@@ -132,7 +132,7 @@ func splitStatements(sqlText, engine string) ([]lexedStatement, string, error) {
 		}
 
 		// MySQL # line comment.
-		if engine == EngineMySQL && ch == '#' {
+		if isMySQLDialect(engine) && ch == '#' {
 			i++
 			for i < n && sqlText[i] != '\n' {
 				i++
@@ -144,7 +144,7 @@ func splitStatements(sqlText, engine string) ([]lexedStatement, string, error) {
 
 		// Block comments: /* ... */ (and MySQL /*! ... */ executable comments).
 		if ch == '/' && i+1 < n && sqlText[i+1] == '*' {
-			if engine == EngineMySQL && i+2 < n && sqlText[i+2] == '!' {
+			if isMySQLDialect(engine) && i+2 < n && sqlText[i+2] == '!' {
 				// MySQL executable comment: unpack body and flag it.
 				hasExec = true
 				inExecBlock = true
@@ -179,7 +179,7 @@ func splitStatements(sqlText, engine string) ([]lexedStatement, string, error) {
 
 		// Single-quoted string literal ('...' or PG E'...').
 		if ch == '\'' {
-			backslashEscapes := engine == EngineMySQL
+			backslashEscapes := isMySQLDialect(engine)
 			if engine == EnginePostgreSQL && (prevByte == 'E' || prevByte == 'e') {
 				// Check whether the E/e prefix stood alone (not part of an identifier).
 				s := buf.String()
@@ -229,7 +229,7 @@ func splitStatements(sqlText, engine string) ([]lexedStatement, string, error) {
 			for i < n {
 				c := sqlText[i]
 				buf.WriteByte(c)
-				if engine == EngineMySQL && c == '\\' && i+1 < n {
+				if isMySQLDialect(engine) && c == '\\' && i+1 < n {
 					i++
 					buf.WriteByte(sqlText[i])
 					i++
@@ -256,7 +256,7 @@ func splitStatements(sqlText, engine string) ([]lexedStatement, string, error) {
 		}
 
 		// MySQL backtick identifier.
-		if engine == EngineMySQL && ch == '`' {
+		if isMySQLDialect(engine) && ch == '`' {
 			buf.WriteByte(ch)
 			hasCode = true
 			i++
@@ -361,7 +361,7 @@ func tokenizeSQL(sqlText, engine string) []sqlToken {
 				continue
 			}
 		}
-		if engine == EngineMySQL && ch == '#' {
+		if isMySQLDialect(engine) && ch == '#' {
 			i++
 			for i < n && sqlText[i] != '\n' {
 				i++
@@ -369,7 +369,7 @@ func tokenizeSQL(sqlText, engine string) []sqlToken {
 			continue
 		}
 		if ch == '/' && i+1 < n && sqlText[i+1] == '*' {
-			if engine == EngineMySQL && i+2 < n && sqlText[i+2] == '!' {
+			if isMySQLDialect(engine) && i+2 < n && sqlText[i+2] == '!' {
 				i = skipMySQLExecVersionDigits(sqlText, i+3)
 				continue
 			}
@@ -396,7 +396,7 @@ func tokenizeSQL(sqlText, engine string) []sqlToken {
 		}
 		// Single-quoted string (with MySQL backslash escapes and PG E'...' escape strings)
 		if ch == '\'' {
-			backslashEscapes := engine == EngineMySQL
+			backslashEscapes := isMySQLDialect(engine)
 			if engine == EnginePostgreSQL && i > 0 && (sqlText[i-1] == 'E' || sqlText[i-1] == 'e') {
 				if i == 1 || !isIdentPart(sqlText[i-2]) {
 					backslashEscapes = true
@@ -439,12 +439,12 @@ func tokenizeSQL(sqlText, engine string) []sqlToken {
 			}
 		}
 		// Backtick or double-quoted identifier / MySQL double-quoted string
-		if ch == '"' || (engine == EngineMySQL && ch == '`') {
+		if ch == '"' || (isMySQLDialect(engine) && ch == '`') {
 			quote := ch
 			i++
 			start := i
 			for i < n {
-				if engine == EngineMySQL && quote == '"' && sqlText[i] == '\\' && i+1 < n {
+				if isMySQLDialect(engine) && quote == '"' && sqlText[i] == '\\' && i+1 < n {
 					i += 2
 					continue
 				}

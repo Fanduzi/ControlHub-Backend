@@ -95,55 +95,71 @@ func attachResourceIdentities(ctx context.Context, q resourceIdentityQueryer, it
 		return nil
 	}
 	index := make(map[uint64]int, len(items))
-	args := make([]any, len(items))
+	allIDs := make([]uint64, len(items))
 	for i := range items {
 		items[i].Aliases = []string{}
 		items[i].ExternalIdentifiers = []model.ResourceExternalIdentifier{}
 		items[i].Source = string(items[i].Origin)
 		index[items[i].ID] = i
-		args[i] = items[i].ID
-	}
-	aliasRows, err := q.QueryContext(ctx, `select resource_id, alias from resource_aliases where resource_id in (`+buildInClause(len(items))+`) order by resource_id, alias`, args...)
-	if err != nil {
-		return fmt.Errorf("list aliases: %w", err)
-	}
-	defer aliasRows.Close()
-	for aliasRows.Next() {
-		var resourceID uint64
-		var alias string
-		if err := aliasRows.Scan(&resourceID, &alias); err != nil {
-			return err
-		}
-		if i, ok := index[resourceID]; ok {
-			items[i].Aliases = append(items[i].Aliases, alias)
-		}
-	}
-	if err := aliasRows.Err(); err != nil {
-		return err
-	}
-	if err := aliasRows.Close(); err != nil {
-		return err
+		allIDs[i] = items[i].ID
 	}
 
-	identifierRows, err := q.QueryContext(ctx, `select resource_id, external_system, external_value from resource_external_identifiers where resource_id in (`+buildInClause(len(items))+`) order by resource_id, external_system, external_value`, args...)
-	if err != nil {
-		return fmt.Errorf("list external identifiers: %w", err)
-	}
-	defer identifierRows.Close()
-	for identifierRows.Next() {
-		var resourceID uint64
-		var identifier model.ResourceExternalIdentifier
-		if err := identifierRows.Scan(&resourceID, &identifier.System, &identifier.Value); err != nil {
-			return err
+	for start := 0; start < len(allIDs); start += resourceIDLookupBatchSize {
+		end := min(start+resourceIDLookupBatchSize, len(allIDs))
+		chunk := allIDs[start:end]
+		inClause := buildInClause(len(chunk))
+		args := uint64Args(chunk)
+
+		aliasRows, err := q.QueryContext(ctx, `select resource_id, alias from resource_aliases where resource_id in (`+inClause+`) order by resource_id, alias`, args...)
+		if err != nil {
+			return fmt.Errorf("list aliases: %w", err)
 		}
-		if i, ok := index[resourceID]; ok {
-			items[i].ExternalIdentifiers = append(items[i].ExternalIdentifiers, identifier)
-			if identifier.System == "legacy" {
-				items[i].ExternalID = identifier.Value
+		for aliasRows.Next() {
+			var resourceID uint64
+			var alias string
+			if err := aliasRows.Scan(&resourceID, &alias); err != nil {
+				_ = aliasRows.Close()
+				return err
+			}
+			if i, ok := index[resourceID]; ok {
+				items[i].Aliases = append(items[i].Aliases, alias)
 			}
 		}
+		if err := aliasRows.Err(); err != nil {
+			_ = aliasRows.Close()
+			return err
+		}
+		if err := aliasRows.Close(); err != nil {
+			return err
+		}
+
+		identifierRows, err := q.QueryContext(ctx, `select resource_id, external_system, external_value from resource_external_identifiers where resource_id in (`+inClause+`) order by resource_id, external_system, external_value`, args...)
+		if err != nil {
+			return fmt.Errorf("list external identifiers: %w", err)
+		}
+		for identifierRows.Next() {
+			var resourceID uint64
+			var identifier model.ResourceExternalIdentifier
+			if err := identifierRows.Scan(&resourceID, &identifier.System, &identifier.Value); err != nil {
+				_ = identifierRows.Close()
+				return err
+			}
+			if i, ok := index[resourceID]; ok {
+				items[i].ExternalIdentifiers = append(items[i].ExternalIdentifiers, identifier)
+				if identifier.System == "legacy" {
+					items[i].ExternalID = identifier.Value
+				}
+			}
+		}
+		if err := identifierRows.Err(); err != nil {
+			_ = identifierRows.Close()
+			return err
+		}
+		if err := identifierRows.Close(); err != nil {
+			return err
+		}
 	}
-	return identifierRows.Err()
+	return nil
 }
 
 func insertResourceIdentityTx(ctx context.Context, tx *sql.Tx, resourceID, environmentID uint64, aliases []string, identifiers []model.ResourceExternalIdentifier) error {

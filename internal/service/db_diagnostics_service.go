@@ -37,6 +37,7 @@ type DBDiagnosticsService struct {
 	sweepRepo          DBDiagSweepRepository
 	slowQueryRepo      DBSlowQueryRepository
 	draftStore         ManagedSQLDraftStore
+	auditRules         SQLAuditRulePolicyResolver
 	stepUp             DBDiagStepUpVerifier
 	metrics            DBDiagMetricsObserver
 	keyring            *credvault.Keyring

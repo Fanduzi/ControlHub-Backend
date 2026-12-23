@@ -79,7 +79,7 @@ func scanFallbackSegment(toks []sqlToken, engine string, stmtIdx int) []Finding 
 	}
 
 	// 1. RCE / File Exfiltration (critical)
-	if engine == EngineMySQL {
+	if isMySQLDialect(engine) {
 		if (first == "LOAD" && (hasSeq("LOAD", "DATA") || hasSeq("LOAD", "XML"))) ||
 			hasSeq("INTO", "OUTFILE") || hasSeq("INTO", "DUMPFILE") ||
 			hasSeq("INSTALL", "PLUGIN") || hasSeq("INSTALL", "COMPONENT") ||
@@ -169,7 +169,7 @@ func scanFallbackSegment(toks []sqlToken, engine string, stmtIdx int) []Finding 
 		hasSeq("SECURITY", "DEFINER") || hasSeq("SET", "ROLE") || hasSeq("RESET", "ROLE") ||
 		hasSeq("SET", "SESSION", "AUTHORIZATION") ||
 		hasSeq("ALTER", "DEFAULT", "PRIVILEGES") || hasSeq("OWNER", "TO") || hasSeq("DROP", "OWNED") || hasSeq("REASSIGN", "OWNED")
-	if !privEscalation && engine == EngineMySQL && (first == "CREATE" || first == "ALTER") && hasSeq("DEFINER") && !hasSeq("SQL", "SECURITY", "INVOKER") {
+	if !privEscalation && isMySQLDialect(engine) && (first == "CREATE" || first == "ALTER") && hasSeq("DEFINER") && !hasSeq("SQL", "SECURITY", "INVOKER") {
 		privEscalation = true
 	}
 	if !privEscalation && first == "SET" {

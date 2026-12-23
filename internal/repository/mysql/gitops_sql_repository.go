@@ -533,6 +533,22 @@ func (r *GitOpsSQLRepository) IngestGitOpsWebhookTx(ctx context.Context, in serv
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// 0. Serialize concurrent deliveries for the same integration under InnoDB
+	// row lock before checking deliveries, inserting a new revision, and
+	// superseding prior pending_adoption rows for the same (branch, path).
+	var lockedIntegrationID uint64
+	if err := tx.QueryRowContext(ctx, `
+		select id
+		from gitops_sql_integrations
+		where id = ?
+		for update
+	`, in.Integration.ID).Scan(&lockedIntegrationID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return model.GitOpsSQLRevision{}, false, service.ErrGitOpsIntegrationNotFound
+		}
+		return model.GitOpsSQLRevision{}, false, fmt.Errorf("lock gitops integration for ingest: %w", err)
+	}
+
 	// 1. Anti-replay delivery check (INSERT FIRST or SELECT FOR UPDATE).
 	var (
 		existingPayloadSHA string
@@ -598,6 +614,22 @@ func (r *GitOpsSQLRepository) IngestGitOpsWebhookTx(ctx context.Context, in serv
 	revID64, _ := res.LastInsertId()
 	revID := uint64(revID64)
 	revKey := fmt.Sprintf("GSR-%06d", revID)
+
+	// Mark prior pending_adoption revisions for the same exact case-sensitive
+	// Git (integration_id, git_branch, git_file_path) and a different commit SHA
+	// as superseded so operators cannot accidentally adopt stale PR commits.
+	if _, err := tx.ExecContext(ctx, `
+		update gitops_sql_revisions
+		set status = 'superseded', version = version + 1, updated_at = ?
+		where integration_id = ?
+		  and cast(git_branch as binary) = cast(? as binary)
+		  and cast(git_file_path as binary) = cast(? as binary)
+		  and status = 'pending_adoption'
+		  and git_commit_sha <> ?
+		  and id <> ?
+	`, nowStr, in.Integration.ID, in.Payload.Branch, in.Payload.FilePath, in.Payload.CommitSHA, revID); err != nil {
+		return model.GitOpsSQLRevision{}, false, fmt.Errorf("supersede prior pending gitops sql revisions: %w", err)
+	}
 	if _, err := tx.ExecContext(ctx, `update gitops_sql_revisions set revision_key = ? where id = ?`, revKey, revID); err != nil {
 		return model.GitOpsSQLRevision{}, false, err
 	}
