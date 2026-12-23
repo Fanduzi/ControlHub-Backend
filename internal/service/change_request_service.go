@@ -145,6 +145,9 @@ func (s *ChangeRequestService) List(ctx context.Context, q model.ChangeRequestLi
 	if items == nil {
 		items = []model.ChangeRequest{}
 	}
+	for i := range items {
+		redactProtectedChangeSQL(ctx, &items[i])
+	}
 	return model.ChangeRequestListResponse{
 		Items:    items,
 		PageInfo: model.NewPageInfo(page, pageSize, total),
@@ -163,7 +166,43 @@ func (s *ChangeRequestService) Get(ctx context.Context, id uint64) (model.Change
 	if err := RequirePersonalMFAForProductionTier(ctx, cr.EnvironmentTier); err != nil {
 		return model.ChangeRequest{}, err
 	}
+	redactProtectedChangeSQL(ctx, cr)
 	return *cr, nil
+}
+
+// redactProtectedChangeSQL omits raw/previewed SQL and compiled rendered steps
+// from embedded summaries whenever the caller fails the same production MFA
+// gate enforced by SQLPrecheckService and SQLExecPlanService, while keeping
+// non-SQL change request metadata readable.
+func redactProtectedChangeSQL(ctx context.Context, cr *model.ChangeRequest) {
+	if cr == nil {
+		return
+	}
+	parentDenied := RequireMFAForProductionTier(ctx, cr.EnvironmentTier) != nil
+	if cr.LatestSQLPrecheck != nil {
+		precheckDenied := parentDenied
+		if !precheckDenied && (cr.LatestSQLPrecheck.TargetResourceID != nil || cr.LatestSQLPrecheck.TargetEnvironmentTier != nil) {
+			precheckDenied = RequireMFAForProductionTier(ctx, cr.LatestSQLPrecheck.TargetEnvironmentTier) != nil
+		}
+		if precheckDenied {
+			cp := *cr.LatestSQLPrecheck
+			cp.SQLText = ""
+			cp.SQLPreview = ""
+			cr.LatestSQLPrecheck = &cp
+		}
+	}
+	if cr.LatestSQLExecutionPlan != nil {
+		planDenied := parentDenied
+		if !planDenied {
+			tier := cr.LatestSQLExecutionPlan.TargetEnvironmentTier
+			planDenied = RequireMFAForProductionTier(ctx, &tier) != nil
+		}
+		if planDenied {
+			cp := *cr.LatestSQLExecutionPlan
+			cp.RenderedSteps = nil
+			cr.LatestSQLExecutionPlan = &cp
+		}
+	}
 }
 
 // Create validates and creates a draft change request.
@@ -264,12 +303,23 @@ func (s *ChangeRequestService) Create(ctx context.Context, actor AuthenticatedUs
 	}
 
 	now := s.clock.Now().UTC().Truncate(time.Microsecond)
+	var created model.ChangeRequest
 	if preparedPrecheck != nil {
 		if creator, ok := s.repo.(changeRequestPrecheckCreator); ok {
-			return creator.CreateChangeRequestWithPrecheckAndAudit(ctx, actor, req, preparedPrecheck, now)
+			created, err = creator.CreateChangeRequestWithPrecheckAndAudit(ctx, actor, req, preparedPrecheck, now)
+			if err != nil {
+				return model.ChangeRequest{}, err
+			}
+			redactProtectedChangeSQL(ctx, &created)
+			return created, nil
 		}
 	}
-	return s.repo.CreateChangeRequestWithAudit(ctx, actor, req, now)
+	created, err = s.repo.CreateChangeRequestWithAudit(ctx, actor, req, now)
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	redactProtectedChangeSQL(ctx, &created)
+	return created, nil
 }
 
 func fallbackStaticInitialPrecheck(req model.ChangeSQLPrecheckCreateRequest, explicitTarget bool) (AttachSQLPrecheckInput, error) {
@@ -383,7 +433,12 @@ func (s *ChangeRequestService) Patch(ctx context.Context, actor AuthenticatedUse
 		req.RollbackPlan = &v
 	}
 	now := s.clock.Now().UTC().Truncate(time.Microsecond)
-	return s.repo.PatchChangeRequestWithAudit(ctx, actor, id, req, now)
+	updated, err := s.repo.PatchChangeRequestWithAudit(ctx, actor, id, req, now)
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	redactProtectedChangeSQL(ctx, &updated)
+	return updated, nil
 }
 
 // Submit transitions a draft change request to pending_approval.
@@ -397,6 +452,7 @@ func (s *ChangeRequestService) Submit(ctx context.Context, actor AuthenticatedUs
 	cr, err := s.repo.SubmitChangeRequestWithAudit(ctx, actor, id, s.clock.Now().UTC().Truncate(time.Microsecond))
 	if err == nil {
 		s.recordChange("submitted")
+		redactProtectedChangeSQL(ctx, &cr)
 	}
 	return cr, err
 }
@@ -410,7 +466,12 @@ func (s *ChangeRequestService) Withdraw(ctx context.Context, actor Authenticated
 	if id == 0 {
 		return model.ChangeRequest{}, fmt.Errorf("%w: change id must be positive", ErrValidationFailed)
 	}
-	return s.repo.WithdrawChangeRequestWithAudit(ctx, actor, id, s.clock.Now().UTC().Truncate(time.Microsecond))
+	cr, err := s.repo.WithdrawChangeRequestWithAudit(ctx, actor, id, s.clock.Now().UTC().Truncate(time.Microsecond))
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	redactProtectedChangeSQL(ctx, &cr)
+	return cr, nil
 }
 
 // Approve validates bounded approval TTL and records two-person approval.
@@ -444,6 +505,7 @@ func (s *ChangeRequestService) Approve(ctx context.Context, actor AuthenticatedU
 	cr, err := s.repo.ApproveChangeRequestWithAudit(ctx, actor, id, ttl, req, s.clock.Now().UTC().Truncate(time.Microsecond))
 	if err == nil {
 		s.recordChange("approved")
+		redactProtectedChangeSQL(ctx, &cr)
 	}
 	return cr, err
 }
@@ -463,6 +525,7 @@ func (s *ChangeRequestService) Reject(ctx context.Context, actor AuthenticatedUs
 	cr, err := s.repo.RejectChangeRequestWithAudit(ctx, actor, id, reason, s.clock.Now().UTC().Truncate(time.Microsecond))
 	if err == nil {
 		s.recordChange("rejected")
+		redactProtectedChangeSQL(ctx, &cr)
 	}
 	return cr, err
 }
@@ -493,6 +556,7 @@ func (s *ChangeRequestService) Start(ctx context.Context, actor AuthenticatedUse
 	if cr.FreezeOverride {
 		s.recordChange("freeze_overridden")
 	}
+	redactProtectedChangeSQL(ctx, &cr)
 	return cr, nil
 }
 
@@ -515,6 +579,7 @@ func (s *ChangeRequestService) Complete(ctx context.Context, actor Authenticated
 	cr, err := s.repo.CompleteChangeRequestWithAudit(ctx, actor, id, outcome, summary, s.clock.Now().UTC().Truncate(time.Microsecond))
 	if err == nil {
 		s.recordChange(outcome)
+		redactProtectedChangeSQL(ctx, &cr)
 	}
 	return cr, err
 }
@@ -531,5 +596,10 @@ func (s *ChangeRequestService) Cancel(ctx context.Context, actor AuthenticatedUs
 	if err != nil {
 		return model.ChangeRequest{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
 	}
-	return s.repo.CancelChangeRequestWithAudit(ctx, actor, id, reason, s.clock.Now().UTC().Truncate(time.Microsecond))
+	cr, err := s.repo.CancelChangeRequestWithAudit(ctx, actor, id, reason, s.clock.Now().UTC().Truncate(time.Microsecond))
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	redactProtectedChangeSQL(ctx, &cr)
+	return cr, nil
 }

@@ -1,6 +1,7 @@
 package mysql
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -24,14 +25,71 @@ func storagePrecheckEngine(engine string) string {
 	return strings.ToLower(strings.TrimSpace(engine))
 }
 
-func projectPrecheckEngine(storedEngine, impactTargetEngine, profileEngine string) string {
+// preparePrecheckStorage encodes the schema-v72 storage engine and optional
+// impact_json payload. For TiDB prechecks, an internal "declaredEngine":"tidb"
+// marker is persisted durably inside impact_json (and stripped on wire JSON
+// deserialization) so static/no-target and live TiDB prechecks round-trip
+// identically across create, attach, list, detail, history, and plan loading
+// without relying on mutable resource profiles.
+func preparePrecheckStorage(engine string, impactJSON json.RawMessage) (string, any, error) {
+	eng := strings.ToLower(strings.TrimSpace(engine))
+	storedEngine := storagePrecheckEngine(eng)
+	trimmed := bytes.TrimSpace(impactJSON)
+	hasImpact := len(trimmed) > 0 && string(trimmed) != "null"
+
+	if eng == sqllint.EngineTiDB {
+		if !hasImpact {
+			return storedEngine, `{"declaredEngine":"tidb"}`, nil
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(trimmed, &obj); err != nil {
+			return "", nil, fmt.Errorf("decode sql precheck impact json: %w", err)
+		}
+		if obj == nil {
+			obj = map[string]any{}
+		}
+		obj["declaredEngine"] = sqllint.EngineTiDB
+		encoded, err := json.Marshal(obj)
+		if err != nil {
+			return "", nil, fmt.Errorf("encode sql precheck impact json: %w", err)
+		}
+		return storedEngine, string(encoded), nil
+	}
+
+	if hasImpact {
+		return storedEngine, string(trimmed), nil
+	}
+	return storedEngine, nil, nil
+}
+
+// resolveStoredPrecheckEngine projects the durable dialect from immutable
+// change_sql_prechecks columns (stored engine + impact_json markers) using one
+// unified rule across every read path.
+func resolveStoredPrecheckEngine(storedEngine, declaredEngine, impactTargetEngine string) string {
 	eng := strings.ToLower(strings.TrimSpace(storedEngine))
 	if eng == sqllint.EngineMySQL &&
-		(strings.EqualFold(strings.TrimSpace(impactTargetEngine), sqllint.EngineTiDB) ||
-			strings.EqualFold(strings.TrimSpace(profileEngine), sqllint.EngineTiDB)) {
+		(strings.EqualFold(strings.TrimSpace(declaredEngine), sqllint.EngineTiDB) ||
+			strings.EqualFold(strings.TrimSpace(impactTargetEngine), sqllint.EngineTiDB)) {
 		return sqllint.EngineTiDB
 	}
 	return eng
+}
+
+type storedPrecheckImpactEnvelope struct {
+	DeclaredEngine string `json:"declaredEngine,omitempty"`
+	model.SQLPrecheckImpact
+}
+
+func hasLiveImpactPayload(imp model.SQLPrecheckImpact) bool {
+	return imp.TargetResourceID != 0 ||
+		imp.TargetEngine != "" ||
+		imp.TargetEnvironmentTier != "" ||
+		imp.DatabaseName != "" ||
+		imp.SchemaName != "" ||
+		imp.FailureCode != "" ||
+		imp.FailureSummary != "" ||
+		imp.Tables != nil ||
+		imp.Explains != nil
 }
 
 // SQLPrecheckRepository persists append-only change_sql_prechecks evidence
@@ -298,9 +356,9 @@ func (r *SQLPrecheckRepository) AttachChangeSQLPrecheckWithAudit(
 	}
 	dbNowStr := formatMySQLUTC(dbNowUTC)
 
-	var impactArg any
-	if len(in.ImpactJSON) > 0 {
-		impactArg = string(in.ImpactJSON)
+	storedEngine, impactArg, err := preparePrecheckStorage(in.Engine, in.ImpactJSON)
+	if err != nil {
+		return model.ChangeSQLPrecheck{}, err
 	}
 
 	res, err := tx.ExecContext(ctx, `
@@ -311,7 +369,7 @@ func (r *SQLPrecheckRepository) AttachChangeSQLPrecheckWithAudit(
 			has_critical_findings, findings_truncated, findings_json,
 			live_check_status, impact_json, created_by_user_id, actor_machine_principal_id, created_at
 		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, cur.ID, cur.SpecSHA256, storagePrecheckEngine(in.Engine),
+	`, cur.ID, cur.SpecSHA256, storedEngine,
 		nullableUint64Ptr(in.TargetResourceID), nullableStringPtr(in.TargetEnvironmentTier),
 		in.DatabaseName, in.SchemaName,
 		in.SQLText, in.SQLSHA256, in.StatementCount, in.RiskLevel,
@@ -353,9 +411,6 @@ func (r *SQLPrecheckRepository) AttachChangeSQLPrecheckWithAudit(
 	if err != nil {
 		return model.ChangeSQLPrecheck{}, fmt.Errorf("reload change sql precheck: %w", err)
 	}
-	if strings.EqualFold(strings.TrimSpace(in.Engine), sqllint.EngineTiDB) {
-		saved.Engine = sqllint.EngineTiDB
-	}
 	if err := tx.Commit(); err != nil {
 		return model.ChangeSQLPrecheck{}, fmt.Errorf("commit attach sql precheck tx: %w", err)
 	}
@@ -364,6 +419,8 @@ func (r *SQLPrecheckRepository) AttachChangeSQLPrecheckWithAudit(
 
 type latestChangeSQLPrecheckRow struct {
 	ID                  uint64
+	ChangeSpecSHA256    string
+	TargetResourceID    *uint64
 	SQLSHA256           string
 	HasCriticalFindings bool
 	CreatedByUserID     uint64
@@ -375,18 +432,19 @@ type latestChangeSQLPrecheckRow struct {
 func loadLatestChangeSQLPrecheckForShareTx(ctx context.Context, tx *sql.Tx, changeID uint64) (*latestChangeSQLPrecheckRow, error) {
 	var (
 		row        latestChangeSQLPrecheckRow
+		targetID   sql.Null[uint64]
 		hasCritInt int
 		createdRaw string
 	)
 	err := tx.QueryRowContext(ctx, `
-		select id, sql_sha256, has_critical_findings, created_by_user_id,
+		select id, change_spec_sha256, target_resource_id, sql_sha256, has_critical_findings, created_by_user_id,
 		       date_format(created_at, '%Y-%m-%d %H:%i:%s.%f')
 		from change_sql_prechecks
 		where change_request_id = ?
 		order by id desc
 		limit 1
 		for share
-	`, changeID).Scan(&row.ID, &row.SQLSHA256, &hasCritInt, &row.CreatedByUserID, &createdRaw)
+	`, changeID).Scan(&row.ID, &row.ChangeSpecSHA256, &targetID, &row.SQLSHA256, &hasCritInt, &row.CreatedByUserID, &createdRaw)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
@@ -397,6 +455,7 @@ func loadLatestChangeSQLPrecheckForShareTx(ctx context.Context, tx *sql.Tx, chan
 	if err != nil {
 		return nil, err
 	}
+	row.TargetResourceID = nullUint64ToPtr(targetID)
 	row.HasCriticalFindings = hasCritInt != 0
 	row.CreatedAt = createdAt
 	return &row, nil
@@ -408,31 +467,34 @@ func loadLatestChangeSQLPrecheckSummary(ctx context.Context, q sqlQuerier, chang
 		storedEngine string
 		hasCritInt   int
 		targetID     sql.Null[uint64]
+		targetTier   sql.NullString
 		sqlText      string
 		createdName  sql.NullString
 		createdRaw   string
-		profileEng   sql.NullString
+		declaredEng  sql.NullString
 		impactEng    sql.NullString
 	)
 	err := q.QueryRowContext(ctx, `
 		select p.id, p.engine, p.sql_sha256, p.statement_count, p.risk_level,
 		       p.has_critical_findings, coalesce(json_length(p.findings_json), 0),
-		       p.live_check_status, p.target_resource_id, p.database_name, p.schema_name,
+		       p.live_check_status, p.target_resource_id, p.target_environment_tier,
+		       p.database_name, p.schema_name,
 		       p.sql_text, p.change_spec_sha256, p.created_by_user_id, u.display_name,
 		       date_format(p.created_at, '%Y-%m-%d %H:%i:%s.%f'),
-		       dpi.engine, json_unquote(json_extract(p.impact_json, '$.targetEngine'))
+		       json_unquote(json_extract(p.impact_json, '$.declaredEngine')),
+		       json_unquote(json_extract(p.impact_json, '$.targetEngine'))
 		from change_sql_prechecks p
 		left join users u on u.id = p.created_by_user_id
-		left join resource_profiles_database_instance dpi on dpi.resource_id = p.target_resource_id
 		where p.change_request_id = ?
 		order by p.id desc
 		limit 1
 	`, changeID).Scan(
 		&sum.ID, &storedEngine, &sum.SQLSHA256, &sum.StatementCount, &sum.RiskLevel,
 		&hasCritInt, &sum.FindingCount,
-		&sum.LiveCheckStatus, &targetID, &sum.DatabaseName, &sum.SchemaName,
+		&sum.LiveCheckStatus, &targetID, &targetTier,
+		&sum.DatabaseName, &sum.SchemaName,
 		&sqlText, &sum.ChangeSpecSHA256, &sum.CreatedByUserID, &createdName,
-		&createdRaw, &profileEng, &impactEng,
+		&createdRaw, &declaredEng, &impactEng,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -444,9 +506,10 @@ func loadLatestChangeSQLPrecheckSummary(ctx context.Context, q sqlQuerier, chang
 	if err != nil {
 		return nil, err
 	}
-	sum.Engine = projectPrecheckEngine(storedEngine, impactEng.String, profileEng.String)
+	sum.Engine = resolveStoredPrecheckEngine(storedEngine, declaredEng.String, impactEng.String)
 	sum.HasCriticalFindings = hasCritInt != 0
 	sum.TargetResourceID = nullUint64ToPtr(targetID)
+	sum.TargetEnvironmentTier = nullStringToPtr(targetTier)
 	sum.SQLPreview = model.BuildSQLPreview(sqlText, model.MaxSQLPrecheckPreviewChars)
 	if includeSQLText {
 		sum.SQLText = sqlText
@@ -467,10 +530,12 @@ func loadLatestChangeSQLPrecheckSummariesBatch(ctx context.Context, q sqlQueryer
 	rows, err := q.QueryContext(ctx, `
 		select p.change_request_id, p.id, p.engine, p.sql_sha256, p.statement_count, p.risk_level,
 		       p.has_critical_findings, coalesce(json_length(p.findings_json), 0),
-		       p.live_check_status, p.target_resource_id, p.database_name, p.schema_name,
+		       p.live_check_status, p.target_resource_id, p.target_environment_tier,
+		       p.database_name, p.schema_name,
 		       p.sql_text, p.change_spec_sha256, p.created_by_user_id, u.display_name,
 		       date_format(p.created_at, '%Y-%m-%d %H:%i:%s.%f'),
-		       dpi.engine, json_unquote(json_extract(p.impact_json, '$.targetEngine'))
+		       json_unquote(json_extract(p.impact_json, '$.declaredEngine')),
+		       json_unquote(json_extract(p.impact_json, '$.targetEngine'))
 		from change_sql_prechecks p
 		join (
 			select change_request_id, max(id) as max_id
@@ -479,7 +544,6 @@ func loadLatestChangeSQLPrecheckSummariesBatch(ctx context.Context, q sqlQueryer
 			group by change_request_id
 		) latest on latest.max_id = p.id
 		left join users u on u.id = p.created_by_user_id
-		left join resource_profiles_database_instance dpi on dpi.resource_id = p.target_resource_id
 	`, uint64Args(changeIDs)...)
 	if err != nil {
 		return nil, fmt.Errorf("batch load latest sql precheck summaries: %w", err)
@@ -493,18 +557,20 @@ func loadLatestChangeSQLPrecheckSummariesBatch(ctx context.Context, q sqlQueryer
 			storedEngine string
 			hasCritInt   int
 			targetID     sql.Null[uint64]
+			targetTier   sql.NullString
 			sqlText      string
 			createdName  sql.NullString
 			createdRaw   string
-			profileEng   sql.NullString
+			declaredEng  sql.NullString
 			impactEng    sql.NullString
 		)
 		if err := rows.Scan(
 			&changeID, &sum.ID, &storedEngine, &sum.SQLSHA256, &sum.StatementCount, &sum.RiskLevel,
 			&hasCritInt, &sum.FindingCount,
-			&sum.LiveCheckStatus, &targetID, &sum.DatabaseName, &sum.SchemaName,
+			&sum.LiveCheckStatus, &targetID, &targetTier,
+			&sum.DatabaseName, &sum.SchemaName,
 			&sqlText, &sum.ChangeSpecSHA256, &sum.CreatedByUserID, &createdName,
-			&createdRaw, &profileEng, &impactEng,
+			&createdRaw, &declaredEng, &impactEng,
 		); err != nil {
 			return nil, fmt.Errorf("scan latest sql precheck summary: %w", err)
 		}
@@ -512,9 +578,10 @@ func loadLatestChangeSQLPrecheckSummariesBatch(ctx context.Context, q sqlQueryer
 		if err != nil {
 			return nil, err
 		}
-		sum.Engine = projectPrecheckEngine(storedEngine, impactEng.String, profileEng.String)
+		sum.Engine = resolveStoredPrecheckEngine(storedEngine, declaredEng.String, impactEng.String)
 		sum.HasCriticalFindings = hasCritInt != 0
 		sum.TargetResourceID = nullUint64ToPtr(targetID)
+		sum.TargetEnvironmentTier = nullStringToPtr(targetTier)
 		sum.SQLPreview = model.BuildSQLPreview(sqlText, model.MaxSQLPrecheckPreviewChars)
 		sum.CreatedByDisplayName = nullStringToPtr(createdName)
 		sum.CreatedAt = createdAt
@@ -609,13 +676,19 @@ func populateChangeSQLPrecheck(
 			return fmt.Errorf("unmarshal sql precheck findings: %w", err)
 		}
 	}
-	if len(impactRaw) > 0 && string(impactRaw) != "null" {
-		var imp model.SQLPrecheckImpact
-		if err := json.Unmarshal(impactRaw, &imp); err != nil {
+	trimmedImpact := bytes.TrimSpace(impactRaw)
+	if len(trimmedImpact) > 0 && string(trimmedImpact) != "null" {
+		var env storedPrecheckImpactEnvelope
+		if err := json.Unmarshal(trimmedImpact, &env); err != nil {
 			return fmt.Errorf("unmarshal sql precheck impact: %w", err)
 		}
-		p.Impact = &imp
-		p.Engine = projectPrecheckEngine(p.Engine, imp.TargetEngine, "")
+		if hasLiveImpactPayload(env.SQLPrecheckImpact) {
+			imp := env.SQLPrecheckImpact
+			p.Impact = &imp
+		}
+		p.Engine = resolveStoredPrecheckEngine(p.Engine, env.DeclaredEngine, env.TargetEngine)
+	} else {
+		p.Engine = resolveStoredPrecheckEngine(p.Engine, "", "")
 	}
 	return nil
 }

@@ -234,9 +234,9 @@ func (r *SQLExecPlanRepository) SaveExecutionPlanWithAudit(
 
 	precheckID := in.PrecheckID
 	if in.AutoPrecheck != nil {
-		var impactArg any
-		if len(in.AutoPrecheck.ImpactJSON) > 0 {
-			impactArg = string(in.AutoPrecheck.ImpactJSON)
+		storedEngine, impactArg, sErr := preparePrecheckStorage(in.AutoPrecheck.Engine, in.AutoPrecheck.ImpactJSON)
+		if sErr != nil {
+			return model.ChangeSQLExecutionPlan{}, sErr
 		}
 		pRes, pErr := tx.ExecContext(ctx, `
 			insert into change_sql_prechecks (
@@ -246,7 +246,7 @@ func (r *SQLExecPlanRepository) SaveExecutionPlanWithAudit(
 				has_critical_findings, findings_truncated, findings_json,
 				live_check_status, impact_json, created_by_user_id, created_at
 			) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, cur.ID, cur.SpecSHA256, storagePrecheckEngine(in.AutoPrecheck.Engine),
+		`, cur.ID, cur.SpecSHA256, storedEngine,
 			nullableUint64Ptr(in.AutoPrecheck.TargetResourceID), nullableStringPtr(in.AutoPrecheck.TargetEnvironmentTier),
 			in.AutoPrecheck.DatabaseName, in.AutoPrecheck.SchemaName,
 			in.AutoPrecheck.SQLText, in.AutoPrecheck.SQLSHA256, in.AutoPrecheck.StatementCount, in.AutoPrecheck.RiskLevel,
@@ -440,7 +440,7 @@ func loadLatestChangeSQLExecutionPlanSummary(ctx context.Context, q sqlQuerier, 
 	)
 	err := q.QueryRowContext(ctx, `
 		select id, precheck_id, plan_sha256, execution_mode, database_name, schema_name,
-		       rendered_steps_json, external_audit_json,
+		       target_environment_tier, rendered_steps_json, external_audit_json,
 		       date_format(created_at, '%Y-%m-%d %H:%i:%s.%f')
 		from change_sql_execution_plans
 		where change_request_id = ?
@@ -448,7 +448,7 @@ func loadLatestChangeSQLExecutionPlanSummary(ctx context.Context, q sqlQuerier, 
 		limit 1
 	`, changeID).Scan(
 		&sum.ID, &sum.PrecheckID, &sum.PlanSHA256, &sum.ExecutionMode,
-		&sum.DatabaseName, &sum.SchemaName, &stepsRaw, &extRaw, &createdRaw,
+		&sum.DatabaseName, &sum.SchemaName, &sum.TargetEnvironmentTier, &stepsRaw, &extRaw, &createdRaw,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

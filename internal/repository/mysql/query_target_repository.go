@@ -41,9 +41,9 @@ func (r *QueryTargetRepository) ListQueryTargets(ctx context.Context, q model.Qu
 
 	if q.PersonalOnly {
 		where += ` and e.tier in ('staging','development','test')`
-		engines := "('mysql','tidb')"
+		engines := "('mysql','mariadb','percona','tidb')"
 		if q.PersonalPGEnabled {
-			engines = "('mysql','tidb','postgresql')"
+			engines = "('mysql','mariadb','percona','tidb','postgresql')"
 		}
 		// SQL engines need an enabled credential row. The workbook engines are
 		// authorized by their operator approval file instead, which the service
@@ -52,7 +52,7 @@ func (r *QueryTargetRepository) ListQueryTargets(ctx context.Context, q model.Qu
 	}
 	if q.NonProductionCatalog {
 		where += ` and e.tier in ('staging','development','test')`
-		where += " and lower(" + resolvedEngine + ") in ('mysql','tidb','postgresql')"
+		where += " and lower(" + resolvedEngine + ") in ('mysql','mariadb','percona','tidb','postgresql')"
 	}
 	if q.TargetID != 0 {
 		where += " and r.id = ?"

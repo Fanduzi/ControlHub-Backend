@@ -40,6 +40,7 @@ func (r *IMApprovalRepository) ProcessIMChangeDecision(
 	ctx context.Context,
 	actor service.AuthenticatedUser,
 	changeID uint64,
+	expectedVersion uint64,
 	action string,
 	reason string,
 	auditCtx service.IMApprovalAuditContext,
@@ -64,6 +65,9 @@ func (r *IMApprovalRepository) ProcessIMChangeDecision(
 	}
 	if cur.Status != model.ChangeStatusPendingApproval {
 		return "", service.ErrChangeInvalidTransition
+	}
+	if expectedVersion > 0 && cur.Version != expectedVersion {
+		return "", service.ErrChangeSpecChanged
 	}
 	if cur.RequesterUserID == actor.ID {
 		return "", service.ErrSelfApprovalForbidden

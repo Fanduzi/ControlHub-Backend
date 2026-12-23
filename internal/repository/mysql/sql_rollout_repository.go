@@ -171,6 +171,7 @@ func loadPipelineStages(ctx context.Context, q sqlQueryer, pipelineID uint64) ([
 	tRows, err := q.QueryContext(ctx, `
 		select t.id, t.stage_id, t.target_ordinal, t.target_resource_id,
 		       coalesce(nullif(res.display_name, ''), res.name, ''),
+		       res.environment_id, res.owner_id,
 		       t.database_name, t.schema_name, t.canonical_db_key,
 		       t.exec_credential_id, t.execution_mode
 		from sql_rollout_pipeline_stage_targets t
@@ -185,16 +186,22 @@ func loadPipelineStages(ctx context.Context, q sqlQueryer, pipelineID uint64) ([
 	defer tRows.Close()
 	for tRows.Next() {
 		var (
-			tgt     model.SQLRolloutPipelineStageTarget
-			stageID uint64
+			tgt           model.SQLRolloutPipelineStageTarget
+			stageID       uint64
+			targetDisplay string
+			resEnvID      sql.Null[uint64]
+			resOwnerID    sql.Null[uint64]
 		)
 		if err := tRows.Scan(
 			&tgt.ID, &stageID, &tgt.TargetOrdinal, &tgt.TargetResourceID,
-			&tgt.TargetDisplayName,
+			&targetDisplay, &resEnvID, &resOwnerID,
 			&tgt.DatabaseName, &tgt.SchemaName, &tgt.CanonicalDBKey,
 			&tgt.ExecCredentialID, &tgt.ExecutionMode,
 		); err != nil {
 			return nil, err
+		}
+		if liveResourceNameVisible(ctx, resEnvID, resOwnerID) {
+			tgt.TargetDisplayName = targetDisplay
 		}
 		if idx, ok := stageByID[stageID]; ok {
 			stages[idx].Targets = append(stages[idx].Targets, tgt)
@@ -842,7 +849,8 @@ func planMatchesRolloutBinding(
 func loadRolloutRunStages(ctx context.Context, q sqlQueryer, runID uint64, runSQLSHA256 string) ([]model.SQLRolloutStageView, error) {
 	rows, err := q.QueryContext(ctx, `
 		select t.id, t.stage_ordinal, t.stage_name, t.stage_mode, t.target_ordinal,
-		       t.target_resource_id, coalesce(res.display_name, res.name, ''), env.tier,
+		       t.target_resource_id, coalesce(nullif(res.display_name, ''), res.name, ''),
+		       res.environment_id, res.owner_id, env.tier,
 		       t.database_name, t.schema_name, t.canonical_db_key,
 		       t.exec_credential_id, t.execution_mode,
 		       t.change_request_id, c.change_key, c.status, lower(hex(c.spec_sha256)),
@@ -875,6 +883,9 @@ func loadRolloutRunStages(ctx context.Context, q sqlQueryer, runID uint64, runSQ
 		var (
 			tv             model.SQLRolloutRunTargetView
 			stName, stMode string
+			targetDisplay  string
+			resEnvID       sql.Null[uint64]
+			resOwnerID     sql.Null[uint64]
 			specSHA        string
 			envTier        sql.NullString
 			appPlID        sql.Null[uint64]
@@ -883,7 +894,7 @@ func loadRolloutRunStages(ctx context.Context, q sqlQueryer, runID uint64, runSQ
 		)
 		if err := rows.Scan(
 			&tv.ID, &tv.StageOrdinal, &stName, &stMode, &tv.TargetOrdinal,
-			&tv.TargetResourceID, &tv.TargetDisplayName, &envTier,
+			&tv.TargetResourceID, &targetDisplay, &resEnvID, &resOwnerID, &envTier,
 			&tv.DatabaseName, &tv.SchemaName, &tv.CanonicalDBKey,
 			&tv.ExecCredentialID, &tv.ExecutionMode,
 			&tv.ChangeRequestID, &tv.ChangeKey, &tv.ChangeStatus, &specSHA,
@@ -892,6 +903,9 @@ func loadRolloutRunStages(ctx context.Context, q sqlQueryer, runID uint64, runSQ
 			&canaryBy, &canaryAt,
 		); err != nil {
 			return nil, err
+		}
+		if liveResourceNameVisible(ctx, resEnvID, resOwnerID) {
+			tv.TargetDisplayName = targetDisplay
 		}
 		tv.EnvironmentTier = nullStringToPtr(envTier)
 		tv.ApprovedPlanID = nullUint64ToPtr(appPlID)

@@ -305,9 +305,9 @@ func (r *ChangeRequestRepository) CreateChangeRequestWithPrecheckAndAudit(
 
 	if precheck != nil {
 		specHex := hex.EncodeToString(specHash[:])
-		var impactArg any
-		if len(precheck.ImpactJSON) > 0 {
-			impactArg = string(precheck.ImpactJSON)
+		storedEngine, impactArg, sErr := preparePrecheckStorage(precheck.Engine, precheck.ImpactJSON)
+		if sErr != nil {
+			return model.ChangeRequest{}, sErr
 		}
 		targetTier := precheck.TargetEnvironmentTier
 		if targetTier == nil && precheck.TargetResourceID != nil && resolved.ResourceID != nil && *precheck.TargetResourceID == *resolved.ResourceID {
@@ -321,7 +321,7 @@ func (r *ChangeRequestRepository) CreateChangeRequestWithPrecheckAndAudit(
 				has_critical_findings, findings_truncated, findings_json,
 				live_check_status, impact_json, created_by_user_id, actor_machine_principal_id, created_at
 			) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, changeID, specHex, storagePrecheckEngine(precheck.Engine),
+		`, changeID, specHex, storedEngine,
 			nullableUint64Ptr(precheck.TargetResourceID), nullableStringPtr(targetTier),
 			precheck.DatabaseName, precheck.SchemaName,
 			precheck.SQLText, precheck.SQLSHA256, precheck.StatementCount, precheck.RiskLevel,
@@ -359,9 +359,6 @@ func (r *ChangeRequestRepository) CreateChangeRequestWithPrecheckAndAudit(
 		latestPre, lErr := loadLatestChangeSQLPrecheckSummary(ctx, tx, changeID, true)
 		if lErr != nil {
 			return model.ChangeRequest{}, lErr
-		}
-		if latestPre != nil && strings.EqualFold(strings.TrimSpace(precheck.Engine), "tidb") {
-			latestPre.Engine = "tidb"
 		}
 		created.LatestSQLPrecheck = latestPre
 	}
@@ -438,8 +435,19 @@ func (r *ChangeRequestRepository) PatchChangeRequestWithAudit(
 		if planCount > 0 {
 			return model.ChangeRequest{}, service.ErrChangeInvalidTransition
 		}
+		var precheckCount int
+		if err := tx.QueryRowContext(ctx, `select count(*) from change_sql_prechecks where change_request_id = ? for share`, cur.ID).Scan(&precheckCount); err != nil {
+			return model.ChangeRequest{}, fmt.Errorf("check sql prechecks before clearing resourceId: %w", err)
+		}
+		if precheckCount > 0 {
+			return model.ChangeRequest{}, service.ErrChangeInvalidTransition
+		}
 		nextResourceID = nil
 	} else if req.ResourceID != nil && (cur.ResourceID == nil || *cur.ResourceID != *req.ResourceID) {
+		resolved, rErr := resolveAndValidateGovernanceScopeTx(ctx, tx, req.ResourceID, nil, nil, cur.OwningTeamID, service.ErrResourceNotFound)
+		if rErr != nil {
+			return model.ChangeRequest{}, rErr
+		}
 		var otherPlanCount int
 		if err := tx.QueryRowContext(ctx, `select count(*) from change_sql_execution_plans where change_request_id = ? and target_resource_id <> ? for share`, cur.ID, *req.ResourceID).Scan(&otherPlanCount); err != nil {
 			return model.ChangeRequest{}, fmt.Errorf("check execution plans before changing resourceId: %w", err)
@@ -447,9 +455,12 @@ func (r *ChangeRequestRepository) PatchChangeRequestWithAudit(
 		if otherPlanCount > 0 {
 			return model.ChangeRequest{}, service.ErrChangeInvalidTransition
 		}
-		resolved, rErr := resolveAndValidateGovernanceScopeTx(ctx, tx, req.ResourceID, nil, nil, cur.OwningTeamID, service.ErrResourceNotFound)
-		if rErr != nil {
-			return model.ChangeRequest{}, rErr
+		var precheckCount int
+		if err := tx.QueryRowContext(ctx, `select count(*) from change_sql_prechecks where change_request_id = ? for share`, cur.ID).Scan(&precheckCount); err != nil {
+			return model.ChangeRequest{}, fmt.Errorf("check sql prechecks before changing resourceId: %w", err)
+		}
+		if precheckCount > 0 {
+			return model.ChangeRequest{}, service.ErrChangeInvalidTransition
 		}
 		nextResourceID = resolved.ResourceID
 		nextScopeEnvID = resolved.EnvironmentID
@@ -565,8 +576,13 @@ func (r *ChangeRequestRepository) SubmitChangeRequestWithAudit(ctx context.Conte
 	if lErr != nil {
 		return model.ChangeRequest{}, lErr
 	}
-	if (cur.ChangeType == model.ChangeTypeDatabaseDDL || cur.ChangeType == model.ChangeTypeDatabaseDML) && latestPrecheck == nil {
-		return model.ChangeRequest{}, service.ErrChangeSQLPrecheckRequired
+	if cur.ChangeType == model.ChangeTypeDatabaseDDL || cur.ChangeType == model.ChangeTypeDatabaseDML {
+		if latestPrecheck == nil {
+			return model.ChangeRequest{}, service.ErrChangeSQLPrecheckRequired
+		}
+		if cur.ResourceID != nil && latestPrecheck.TargetResourceID != nil && *latestPrecheck.TargetResourceID != *cur.ResourceID {
+			return model.ChangeRequest{}, service.ErrChangeInvalidTransition
+		}
 	}
 	if cur.ExecutionKind == model.ChangeExecutionKindManagedSQL {
 		latestPlan, pErr := loadLatestSQLExecPlanForShareTx(ctx, tx, cur.ID)
@@ -628,6 +644,7 @@ func (r *ChangeRequestRepository) SubmitChangeRequestWithAudit(ctx context.Conte
 		EntityType:         model.IMCallbackEntityChangeRequest,
 		EntityID:           updated.ID,
 		EntityKey:          updated.ChangeKey,
+		EntityVersion:      updated.Version,
 		Title:              updated.Title,
 		Status:             model.ChangeStatusPendingApproval,
 		RiskLevel:          updated.RiskLevel,

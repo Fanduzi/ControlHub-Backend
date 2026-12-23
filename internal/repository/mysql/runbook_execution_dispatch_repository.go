@@ -253,7 +253,7 @@ func (r *RunbookExecutionRepository) FinalizeExecutionDispatch(
 		return model.RunbookExecution{}, err
 	}
 
-	cur, _, err := scanRunbookExecution(tx.QueryRowContext(ctx, `select `+runbookExecSelectCols+runbookExecBaseFrom+` where x.id = ? for update of x`, execID))
+	cur, _, err := scanRunbookExecution(ctx, tx.QueryRowContext(ctx, `select `+runbookExecSelectCols+runbookExecBaseFrom+` where x.id = ? for update of x`, execID))
 	if err != nil {
 		return model.RunbookExecution{}, err
 	}

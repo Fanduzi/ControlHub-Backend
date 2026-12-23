@@ -181,7 +181,7 @@ func (s *SQLPrecheckInspector) Inspect(ctx context.Context, in SQLPrecheckInspec
 	targetEngine := normalizeEngineName(target.ConnectionContext.Engine)
 	switch in.LintResult.Engine {
 	case sqllint.EngineMySQL:
-		if targetEngine != "mysql" && targetEngine != "tidb" {
+		if targetEngine != "mysql" && targetEngine != "mariadb" && targetEngine != "percona" && targetEngine != "tidb" {
 			return SQLPrecheckInspectionOutcome{}, ErrSQLPrecheckTargetUnsupported
 		}
 	case sqllint.EngineTiDB:

@@ -197,23 +197,24 @@ type ChangeSQLPrecheck struct {
 // ChangeSQLPrecheckSummary is the compact latest precheck projection embedded on
 // GET /changes (sqlPreview only) and GET /changes/{id} (sqlPreview + full sqlText).
 type ChangeSQLPrecheckSummary struct {
-	ID                   uint64    `json:"id"`
-	Engine               string    `json:"engine"`
-	SQLSHA256            string    `json:"sqlSha256"`
-	StatementCount       int       `json:"statementCount"`
-	RiskLevel            string    `json:"riskLevel"`
-	HasCriticalFindings  bool      `json:"hasCriticalFindings"`
-	FindingCount         int       `json:"findingCount"`
-	LiveCheckStatus      string    `json:"liveCheckStatus"`
-	TargetResourceID     *uint64   `json:"targetResourceId"`
-	DatabaseName         string    `json:"databaseName,omitempty"`
-	SchemaName           string    `json:"schemaName,omitempty"`
-	SQLPreview           string    `json:"sqlPreview,omitempty"`
-	SQLText              string    `json:"sqlText,omitempty"`
-	ChangeSpecSHA256     string    `json:"changeSpecSha256,omitempty"`
-	CreatedByUserID      uint64    `json:"createdByUserId"`
-	CreatedByDisplayName *string   `json:"createdByDisplayName,omitempty"`
-	CreatedAt            time.Time `json:"createdAt"`
+	ID                    uint64    `json:"id"`
+	Engine                string    `json:"engine"`
+	SQLSHA256             string    `json:"sqlSha256"`
+	StatementCount        int       `json:"statementCount"`
+	RiskLevel             string    `json:"riskLevel"`
+	HasCriticalFindings   bool      `json:"hasCriticalFindings"`
+	FindingCount          int       `json:"findingCount"`
+	LiveCheckStatus       string    `json:"liveCheckStatus"`
+	TargetResourceID      *uint64   `json:"targetResourceId"`
+	TargetEnvironmentTier *string   `json:"-"`
+	DatabaseName          string    `json:"databaseName,omitempty"`
+	SchemaName            string    `json:"schemaName,omitempty"`
+	SQLPreview            string    `json:"sqlPreview,omitempty"`
+	SQLText               string    `json:"sqlText,omitempty"`
+	ChangeSpecSHA256      string    `json:"changeSpecSha256,omitempty"`
+	CreatedByUserID       uint64    `json:"createdByUserId"`
+	CreatedByDisplayName  *string   `json:"createdByDisplayName,omitempty"`
+	CreatedAt             time.Time `json:"createdAt"`
 }
 
 // ChangeSQLPrecheckCreateRequest is the payload for POST /changes/{id}/sql-prechecks.

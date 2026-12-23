@@ -40,7 +40,7 @@ const runbookExecSelectCols = `
 	u_req.display_name, u_req.email,
 	u_app.display_name, u_rej.display_name, u_exe.display_name,
 	rt.name, rt.target_type,
-	r.name, r.display_name,
+	r.name, r.display_name, r.environment_id, r.owner_id,
 	e.name, e.tier,
 	t.name
 `
@@ -129,7 +129,7 @@ func (r *RunbookExecutionRepository) ListRunbookExecutions(ctx context.Context, 
 
 	items := make([]model.RunbookExecution, 0, min(q.PageSize, total))
 	for rows.Next() {
-		item, _, scanErr := scanRunbookExecution(rows)
+		item, _, scanErr := scanRunbookExecution(ctx, rows)
 		if scanErr != nil {
 			return nil, 0, scanErr
 		}
@@ -146,7 +146,7 @@ func (r *RunbookExecutionRepository) GetRunbookExecutionByID(ctx context.Context
 		query += " and (" + pred + ")"
 		args = append(args, predArgs...)
 	}
-	item, _, err := scanRunbookExecution(r.db.QueryRowContext(ctx, query, args...))
+	item, _, err := scanRunbookExecution(ctx, r.db.QueryRowContext(ctx, query, args...))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, service.ErrRunbookExecutionNotFound
@@ -641,7 +641,7 @@ func lockScopedRunbookExecutionTx(ctx context.Context, tx *sql.Tx, id uint64) (m
 		args = append(args, predArgs...)
 	}
 	query += " for update of x"
-	item, hash, err := scanRunbookExecution(tx.QueryRowContext(ctx, query, args...))
+	item, hash, err := scanRunbookExecution(ctx, tx.QueryRowContext(ctx, query, args...))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return model.RunbookExecution{}, nil, service.ErrRunbookExecutionNotFound
@@ -652,11 +652,11 @@ func lockScopedRunbookExecutionTx(ctx context.Context, tx *sql.Tx, id uint64) (m
 }
 
 func loadRunbookExecutionTx(ctx context.Context, q sqlQuerier, id uint64) (model.RunbookExecution, error) {
-	item, _, err := scanRunbookExecution(q.QueryRowContext(ctx, `select `+runbookExecSelectCols+runbookExecBaseFrom+` where x.id = ?`, id))
+	item, _, err := scanRunbookExecution(ctx, q.QueryRowContext(ctx, `select `+runbookExecSelectCols+runbookExecBaseFrom+` where x.id = ?`, id))
 	return item, err
 }
 
-func scanRunbookExecution(s alertRowScanner) (model.RunbookExecution, []byte, error) {
+func scanRunbookExecution(ctx context.Context, s alertRowScanner) (model.RunbookExecution, []byte, error) {
 	var x model.RunbookExecution
 	var (
 		targetID, targetVer, resID, envID, ownerID, teamID sql.Null[uint64]
@@ -672,6 +672,7 @@ func scanRunbookExecution(s alertRowScanner) (model.RunbookExecution, []byte, er
 		appName, rejName, exeName                          sql.NullString
 		tgtName, tgtType                                   sql.NullString
 		resName, resDisplayName                            sql.NullString
+		resEnvID, resOwnerID                               sql.Null[uint64]
 		envName, envTier, teamName                         sql.NullString
 	)
 	if err := s.Scan(
@@ -687,7 +688,7 @@ func scanRunbookExecution(s alertRowScanner) (model.RunbookExecution, []byte, er
 		&reqName, &reqEmail,
 		&appName, &rejName, &exeName,
 		&tgtName, &tgtType,
-		&resName, &resDisplayName,
+		&resName, &resDisplayName, &resEnvID, &resOwnerID,
 		&envName, &envTier,
 		&teamName,
 	); err != nil {
@@ -736,8 +737,10 @@ func scanRunbookExecution(s alertRowScanner) (model.RunbookExecution, []byte, er
 	x.ExecutedByDisplayName = nullStringToPtr(exeName)
 	x.TargetName = nullStringToPtr(tgtName)
 	x.TargetType = nullStringToPtr(tgtType)
-	x.ResourceName = nullStringToPtr(resName)
-	x.ResourceDisplayName = nullStringToPtr(resDisplayName)
+	if liveResourceNameVisible(ctx, resEnvID, resOwnerID) {
+		x.ResourceName = nullStringToPtr(resName)
+		x.ResourceDisplayName = nullStringToPtr(resDisplayName)
+	}
 	x.EnvironmentName = nullStringToPtr(envName)
 	x.EnvironmentTier = nullStringToPtr(envTier)
 	x.OwningTeamName = nullStringToPtr(teamName)

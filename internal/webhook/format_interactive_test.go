@@ -538,3 +538,47 @@ func TestBuildSyntheticTestWebhookEvent_NonActionablePreviews(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatInteractiveCards_EmbedsEntityVersion(t *testing.T) {
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	ev := model.GovernanceWebhookEvent{
+		EventType:  model.WebhookEventChangeSubmitted,
+		OccurredAt: now,
+		Summary: map[string]any{
+			"entityType":         model.IMCallbackEntityChangeRequest,
+			"entityId":           uint64(42),
+			"entityKey":          "CHG-000042",
+			"entityVersion":      uint64(5),
+			"title":              "Version-pinned staging change",
+			"status":             model.ChangeStatusPendingApproval,
+			"riskLevel":          model.ChangeRiskLow,
+			"environmentTier":    model.EnvironmentTierStaging,
+			"imApprovalEligible": true,
+			"consolePath":        "/changes/42",
+		},
+	}
+
+	slackRaw, err := FormatPayload(model.WebhookPayloadFormatSlack, "dlv_ver_slack", ev)
+	if err != nil {
+		t.Fatalf("FormatPayload(slack): %v", err)
+	}
+	if !strings.Contains(string(slackRaw), `\"entityVersion\":5`) {
+		t.Fatalf("slack card missing entityVersion=5: %s", string(slackRaw))
+	}
+
+	feishuRaw, err := FormatPayload(model.WebhookPayloadFormatFeishu, "dlv_ver_feishu", ev)
+	if err != nil {
+		t.Fatalf("FormatPayload(feishu): %v", err)
+	}
+	if !strings.Contains(string(feishuRaw), `"entityVersion":5`) {
+		t.Fatalf("feishu card missing entityVersion=5: %s", string(feishuRaw))
+	}
+
+	wecomRaw, err := FormatPayload(model.WebhookPayloadFormatWeCom, "dlv_ver_wecom", ev)
+	if err != nil {
+		t.Fatalf("FormatPayload(wecom): %v", err)
+	}
+	if !strings.Contains(string(wecomRaw), `"ch:change_request:42:5:approve"`) || !strings.Contains(string(wecomRaw), `"ch:change_request:42:5:reject"`) {
+		t.Fatalf("wecom card missing versioned action keys: %s", string(wecomRaw))
+	}
+}

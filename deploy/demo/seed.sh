@@ -962,8 +962,12 @@ api_expect "200,201" PUT /schema-catalog/notes "{\"resourceId\":${RES_MYSQL_SHOP
 api_expect "200,201" PUT /schema-catalog/notes "{\"resourceId\":${RES_PG_ANALYTICS},\"database\":\"analytics_demo\",\"schema\":\"public\",\"table\":\"orders\",\"businessNote\":\"Analytics order ledger with autovacuum paused to demonstrate PG bloat & pg_repack advisor\",\"tags\":[\"analytics\",\"bloat-demo\"]}"
 
 ensure_saved_statement() {
-  local target_id="$1" name="$2" payload="$3"
-  api_expect "200" GET "/query-targets/${target_id}/saved-statements"
+  local target_id="$1" name="$2" payload="$3" database="${4:-}"
+  local path="/query-targets/${target_id}/saved-statements"
+  if [ -n "${database}" ]; then
+    path="${path}?database=${database}"
+  fi
+  api_expect "200" GET "${path}"
   local exists
   exists="$(printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; name=sys.argv[1]; items=json.load(sys.stdin).get("items",[]); print("1" if any(s.get("name")==name for s in items) else "")' "$name")"
   if [ -n "${exists}" ]; then
@@ -973,7 +977,7 @@ ensure_saved_statement() {
 }
 
 ensure_saved_statement "${RES_MYSQL_SHOP}" "Recent Paid Orders" '{"name":"Recent Paid Orders","statement":"SELECT o.order_no, c.customer_code, c.email, o.status, o.total_cents FROM orders o JOIN customers c ON c.id = o.customer_id ORDER BY o.id DESC LIMIT 20","scope":"shared_template"}'
-ensure_saved_statement "${RES_PG_ANALYTICS}" "Orders by Region and Status" '{"name":"Orders by Region and Status","statement":"SELECT region, status, COUNT(*) AS order_count, SUM(amount_cents) AS gross_cents FROM public.orders GROUP BY region, status ORDER BY order_count DESC","scope":"shared_template","database":"analytics_demo","schema":"public"}'
+ensure_saved_statement "${RES_PG_ANALYTICS}" "Orders by Region and Status" '{"name":"Orders by Region and Status","statement":"SELECT region, status, COUNT(*) AS order_count, SUM(amount_cents) AS gross_cents FROM public.orders GROUP BY region, status ORDER BY order_count DESC","scope":"shared_template","database":"analytics_demo","schema":"public"}' "analytics_demo"
 ensure_saved_statement "${RES_TIDB_LEDGER}" "Ledger Account Balances" '{"name":"Ledger Account Balances","statement":"SELECT account_code, account_type, currency, balance_cents FROM accounts ORDER BY id","scope":"shared_template"}'
 
 # Pending temporary disclosure reveal request submitted by dev@company.local
@@ -1047,17 +1051,41 @@ if [ -z "${EXISTING_EXPORT}" ]; then
   EXPORT_PAYLOAD="$(python3 -c 'import json,sys; print(json.dumps({
     "targetResourceId": int(sys.argv[1]),
     "databaseName": "shop_demo",
-    "statement": "SELECT o.order_no, c.customer_code, c.email, o.status, o.total_cents FROM orders o JOIN customers c ON c.id = o.customer_id ORDER BY o.id DESC LIMIT 50",
+    "statement": "SELECT id, customer_code, email, tier FROM customers ORDER BY id DESC LIMIT 50",
     "format": "csv",
-    "reason": "Monthly staging order audit reconciliation export (PII email masked)"
+    "reason": "Monthly staging customer audit reconciliation export (PII email masked)"
   }))' "${RES_MYSQL_SHOP}")"
   api_expect "200,201" POST /data-exports "${EXPORT_PAYLOAD}" "${DEV_TOKEN}"
+  printf '%s' "${API_RESP_BODY}" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+masked = [str(c).lower() for c in (d.get("maskedColumns") or [])]
+if "email" not in masked:
+    sys.exit(f"expected email in data export maskedColumns, got {masked}")
+'
+else
+  printf '%s' "${API_RESP_BODY}" | python3 -c '
+import json, sys
+items = json.load(sys.stdin).get("items", [])
+exp = next((e for e in items if e.get("databaseName") == "shop_demo"), None)
+masked = [str(c).lower() for c in ((exp or {}).get("maskedColumns") or [])]
+if "email" not in masked:
+    sys.exit(f"expected email in existing data export maskedColumns, got {masked}")
+'
 fi
 
 # Published SOP Runbook for PostgreSQL Table Bloat Triage (matches database_instance incidents)
 api_expect "200" GET "/runbooks?q=pg-bloat-triage-sop"
-EXISTING_RUNBOOK="$(printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; items=json.load(sys.stdin).get("items",[]); print(next((str(r["id"]) for r in items if r.get("slug")=="pg-bloat-triage-sop"), ""))')"
-if [ -z "${EXISTING_RUNBOOK}" ]; then
+EXISTING_RUNBOOK_INFO="$(printf '%s' "${API_RESP_BODY}" | python3 -c '
+import json, sys
+items = json.load(sys.stdin).get("items", [])
+rb = next((r for r in items if r.get("slug") == "pg-bloat-triage-sop"), None)
+if rb:
+    print(f"{rb[\"id\"]}:{rb.get(\"status\", \"\")}")
+')"
+RUNBOOK_ID="${EXISTING_RUNBOOK_INFO%%:*}"
+RUNBOOK_STATUS="${EXISTING_RUNBOOK_INFO#*:}"
+if [ -z "${RUNBOOK_ID}" ]; then
   RUNBOOK_PAYLOAD="$(python3 -c 'import json; print(json.dumps({
     "slug": "pg-bloat-triage-sop",
     "name": "PostgreSQL Table Bloat Triage SOP",
@@ -1068,8 +1096,26 @@ if [ -z "${EXISTING_RUNBOOK}" ]; then
     "sopMarkdown": "## PostgreSQL Table Bloat Triage\n\n1. Open **PG Maintenance Advisor** for the affected database instance and confirm `deadTupleRatioPct` and `repackEligible`.\n2. Verify whether autovacuum was disabled (`reloptions`) or blocked by long-running transactions / replication slots.\n3. Check free disk headroom (>= 2x target table size) before drafting a governed `pg_repack` managed SQL change.\n4. Submit the `pg_repack` change for peer approval and monitor cutover telemetry."
   }))')"
   api_expect "200,201" POST /runbooks "${RUNBOOK_PAYLOAD}"
-  RUNBOOK_ID="$(printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+  RUNBOOK_ID="$(printf '%s' "${API_RESP_BODY}" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+rb = d.get("runbook") or {}
+rid = rb.get("id")
+if not rid:
+    sys.exit(f"expected nested runbook.id in POST /runbooks response: {d}")
+print(rid)
+')"
+  RUNBOOK_STATUS="draft"
+fi
+if [ "${RUNBOOK_STATUS}" != "published" ]; then
   api_expect "200,201" POST "/runbooks/${RUNBOOK_ID}/publish" '{}'
+  printf '%s' "${API_RESP_BODY}" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+rb = d.get("runbook") or d
+if rb.get("status") != "published":
+    sys.exit(f"expected runbook status=published after publish, got {rb.get(\"status\")}")
+'
 fi
 
 # Demo incident for PostgreSQL bloat alert (measured dynamically from live PG Advisor)
@@ -1134,8 +1180,14 @@ if failed:
     sys.exit("Seed verification failed: " + ", ".join(failed))
 '
 
-for target_id in "${RES_MYSQL_SHOP}" "${RES_PG_ANALYTICS}" "${RES_TIDB_LEDGER}"; do
-  api_expect "200" GET "/query-targets/${target_id}/saved-statements"
+for target_spec in "${RES_MYSQL_SHOP}:" "${RES_PG_ANALYTICS}:analytics_demo" "${RES_TIDB_LEDGER}:"; do
+  target_id="${target_spec%%:*}"
+  target_db="${target_spec#*:}"
+  stmt_path="/query-targets/${target_id}/saved-statements"
+  if [ -n "${target_db}" ]; then
+    stmt_path="${stmt_path}?database=${target_db}"
+  fi
+  api_expect "200" GET "${stmt_path}"
   printf '%s' "${API_RESP_BODY}" | python3 -c '
 import json, sys
 items = json.load(sys.stdin).get("items", [])

@@ -106,6 +106,23 @@ func NewDefaultDataExportRunner(
 	}
 }
 
+// normalizeDataExportEngineFamily maps concrete database instance engine names
+// onto the governed data_export_requests.engine family allowlist (mysql, tidb,
+// postgresql) so MySQL-family variants (mariadb, percona) share MySQL preflight,
+// execution, and schema-v72 storage without requiring a new migration.
+func normalizeDataExportEngineFamily(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case model.DataExportEngineMySQL, "mariadb", "percona":
+		return model.DataExportEngineMySQL, true
+	case model.DataExportEngineTiDB:
+		return model.DataExportEngineTiDB, true
+	case model.DataExportEnginePostgreSQL:
+		return model.DataExportEnginePostgreSQL, true
+	default:
+		return "", false
+	}
+}
+
 // Preflight validates target access, engine, SQL guard, and live column
 // disclosure policies synchronously before a ticket is persisted.
 func (r *DefaultDataExportRunner) Preflight(ctx context.Context, in DataExportPreflightInput) (DataExportPreflightResult, error) {
@@ -116,18 +133,19 @@ func (r *DefaultDataExportRunner) Preflight(ctx context.Context, in DataExportPr
 	if err != nil {
 		return DataExportPreflightResult{}, err
 	}
-	engine := strings.ToLower(strings.TrimSpace(target.ConnectionContext.Engine))
-	if engine != model.DataExportEngineMySQL && engine != model.DataExportEngineTiDB && engine != model.DataExportEnginePostgreSQL {
-		return DataExportPreflightResult{}, fmt.Errorf("%w: engine %q is not supported for governed data exports", ErrQueryNotAllowed, engine)
+	rawEngine := strings.ToLower(strings.TrimSpace(target.ConnectionContext.Engine))
+	exportEngine, ok := normalizeDataExportEngineFamily(rawEngine)
+	if !ok {
+		return DataExportPreflightResult{}, fmt.Errorf("%w: engine %q is not supported for governed data exports", ErrQueryNotAllowed, rawEngine)
 	}
 
 	preCtx, cancel := context.WithTimeout(ctx, dataExportPreflightTime)
 	defer cancel()
 
-	if engine == model.DataExportEnginePostgreSQL {
+	if exportEngine == model.DataExportEnginePostgreSQL {
 		return r.preflightPostgreSQL(preCtx, target, in)
 	}
-	return r.preflightMySQL(preCtx, target, in)
+	return r.preflightMySQL(preCtx, target, exportEngine, in)
 }
 
 // Execute re-validates target access, SQL guard, and live disclosure policies at
@@ -150,7 +168,7 @@ func (r *DefaultDataExportRunner) Execute(ctx context.Context, ticket model.Data
 	return r.executeMySQL(execCtx, ticket, generatedAt)
 }
 
-func (r *DefaultDataExportRunner) preflightMySQL(ctx context.Context, target model.QueryTarget, in DataExportPreflightInput) (DataExportPreflightResult, error) {
+func (r *DefaultDataExportRunner) preflightMySQL(ctx context.Context, target model.QueryTarget, exportEngine string, in DataExportPreflightInput) (DataExportPreflightResult, error) {
 	engine := strings.ToLower(strings.TrimSpace(target.ConnectionContext.Engine))
 	if in.SchemaName != "" {
 		return DataExportPreflightResult{}, fmt.Errorf("%w: schemaName must be empty for %s data exports", ErrValidationFailed, engine)
@@ -184,7 +202,7 @@ func (r *DefaultDataExportRunner) preflightMySQL(ctx context.Context, target mod
 	projected, masked := extractMySQLDisclosureColumnNames(plan)
 	return DataExportPreflightResult{
 		Target:             target,
-		Engine:             strings.ToLower(strings.TrimSpace(target.ConnectionContext.Engine)),
+		Engine:             exportEngine,
 		CanonicalStatement: guarded.OriginalStatement,
 		StatementSHA256:    sha256HexString(guarded.OriginalStatement),
 		ProjectedColumns:   projected,
@@ -200,7 +218,8 @@ func (r *DefaultDataExportRunner) executeMySQL(ctx context.Context, ticket model
 	if err != nil {
 		return DataExportExecutionResult{}, mapDataExportAccessErr(err)
 	}
-	if strings.ToLower(strings.TrimSpace(bound.Target.ConnectionContext.Engine)) != ticket.Engine {
+	boundFamily, ok := normalizeDataExportEngineFamily(bound.Target.ConnectionContext.Engine)
+	if !ok || boundFamily != ticket.Engine {
 		return DataExportExecutionResult{}, fmt.Errorf("%w: target engine changed since submission", ErrQueryNotAllowed)
 	}
 	guarded, err := r.mysqlGuard.GuardExportSelect(ticket.Statement, ticket.MaxRows)

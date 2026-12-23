@@ -126,6 +126,7 @@ type GovernancePayloadInput struct {
 	EntityType         string
 	EntityID           uint64
 	EntityKey          string
+	EntityVersion      uint64
 	Title              string
 	Status             string
 	RiskLevel          string
@@ -152,6 +153,9 @@ func MarshalSanitizedGovernancePayload(in GovernancePayloadInput) (string, error
 	}
 	if in.EntityKey != "" {
 		summary["entityKey"] = sanitizeBoundedText(in.EntityKey, 64)
+	}
+	if in.EntityVersion > 0 {
+		summary["entityVersion"] = in.EntityVersion
 	}
 	if in.Title != "" {
 		summary["title"] = sanitizeBoundedText(in.Title, maxOutboxTitleRunes)

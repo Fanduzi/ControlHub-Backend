@@ -21,21 +21,38 @@ type stubV1202ChangeRepo struct {
 	patchedReq      model.ChangeRequestPatchRequest
 	withdrawnID     uint64
 	submitErr       error
+	cannedChange    *model.ChangeRequest
+	cannedList      []model.ChangeRequest
 }
 
 func (r *stubV1202ChangeRepo) ListChangeRequests(context.Context, model.ChangeRequestListQuery) ([]model.ChangeRequest, int, error) {
+	if r.cannedList != nil {
+		out := make([]model.ChangeRequest, len(r.cannedList))
+		copy(out, r.cannedList)
+		return out, len(out), nil
+	}
 	return nil, 0, nil
 }
 func (r *stubV1202ChangeRepo) GetChangeRequestByID(context.Context, uint64) (*model.ChangeRequest, error) {
+	if r.cannedChange != nil {
+		cp := *r.cannedChange
+		return &cp, nil
+	}
 	return &model.ChangeRequest{ID: 1, Status: model.ChangeStatusDraft}, nil
 }
 func (r *stubV1202ChangeRepo) CreateChangeRequestWithAudit(_ context.Context, _ AuthenticatedUser, req model.ChangeRequestCreateRequest, _ time.Time) (model.ChangeRequest, error) {
 	r.createdReq = req
+	if r.cannedChange != nil {
+		return *r.cannedChange, nil
+	}
 	return model.ChangeRequest{ID: 10, Title: req.Title, ChangeType: req.ChangeType, Status: model.ChangeStatusDraft}, nil
 }
 func (r *stubV1202ChangeRepo) CreateChangeRequestWithPrecheckAndAudit(_ context.Context, _ AuthenticatedUser, req model.ChangeRequestCreateRequest, precheck *AttachSQLPrecheckInput, _ time.Time) (model.ChangeRequest, error) {
 	r.createdReq = req
 	r.createdPrecheck = precheck
+	if r.cannedChange != nil {
+		return *r.cannedChange, nil
+	}
 	var summary *model.ChangeSQLPrecheckSummary
 	if precheck != nil {
 		summary = &model.ChangeSQLPrecheckSummary{
@@ -55,22 +72,37 @@ func (r *stubV1202ChangeRepo) CreateChangeRequestWithPrecheckAndAudit(_ context.
 }
 func (r *stubV1202ChangeRepo) PatchChangeRequestWithAudit(_ context.Context, _ AuthenticatedUser, id uint64, req model.ChangeRequestPatchRequest, _ time.Time) (model.ChangeRequest, error) {
 	r.patchedReq = req
+	if r.cannedChange != nil {
+		return *r.cannedChange, nil
+	}
 	return model.ChangeRequest{ID: id, Status: model.ChangeStatusDraft}, nil
 }
 func (r *stubV1202ChangeRepo) SubmitChangeRequestWithAudit(context.Context, AuthenticatedUser, uint64, time.Time) (model.ChangeRequest, error) {
 	if r.submitErr != nil {
 		return model.ChangeRequest{}, r.submitErr
 	}
+	if r.cannedChange != nil {
+		return *r.cannedChange, nil
+	}
 	return model.ChangeRequest{ID: 1, Status: model.ChangeStatusPendingApproval}, nil
 }
 func (r *stubV1202ChangeRepo) WithdrawChangeRequestWithAudit(_ context.Context, _ AuthenticatedUser, id uint64, _ time.Time) (model.ChangeRequest, error) {
 	r.withdrawnID = id
+	if r.cannedChange != nil {
+		return *r.cannedChange, nil
+	}
 	return model.ChangeRequest{ID: id, Status: model.ChangeStatusDraft}, nil
 }
 func (r *stubV1202ChangeRepo) ApproveChangeRequestWithAudit(context.Context, AuthenticatedUser, uint64, time.Duration, model.ChangeRequestApproveRequest, time.Time) (model.ChangeRequest, error) {
+	if r.cannedChange != nil {
+		return *r.cannedChange, nil
+	}
 	return model.ChangeRequest{}, nil
 }
 func (r *stubV1202ChangeRepo) RejectChangeRequestWithAudit(context.Context, AuthenticatedUser, uint64, string, time.Time) (model.ChangeRequest, error) {
+	if r.cannedChange != nil {
+		return *r.cannedChange, nil
+	}
 	return model.ChangeRequest{}, nil
 }
 func (r *stubV1202ChangeRepo) StartChangeRequestWithAudit(context.Context, AuthenticatedUser, uint64, model.ChangeRequestStartRequest) (model.ChangeRequest, error) {
@@ -469,5 +501,300 @@ func TestV1202TopologyNodeRole_StandalonePrimaryNotMisclassifiedAsReplica(t *tes
 	}
 	if got := classifyNodeRole(explicitReplicaDB, edges); got != model.TopologyRoleReplica {
 		t.Fatalf("chain leaf role = %q, want replica", got)
+	}
+}
+
+func TestV1202ChangeRequestService_ProductionMFARedactsEmbeddedSQL(t *testing.T) {
+	prodTier := model.EnvironmentTierProduction
+	stgTier := model.EnvironmentTierStaging
+	targetResID := uint64(88)
+
+	prodChange := model.ChangeRequest{
+		ID:              101,
+		ChangeKey:       "CHG-000101",
+		Title:           "Prod DDL",
+		ChangeType:      model.ChangeTypeDatabaseDDL,
+		Status:          model.ChangeStatusPendingApproval,
+		EnvironmentTier: &prodTier,
+		LatestSQLPrecheck: &model.ChangeSQLPrecheckSummary{
+			ID:                    201,
+			Engine:                "mysql",
+			SQLSHA256:             strings.Repeat("b", 64),
+			SQLText:               "ALTER TABLE prod_ledger ADD COLUMN secret_flag TINYINT NOT NULL DEFAULT 0;",
+			SQLPreview:            "ALTER TABLE prod_ledger ADD COLUMN secret_flag TINYINT NOT NULL DEFAULT 0;",
+			TargetResourceID:      &targetResID,
+			TargetEnvironmentTier: &prodTier,
+		},
+		LatestSQLExecutionPlan: &model.ChangeSQLExecutionPlanSummary{
+			ID:                    301,
+			PlanSHA256:            strings.Repeat("c", 64),
+			ExecutionMode:         model.SQLExecModeMySQLInstant,
+			DatabaseName:          "prod_ledger",
+			TargetEnvironmentTier: prodTier,
+			RenderedSteps:         []string{"ALTER TABLE prod_ledger ADD COLUMN secret_flag TINYINT NOT NULL DEFAULT 0, ALGORITHM=INSTANT;"},
+		},
+	}
+
+	stgWithProdTargetChange := model.ChangeRequest{
+		ID:              102,
+		ChangeKey:       "CHG-000102",
+		Title:           "Staging parent with prod precheck target",
+		ChangeType:      model.ChangeTypeDatabaseDDL,
+		Status:          model.ChangeStatusDraft,
+		EnvironmentTier: &stgTier,
+		LatestSQLPrecheck: &model.ChangeSQLPrecheckSummary{
+			ID:                    202,
+			Engine:                "mysql",
+			SQLSHA256:             strings.Repeat("d", 64),
+			SQLText:               "UPDATE prod_secret SET v = 1 WHERE id = 1;",
+			SQLPreview:            "UPDATE prod_secret SET v = 1 WHERE id = 1;",
+			TargetResourceID:      &targetResID,
+			TargetEnvironmentTier: &prodTier,
+		},
+		LatestSQLExecutionPlan: &model.ChangeSQLExecutionPlanSummary{
+			ID:                    302,
+			PlanSHA256:            strings.Repeat("e", 64),
+			ExecutionMode:         model.SQLExecModeDMLSingleTX,
+			DatabaseName:          "prod_secret",
+			TargetEnvironmentTier: prodTier,
+			RenderedSteps:         []string{"UPDATE prod_secret SET v = 1 WHERE id = 1;"},
+		},
+	}
+
+	stgChange := model.ChangeRequest{
+		ID:              103,
+		ChangeKey:       "CHG-000103",
+		Title:           "Staging DDL",
+		ChangeType:      model.ChangeTypeDatabaseDDL,
+		Status:          model.ChangeStatusDraft,
+		EnvironmentTier: &stgTier,
+		LatestSQLPrecheck: &model.ChangeSQLPrecheckSummary{
+			ID:                    203,
+			Engine:                "mysql",
+			SQLSHA256:             strings.Repeat("f", 64),
+			SQLText:               "ALTER TABLE stg_orders ADD COLUMN tag VARCHAR(16);",
+			SQLPreview:            "ALTER TABLE stg_orders ADD COLUMN tag VARCHAR(16);",
+			TargetResourceID:      &targetResID,
+			TargetEnvironmentTier: &stgTier,
+		},
+		LatestSQLExecutionPlan: &model.ChangeSQLExecutionPlanSummary{
+			ID:                    303,
+			PlanSHA256:            strings.Repeat("1", 64),
+			ExecutionMode:         model.SQLExecModeMySQLInstant,
+			DatabaseName:          "stg_orders",
+			TargetEnvironmentTier: stgTier,
+			RenderedSteps:         []string{"ALTER TABLE stg_orders ADD COLUMN tag VARCHAR(16), ALGORITHM=INSTANT;"},
+		},
+	}
+
+	repo := &stubV1202ChangeRepo{
+		cannedChange: &prodChange,
+		cannedList:   []model.ChangeRequest{prodChange, stgWithProdTargetChange, stgChange},
+	}
+	svc := NewChangeRequestService(repo, nil)
+	editor := AuthenticatedUser{ID: 7, Role: "editor"}
+
+	noMFACtx := WithActorMFAState(context.Background(), false, true)
+	mfaCtx := WithActorMFAState(context.Background(), true, true)
+
+	assertRedacted := func(label string, cr model.ChangeRequest) {
+		t.Helper()
+		if cr.Title == "" || cr.LatestSQLPrecheck == nil || cr.LatestSQLPrecheck.ID == 0 {
+			t.Fatalf("%s: change metadata must remain readable: %+v", label, cr)
+		}
+		if cr.LatestSQLPrecheck.SQLText != "" || cr.LatestSQLPrecheck.SQLPreview != "" {
+			t.Fatalf("%s: expected precheck SQLText/SQLPreview redacted, got text=%q preview=%q", label, cr.LatestSQLPrecheck.SQLText, cr.LatestSQLPrecheck.SQLPreview)
+		}
+		if cr.LatestSQLExecutionPlan == nil || len(cr.LatestSQLExecutionPlan.RenderedSteps) != 0 {
+			t.Fatalf("%s: expected plan RenderedSteps redacted, got %+v", label, cr.LatestSQLExecutionPlan)
+		}
+	}
+
+	// Unenrolled caller under prod MFA policy: Get, List, Patch, Submit, Withdraw, Approve, Reject all redact protected SQL.
+	gotGet, err := svc.Get(noMFACtx, 101)
+	if err != nil {
+		t.Fatalf("Get without MFA failed: %v", err)
+	}
+	assertRedacted("Get", gotGet)
+
+	gotList, err := svc.List(noMFACtx, model.ChangeRequestListQuery{Page: 1, PageSize: 20})
+	if err != nil || len(gotList.Items) != 3 {
+		t.Fatalf("List without MFA = (%d, %v)", len(gotList.Items), err)
+	}
+	assertRedacted("List[prod]", gotList.Items[0])
+	assertRedacted("List[stg-with-prod-target]", gotList.Items[1])
+	if gotList.Items[2].LatestSQLPrecheck.SQLPreview == "" || len(gotList.Items[2].LatestSQLExecutionPlan.RenderedSteps) != 1 {
+		t.Fatalf("List[staging] must retain SQL preview and steps: %+v", gotList.Items[2])
+	}
+
+	newTitle := "Revised Title"
+	if gotPatch, err := svc.Patch(noMFACtx, editor, 101, model.ChangeRequestPatchRequest{Title: &newTitle}); err != nil {
+		t.Fatalf("Patch: %v", err)
+	} else {
+		assertRedacted("Patch", gotPatch)
+	}
+	if gotSubmit, err := svc.Submit(noMFACtx, editor, 101); err != nil {
+		t.Fatalf("Submit: %v", err)
+	} else {
+		assertRedacted("Submit", gotSubmit)
+	}
+	if gotWithdraw, err := svc.Withdraw(noMFACtx, editor, 101); err != nil {
+		t.Fatalf("Withdraw: %v", err)
+	} else {
+		assertRedacted("Withdraw", gotWithdraw)
+	}
+	if gotApprove, err := svc.Approve(noMFACtx, editor, 101, model.ChangeRequestApproveRequest{}); err != nil {
+		t.Fatalf("Approve: %v", err)
+	} else {
+		assertRedacted("Approve", gotApprove)
+	}
+	if gotReject, err := svc.Reject(noMFACtx, editor, 101, model.ChangeRequestRejectRequest{Reason: "no"}); err != nil {
+		t.Fatalf("Reject: %v", err)
+	} else {
+		assertRedacted("Reject", gotReject)
+	}
+
+	// Enrolled MFA caller sees full SQL text, preview, and rendered steps.
+	gotAuth, err := svc.Get(mfaCtx, 101)
+	if err != nil {
+		t.Fatalf("Get with MFA failed: %v", err)
+	}
+	if gotAuth.LatestSQLPrecheck.SQLText == "" || gotAuth.LatestSQLPrecheck.SQLPreview == "" || len(gotAuth.LatestSQLExecutionPlan.RenderedSteps) != 1 {
+		t.Fatalf("MFA-enrolled caller must see full production SQL and steps, got %+v", gotAuth)
+	}
+}
+
+type stubV1202ExportDisclosurePlanner struct {
+	called bool
+}
+
+func (s *stubV1202ExportDisclosurePlanner) Preflight(_ context.Context, _ string, _ uint64, _ GuardedQuery) (DisclosurePlan, error) {
+	s.called = true
+	return DisclosurePlan{
+		Columns: []ColumnDisclosure{
+			{Provenance: ColumnProvenance{OutputName: "id"}, Mode: model.ResultDisclosureRawCopyAllowed},
+			{Provenance: ColumnProvenance{OutputName: "email"}, Mode: model.ResultDisclosureMaskedNoCopy},
+		},
+	}, nil
+}
+
+func (s *stubV1202ExportDisclosurePlanner) PreflightRelatedRecords(_ context.Context, _ string, _ uint64, _, _ string) (DisclosurePlan, error) {
+	return DisclosurePlan{}, nil
+}
+
+func (s *stubV1202ExportDisclosurePlanner) Apply(_ DisclosurePlan, columns []model.QueryResultColumn, rows [][]any) ([]model.QueryResultColumn, [][]any, error) {
+	return columns, rows, nil
+}
+
+func TestV1202MariaDBAndPercona_QueryTargetAndDataExportFamilyAlignment(t *testing.T) {
+	for _, eng := range []string{"mariadb", "percona", "MariaDB", "Percona"} {
+		t.Run(eng, func(t *testing.T) {
+			if got := classifyQueryKind(eng); got != model.QueryKindSQL {
+				t.Fatalf("classifyQueryKind(%q) = %q, want sql", eng, got)
+			}
+			if !isCredentialManagedEngine(eng) {
+				t.Fatalf("isCredentialManagedEngine(%q) = false, want true", eng)
+			}
+			if !isExecutableEngine(eng) {
+				t.Fatalf("isExecutableEngine(%q) = false, want true", eng)
+			}
+
+			normEng := strings.ToLower(eng)
+			target := model.QueryTarget{
+				ResourceID:      9001,
+				ResourceName:    normEng + "-stg-01",
+				DisplayName:     eng + " Staging 01",
+				ResourceType:    model.ResourceTypeDatabaseInstance,
+				EnvironmentTier: model.EnvironmentTierStaging,
+				EnvironmentSlug: "staging",
+				ConnectionContext: model.QueryTargetConnectionContext{
+					Environment: "Staging",
+					Owner:       "DBA",
+					Engine:      normEng,
+					Host:        "127.0.0.1",
+					Port:        3306,
+				},
+			}
+			if !isNonProductionSQLTarget(target) {
+				t.Fatalf("isNonProductionSQLTarget(%q) = false, want true", eng)
+			}
+
+			cred := model.QueryCredentialMetadata{
+				ResourceID:        9001,
+				Engine:            normEng,
+				CredentialRef:     "STG_" + strings.ToUpper(normEng) + "_RO",
+				Enabled:           true,
+				EnvironmentPolicy: model.QueryEnvPolicyNonProdOnly,
+			}
+			completed := completeQueryTarget(target, &cred)
+			if completed.Readiness != model.ReadinessReady || !completed.AvailableActions.Run {
+				t.Fatalf("completeQueryTarget(%q) = readiness=%q run=%v, want ready/true", eng, completed.Readiness, completed.AvailableActions.Run)
+			}
+
+			dsn := "ro:pass@tcp(127.0.0.1:3306)/shop_demo"
+			resolver := &fakeResolver{dsn: dsn}
+			rt := InspectCredentialRuntime(context.Background(), resolver, target, &cred)
+			if rt != model.QueryCredentialRuntimeSecretResolved {
+				t.Fatalf("InspectCredentialRuntime(%q) = %q, want secret_resolved", eng, rt)
+			}
+			withRT := completeQueryTargetWithRuntime(target, &cred, rt)
+			if withRT.Readiness != model.ReadinessReady || !withRT.AvailableActions.Run {
+				t.Fatalf("completeQueryTargetWithRuntime(%q) = readiness=%q run=%v, want ready/true", eng, withRT.Readiness, withRT.AvailableActions.Run)
+			}
+
+			// Data export preflight normalizes MariaDB/Percona into the MySQL family (schema-v72 compatible).
+			access := NewTargetAccessResolver(
+				fakeTargetRepo{targets: []model.QueryTarget{target}},
+				&fakeExecRepo{credentials: map[uint64]model.QueryCredentialMetadata{9001: cred}},
+				resolver,
+			)
+			planner := &stubV1202ExportDisclosurePlanner{}
+			runner := NewDefaultDataExportRunner(access, planner, nil, nil)
+			pre, err := runner.Preflight(context.Background(), DataExportPreflightInput{
+				ActorUserID:      7,
+				TargetResourceID: 9001,
+				DatabaseName:     "shop_demo",
+				Statement:        "SELECT id, email FROM customers LIMIT 10",
+				MaxRows:          100,
+			})
+			if err != nil {
+				t.Fatalf("DataExportRunner.Preflight(%q) failed: %v", eng, err)
+			}
+			if !planner.called {
+				t.Fatalf("expected MySQL disclosure planner called for %q", eng)
+			}
+			if pre.Engine != model.DataExportEngineMySQL {
+				t.Fatalf("Preflight(%q).Engine = %q, want %q", eng, pre.Engine, model.DataExportEngineMySQL)
+			}
+			if len(pre.MaskedColumns) != 1 || pre.MaskedColumns[0] != "email" {
+				t.Fatalf("Preflight(%q).MaskedColumns = %v, want [email]", eng, pre.MaskedColumns)
+			}
+
+			// Execute fails closed when ticket.Engine does not match target's normalized family.
+			_, execErr := runner.Execute(context.Background(), model.DataExportTicket{
+				ID:               1,
+				TargetResourceID: 9001,
+				TargetTier:       model.EnvironmentTierStaging,
+				Engine:           model.DataExportEngineTiDB,
+				DatabaseName:     "shop_demo",
+				Statement:        "SELECT id, email FROM customers LIMIT 10",
+				MaxRows:          100,
+				RequesterUserID:  7,
+			}, time.Now().UTC())
+			if !errors.Is(execErr, ErrQueryNotAllowed) || !strings.Contains(execErr.Error(), "target engine changed") {
+				t.Fatalf("Execute(%q) with mismatched ticket engine err = %v, want ErrQueryNotAllowed", eng, execErr)
+			}
+		})
+	}
+
+	// Engine family helper sanity checks.
+	if fam, ok := normalizeDataExportEngineFamily("tidb"); !ok || fam != model.DataExportEngineTiDB {
+		t.Fatalf("normalizeDataExportEngineFamily(tidb) = (%q, %v)", fam, ok)
+	}
+	if fam, ok := normalizeDataExportEngineFamily("postgresql"); !ok || fam != model.DataExportEnginePostgreSQL {
+		t.Fatalf("normalizeDataExportEngineFamily(postgresql) = (%q, %v)", fam, ok)
+	}
+	if _, ok := normalizeDataExportEngineFamily("redis"); ok {
+		t.Fatal("redis must not be accepted for governed data exports")
 	}
 }

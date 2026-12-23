@@ -904,7 +904,7 @@ func TestV190Wave1_PostgreSQL16_ManagedSQL_And_IMApprovalBlocked(t *testing.T) {
 	// Prove IM one-click approval is UNCONDITIONALLY blocked even for low-risk staging managed_sql!
 	imRepo := mysql.NewIMApprovalRepository(db)
 	imActor := service.AuthenticatedUser{ID: adminID, Role: "admin", AccessMode: model.AccessModeGlobal, AccessScope: model.AccessScope{Unrestricted: true}}
-	_, imErr := imRepo.ProcessIMChangeDecision(ctx, imActor, ch.ID, "approve", "", service.IMApprovalAuditContext{Provider: "feishu"}, time.Now().UTC())
+	_, imErr := imRepo.ProcessIMChangeDecision(ctx, imActor, ch.ID, 0, "approve", "", service.IMApprovalAuditContext{Provider: "feishu"}, time.Now().UTC())
 	if imErr == nil || !strings.Contains(imErr.Error(), "production") {
 		t.Fatalf("expected IM one-click approval blocked for managed_sql even on staging low-risk, got %v", imErr)
 	}

@@ -406,16 +406,7 @@ func scanIncident(ctx context.Context, s alertRowScanner) (model.Incident, error
 	item.EnvironmentTier = nullStringToPtr(envTier)
 	item.OwningTeamSlug = nullStringToPtr(tSlug)
 	item.OwningTeamName = nullStringToPtr(tName)
-	scope, hasScope := model.AccessScopeFromContext(ctx)
-	resourceAllowed := !hasScope || !scope.IsRestricted()
-	if !resourceAllowed && resEnvID.Valid {
-		var ownerVal uint64
-		if resOwnerID.Valid {
-			ownerVal = resOwnerID.V
-		}
-		resourceAllowed = scope.Allows(resEnvID.V, ownerVal)
-	}
-	if resourceAllowed {
+	if liveResourceNameVisible(ctx, resEnvID, resOwnerID) {
 		item.ResourceName = nullStringToPtr(resName)
 		item.ResourceDisplayName = nullStringToPtr(resDisplayName)
 	}
@@ -425,6 +416,23 @@ func scanIncident(ctx context.Context, s alertRowScanner) (model.Incident, error
 	item.CreatedAt = item.CreatedAt.UTC()
 	item.UpdatedAt = item.UpdatedAt.UTC()
 	return item, nil
+}
+
+// liveResourceNameVisible reports whether the caller's live AccessScope allows
+// projecting current resource names joined from the resources table.
+func liveResourceNameVisible(ctx context.Context, resEnvID, resOwnerID sql.Null[uint64]) bool {
+	scope, hasScope := model.AccessScopeFromContext(ctx)
+	if !hasScope || !scope.IsRestricted() {
+		return true
+	}
+	if !resEnvID.Valid {
+		return false
+	}
+	var ownerVal uint64
+	if resOwnerID.Valid {
+		ownerVal = resOwnerID.V
+	}
+	return scope.Allows(resEnvID.V, ownerVal)
 }
 
 func scanTimelineEvent(s alertRowScanner) (model.IncidentTimelineEvent, error) {

@@ -366,6 +366,7 @@ func TestV170Wave1_SQLPrecheck_LiveMySQLReadOnly_AndCriticalApprovalGate(t *test
 		context.Background(),
 		service.AuthenticatedUser{ID: adminID, Role: "admin"},
 		changeB.ID,
+		0,
 		"approve",
 		"",
 		service.IMApprovalAuditContext{
@@ -433,7 +434,7 @@ func TestV170Wave1_SQLPrecheck_LiveMySQLReadOnly_AndCriticalApprovalGate(t *test
 	if _, err := imRepo.ProcessIMChangeDecision(
 		context.Background(),
 		service.AuthenticatedUser{ID: editorRevID, Role: "editor"},
-		changeD.ID, "approve", "",
+		changeD.ID, 0, "approve", "",
 		service.IMApprovalAuditContext{Provider: "slack", CallbackConfigID: 1, ExternalUserIDHash: strings.Repeat("d", 64)},
 		time.Now().UTC(),
 	); !errors.Is(err, service.ErrSelfApprovalForbidden) {
@@ -462,7 +463,7 @@ func TestV170Wave1_SQLPrecheck_LiveMySQLReadOnly_AndCriticalApprovalGate(t *test
 	if _, err := imRepo.ProcessIMChangeDecision(
 		context.Background(),
 		service.AuthenticatedUser{ID: editorRevID, Role: "editor"},
-		changeE.ID, "approve", "",
+		changeE.ID, 0, "approve", "",
 		service.IMApprovalAuditContext{Provider: "slack", CallbackConfigID: 1, ExternalUserIDHash: strings.Repeat("e", 64)},
 		time.Now().UTC(),
 	); !errors.Is(err, service.ErrChangeSQLCriticalAckRequired) {

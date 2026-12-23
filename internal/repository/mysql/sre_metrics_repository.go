@@ -593,6 +593,8 @@ func (r *SREMetricsRepository) queryFleetMetrics(
 	return out, nil
 }
 
+const resourceIDLookupBatchSize = 4000
+
 func loadStructuralRelationsBatch(ctx context.Context, db *sql.DB, ids []uint64) (map[uint64][]model.ResourceRelationView, error) {
 	out := make(map[uint64][]model.ResourceRelationView, len(ids))
 	if len(ids) == 0 {
@@ -602,41 +604,74 @@ func loadStructuralRelationsBatch(ctx context.Context, db *sql.DB, ids []uint64)
 	for _, id := range ids {
 		idSet[id] = struct{}{}
 	}
-	inClause := buildInClause(len(ids))
-	idArgs := uint64Args(ids)
-	queryArgs := make([]any, 0, len(idArgs)*2)
-	queryArgs = append(queryArgs, idArgs...)
-	queryArgs = append(queryArgs, idArgs...)
-
-	rows, err := db.QueryContext(ctx, `
-		select from_resource_id, to_resource_id, relation_type
-		from resource_relations
-		where relation_type in ('member_of', 'runs_on', 'fronts', 'replicates_to')
-		  and (from_resource_id in (`+inClause+`) or to_resource_id in (`+inClause+`))
-	`, queryArgs...)
-	if err != nil {
-		return nil, err
+	type relKey struct {
+		fromID  uint64
+		toID    uint64
+		relType model.RelationType
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var fromID, toID uint64
-		var relType model.RelationType
-		if err := rows.Scan(&fromID, &toID, &relType); err != nil {
-			return nil, err
-		}
-		view := model.ResourceRelationView{
-			FromResourceID: fromID,
-			ToResourceID:   toID,
-			RelationType:   relType,
-		}
-		if _, ok := idSet[fromID]; ok {
-			out[fromID] = append(out[fromID], view)
-		}
-		if toID != fromID {
-			if _, ok := idSet[toID]; ok {
-				out[toID] = append(out[toID], view)
+	seen := make(map[relKey]struct{})
+
+	scanRelRows := func(rows *sql.Rows) error {
+		defer rows.Close()
+		for rows.Next() {
+			var fromID, toID uint64
+			var relType model.RelationType
+			if err := rows.Scan(&fromID, &toID, &relType); err != nil {
+				return err
+			}
+			key := relKey{fromID: fromID, toID: toID, relType: relType}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			view := model.ResourceRelationView{
+				FromResourceID: fromID,
+				ToResourceID:   toID,
+				RelationType:   relType,
+			}
+			if _, ok := idSet[fromID]; ok {
+				out[fromID] = append(out[fromID], view)
+			}
+			if toID != fromID {
+				if _, ok := idSet[toID]; ok {
+					out[toID] = append(out[toID], view)
+				}
 			}
 		}
+		return rows.Err()
 	}
-	return out, rows.Err()
+
+	for start := 0; start < len(ids); start += resourceIDLookupBatchSize {
+		end := min(start+resourceIDLookupBatchSize, len(ids))
+		chunk := ids[start:end]
+		inClause := buildInClause(len(chunk))
+		chunkArgs := uint64Args(chunk)
+
+		fromRows, err := db.QueryContext(ctx, `
+			select from_resource_id, to_resource_id, relation_type
+			from resource_relations
+			where relation_type in ('member_of', 'runs_on', 'fronts', 'replicates_to')
+			  and from_resource_id in (`+inClause+`)
+		`, chunkArgs...)
+		if err != nil {
+			return nil, err
+		}
+		if err := scanRelRows(fromRows); err != nil {
+			return nil, err
+		}
+
+		toRows, err := db.QueryContext(ctx, `
+			select from_resource_id, to_resource_id, relation_type
+			from resource_relations
+			where relation_type in ('member_of', 'runs_on', 'fronts', 'replicates_to')
+			  and to_resource_id in (`+inClause+`)
+		`, chunkArgs...)
+		if err != nil {
+			return nil, err
+		}
+		if err := scanRelRows(toRows); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
