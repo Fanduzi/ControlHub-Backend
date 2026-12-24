@@ -38,6 +38,24 @@ func TestSREToolsEndToEndAndLeastPrivilegeCeiling(t *testing.T) {
 				Links:              []model.IncidentLink{},
 				SuggestedRunbooks:  []model.SuggestedRunbookSummary{},
 			})
+		case r.Method == http.MethodGet && r.URL.Path == "/incidents/11/forensics":
+			_ = json.NewEncoder(w).Encode(model.IncidentForensicsResponse{
+				IncidentID: 11,
+				History:    []model.IncidentForensicsHistoryItem{},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/databases/42/workload":
+			if r.URL.Query().Get("refresh") != "" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"validation_failed","message":"mcp must not request live refresh"}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(model.DBWorkloadAttributionResponse{
+				ResourceID: 42, ResourceName: "Shop Demo MySQL", Engine: "mysql", TargetGeneration: 1,
+				Window: "1h", From: now.Add(-time.Hour), To: now, Op: "write", Metric: "rows_affected",
+				CapabilityStatus: model.DBWorkloadCapAvailable,
+				Series:           []model.DBWorkloadTableSeries{}, ReplicationLagSeries: []model.DBWorkloadReplicationLagPoint{},
+				TimelineMarkers: []model.DBWorkloadTimelineMarker{}, Tables: []model.DBWorkloadTableSummary{}, ReplicationLagCulprits: []model.DBWorkloadLagCulprit{},
+			})
 		case r.Method == http.MethodGet && r.URL.Path == "/resources/42/blast-radius":
 			_ = json.NewEncoder(w).Encode(model.BlastRadiusResponse{
 				RootResourceID:   42,
@@ -112,6 +130,8 @@ func TestSREToolsEndToEndAndLeastPrivilegeCeiling(t *testing.T) {
 	}{
 		{"list_incidents", map[string]any{"status": "triggered", "severity": "p1"}, `"INC-000011"`},
 		{"get_incident", map[string]any{"incidentId": 11}, `"/incidents/11"`},
+		{"get_incident_forensics", map[string]any{"incidentId": 11, "snapshotId": 101}, `"incidentId":11`},
+		{"get_db_workload_attribution", map[string]any{"resourceId": 42, "window": "1h", "op": "write", "metric": "rows_affected", "limit": 10}, `"/databases/42/diagnostics?tab=workload"`},
 		{"get_blast_radius", map[string]any{"resourceId": 42, "depth": 3}, `"rootResourceId":42`},
 		{"list_changes", map[string]any{"status": "approved"}, `"CHG-000021"`},
 		{"get_change", map[string]any{"changeId": 21}, `"/changes/21"`},

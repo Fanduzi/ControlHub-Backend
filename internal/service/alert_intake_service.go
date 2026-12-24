@@ -50,10 +50,13 @@ type IngestAlertTxOutcome struct {
 	Resolved          bool
 	IncidentCreated   bool
 	IncidentUpdated   bool
+	IncidentEscalated bool
 	IncidentMitigated bool
 	IncidentSeverity  string
 	StormCapped       bool
 	IncidentKey       string
+	IncidentID        uint64
+	AlertID           uint64
 }
 
 // AlertIngestRateLimitStore backs multi-replica shared rate limiting for both
@@ -83,14 +86,15 @@ type ActiveMaintenanceWindowReader interface {
 // shared MySQL rate limiting, batched exact CMDB correlation, PagingGate
 // suppression evaluation, incident storm protection, and scoped silence CRUD.
 type AlertIntakeService struct {
-	integrations  *AlertIntegrationService
-	repo          AlertIntakeRepository
-	maintWindows  ActiveMaintenanceWindowReader
-	rateLimiter   AlertIngestRateLimitStore
-	pagingGate    PagingGate
-	clock         Clock
-	onAlertIntake func(provider, result string)
-	onIncident    func(severity, action string)
+	integrations     *AlertIntegrationService
+	repo             AlertIntakeRepository
+	maintWindows     ActiveMaintenanceWindowReader
+	rateLimiter      AlertIngestRateLimitStore
+	pagingGate       PagingGate
+	clock            Clock
+	onAlertIntake    func(provider, result string)
+	onIncident       func(severity, action string)
+	forensicsTrigger func(ForensicsCaptureJob)
 }
 
 // NewAlertIntakeService constructs an AlertIntakeService.
@@ -140,6 +144,16 @@ func (s *AlertIntakeService) WithAlertIntakeObserver(fn func(provider, result st
 func (s *AlertIntakeService) WithIncidentObserver(fn func(severity, action string)) *AlertIntakeService {
 	if s != nil {
 		s.onIncident = fn
+	}
+	return s
+}
+
+// WithForensicsTrigger attaches a non-blocking post-commit auto-forensics hook
+// triggered strictly after IngestAlertTx commits when an incident is created
+// or escalated for a correlated CI resource.
+func (s *AlertIntakeService) WithForensicsTrigger(fn func(ForensicsCaptureJob)) *AlertIntakeService {
+	if s != nil {
+		s.forensicsTrigger = fn
 	}
 	return s
 }
@@ -327,6 +341,29 @@ func (s *AlertIntakeService) Ingest(
 		}
 		if outcome.StormCapped {
 			result.StormCapped++
+		}
+		// Trigger non-blocking alert auto-forensics strictly AFTER IngestAlertTx
+		// has committed when a correlated resource incident was created or escalated.
+		if s.forensicsTrigger != nil && !outcome.StormCapped && corr.ResourceID != nil && *corr.ResourceID > 0 && outcome.IncidentID > 0 {
+			triggerSource := ""
+			if outcome.IncidentCreated {
+				triggerSource = model.ForensicsTriggerAlertCreated
+			} else if outcome.IncidentEscalated {
+				triggerSource = model.ForensicsTriggerAlertEscalated
+			}
+			if triggerSource != "" {
+				var alertIDPtr *uint64
+				if outcome.AlertID > 0 {
+					v := outcome.AlertID
+					alertIDPtr = &v
+				}
+				s.forensicsTrigger(ForensicsCaptureJob{
+					IncidentID:    outcome.IncidentID,
+					AlertID:       alertIDPtr,
+					ResourceID:    *corr.ResourceID,
+					TriggerSource: triggerSource,
+				})
+			}
 		}
 		if outcome.IncidentKey != "" {
 			if _, ok := seenKeys[outcome.IncidentKey]; !ok {

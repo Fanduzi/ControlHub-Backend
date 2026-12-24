@@ -36,19 +36,23 @@ type DBDiagnosticsService struct {
 	remRepo            DBRemediationRepository
 	sweepRepo          DBDiagSweepRepository
 	slowQueryRepo      DBSlowQueryRepository
+	workloadRepo       DBTableWorkloadRepository
 	draftStore         ManagedSQLDraftStore
 	auditRules         SQLAuditRulePolicyResolver
 	stepUp             DBDiagStepUpVerifier
 	metrics            DBDiagMetricsObserver
 	keyring            *credvault.Keyring
 	collector          DBDiagCollector
+	workloadCollector  DBTableWorkloadCollector
 	pgAdvisorCollector DBPGMaintenanceAdvisorCollector
+	forensicsTrigger   func(ForensicsCaptureJob)
 	cfg                config.DBDiagnosticsConfig
 	clock              Clock
 
-	mu             sync.Mutex
-	targetInFlight map[uint64]int
-	totalInFlight  int
+	mu                  sync.Mutex
+	targetInFlight      map[uint64]int
+	totalInFlight       int
+	lastWorkloadRefresh map[uint64]time.Time
 }
 
 // NewDBDiagnosticsService constructs a DBDiagnosticsService.
@@ -66,12 +70,13 @@ func NewDBDiagnosticsService(
 		clock = realSystemClock{}
 	}
 	svc := &DBDiagnosticsService{
-		repo:           repo,
-		keyring:        keyring,
-		collector:      collector,
-		cfg:            cfg,
-		clock:          clock,
-		targetInFlight: make(map[uint64]int),
+		repo:                repo,
+		keyring:             keyring,
+		collector:           collector,
+		cfg:                 cfg,
+		clock:               clock,
+		targetInFlight:      make(map[uint64]int),
+		lastWorkloadRefresh: make(map[uint64]time.Time),
 	}
 	if rr, ok := repo.(DBRemediationRepository); ok {
 		svc.remRepo = rr
@@ -82,7 +87,20 @@ func NewDBDiagnosticsService(
 	if sqr, ok := repo.(DBSlowQueryRepository); ok {
 		svc.slowQueryRepo = sqr
 	}
+	if wr, ok := repo.(DBTableWorkloadRepository); ok {
+		svc.workloadRepo = wr
+	}
 	return svc
+}
+
+// WithForensicsTrigger attaches a non-blocking auto-forensics trigger invoked
+// after UpsertDBDiagAutoIncident creates a new database incident (reusing the
+// already-collected OverviewResult without double-probing the target DB).
+func (s *DBDiagnosticsService) WithForensicsTrigger(fn func(ForensicsCaptureJob)) *DBDiagnosticsService {
+	if s != nil {
+		s.forensicsTrigger = fn
+	}
+	return s
 }
 
 // WithStepUpVerifier attaches the single-use step-up TOTP verifier used by

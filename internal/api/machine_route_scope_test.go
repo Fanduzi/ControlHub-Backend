@@ -271,6 +271,9 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"sre metrics trends stays operator session only", http.MethodGet, "/ops/metrics/sre/trends", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"service token with ops:read rejected on incidents", http.MethodGet, "/incidents", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"service token with ops:read rejected on incident detail", http.MethodGet, "/incidents/1", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"service token with ops:read rejected on incident forensics", http.MethodGet, "/incidents/1/forensics", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"service token with ops:read rejected on incident forensics capture", http.MethodPost, "/incidents/1/forensics/capture", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"service token with ops:read rejected on database workload", http.MethodGet, "/databases/22/workload", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"service token with ops:read rejected on changes", http.MethodGet, "/changes", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"service token with ops:read rejected on governance windows", http.MethodGet, "/governance-windows", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"service token with ops:read rejected on runbooks", http.MethodGet, "/runbooks", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
@@ -435,6 +438,7 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.AlertIntegrationService = &stubAlertIntegrationBoundaryAPI{}
 			server.deps.AlertIntakeService = &stubAlertIntakeBoundaryAPI{}
 			server.deps.IncidentService = &stubIncidentBoundaryAPI{}
+			server.deps.IncidentForensicsService = &stubIncidentForensicsBoundaryAPI{}
 			server.deps.PostmortemDraftService = &stubPostmortemDraftBoundaryAPI{}
 			server.deps.OncallService = &stubOncallBoundaryAPI{}
 			server.deps.EscalationPolicyService = &stubEscalationPolicyBoundaryAPI{}
@@ -463,6 +467,7 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.SchemaDiffService = &stubSchemaDiffBoundaryAPI{}
 			server.deps.DisclosureDiscoveryService = &stubDisclosureDiscoveryBoundaryAPI{}
 			server.deps.DBDiagnosticsService = &stubDBDiagnosticsBoundaryAPI{}
+			server.deps.IncidentForensicsService = &stubIncidentForensicsBoundaryAPI{}
 			server.deps.DBExecCredentialService = &stubDBExecCredentialBoundaryAPI{}
 			server.deps.DBDDLRunnerService = &stubDBDDLRunnerBoundaryAPI{}
 			server.deps.SQLExecPlanService = &stubSQLExecPlanBoundaryAPI{}
@@ -622,6 +627,7 @@ func TestPersonalSRERouteScopeBudgetAndMFAMatrix(t *testing.T) {
 		server.deps.MachineCredentialService = machine
 		server.deps.PersonalQueryBudget = budget
 		server.deps.IncidentService = &stubIncidentBoundaryAPI{}
+		server.deps.IncidentForensicsService = &stubIncidentForensicsBoundaryAPI{}
 		server.deps.PostmortemDraftService = &stubPostmortemDraftBoundaryAPI{}
 		server.deps.BlastRadiusService = &stubBlastRadiusBoundaryAPI{}
 		server.deps.GovernanceWindowService = &stubGovernanceWindowBoundaryAPI{}
@@ -653,6 +659,8 @@ func TestPersonalSRERouteScopeBudgetAndMFAMatrix(t *testing.T) {
 	}{
 		{"list incidents", http.MethodGet, "/incidents", "", model.MachineScopeOpsRead, http.StatusOK},
 		{"get incident (zero HTTP 500)", http.MethodGet, "/incidents/1", "", model.MachineScopeOpsRead, http.StatusOK},
+		{"get incident forensics", http.MethodGet, "/incidents/1/forensics", "", model.MachineScopeOpsRead, http.StatusOK},
+		{"get database workload", http.MethodGet, "/databases/22/workload", "", model.MachineScopeOpsRead, http.StatusOK},
 		{"get blast radius", http.MethodGet, "/resources/1/blast-radius", "", model.MachineScopeRelationsRead, http.StatusOK},
 		{"list changes", http.MethodGet, "/changes", "", model.MachineScopeOpsRead, http.StatusOK},
 		{"get change", http.MethodGet, "/changes/1", "", model.MachineScopeOpsRead, http.StatusOK},
@@ -759,6 +767,7 @@ func TestPersonalSRERouteScopeBudgetAndMFAMatrix(t *testing.T) {
 		{http.MethodDelete, "/admin/db-diagnostic-targets/1", model.MachineScopeOpsRead},
 		{http.MethodGet, "/databases/22/diagnostics/overview", model.MachineScopeOpsRead},
 		{http.MethodGet, "/databases/22/diagnostics/history", model.MachineScopeOpsRead},
+		{http.MethodPost, "/incidents/1/forensics/capture", model.MachineScopeOpsRead},
 		{http.MethodGet, "/databases/22/slow-queries/top", model.MachineScopeOpsRead},
 		{http.MethodGet, "/databases/22/slow-queries/trends", model.MachineScopeOpsRead},
 		{http.MethodPost, "/databases/22/slow-queries/draft-index-change", model.MachineScopeSQLChangeDraft},

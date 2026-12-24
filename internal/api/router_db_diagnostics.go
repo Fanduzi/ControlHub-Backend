@@ -3,6 +3,7 @@ package api
 import (
 	"github.com/go-chi/chi/v5"
 
+	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/service"
 )
 
@@ -49,4 +50,9 @@ func registerDBDiagnosticsRoutes(
 		r.Get("/databases/{id}/remediations", handleListDatabaseRemediations(deps.DBDiagnosticsService))
 		r.Post("/databases/{id}/remediations", handleCreateDatabaseRemediation(deps.DBDiagnosticsService))
 	})
+
+	// Cross-engine table workload attribution accepts fresh Operator Session OR
+	// personally owned ops:read Machine Credential (persisted snapshots only on tokens).
+	opsRead := requireUserOrPersonalCredential(deps.MachineCredentialService, model.MachineScopeOpsRead, fresh)
+	router.With(opsRead).Get("/databases/{id}/workload", handleGetDatabaseWorkload(deps.DBDiagnosticsService, deps.PersonalQueryBudget))
 }

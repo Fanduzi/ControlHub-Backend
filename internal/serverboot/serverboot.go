@@ -77,6 +77,9 @@ type Parts struct {
 	UserMFAService *service.UserMFAService
 	// DBDiagnosticsService exposes the concrete database diagnostics & remediation service.
 	DBDiagnosticsService *service.DBDiagnosticsService
+	// IncidentForensicsService owns the bounded async alert auto-forensics worker pool.
+	// Drained cleanly by Close() before OutboxWorker, WebhookDispatcher, TargetPools, and VaultKeyring.
+	IncidentForensicsService *service.IncidentForensicsService
 	// SQLExecService exposes the concrete managed SQL execution & rollback service.
 	SQLExecService *service.SQLExecService
 	// DBDDLRunnerService exposes the concrete pull-mode DDL runner management & protocol service.
@@ -119,6 +122,9 @@ func (p Parts) Close() {
 	}
 	if p.EscalationTicker != nil {
 		p.EscalationTicker.Close()
+	}
+	if p.IncidentForensicsService != nil {
+		p.IncidentForensicsService.Close()
 	}
 	if p.OutboxWorker != nil {
 		p.OutboxWorker.Close()
@@ -417,9 +423,9 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		resourceRepo.WithDiscoveryRunObserver(metricsRegistry.RecordDiscoveryRun)
 	}
 
+	dbDiagRepo := mysql.NewDBDiagnosticsRepository(db)
 	var dbDiagnosticsSvc *service.DBDiagnosticsService
 	if credKeyring != nil {
-		dbDiagRepo := mysql.NewDBDiagnosticsRepository(db)
 		dbDiagnosticsSvc = service.NewDBDiagnosticsService(
 			dbDiagRepo,
 			credKeyring,
@@ -429,6 +435,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		).WithRemediationRepo(dbDiagRepo).
 			WithSweepRepo(dbDiagRepo).
 			WithSlowQueryRepo(dbDiagRepo).
+			WithTableWorkloadRepo(dbDiagRepo).
 			WithDraftStore(mysql.NewChangeRequestRepository(db))
 		if userMFASvc != nil {
 			dbDiagnosticsSvc.WithStepUpVerifier(userMFASvc)
@@ -441,7 +448,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	ops := buildOpsSubsystems(
 		db, cfg, replicaID, cpStore, resourceRepo, relationRepo, topology,
 		deploymentRepo, userRepo, credKeyring, webhookRepo, webhookDispatcher,
-		dbDiagnosticsSvc, metricsRegistry,
+		dbDiagRepo, dbDiagnosticsSvc, metricsRegistry,
 	)
 
 	var kmsSecuritySvc *service.KMSSecurityService
@@ -564,6 +571,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			AlertIntegrationService:        ops.alertIntegrationSvc,
 			AlertIntakeService:             ops.alertIntakeSvc,
 			IncidentService:                ops.incidentSvc,
+			IncidentForensicsService:       ops.incidentForensicsSvc,
 			PostmortemDraftService:         ops.postmortemDraftSvc,
 			OncallService:                  ops.oncallSvc,
 			EscalationPolicyService:        ops.escalationPolicySvc,
@@ -642,27 +650,28 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 				Clock: time.Now,
 			},
 		}, Parts{
-			MachinePrincipals:     machinePrincipalSvc,
-			QueryExecutionService: queryExecutionSvc,
-			QueryTargetService:    queryTargetSvc,
-			QueryExecutions:       queryExecutionRepo,
-			TargetPools:           targetPools,
-			ControlPlaneStore:     cpStore,
-			AuditGroupCommitter:   auditCommitter,
-			BuiltinScheduler:      ops.builtinScheduler,
-			EscalationTicker:      ops.escalationTicker,
-			OutboxWorker:          ops.outboxWorker,
-			WebhookDispatcher:     webhookDispatcher,
-			ActiveQueryRegistry:   queryExecutionSvc.ActiveQueryRegistry(),
-			LoginRateLimiter:      loginRateLimiter,
-			UserMFAService:        userMFASvc,
-			DBDiagnosticsService:  dbDiagnosticsSvc,
-			SQLExecService:        sqlExec.execSvc,
-			DBDDLRunnerService:    sqlExec.runnerSvc,
-			SQLExecWorker:         sqlExec.worker,
-			DataExportWorker:      dataExportWorker,
-			CHPreview:             preview,
-			VaultKeyring:          credKeyring,
+			MachinePrincipals:        machinePrincipalSvc,
+			QueryExecutionService:    queryExecutionSvc,
+			QueryTargetService:       queryTargetSvc,
+			QueryExecutions:          queryExecutionRepo,
+			TargetPools:              targetPools,
+			ControlPlaneStore:        cpStore,
+			AuditGroupCommitter:      auditCommitter,
+			BuiltinScheduler:         ops.builtinScheduler,
+			EscalationTicker:         ops.escalationTicker,
+			OutboxWorker:             ops.outboxWorker,
+			WebhookDispatcher:        webhookDispatcher,
+			ActiveQueryRegistry:      queryExecutionSvc.ActiveQueryRegistry(),
+			LoginRateLimiter:         loginRateLimiter,
+			UserMFAService:           userMFASvc,
+			DBDiagnosticsService:     dbDiagnosticsSvc,
+			IncidentForensicsService: ops.incidentForensicsSvc,
+			SQLExecService:           sqlExec.execSvc,
+			DBDDLRunnerService:       sqlExec.runnerSvc,
+			SQLExecWorker:            sqlExec.worker,
+			DataExportWorker:         dataExportWorker,
+			CHPreview:                preview,
+			VaultKeyring:             credKeyring,
 		}
 }
 

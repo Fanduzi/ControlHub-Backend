@@ -361,6 +361,8 @@ func (s *DBDiagnosticsService) sweepOneTarget(
 				summary.PersistErrors++
 			}
 		}
+		// Bounded best-effort table workload collection (never slows or breaks overview sweep).
+		s.collectSweepTableWorkload(ctx, state, dsn, pin, probeDeadline)
 	}
 	s.recordPollMetric(state.Target.Engine, ov.Status, elapsed)
 	summary.Probed++
@@ -378,13 +380,24 @@ func (s *DBDiagnosticsService) sweepOneTarget(
 	}
 	signals := evaluateCriticalIncidentSignals(state, ov, snapRes.DeadlockDelta)
 	for _, sig := range signals {
-		_, created, incErr := s.sweepRepo.UpsertDBDiagAutoIncident(ctx, sig, now)
+		incID, created, incErr := s.sweepRepo.UpsertDBDiagAutoIncident(ctx, sig, now)
 		if incErr != nil {
 			summary.IncidentErrors++
 			continue
 		}
 		if created {
 			summary.IncidentsCreated++
+			if s.forensicsTrigger != nil && incID > 0 {
+				ovCopy := ov
+				stateCopy := *state
+				s.forensicsTrigger(ForensicsCaptureJob{
+					IncidentID:           incID,
+					ResourceID:           state.Target.ResourceID,
+					TriggerSource:        model.ForensicsTriggerDBDiagAutoIncident,
+					PreCollectedOverview: &ovCopy,
+					PreCollectedTarget:   &stateCopy,
+				})
+			}
 		}
 	}
 }

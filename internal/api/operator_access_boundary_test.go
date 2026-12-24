@@ -57,6 +57,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	deps.AlertIntegrationService = &stubAlertIntegrationBoundaryAPI{}
 	deps.AlertIntakeService = &stubAlertIntakeBoundaryAPI{}
 	deps.IncidentService = &stubIncidentBoundaryAPI{}
+	deps.IncidentForensicsService = &stubIncidentForensicsBoundaryAPI{}
 	deps.PostmortemDraftService = &stubPostmortemDraftBoundaryAPI{}
 	deps.OncallService = &stubOncallBoundaryAPI{}
 	deps.EscalationPolicyService = &stubEscalationPolicyBoundaryAPI{}
@@ -332,6 +333,7 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 	deps.AlertIntegrationService = &stubAlertIntegrationBoundaryAPI{}
 	deps.AlertIntakeService = &stubAlertIntakeBoundaryAPI{}
 	deps.IncidentService = &stubIncidentBoundaryAPI{}
+	deps.IncidentForensicsService = &stubIncidentForensicsBoundaryAPI{}
 	deps.PostmortemDraftService = &stubPostmortemDraftBoundaryAPI{}
 	deps.OncallService = &stubOncallBoundaryAPI{}
 	deps.EscalationPolicyService = &stubEscalationPolicyBoundaryAPI{}
@@ -408,6 +410,7 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 		{http.MethodGet, "/alert-silences", ""},
 		{http.MethodGet, "/incidents", ""},
 		{http.MethodGet, "/incidents/1", ""},
+		{http.MethodGet, "/incidents/1/forensics", ""},
 		{http.MethodGet, "/oncall/schedules", ""},
 		{http.MethodGet, "/oncall/schedules/1", ""},
 		{http.MethodGet, "/oncall/schedules/1/current", ""},
@@ -451,6 +454,7 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 		{http.MethodGet, "/query/team-snippets/1", ""},
 		{http.MethodGet, "/databases/22/diagnostics/overview", ""},
 		{http.MethodGet, "/databases/22/diagnostics/history", ""},
+		{http.MethodGet, "/databases/22/workload", ""},
 		{http.MethodGet, "/databases/22/pg-maintenance-advisor", ""},
 		{http.MethodPost, "/query-targets/22/execute", `{"statement":"select 1 as value","maxRows":100}`},
 		{http.MethodPost, "/query-access-requests", `{"kind":"target_access","targetResourceId":22,"reason":"viewer read access","requestedDurationMinutes":60}`},
@@ -497,6 +501,7 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 		{http.MethodPost, "/incidents/1/notes", `{"message":"viewer note"}`},
 		{http.MethodPut, "/incidents/1/postmortem", `{"summary":"viewer summary"}`},
 		{http.MethodPost, "/incidents/1/link-investigation", `{"investigationRunId":1}`},
+		{http.MethodPost, "/incidents/1/forensics/capture", `{}`},
 		{http.MethodPost, "/oncall/schedules", `{"teamId":1,"name":"Viewer Schedule","timezone":"UTC","rotationStartDate":"2026-06-01","handoffTime":"09:00","shiftLengthDays":7,"memberUserIds":[7]}`},
 		{http.MethodPatch, "/oncall/schedules/1", `{"name":"Viewer Update"}`},
 		{http.MethodDelete, "/oncall/schedules/1", ""},
@@ -772,6 +777,8 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"version":1,"name":"Boundary Probe Schedule Updated"}`
 	case "POST /incidents/{id}/link-investigation":
 		return `{"investigationRunId":1}`
+	case "POST /incidents/{id}/forensics/capture":
+		return `{}`
 	case "POST /oncall/schedules":
 		return `{"teamId":1,"name":"Primary DBA","timezone":"UTC","rotationStartDate":"2026-06-01","handoffTime":"09:00","shiftLengthDays":7,"memberUserIds":[7]}`
 	case "PATCH /oncall/schedules/{id}":
@@ -1959,6 +1966,44 @@ func (*stubDBDiagnosticsBoundaryAPI) GetOverview(_ context.Context, _ service.Au
 func (*stubDBDiagnosticsBoundaryAPI) GetHistory(_ context.Context, _ service.AuthenticatedUser, resourceID uint64, page, pageSize int) (model.DBDiagHistoryResponse, error) {
 	p, ps := model.NormalizePagination(page, pageSize)
 	return model.DBDiagHistoryResponse{ResourceID: resourceID, TargetGeneration: 1, Items: []model.DBDiagSnapshotRecord{}, PageInfo: model.NewPageInfo(p, ps, 0)}, nil
+}
+func (*stubDBDiagnosticsBoundaryAPI) GetWorkloadAttribution(_ context.Context, _ *service.AuthenticatedUser, resourceID uint64, q model.DBWorkloadQuery) (model.DBWorkloadAttributionResponse, error) {
+	now := time.Date(2026, 12, 24, 1, 0, 0, 0, time.UTC)
+	return model.DBWorkloadAttributionResponse{
+		ResourceID: resourceID, ResourceName: "orders-mysql", Engine: model.DBDiagEngineMySQL, TargetGeneration: 1,
+		Window: model.DBWorkloadWindow1h, From: now.Add(-time.Hour), To: now, Op: model.DBWorkloadOpAll, Metric: model.DBWorkloadMetricRowsAffected,
+		CapabilityStatus:  model.DBWorkloadCapAvailable,
+		BinlogIntegration: model.DBWorkloadBinlogIntegration{Configured: false, RecommendedFrom: now.Add(-time.Hour), RecommendedTo: now},
+		Series:            []model.DBWorkloadTableSeries{}, ReplicationLagSeries: []model.DBWorkloadReplicationLagPoint{},
+		TimelineMarkers: []model.DBWorkloadTimelineMarker{}, Tables: []model.DBWorkloadTableSummary{}, ReplicationLagCulprits: []model.DBWorkloadLagCulprit{},
+	}, nil
+}
+
+type stubIncidentForensicsBoundaryAPI struct{}
+
+func (*stubIncidentForensicsBoundaryAPI) GetIncidentForensics(_ context.Context, _ *service.AuthenticatedUser, incidentID uint64, _ *uint64) (model.IncidentForensicsResponse, error) {
+	return model.IncidentForensicsResponse{
+		IncidentID: incidentID,
+		History:    []model.IncidentForensicsHistoryItem{},
+	}, nil
+}
+func (*stubIncidentForensicsBoundaryAPI) CaptureManual(_ context.Context, _ service.AuthenticatedUser, incidentID uint64) (model.IncidentForensicsCaptureResponse, error) {
+	now := time.Date(2026, 12, 24, 1, 0, 0, 0, time.UTC)
+	return model.IncidentForensicsCaptureResponse{
+		Snapshot: model.IncidentForensicsSnapshot{
+			ID: 101, IncidentID: incidentID, Engine: model.DBDiagEngineMySQL,
+			TriggerSource: model.ForensicsTriggerManual, CaptureStatus: model.ForensicsStatusSucceeded,
+			CapturedAt: now, RCAConclusions: []model.ForensicsRCAConclusion{},
+			Snapshot: model.ForensicsSnapshotPayload{
+				OverviewStatus: model.DBDiagStatusHealthy,
+				SessionStates:  []model.ForensicsSessionStateItem{}, RootBlockers: []model.ForensicsRootBlocker{},
+				LongTransactions: []model.ForensicsLongTransaction{}, WriteStormTables: []model.ForensicsWriteStormTable{},
+				CorrelatedChanges: []model.ForensicsCorrelatedChange{},
+			},
+		},
+		ReusedExisting:       false,
+		CooldownRemainingSec: 90,
+	}, nil
 }
 func (*stubDBDiagnosticsBoundaryAPI) GetSlowQueriesTop(_ context.Context, _ service.AuthenticatedUser, resourceID uint64, sortBy, schemaFilter string, limit int, _ bool) (model.DBSlowQueryTopResponse, error) {
 	if sortBy == "" {

@@ -151,7 +151,7 @@ func TestAgentBridgeInstallerEndpointsAndOriginInjectionDefense(t *testing.T) {
 	server := NewTestServer()
 	server.deps.AuthService = newMiddlewareAuthService("test-secret")
 	server.deps.AgentBridgeInstall = AgentBridgeInstallConfig{
-		Version: "v1.20.2",
+		Version: "v1.21.0",
 		BinDir:  binDir,
 	}
 	router := NewRouter(server.deps)
@@ -169,7 +169,7 @@ func TestAgentBridgeInstallerEndpointsAndOriginInjectionDefense(t *testing.T) {
 	if err := json.Unmarshal(infoRec.Body.Bytes(), &info); err != nil {
 		t.Fatalf("decode install-info: %v", err)
 	}
-	if info.Version != "v1.20.2" || info.DefaultListenAddr != "127.0.0.1:4318" || info.GitHubReleaseBaseURL != "https://github.com/Fanduzi/ControlHub-Backend/releases/download" || info.InstallScriptPath != "/agent-bridge/install.sh" || info.InstallPs1Path != "/agent-bridge/install.ps1" {
+	if info.Version != "v1.21.0" || info.DefaultListenAddr != "127.0.0.1:4318" || info.GitHubReleaseBaseURL != "https://github.com/Fanduzi/ControlHub-Backend/releases/download" || info.InstallScriptPath != "/agent-bridge/install.sh" || info.InstallPs1Path != "/agent-bridge/install.ps1" {
 		t.Fatalf("unexpected install-info: %+v", info)
 	}
 	if len(info.HostedPlatforms) != 1 || info.HostedPlatforms[0] != "darwin/arm64" {
@@ -189,7 +189,7 @@ func TestAgentBridgeInstallerEndpointsAndOriginInjectionDefense(t *testing.T) {
 	script := shRec.Body.String()
 	for _, needle := range []string{
 		"ORIGIN='https://console.example.com:8443'",
-		"VERSION='v1.20.2'",
+		"VERSION='v1.21.0'",
 		"GITHUB_RELEASE_BASE_URL='https://github.com/Fanduzi/ControlHub-Backend/releases/download'",
 		"MCP_DIRECT_URL=\"${ORIGIN}/agent-bridge/binary/${OS}/${ARCH}?component=mcp\"",
 		"ARCHIVE_URL=\"${GITHUB_RELEASE_BASE_URL}/${VERSION}/controlhub_${VERSION}_${OS}_${ARCH}.tar.gz\"",
@@ -438,7 +438,7 @@ func TestAgentBridgeShellInstallerStagingAndFailureSafety(t *testing.T) {
 
 	server := NewTestServer()
 	server.deps.AgentBridgeInstall = AgentBridgeInstallConfig{
-		Version:              "v1.20.2",
+		Version:              "v1.21.0",
 		GitHubReleaseBaseURL: "https://releases.test.local/download",
 		DefaultListenAddr:    "127.0.0.1:4318",
 	}
