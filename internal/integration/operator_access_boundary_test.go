@@ -678,6 +678,8 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"resourceId":22,"engine":"mysql","diagCredentialId":1}`
 	case "PUT /admin/db-diagnostic-targets/{id}":
 		return `{"enabled":true}`
+	case "PUT /admin/db-health-scoring-policies/{scopeKey}":
+		return `{"weights":{"schemaDesign":20,"indexHygiene":20,"storageBloat":20,"capacityRunway":20,"runtimeStability":20},"thresholds":{"largeTableGib":50,"bloatPctWarn":20,"bloatPctCrit":40,"autoIncPctWarn":70,"autoIncPctCrit":85,"unusedIndexMinMib":10,"capacityTargetGib":100,"runwayDaysWarn":60,"runwayDaysCrit":14}}`
 	case "POST /databases/{id}/remediations":
 		return `{"actionKind":"mysql_kill_query","observationHandle":"opaque-handle","reason":"clear runaway reporting lock","idempotencyKey":"idem-boundary-1"}`
 	case "POST /databases/{id}/slow-queries/draft-index-change":
@@ -1062,7 +1064,7 @@ type boundaryOnboardingSummaryStub struct{}
 
 func (*boundaryOnboardingSummaryStub) GetSummary(context.Context) (model.OnboardingSummaryResponse, error) {
 	return model.OnboardingSummaryResponse{
-		ServerVersion:   "v1.21.0",
+		ServerVersion:   "v1.22.0",
 		EnvironmentMode: model.EnvironmentModeProduction,
 	}, nil
 }
@@ -1843,6 +1845,54 @@ func (*boundaryDBDiagnosticsStub) GetWorkloadAttribution(_ context.Context, _ *s
 		Tables:                 []model.DBWorkloadTableSummary{},
 		ReplicationLagCulprits: []model.DBWorkloadLagCulprit{},
 	}, nil
+}
+func (*boundaryDBDiagnosticsStub) GetFleetHealthSummary(_ context.Context, _ *service.AuthenticatedUser, _ *uint64, _ string) (model.DBFleetHealthSummaryResponse, error) {
+	return model.DBFleetHealthSummaryResponse{
+		GeneratedAt: time.Now().UTC(),
+		Items:       []model.DBFleetHealthSummaryItem{},
+	}, nil
+}
+func (*boundaryDBDiagnosticsStub) GetHealthProfile(_ context.Context, _ *service.AuthenticatedUser, resourceID uint64, _ bool) (model.DBHealthProfileResponse, error) {
+	now := time.Now().UTC()
+	score := 88
+	resp := model.DBHealthProfileResponse{
+		ResourceID: resourceID, ResourceName: "orders-mysql", Engine: model.DBDiagEngineMySQL, TargetGeneration: 1,
+		CapturedAt: &now, CapabilityStatus: model.DBHealthCapAvailable, OverallScore: &score, Grade: model.DBHealthGradeB,
+		PolicyScopeKey: model.DBHealthPolicyScopeDefault, PolicyVersion: 1,
+		CapacityForecast: model.DBHealthCapacityForecast{Status: model.DBHealthCheckUnavailable},
+		WorkloadProfile:  model.DBHealthWorkloadProfile{Status: model.DBHealthCheckUnavailable},
+	}
+	model.NormalizeDBHealthProfileResponse(&resp)
+	return resp, nil
+}
+func (*boundaryDBDiagnosticsStub) GetTableLifecycle(_ context.Context, _ *service.AuthenticatedUser, resourceID uint64, q model.DBTableLifecycleQuery) (model.DBTableLifecycleResponse, error) {
+	resp := model.DBTableLifecycleResponse{
+		ResourceID: resourceID, ResourceName: "orders-mysql", Engine: model.DBDiagEngineMySQL, TargetGeneration: 1,
+		DatabaseName: q.Database, TableName: q.Table, Days: q.Days, CapabilityStatus: model.DBHealthCapAvailable,
+	}
+	model.NormalizeDBTableLifecycleResponse(&resp)
+	return resp, nil
+}
+func (*boundaryDBDiagnosticsStub) ListHealthScoringPolicies(_ context.Context, _ service.AuthenticatedUser) (model.DBHealthScoringPolicyListResponse, error) {
+	return model.DBHealthScoringPolicyListResponse{
+		Items: []model.DBHealthScoringPolicy{},
+		BuiltInDefault: model.DBHealthScoringPolicyTemplate{
+			ScopeKey:   model.DBHealthPolicyScopeDefault,
+			Weights:    model.DefaultDBHealthScoringWeights(),
+			Thresholds: model.DefaultDBHealthScoringThresholds(),
+		},
+	}, nil
+}
+func (*boundaryDBDiagnosticsStub) UpsertHealthScoringPolicy(_ context.Context, actor service.AuthenticatedUser, scopeKey string, req model.DBHealthScoringPolicyUpsertRequest) (model.DBHealthScoringPolicy, error) {
+	now := time.Now().UTC()
+	uid := actor.ID
+	return model.DBHealthScoringPolicy{
+		ID: 1, ScopeKey: scopeKey, Weights: req.Weights, Thresholds: req.Thresholds,
+		UpdatedByUserID: &uid, Version: 1, CreatedAt: now, UpdatedAt: now,
+	}, nil
+}
+func (*boundaryDBDiagnosticsStub) DeleteHealthScoringPolicy(_ context.Context, _ service.AuthenticatedUser, _ string) error {
+	return nil
 }
 
 type boundaryIncidentForensicsStub struct{}

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ControlHub API
-  version: 1.21.0
+  version: 1.22.0
   description: >
     The Operator Access Boundary requires a Backend Bearer Credential for all
     operational APIs. Authenticated editors can read Inventory and use governed
@@ -17898,6 +17898,394 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /admin/db-health-scoring-policies:
+    get:
+      operationId: listDBHealthScoringPolicies
+      summary: List admin-governed database health profile scoring policies
+      description: >
+        Lists all configured per-scope database health profile scoring weights and
+        thresholds along with the built-in default template. Strictly fresh global
+        administrator Operator Session only (machine credentials rejected with 403
+        machine_scope_denied).
+      tags: [Database Diagnostics]
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Configured scoring policies and built-in default template
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBHealthScoringPolicyListResponse"
+        "401":
+          description: Missing or invalid bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global administrator role required or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/db-health-scoring-policies/{scopeKey}:
+    put:
+      operationId: upsertDBHealthScoringPolicy
+      summary: Create or update a scoped database health scoring policy
+      description: >
+        Upserts weights (must sum strictly to 100) and thresholds for one closed
+        policy scopeKey (default, tier:*, or engine:*) with optional optimistic
+        expectedVersion locking and audited db_health_scoring_policy.updated event.
+        Strictly fresh global administrator Operator Session only.
+      tags: [Database Diagnostics]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: scopeKey
+          in: path
+          required: true
+          schema:
+            $ref: "#/components/schemas/DBHealthPolicyScopeKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DBHealthScoringPolicyUpsertRequest"
+      responses:
+        "200":
+          description: Saved scoring policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBHealthScoringPolicy"
+        "400":
+          description: Validation failed (invalid scopeKey, weights sum != 100, or out-of-range thresholds)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global administrator role required or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Optimistic expectedVersion conflict
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      operationId: deleteDBHealthScoringPolicy
+      summary: Delete a custom database health scoring policy
+      description: >
+        Removes a custom scoring policy row, reverting that scope to default/built-in
+        defaults, and records an audited db_health_scoring_policy.deleted event.
+        Deleting an uncustomized default scope returns 400 validation_failed.
+        Strictly fresh global administrator Operator Session only.
+      tags: [Database Diagnostics]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: scopeKey
+          in: path
+          required: true
+          schema:
+            $ref: "#/components/schemas/DBHealthPolicyScopeKey"
+      responses:
+        "204":
+          description: Custom scoring policy removed
+        "400":
+          description: Invalid scopeKey or uncustomized default scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global administrator role required or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Custom scoring policy not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /databases/health-summary:
+    get:
+      operationId: getDatabasesHealthSummary
+      summary: Read batched fleet database health scores and grade posture counts
+      description: >
+        Returns fleet-wide grade counts and per-target latest persisted health profile
+        scores, 24h deltas, finding counts, and capacity runway in a single scoped
+        query (zero N+1 queries). Accepts fresh Operator Session or personally owned
+        ops:read Machine Credential under PersonalQueryBudget. Enforces live AccessScope
+        and excludes production targets when production MFA policy requires enrollment.
+      tags: [Database Diagnostics]
+      security:
+        - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: ops:read
+      parameters:
+        - name: environmentId
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - name: grade
+          in: query
+          required: false
+          schema:
+            $ref: "#/components/schemas/DBHealthGrade"
+      responses:
+        "200":
+          description: Batched scoped database fleet health summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBFleetHealthSummaryResponse"
+        "400":
+          description: Invalid query parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Machine scope denied or MFA enrollment required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Personal query budget exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Personal budget backend unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /databases/{id}/health-profile:
+    get:
+      operationId: getDatabaseHealthProfile
+      summary: Read cross-engine database health profile, score, findings, capacity forecast & diurnal workload
+      description: >
+        Returns the latest persisted cross-engine database health profile (0-100
+        weighted score, A-F/unknown grade, 5 scored dimensions, honest per-check
+        availability matrix, zero-PII findings with parameterized internal actionHints,
+        linear-regression capacity forecast, 24h hot/cold & UTC diurnal workload
+        profile, and score history). Accepts fresh Operator Session (with optional
+        15s-throttled refresh=true) or personally owned ops:read Machine Credential
+        (strictly persisted snapshots only, never triggers live probes). Enforces live
+        AccessScope 404 isolation and fail-closed production MFA.
+      tags: [Database Diagnostics]
+      security:
+        - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: ops:read
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - name: refresh
+          in: query
+          required: false
+          description: When true under a fresh Operator Session, captures a throttled live health profile snapshot before returning (ignored on personal machine tokens).
+          schema:
+            type: boolean
+            default: false
+      responses:
+        "200":
+          description: Database health profile snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBHealthProfileResponse"
+        "400":
+          description: Invalid path or query parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Production MFA required or machine scope denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Target resource not found or outside caller live AccessScope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Target endpoint drifted during live refresh
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Refresh rate-limited or personal query budget exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Target unreachable during refresh or budget backend unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /databases/{id}/tables/lifecycle:
+    get:
+      operationId: getDatabaseTableLifecycle
+      summary: Read single-table full lifecycle timeline, DDL diffs, size curve & upstream blast radius
+      description: >
+        Aggregates one database table's storage & row curve, noise-filtered canonical
+        CREATE TABLE DDL version history with adjacent unified diffs, chronologically
+        ordered scoped SQL changes, progressive SQL rollouts, managed SQL/maintenance
+        executions, column disclosure policy audits (zero PII plaintext), and upstream
+        impacted services via BlastRadiusService (depth 3) with redacted stubs for
+        out-of-scope services. Accepts fresh Operator Session (with optional throttled
+        refresh=true) or personally owned ops:read Machine Credential (persisted only).
+      tags: [Database Diagnostics]
+      security:
+        - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: ops:read
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - name: database
+          in: query
+          required: false
+          description: Optional physical database or PostgreSQL schema name
+          schema:
+            type: string
+            maxLength: 128
+        - name: table
+          in: query
+          required: true
+          description: Exact table name to inspect
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+        - name: days
+          in: query
+          required: false
+          description: Lookback window in days (1-90; default 30)
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 90
+            default: 30
+        - name: eventType
+          in: query
+          required: false
+          description: Optional single or comma-separated lifecycle eventType filter
+          schema:
+            type: string
+        - name: refresh
+          in: query
+          required: false
+          description: When true under a fresh Operator Session, captures a throttled single-table size and normalized DDL snapshot (ignored on personal tokens).
+          schema:
+            type: boolean
+            default: false
+      responses:
+        "200":
+          description: Single-table full lifecycle timeline
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBTableLifecycleResponse"
+        "400":
+          description: Missing table or invalid query parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Production MFA required or machine scope denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Target resource not found or outside caller live AccessScope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Target endpoint drifted during live refresh
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Refresh rate-limited or personal query budget exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Target unreachable during refresh or budget backend unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /databases/{id}/workload:
     get:
       operationId: getDatabaseWorkloadAttribution
@@ -32401,6 +32789,16 @@ components:
         openIncidentsCount:
           type: integer
           minimum: 0
+        healthProfileSummary:
+          $ref: "#/components/schemas/DBHealthDigestProfileSummary"
+        topScoreDrops:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBHealthDigestScoreDrop"
+        topCapacityRisks:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBHealthDigestCapacityRisk"
         markdownPreview:
           type: string
     ScheduledJob:
@@ -40678,3 +41076,642 @@ components:
           $ref: "#/components/schemas/IncidentForensicsSnapshot"
         reusedExisting: {type: boolean}
         cooldownRemainingSec: {type: integer, minimum: 0}
+    DBHealthPolicyScopeKey:
+      type: string
+      enum:
+        - default
+        - tier:production
+        - tier:staging
+        - tier:development
+        - tier:test
+        - engine:mysql
+        - engine:tidb
+        - engine:postgresql
+    DBHealthGrade:
+      type: string
+      enum: [A, B, C, D, F, unknown]
+    DBHealthCapabilityStatus:
+      type: string
+      enum: [available, partial, unavailable, permission_denied, unconfigured, drift, unsupported]
+    DBHealthDimensionKey:
+      type: string
+      enum: [schema_design, index_hygiene, storage_bloat, capacity_runway, runtime_stability]
+    DBHealthCheckStatusValue:
+      type: string
+      enum: [available, partial, unavailable, permission_denied, unsupported]
+    DBHealthFindingCode:
+      type: string
+      enum:
+        - missing_primary_key
+        - large_table
+        - table_bloat_fragmentation
+        - unused_index
+        - redundant_index
+        - auto_increment_saturation
+        - pg_xid_wraparound
+        - tidb_stale_stats
+        - tidb_mvcc_or_region_skew
+        - capacity_runway_risk
+        - replication_or_lock_instability
+    DBHealthFindingSeverity:
+      type: string
+      enum: [critical, warning, info]
+    DBHealthActionHintKind:
+      type: string
+      enum:
+        - draft_index_change
+        - draft_ddl_change
+        - open_pg_advisor
+        - inspect_workload
+        - inspect_lifecycle
+        - plan_archive_or_cleanup
+    DBHealthWorkloadTableTier:
+      type: string
+      enum: [hot, warm, cold]
+    DBTableLifecycleEventType:
+      type: string
+      enum: [schema_change, sql_change, sql_rollout, maintenance_execution, disclosure_policy]
+    DBTableSchemaDiffLineKind:
+      type: string
+      enum: [context, added, removed]
+    DBHealthScoringWeights:
+      type: object
+      additionalProperties: false
+      required: [schemaDesign, indexHygiene, storageBloat, capacityRunway, runtimeStability]
+      properties:
+        schemaDesign: {type: integer, minimum: 0, maximum: 100}
+        indexHygiene: {type: integer, minimum: 0, maximum: 100}
+        storageBloat: {type: integer, minimum: 0, maximum: 100}
+        capacityRunway: {type: integer, minimum: 0, maximum: 100}
+        runtimeStability: {type: integer, minimum: 0, maximum: 100}
+    DBHealthScoringThresholds:
+      type: object
+      additionalProperties: false
+      required:
+        - largeTableGib
+        - bloatPctWarn
+        - bloatPctCrit
+        - autoIncPctWarn
+        - autoIncPctCrit
+        - unusedIndexMinMib
+        - capacityTargetGib
+        - runwayDaysWarn
+        - runwayDaysCrit
+      properties:
+        largeTableGib: {type: number, minimum: 0, exclusiveMinimum: true}
+        bloatPctWarn: {type: number, minimum: 0, exclusiveMinimum: true, maximum: 100, exclusiveMaximum: true}
+        bloatPctCrit: {type: number, minimum: 0, exclusiveMinimum: true, maximum: 100}
+        autoIncPctWarn: {type: number, minimum: 0, exclusiveMinimum: true, maximum: 100, exclusiveMaximum: true}
+        autoIncPctCrit: {type: number, minimum: 0, exclusiveMinimum: true, maximum: 100}
+        unusedIndexMinMib: {type: number, minimum: 0}
+        capacityTargetGib: {type: number, minimum: 0, exclusiveMinimum: true}
+        runwayDaysWarn: {type: integer, minimum: 1, maximum: 3650}
+        runwayDaysCrit: {type: integer, minimum: 1, maximum: 3650}
+    DBHealthScoringPolicy:
+      type: object
+      additionalProperties: false
+      required: [id, scopeKey, weights, thresholds, updatedByUserId, version, createdAt, updatedAt]
+      properties:
+        id: {type: integer, format: int64, minimum: 1}
+        scopeKey: {$ref: "#/components/schemas/DBHealthPolicyScopeKey"}
+        weights: {$ref: "#/components/schemas/DBHealthScoringWeights"}
+        thresholds: {$ref: "#/components/schemas/DBHealthScoringThresholds"}
+        updatedByUserId:
+          oneOf:
+            - {type: integer, format: int64, minimum: 1}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        version: {type: integer, format: int64, minimum: 1}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    DBHealthScoringPolicyTemplate:
+      type: object
+      additionalProperties: false
+      required: [scopeKey, weights, thresholds]
+      properties:
+        scopeKey: {$ref: "#/components/schemas/DBHealthPolicyScopeKey"}
+        weights: {$ref: "#/components/schemas/DBHealthScoringWeights"}
+        thresholds: {$ref: "#/components/schemas/DBHealthScoringThresholds"}
+    DBHealthScoringPolicyListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, builtInDefault]
+      properties:
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/DBHealthScoringPolicy"}
+        builtInDefault: {$ref: "#/components/schemas/DBHealthScoringPolicyTemplate"}
+    DBHealthScoringPolicyUpsertRequest:
+      type: object
+      additionalProperties: false
+      required: [weights, thresholds]
+      properties:
+        weights: {$ref: "#/components/schemas/DBHealthScoringWeights"}
+        thresholds: {$ref: "#/components/schemas/DBHealthScoringThresholds"}
+        expectedVersion: {type: integer, format: int64, minimum: 1}
+    DBFleetHealthCounts:
+      type: object
+      additionalProperties: false
+      required: [total, gradeA, gradeB, gradeC, gradeD, gradeF, unscored]
+      properties:
+        total: {type: integer, minimum: 0}
+        gradeA: {type: integer, minimum: 0}
+        gradeB: {type: integer, minimum: 0}
+        gradeC: {type: integer, minimum: 0}
+        gradeD: {type: integer, minimum: 0}
+        gradeF: {type: integer, minimum: 0}
+        unscored: {type: integer, minimum: 0}
+    DBFleetHealthSummaryItem:
+      type: object
+      additionalProperties: false
+      required:
+        - resourceId
+        - resourceName
+        - engine
+        - targetGeneration
+        - overallScore
+        - grade
+        - scoreDelta24h
+        - criticalFindings
+        - warningFindings
+        - totalStorageBytes
+        - daysUntilCapacityThreshold
+        - capabilityStatus
+        - capturedAt
+      properties:
+        resourceId: {type: integer, format: int64, minimum: 1}
+        resourceName: {type: string}
+        engine: {type: string}
+        targetGeneration: {type: integer, format: int64, minimum: 0}
+        overallScore:
+          oneOf:
+            - {type: integer, minimum: 0, maximum: 100}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        grade: {$ref: "#/components/schemas/DBHealthGrade"}
+        scoreDelta24h:
+          oneOf:
+            - {type: integer}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        criticalFindings: {type: integer, minimum: 0}
+        warningFindings: {type: integer, minimum: 0}
+        totalStorageBytes:
+          oneOf:
+            - {type: integer, format: int64, minimum: 0}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        daysUntilCapacityThreshold:
+          oneOf:
+            - {type: integer, minimum: 0}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        capabilityStatus: {$ref: "#/components/schemas/DBHealthCapabilityStatus"}
+        capturedAt:
+          oneOf:
+            - {type: string, format: date-time}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+    DBFleetHealthSummaryResponse:
+      type: object
+      additionalProperties: false
+      required: [generatedAt, counts, items]
+      properties:
+        generatedAt: {type: string, format: date-time}
+        counts: {$ref: "#/components/schemas/DBFleetHealthCounts"}
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/DBFleetHealthSummaryItem"}
+    DBHealthDimensionScore:
+      type: object
+      additionalProperties: false
+      required: [key, score, weight, deduction, status, summary]
+      properties:
+        key: {$ref: "#/components/schemas/DBHealthDimensionKey"}
+        score:
+          oneOf:
+            - {type: integer, minimum: 0, maximum: 100}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        weight: {type: integer, minimum: 0, maximum: 100}
+        deduction: {type: integer, minimum: 0, maximum: 100}
+        status: {$ref: "#/components/schemas/DBHealthCheckStatusValue"}
+        summary: {type: string}
+    DBHealthCheckStatus:
+      type: object
+      additionalProperties: false
+      required: [checkKey, status, reason]
+      properties:
+        checkKey: {type: string}
+        status: {$ref: "#/components/schemas/DBHealthCheckStatusValue"}
+        reason:
+          oneOf:
+            - {type: string}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+    DBHealthActionHint:
+      type: object
+      additionalProperties: false
+      required: [kind, label, href, lifecycleHref, suggestedSql]
+      properties:
+        kind: {$ref: "#/components/schemas/DBHealthActionHintKind"}
+        label: {type: string}
+        href: {type: string}
+        lifecycleHref:
+          oneOf:
+            - {type: string}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        suggestedSql:
+          oneOf:
+            - {type: string}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+    DBHealthFinding:
+      type: object
+      additionalProperties: false
+      required: [id, code, dimension, severity, deduction, databaseName, tableName, objectName, title, summary, metrics, actionHint]
+      properties:
+        id: {type: string}
+        code: {$ref: "#/components/schemas/DBHealthFindingCode"}
+        dimension: {$ref: "#/components/schemas/DBHealthDimensionKey"}
+        severity: {$ref: "#/components/schemas/DBHealthFindingSeverity"}
+        deduction: {type: integer, minimum: 0}
+        databaseName: {type: string}
+        tableName: {type: string}
+        objectName:
+          oneOf:
+            - {type: string}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        title: {type: string}
+        summary: {type: string}
+        metrics:
+          type: object
+          additionalProperties: true
+        actionHint: {$ref: "#/components/schemas/DBHealthActionHint"}
+    DBHealthCapacityPoint:
+      type: object
+      additionalProperties: false
+      required: [capturedAt, totalBytes, dataBytes, indexBytes]
+      properties:
+        capturedAt: {type: string, format: date-time}
+        totalBytes: {type: integer, format: int64, minimum: 0}
+        dataBytes: {type: integer, format: int64, minimum: 0}
+        indexBytes: {type: integer, format: int64, minimum: 0}
+    DBHealthCapacityForecast:
+      type: object
+      additionalProperties: false
+      required: [totalStorageBytes, thresholdBytes, estimatedDailyGrowthBytes, daysUntilThreshold, sampleCount, status, reason, series]
+      properties:
+        totalStorageBytes:
+          oneOf:
+            - {type: integer, format: int64, minimum: 0}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        thresholdBytes: {type: integer, format: int64, minimum: 0}
+        estimatedDailyGrowthBytes:
+          oneOf:
+            - {type: integer, format: int64}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        daysUntilThreshold:
+          oneOf:
+            - {type: integer, minimum: 0}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        sampleCount: {type: integer, minimum: 0}
+        status: {$ref: "#/components/schemas/DBHealthCheckStatusValue"}
+        reason:
+          oneOf:
+            - {type: string}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        series:
+          type: array
+          items: {$ref: "#/components/schemas/DBHealthCapacityPoint"}
+    DBHealthWorkloadTableItem:
+      type: object
+      additionalProperties: false
+      required: [tableKey, databaseName, tableName, tier, totalWrites24h, totalReads24h, writeRatioPct, lifecycleHref]
+      properties:
+        tableKey: {type: string}
+        databaseName: {type: string}
+        tableName: {type: string}
+        tier: {$ref: "#/components/schemas/DBHealthWorkloadTableTier"}
+        totalWrites24h: {type: integer, format: int64, minimum: 0}
+        totalReads24h: {type: integer, format: int64, minimum: 0}
+        writeRatioPct: {type: number, minimum: 0, maximum: 100}
+        lifecycleHref: {type: string}
+    DBHealthDiurnalHourItem:
+      type: object
+      additionalProperties: false
+      required: [hourUtc, writeRows, readRows, sampleCount]
+      properties:
+        hourUtc: {type: integer, minimum: 0, maximum: 23}
+        writeRows: {type: integer, format: int64, minimum: 0}
+        readRows: {type: integer, format: int64, minimum: 0}
+        sampleCount: {type: integer, minimum: 0}
+    DBHealthWorkloadProfile:
+      type: object
+      additionalProperties: false
+      required: [status, hotTables, coldTables, diurnalUtcHours, peakHourUtc, quietHourUtc]
+      properties:
+        status: {$ref: "#/components/schemas/DBHealthCheckStatusValue"}
+        hotTables:
+          type: array
+          items: {$ref: "#/components/schemas/DBHealthWorkloadTableItem"}
+        coldTables:
+          type: array
+          items: {$ref: "#/components/schemas/DBHealthWorkloadTableItem"}
+        diurnalUtcHours:
+          type: array
+          items: {$ref: "#/components/schemas/DBHealthDiurnalHourItem"}
+        peakHourUtc:
+          oneOf:
+            - {type: integer, minimum: 0, maximum: 23}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        quietHourUtc:
+          oneOf:
+            - {type: integer, minimum: 0, maximum: 23}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+    DBHealthScoreHistoryPoint:
+      type: object
+      additionalProperties: false
+      required: [capturedAt, overallScore, grade]
+      properties:
+        capturedAt: {type: string, format: date-time}
+        overallScore:
+          oneOf:
+            - {type: integer, minimum: 0, maximum: 100}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        grade: {$ref: "#/components/schemas/DBHealthGrade"}
+    DBHealthProfileResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - resourceId
+        - resourceName
+        - engine
+        - targetGeneration
+        - capturedAt
+        - capabilityStatus
+        - capabilityReason
+        - wholeInstanceRedacted
+        - overallScore
+        - grade
+        - scoreDelta24h
+        - policyScopeKey
+        - policyVersion
+        - dimensions
+        - checks
+        - findings
+        - capacityForecast
+        - workloadProfile
+        - scoreHistory
+      properties:
+        resourceId: {type: integer, format: int64, minimum: 1}
+        resourceName: {type: string}
+        engine: {type: string}
+        targetGeneration: {type: integer, format: int64, minimum: 0}
+        capturedAt:
+          oneOf:
+            - {type: string, format: date-time}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        capabilityStatus: {$ref: "#/components/schemas/DBHealthCapabilityStatus"}
+        capabilityReason:
+          oneOf:
+            - {type: string}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        wholeInstanceRedacted: {type: boolean}
+        overallScore:
+          oneOf:
+            - {type: integer, minimum: 0, maximum: 100}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        grade: {$ref: "#/components/schemas/DBHealthGrade"}
+        scoreDelta24h:
+          oneOf:
+            - {type: integer}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        policyScopeKey: {$ref: "#/components/schemas/DBHealthPolicyScopeKey"}
+        policyVersion: {type: integer, format: int64, minimum: 1}
+        dimensions:
+          type: array
+          items: {$ref: "#/components/schemas/DBHealthDimensionScore"}
+        checks:
+          type: array
+          items: {$ref: "#/components/schemas/DBHealthCheckStatus"}
+        findings:
+          type: array
+          items: {$ref: "#/components/schemas/DBHealthFinding"}
+        capacityForecast: {$ref: "#/components/schemas/DBHealthCapacityForecast"}
+        workloadProfile: {$ref: "#/components/schemas/DBHealthWorkloadProfile"}
+        scoreHistory:
+          type: array
+          items: {$ref: "#/components/schemas/DBHealthScoreHistoryPoint"}
+    DBTableStoragePoint:
+      type: object
+      additionalProperties: false
+      required: [capturedAt, dataBytes, indexBytes, freeOrDeadBytes, estimatedRows, bloatRatioPct]
+      properties:
+        capturedAt: {type: string, format: date-time}
+        dataBytes: {type: integer, format: int64, minimum: 0}
+        indexBytes: {type: integer, format: int64, minimum: 0}
+        freeOrDeadBytes:
+          oneOf:
+            - {type: integer, format: int64, minimum: 0}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        estimatedRows: {type: integer, format: int64, minimum: 0}
+        bloatRatioPct:
+          oneOf:
+            - {type: number, minimum: 0, maximum: 100}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+    DBTableStorageSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - currentDataBytes
+        - currentIndexBytes
+        - currentFreeOrDeadBytes
+        - currentEstimatedRows
+        - currentBloatRatioPct
+        - estimatedDailyGrowthBytes
+        - series
+      properties:
+        currentDataBytes:
+          oneOf:
+            - {type: integer, format: int64, minimum: 0}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        currentIndexBytes:
+          oneOf:
+            - {type: integer, format: int64, minimum: 0}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        currentFreeOrDeadBytes:
+          oneOf:
+            - {type: integer, format: int64, minimum: 0}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        currentEstimatedRows:
+          oneOf:
+            - {type: integer, format: int64, minimum: 0}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        currentBloatRatioPct:
+          oneOf:
+            - {type: number, minimum: 0, maximum: 100}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        estimatedDailyGrowthBytes:
+          oneOf:
+            - {type: integer, format: int64}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        series:
+          type: array
+          items: {$ref: "#/components/schemas/DBTableStoragePoint"}
+    DBTableSchemaDiffLine:
+      type: object
+      additionalProperties: false
+      required: [kind, line]
+      properties:
+        kind: {$ref: "#/components/schemas/DBTableSchemaDiffLineKind"}
+        line: {type: string}
+    DBTableSchemaVersion:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - versionNumber
+        - capturedAt
+        - canonicalDdlSha256
+        - canonicalDdl
+        - previousVersionNumber
+        - diffLines
+        - addedLines
+        - removedLines
+      properties:
+        id: {type: integer, format: int64, minimum: 1}
+        versionNumber: {type: integer, minimum: 1}
+        capturedAt: {type: string, format: date-time}
+        canonicalDdlSha256: {type: string, minLength: 64, maxLength: 64}
+        canonicalDdl: {type: string}
+        previousVersionNumber:
+          oneOf:
+            - {type: integer, minimum: 1}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        diffLines:
+          type: array
+          items: {$ref: "#/components/schemas/DBTableSchemaDiffLine"}
+        addedLines: {type: integer, minimum: 0}
+        removedLines: {type: integer, minimum: 0}
+    DBTableLifecycleEvent:
+      type: object
+      additionalProperties: false
+      required: [id, eventType, occurredAt, title, status, actorLabel, summary, href, schemaVersionNumber]
+      properties:
+        id: {type: string}
+        eventType: {$ref: "#/components/schemas/DBTableLifecycleEventType"}
+        occurredAt: {type: string, format: date-time}
+        title: {type: string}
+        status: {type: string}
+        actorLabel:
+          oneOf:
+            - {type: string}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        summary: {type: string}
+        href:
+          oneOf:
+            - {type: string}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        schemaVersionNumber:
+          oneOf:
+            - {type: integer, minimum: 1}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+    DBTableUpstreamService:
+      type: object
+      additionalProperties: false
+      required: [resourceId, displayName, resourceType, environmentSlug, owningTeamName, hopDistance, restricted]
+      properties:
+        resourceId: {type: integer, format: int64, minimum: 1}
+        displayName:
+          oneOf:
+            - {type: string}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        resourceType:
+          oneOf:
+            - {type: string}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        environmentSlug:
+          oneOf:
+            - {type: string}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        owningTeamName:
+          oneOf:
+            - {type: string}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        hopDistance: {type: integer, minimum: 1}
+        restricted: {type: boolean}
+    DBTableLifecycleResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - resourceId
+        - resourceName
+        - engine
+        - targetGeneration
+        - databaseName
+        - tableName
+        - days
+        - capabilityStatus
+        - capabilityReason
+        - storageSummary
+        - schemaVersions
+        - events
+        - upstreamServices
+        - upstreamServicesTruncated
+      properties:
+        resourceId: {type: integer, format: int64, minimum: 1}
+        resourceName: {type: string}
+        engine: {type: string}
+        targetGeneration: {type: integer, format: int64, minimum: 0}
+        databaseName: {type: string}
+        tableName: {type: string}
+        days: {type: integer, minimum: 1, maximum: 90}
+        capabilityStatus: {$ref: "#/components/schemas/DBHealthCapabilityStatus"}
+        capabilityReason:
+          oneOf:
+            - {type: string}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        storageSummary: {$ref: "#/components/schemas/DBTableStorageSummary"}
+        schemaVersions:
+          type: array
+          items: {$ref: "#/components/schemas/DBTableSchemaVersion"}
+        events:
+          type: array
+          items: {$ref: "#/components/schemas/DBTableLifecycleEvent"}
+        upstreamServices:
+          type: array
+          items: {$ref: "#/components/schemas/DBTableUpstreamService"}
+        upstreamServicesTruncated: {type: boolean}
+    DBHealthDigestProfileSummary:
+      type: object
+      additionalProperties: false
+      required: [scoredTargets, averageScore, gradeA, gradeB, gradeC, gradeD, gradeF, degradedCount]
+      properties:
+        scoredTargets: {type: integer, minimum: 0}
+        averageScore:
+          oneOf:
+            - {type: number, minimum: 0, maximum: 100}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        gradeA: {type: integer, minimum: 0}
+        gradeB: {type: integer, minimum: 0}
+        gradeC: {type: integer, minimum: 0}
+        gradeD: {type: integer, minimum: 0}
+        gradeF: {type: integer, minimum: 0}
+        degradedCount: {type: integer, minimum: 0}
+    DBHealthDigestScoreDrop:
+      type: object
+      additionalProperties: false
+      required: [resourceId, resourceName, engine, environmentSlug, overallScore, grade, scoreDelta24h, criticalFindings, topFindingSummary]
+      properties:
+        resourceId: {type: integer, format: int64, minimum: 1}
+        resourceName: {type: string}
+        engine: {type: string}
+        environmentSlug: {type: string}
+        overallScore: {type: integer, minimum: 0, maximum: 100}
+        grade: {$ref: "#/components/schemas/DBHealthGrade"}
+        scoreDelta24h: {type: integer}
+        criticalFindings: {type: integer, minimum: 0}
+        topFindingSummary: {type: string}
+    DBHealthDigestCapacityRisk:
+      type: object
+      additionalProperties: false
+      required: [resourceId, resourceName, engine, totalStorageBytes, estimatedDailyGrowthBytes, daysUntilThreshold]
+      properties:
+        resourceId: {type: integer, format: int64, minimum: 1}
+        resourceName: {type: string}
+        engine: {type: string}
+        totalStorageBytes: {type: integer, format: int64, minimum: 0}
+        estimatedDailyGrowthBytes: {type: integer, format: int64}
+        daysUntilThreshold: {type: integer, minimum: 0}

@@ -3,6 +3,7 @@ package mysql
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -42,6 +43,8 @@ func (r *DBHealthDigestRepository) AggregateDigest(
 			LookbackHours:      lookbackHours,
 			TopDegradedTargets: []model.DBHealthDigestDegradedTarget{},
 			TopSlowQueries:     []model.DBHealthDigestSlowQuery{},
+			TopScoreDrops:      []model.DBHealthDigestScoreDrop{},
+			TopCapacityRisks:   []model.DBHealthDigestCapacityRisk{},
 		}, nil
 	}
 	nowUTC := now.UTC()
@@ -66,15 +69,22 @@ func (r *DBHealthDigestRepository) AggregateDigest(
 	if err != nil {
 		return model.DBHealthDigestSummary{}, err
 	}
+	profileSummary, topScoreDrops, topCapacityRisks, err := r.loadHealthProfileDigestSections(ctx, topLimit, excludeProduction)
+	if err != nil {
+		return model.DBHealthDigestSummary{}, err
+	}
 
 	return model.DBHealthDigestSummary{
-		GeneratedAt:        nowUTC,
-		LookbackHours:      lookbackHours,
-		FleetHealth:        fleetHealth,
-		TopDegradedTargets: topDegraded,
-		TopSlowQueries:     topSlow,
-		PendingApprovals:   pending,
-		OpenIncidentsCount: openIncidents,
+		GeneratedAt:          nowUTC,
+		LookbackHours:        lookbackHours,
+		FleetHealth:          fleetHealth,
+		TopDegradedTargets:   topDegraded,
+		TopSlowQueries:       topSlow,
+		PendingApprovals:     pending,
+		OpenIncidentsCount:   openIncidents,
+		HealthProfileSummary: profileSummary,
+		TopScoreDrops:        topScoreDrops,
+		TopCapacityRisks:     topCapacityRisks,
 	}, nil
 }
 
@@ -426,6 +436,187 @@ func (r *DBHealthDigestRepository) loadPendingApprovals(ctx context.Context, exc
 
 	out.TotalPending = out.PendingChanges + out.PendingDataExports + out.PendingQueryAccessRequests
 	return out, nil
+}
+
+func (r *DBHealthDigestRepository) loadHealthProfileDigestSections(
+	ctx context.Context,
+	topLimit int,
+	excludeProduction bool,
+) (
+	model.DBHealthDigestProfileSummary,
+	[]model.DBHealthDigestScoreDrop,
+	[]model.DBHealthDigestCapacityRisk,
+	error,
+) {
+	query := `
+		SELECT t.resource_id,
+		       COALESCE(NULLIF(r.display_name, ''), r.name),
+		       t.engine,
+		       COALESCE(e.slug, ''),
+		       s.overall_score,
+		       s.grade,
+		       s.total_storage_bytes,
+		       s.estimated_daily_growth_bytes,
+		       s.days_until_capacity_threshold,
+		       s.profile_json,
+		       (
+		           SELECT p.overall_score
+		           FROM db_health_profile_snapshots p
+		           WHERE p.resource_id = t.resource_id
+		             AND p.target_generation = t.target_generation
+		             AND p.overall_score IS NOT NULL
+		             AND p.captured_at <= DATE_SUB(s.captured_at, INTERVAL 24 HOUR)
+		           ORDER BY p.captured_at DESC, p.id DESC
+		           LIMIT 1
+		       ) AS prev_score_24h
+		FROM db_diagnostic_targets t
+		JOIN resources r ON r.id = t.resource_id
+		LEFT JOIN environments e ON e.id = r.environment_id
+		JOIN (
+			SELECT resource_id, target_generation, overall_score, grade,
+			       total_storage_bytes, estimated_daily_growth_bytes, days_until_capacity_threshold,
+			       captured_at, profile_json,
+			       ROW_NUMBER() OVER (PARTITION BY resource_id, target_generation ORDER BY captured_at DESC, id DESC) AS rn
+			FROM db_health_profile_snapshots
+		) s ON s.resource_id = t.resource_id AND s.target_generation = t.target_generation AND s.rn = 1
+		WHERE t.enabled = 1
+		  AND r.archived_at IS NULL
+	`
+	var args []any
+	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
+		query += " AND (" + pred + ")"
+		args = append(args, predArgs...)
+	}
+	if excludeProduction {
+		query += " AND e.tier IS NOT NULL AND e.tier <> 'production'"
+	}
+	query += " ORDER BY t.resource_id ASC"
+
+	rows, err := r.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return model.DBHealthDigestProfileSummary{}, nil, nil, fmt.Errorf("aggregate health profile digest sections: %w", err)
+	}
+	defer rows.Close()
+
+	var (
+		summary       model.DBHealthDigestProfileSummary
+		scoreSum      int
+		drops         = make([]model.DBHealthDigestScoreDrop, 0)
+		capacityRisks = make([]model.DBHealthDigestCapacityRisk, 0)
+	)
+	for rows.Next() {
+		var (
+			resID        uint64
+			resName      string
+			engine       string
+			envSlug      string
+			score        sql.NullInt64
+			grade        string
+			totalStorage sql.Null[uint64]
+			dailyGrowth  sql.NullInt64
+			runwayDays   sql.Null[uint32]
+			profileRaw   []byte
+			prevScore    sql.NullInt64
+		)
+		if scanErr := rows.Scan(
+			&resID, &resName, &engine, &envSlug,
+			&score, &grade, &totalStorage, &dailyGrowth, &runwayDays, &profileRaw, &prevScore,
+		); scanErr != nil {
+			return model.DBHealthDigestProfileSummary{}, nil, nil, fmt.Errorf("scan health profile digest row: %w", scanErr)
+		}
+
+		if score.Valid {
+			sc := int(score.Int64)
+			summary.ScoredTargets++
+			scoreSum += sc
+			switch grade {
+			case model.DBHealthGradeA:
+				summary.GradeA++
+			case model.DBHealthGradeB:
+				summary.GradeB++
+			case model.DBHealthGradeC:
+				summary.GradeC++
+			case model.DBHealthGradeD:
+				summary.GradeD++
+				summary.DegradedCount++
+			case model.DBHealthGradeF:
+				summary.GradeF++
+				summary.DegradedCount++
+			}
+
+			if prevScore.Valid {
+				delta := sc - int(prevScore.Int64)
+				if delta < 0 {
+					var critCount int
+					var topSummary string
+					if len(profileRaw) > 0 {
+						var payload model.DBHealthProfileStoredPayload
+						if json.Unmarshal(profileRaw, &payload) == nil {
+							critCount = payload.CriticalFindings
+							if len(payload.Findings) > 0 {
+								topSummary = truncateDigestPreview(payload.Findings[0].Summary, 160)
+							}
+						}
+					}
+					drops = append(drops, model.DBHealthDigestScoreDrop{
+						ResourceID:        resID,
+						ResourceName:      resName,
+						Engine:            engine,
+						EnvironmentSlug:   envSlug,
+						OverallScore:      sc,
+						Grade:             grade,
+						ScoreDelta24h:     delta,
+						CriticalFindings:  critCount,
+						TopFindingSummary: topSummary,
+					})
+				}
+			}
+		}
+
+		if totalStorage.Valid && dailyGrowth.Valid && dailyGrowth.Int64 > 0 && runwayDays.Valid && runwayDays.V <= 90 {
+			capacityRisks = append(capacityRisks, model.DBHealthDigestCapacityRisk{
+				ResourceID:                resID,
+				ResourceName:              resName,
+				Engine:                    engine,
+				TotalStorageBytes:         totalStorage.V,
+				EstimatedDailyGrowthBytes: dailyGrowth.Int64,
+				DaysUntilThreshold:        runwayDays.V,
+			})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return model.DBHealthDigestProfileSummary{}, nil, nil, fmt.Errorf("iterate health profile digest rows: %w", err)
+	}
+
+	if summary.ScoredTargets > 0 {
+		avg := model.RoundTwoDecimals(float64(scoreSum) / float64(summary.ScoredTargets))
+		summary.AverageScore = &avg
+	}
+
+	sort.Slice(drops, func(i, j int) bool {
+		if drops[i].ScoreDelta24h != drops[j].ScoreDelta24h {
+			return drops[i].ScoreDelta24h < drops[j].ScoreDelta24h
+		}
+		if drops[i].OverallScore != drops[j].OverallScore {
+			return drops[i].OverallScore < drops[j].OverallScore
+		}
+		return drops[i].ResourceID < drops[j].ResourceID
+	})
+	if topLimit > 0 && len(drops) > topLimit {
+		drops = drops[:topLimit]
+	}
+
+	sort.Slice(capacityRisks, func(i, j int) bool {
+		if capacityRisks[i].DaysUntilThreshold != capacityRisks[j].DaysUntilThreshold {
+			return capacityRisks[i].DaysUntilThreshold < capacityRisks[j].DaysUntilThreshold
+		}
+		return capacityRisks[i].ResourceID < capacityRisks[j].ResourceID
+	})
+	if topLimit > 0 && len(capacityRisks) > topLimit {
+		capacityRisks = capacityRisks[:topLimit]
+	}
+
+	return summary, drops, capacityRisks, nil
 }
 
 func digestStatusSeverityRank(status string) int {

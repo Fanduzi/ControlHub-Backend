@@ -1,6 +1,6 @@
 # Upgrading & Operations Recovery Guide
 
-This document defines ControlHub's `v1.x` General Availability (GA) compatibility policy, zero-downtime rolling upgrade procedure (`v0.8.0 -> ... -> v1.20.2 -> v1.21.0`), and break-glass operator recovery runbooks.
+This document defines ControlHub's `v1.x` General Availability (GA) compatibility policy, zero-downtime rolling upgrade procedure (`v0.8.0 -> ... -> v1.21.0 -> v1.22.0`), and break-glass operator recovery runbooks.
 
 ## 1. GA Compatibility Policy (`v1.x`)
 
@@ -27,9 +27,14 @@ Starting with `v1.0.0`, ControlHub adheres strictly to [Semantic Versioning 2.0.
 
 ---
 
-## 2. Zero-Downtime Rolling Upgrade Runbook (`v1.20.2 -> v1.21.0`)
+## 2. Zero-Downtime Rolling Upgrade Runbook (`v1.21.0 -> v1.22.0`)
 
-### What Changes in `v1.21.0` (`00073` — Schema Advances `72 -> 73`)
+### What Changes in `v1.22.0` (`00074` — Schema Advances `73 -> 74`)
+- **Pre-Upgrade Backup Requirement (Non-Transactional MySQL DDL)**: Migration `00074_db_health_profile_and_table_lifecycle.sql` creates four purely additive InnoDB tables (`db_health_scoring_policies`, `db_health_profile_snapshots`, `db_table_size_snapshots`, `db_table_schema_snapshots`) with `ON DELETE RESTRICT` foreign keys, zero auto-seeded rows, and guarded rollback procedure `guard_v122_down`. Existing `v1.21.0` replicas remain compatible while the schema advances to `74`; take a consistent logical/snapshot backup (`mysqldump --single-transaction --routines --triggers`) before running `controlhub migrate up`.
+- **Cross-Engine Database Health Profile, Scoring Governance, Capacity Forecast & Daily Digest**: Adds `GET /databases/health-summary`, `GET /databases/{id}/health-profile` (`ops:read`, operator-only throttled `refresh=true`), and fresh global-admin `/admin/db-health-scoring-policies` (`GET`/`PUT`/`DELETE`) across MySQL/Percona/MariaDB, TiDB, and PostgreSQL, with 5-dimension deterministic 0–100 scoring, linear-regression capacity runway forecasting, 24h hot/cold diurnal profiling, and additive `healthProfileSummary`/`topScoreDrops`/`topCapacityRisks` in `DBHealthDigestSummary`.
+- **Single-Table Full Lifecycle Timeline & 40-Tool MCP**: Adds `GET /databases/{id}/tables/lifecycle` (`ops:read`, operator-only throttled `refresh=true`) aggregating storage/row curves, noise-filtered canonical DDL version diffs, scoped SQL changes/rollouts/executions/disclosure audits, and `BlastRadiusService` upstream services with redacted stubs, plus `get_db_health_profile` and `get_table_lifecycle_timeline` in `controlhub-mcp` (`38 -> 40` tools).
+
+### Historical Notes: `v1.21.0` (`00073` — Schema Advanced `72 -> 73`)
 - **Pre-Upgrade Backup Requirement (Non-Transactional MySQL DDL)**: Migration `00073_forensics_and_table_workload.sql` creates two purely additive InnoDB tables (`db_table_workload_snapshots` and `incident_forensics_snapshots`) with `ON DELETE RESTRICT` foreign keys and guarded rollback procedure `guard_v121_down`. Existing `v1.20.2` replicas remain compatible while the schema advances to `73`; take a consistent logical/snapshot backup (`mysqldump --single-transaction --routines --triggers`) before running `controlhub migrate up`.
 - **Alert Auto-Forensics Black Box & Deterministic RCA**: Captures bounded read-only (`<= 5s`) forensics snapshots automatically after incident creation/escalation (`AlertIntakeService` post-TX and DB diagnostics auto-incidents) with 90s per-target storm cooldown, deterministic 9-rule RCA (`0..100` confidence), `forensics_captured` timeline events, scoped/MFA-protected `GET /incidents/{id}/forensics` (`ops:read` + `wholeInstanceRedacted`/`resourceRestricted`), and operator-session-only `POST /incidents/{id}/forensics/capture`.
 - **Cross-Engine Table Workload & AST Write-Storm Attribution**: Adds `GET /databases/{id}/workload` (`ops:read`, operator-only `refresh=true` with 15s throttle) across MySQL/Percona/MariaDB, PostgreSQL 14–17, and TiDB using AST write-target attribution (`vitess/sqlparser` and WASM `go-pgquery`) that distinguishes write-target tables from read-only joined tables, plus `get_incident_forensics` and `get_db_workload_attribution` in `controlhub-mcp` (`36 -> 38` tools).
@@ -196,16 +201,16 @@ ControlHub supports direct sequential schema upgrades across versions (`v0.8.0` 
 
 ```bash
 # Verify GHCR container image SLSA provenance, SPDX SBOM, and keyless Cosign signature
-gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.21.0 --repo Fanduzi/ControlHub-Backend
-gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.21.0 \
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.22.0 --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.22.0 \
   --repo Fanduzi/ControlHub-Backend \
   --predicate-type https://spdx.dev/Document/v2.3
-cosign verify ghcr.io/fanduzi/controlhub:v1.21.0 \
+cosign verify ghcr.io/fanduzi/controlhub:v1.22.0 \
   --certificate-identity-regexp='^https://github\.com/Fanduzi/ControlHub-Backend/\.github/workflows/release\.yml@' \
   --certificate-oidc-issuer='https://token.actions.githubusercontent.com'
 
 # Verify OCI Helm chart SLSA provenance
-gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.21.0 --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.22.0 --repo Fanduzi/ControlHub-Backend
 ```
 
 ### Step 2: Back Up the ControlHub Metadata MySQL Database
@@ -222,13 +227,13 @@ controlhub doctor
 controlhub doctor --json
 ```
 
-When upgrading from `v1.20.2` (or an earlier `v1.x` release) to `v1.21.0`, `doctor` reports `schema` as `FAIL` (`applied=72 expected=73` or `applied=<old> expected=73`) until `00073_forensics_and_table_workload.sql` is applied. Fix any non-schema configuration errors (e.g., `jwt_secret`, `credential_vault`, `console_bff`) before proceeding.
+When upgrading from `v1.21.0` (or an earlier `v1.x` release) to `v1.22.0`, `doctor` reports `schema` as `FAIL` (`applied=73 expected=74` or `applied=<old> expected=74`) until `00074_db_health_profile_and_table_lifecycle.sql` is applied. Fix any non-schema configuration errors (e.g., `jwt_secret`, `credential_vault`, `console_bff`) before proceeding.
 
 > **Multi-replica HA note:** Set a unique `CONTROLHUB_REPLICA_ID` per pod/instance (the Helm chart injects the pod name automatically when configured, or falls back to an ephemeral replica ID with a `WARN` in `doctor`).
 
 ### Step 4: Verify or Apply Explicit Schema Migrations
 
-Apply pending additive migrations through `00073_forensics_and_table_workload.sql` while existing `v1.20.2` replicas remain online:
+Apply pending additive migrations through `00074_db_health_profile_and_table_lifecycle.sql` while existing `v1.21.0` replicas remain online:
 
 ```bash
 controlhub migrate status
@@ -251,11 +256,12 @@ controlhub migrate up
 - `00063` adds managed SQL change execution & DDL runner tables (`db_execution_credentials`, `db_ddl_runners`, `change_sql_execution_plans`, `change_sql_executions`, `change_sql_execution_steps`, `change_sql_execution_artifacts`, plus `change_requests.execution_kind` and `approved_sql_execution_plan_id`).
 - `00064` adds 8 tables (`gitops_sql_integrations`, `gitops_sql_deliveries`, `gitops_sql_revisions`, `sql_rollout_pipelines`, `sql_rollout_pipeline_stages`, `sql_rollout_pipeline_stage_targets`, `sql_rollout_runs`, `sql_rollout_run_targets`), nullable `actor_machine_principal_id` columns on `change_requests`, `change_sql_prechecks`, and `query_access_requests`, and guarded rollback procedure `guard_v110_down`.
 - `00065`..`00072` advance the schema through `v1.19.0` (`v1.20.0`, `v1.20.1`, and `v1.20.2` remained on schema `72`).
-- `00073` adds `db_table_workload_snapshots` and `incident_forensics_snapshots` with guarded rollback procedure `guard_v121_down` (current migration head: `00073_forensics_and_table_workload.sql`).
+- `00073` adds `db_table_workload_snapshots` and `incident_forensics_snapshots` with guarded rollback procedure `guard_v121_down`.
+- `00074` adds `db_health_scoring_policies`, `db_health_profile_snapshots`, `db_table_size_snapshots`, and `db_table_schema_snapshots` with guarded rollback procedure `guard_v122_down` (current migration head: `00074_db_health_profile_and_table_lifecycle.sql`).
 
 All prior tables and encrypted ciphertexts (`users`, `query_credential_secrets`, `audit_events`, `governance_webhooks`, `user_mfa_totp`, `user_mfa_recovery_codes`, `active_query_leases`) remain untouched.
 
-### Step 5: Roll Out `v1.21.0` Application Replicas
+### Step 5: Roll Out `v1.22.0` Application Replicas
 
 #### Kubernetes (OCI Helm Chart — Recommended)
 
@@ -263,7 +269,7 @@ The default `migrationJob.enabled=true` runs `/controlhub migrate up` as a `pre-
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.21.0 \
+  --version 1.22.0 \
   --namespace controlhub --create-namespace \
   --set existingSecret=controlhub-secrets \
   --set env.CONTROLHUB_BFF_CONSOLE_ORIGIN=https://controlhub.example.com
@@ -271,19 +277,19 @@ helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
 
 #### Docker Compose / Single Binary (`systemd`)
 
-Update `CONTROLHUB_IMAGE=ghcr.io/fanduzi/controlhub:v1.21.0` (and `CONTROLHUB_DDL_RUNNER_IMAGE=ghcr.io/fanduzi/controlhub-ddl-runner:v1.21.0` when using `--profile ddl-runner`) in `deploy/compose/.env` (or replace `/usr/local/bin/controlhub` for `deploy/systemd/`), restart replicas one by one, and wait for readiness on each node.
+Update `CONTROLHUB_IMAGE=ghcr.io/fanduzi/controlhub:v1.22.0` (and `CONTROLHUB_DDL_RUNNER_IMAGE=ghcr.io/fanduzi/controlhub-ddl-runner:v1.22.0` when using `--profile ddl-runner`) in `deploy/compose/.env` (or replace `/usr/local/bin/controlhub` for `deploy/systemd/`), restart replicas one by one, and wait for readiness on each node.
 
 ### Step 6: Verify Post-Upgrade Health
 
-1. Confirm `GET /readyz` returns `200 OK` with `"status": "ready"` and matching `schemaVersion: 73` / `expectedSchemaVersion: 73`.
+1. Confirm `GET /readyz` returns `200 OK` with `"status": "ready"` and matching `schemaVersion: 74` / `expectedSchemaVersion: 74`.
 2. Re-run `controlhub doctor` (or `controlhub doctor --json`) and verify exit code `0` across all checks (`schema`, `credential_vault` covering all 10 secret tables, `ha_readiness`, `security_policy`, `kms_provider`, and `builtin_scheduler` reporting `OK`).
 3. Run `controlhub vault rewrap` (or invoke `POST /admin/security/vault/rewrap` as a fresh global administrator) to re-encrypt any secrets sealed under legacy vault keys across all 10 secret tables.
 4. Apply the updated observability rules (`deploy/observability/prometheus-alerts.yaml` / `deploy/observability/prometheus-rules.yml`, 11 groups / 35 rules) and import `deploy/observability/grafana-dashboard.json` (`version: 7`, 39 panels).
 
-### Application Rollback Procedure (`v1.21.0 -> v1.20.2`)
+### Application Rollback Procedure (`v1.22.0 -> v1.21.0`)
 
-1. Roll the `Deployment`, Compose image, or Linux binary back to `v1.20.2` (`helm rollback controlhub <revision>` or pin `ghcr.io/fanduzi/controlhub:v1.20.2` / chart `1.20.2`).
-2. `00073_forensics_and_table_workload.sql` is purely additive (`db_table_workload_snapshots` and `incident_forensics_snapshots`), so `v1.20.2` replicas can run cleanly without forcing a destructive schema drop. If you explicitly revert schema `73 -> 72` via `controlhub migrate down-one`, note that `guard_v121_down` refuses rollback with `SQLSTATE '45000'` while any row exists in `db_table_workload_snapshots` or `incident_forensics_snapshots`; reconcile or restore from your pre-upgrade backup instead.
+1. Roll the `Deployment`, Compose image, or Linux binary back to `v1.21.0` (`helm rollback controlhub <revision>` or pin `ghcr.io/fanduzi/controlhub:v1.21.0` / chart `1.21.0`).
+2. `00074_db_health_profile_and_table_lifecycle.sql` is purely additive (`db_health_scoring_policies`, `db_health_profile_snapshots`, `db_table_size_snapshots`, `db_table_schema_snapshots`), so `v1.21.0` replicas can run cleanly without forcing a destructive schema drop. If you explicitly revert schema `74 -> 73` via `controlhub migrate down-one`, note that `guard_v122_down` refuses rollback with `SQLSTATE '45000'` while any row exists in those four tables; reconcile or restore from your pre-upgrade backup instead.
 
 ---
 

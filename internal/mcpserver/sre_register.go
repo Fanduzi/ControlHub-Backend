@@ -57,6 +57,28 @@ func registerSRETools(s *mcp.Server, c *client, allowed map[string]struct{}) {
 	}, c.getDBWorkloadAttribution)
 
 	addFilteredRawJSONTool(s, c, allowed, &mcp.Tool{
+		Name:        "get_db_health_profile",
+		Description: "Read the persisted cross-engine database health profile, 0-100 weighted score, letter grade, actionable findings, storage capacity forecast, and 24h hot/cold diurnal workload profile for one scoped database instance (never triggers live database probes). Requires ops:read scope.",
+		Annotations: readOnly,
+		InputSchema: objectSchema(map[string]any{
+			"resourceId": positiveUint64Prop("Positive database_instance resource ID to inspect"),
+		}, "resourceId"),
+	}, c.getDBHealthProfile)
+
+	addFilteredRawJSONTool(s, c, allowed, &mcp.Tool{
+		Name:        "get_table_lifecycle_timeline",
+		Description: "Read the single-table full lifecycle timeline including storage/row curves, noise-filtered canonical DDL version history and adjacent unified diffs, linked SQL changes, rollouts, maintenance executions, disclosure policy audits, and upstream impacted services (never triggers live database probes). Requires ops:read scope.",
+		Annotations: readOnly,
+		InputSchema: objectSchema(map[string]any{
+			"resourceId": positiveUint64Prop("Positive database_instance resource ID to inspect"),
+			"database":   maxLenStringProp("Optional physical database or schema name (max 128 chars)", 128),
+			"table":      boundedStringProp("Exact table name to inspect (1-128 chars)", 1, 128),
+			"days":       boundedIntProp("Optional lookback window in days (1-90); defaults to 30", 1, 90),
+			"eventType":  enumStringProp("Optional lifecycle eventType filter: schema_change, sql_change, sql_rollout, maintenance_execution, or disclosure_policy", "schema_change", "sql_change", "sql_rollout", "maintenance_execution", "disclosure_policy"),
+		}, "resourceId", "table"),
+	}, c.getTableLifecycleTimeline)
+
+	addFilteredRawJSONTool(s, c, allowed, &mcp.Tool{
 		Name:        "get_blast_radius",
 		Description: "Compute the directional blast radius if a CMDB resource fails, returning impacted services, teams, nodes, and edges within live AccessScope. Requires relations:read scope.",
 		Annotations: readOnly,

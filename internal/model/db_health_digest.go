@@ -72,15 +72,54 @@ type DBHealthDigestPendingApprovals struct {
 	TotalPending               int `json:"totalPending"`
 }
 
+// DBHealthDigestProfileSummary aggregates cross-engine health profile scores
+// and grade counts across scoped visible database targets.
+type DBHealthDigestProfileSummary struct {
+	ScoredTargets int      `json:"scoredTargets"`
+	AverageScore  *float64 `json:"averageScore"`
+	GradeA        int      `json:"gradeA"`
+	GradeB        int      `json:"gradeB"`
+	GradeC        int      `json:"gradeC"`
+	GradeD        int      `json:"gradeD"`
+	GradeF        int      `json:"gradeF"`
+	DegradedCount int      `json:"degradedCount"`
+}
+
+// DBHealthDigestScoreDrop summarizes a database target whose 24h health score dropped.
+type DBHealthDigestScoreDrop struct {
+	ResourceID        uint64 `json:"resourceId"`
+	ResourceName      string `json:"resourceName"`
+	Engine            string `json:"engine"`
+	EnvironmentSlug   string `json:"environmentSlug"`
+	OverallScore      int    `json:"overallScore"`
+	Grade             string `json:"grade"`
+	ScoreDelta24h     int    `json:"scoreDelta24h"`
+	CriticalFindings  int    `json:"criticalFindings"`
+	TopFindingSummary string `json:"topFindingSummary"`
+}
+
+// DBHealthDigestCapacityRisk summarizes a database target approaching its configured storage capacity threshold.
+type DBHealthDigestCapacityRisk struct {
+	ResourceID                uint64 `json:"resourceId"`
+	ResourceName              string `json:"resourceName"`
+	Engine                    string `json:"engine"`
+	TotalStorageBytes         uint64 `json:"totalStorageBytes"`
+	EstimatedDailyGrowthBytes int64  `json:"estimatedDailyGrowthBytes"`
+	DaysUntilThreshold        uint32 `json:"daysUntilThreshold"`
+}
+
 // DBHealthDigestSummary is the structured daily database health digest returned
 // by GET /ops/db-health-digest/preview and delivered via db.health_digest outbox events.
 type DBHealthDigestSummary struct {
-	GeneratedAt        time.Time                      `json:"generatedAt"`
-	LookbackHours      int                            `json:"lookbackHours"`
-	FleetHealth        DBHealthDigestFleetHealth      `json:"fleetHealth"`
-	TopDegradedTargets []DBHealthDigestDegradedTarget `json:"topDegradedTargets"`
-	TopSlowQueries     []DBHealthDigestSlowQuery      `json:"topSlowQueries"`
-	PendingApprovals   DBHealthDigestPendingApprovals `json:"pendingApprovals"`
-	OpenIncidentsCount int                            `json:"openIncidentsCount"`
-	MarkdownPreview    string                         `json:"markdownPreview"`
+	GeneratedAt          time.Time                      `json:"generatedAt"`
+	LookbackHours        int                            `json:"lookbackHours"`
+	FleetHealth          DBHealthDigestFleetHealth      `json:"fleetHealth"`
+	TopDegradedTargets   []DBHealthDigestDegradedTarget `json:"topDegradedTargets"`
+	TopSlowQueries       []DBHealthDigestSlowQuery      `json:"topSlowQueries"`
+	PendingApprovals     DBHealthDigestPendingApprovals `json:"pendingApprovals"`
+	OpenIncidentsCount   int                            `json:"openIncidentsCount"`
+	HealthProfileSummary DBHealthDigestProfileSummary   `json:"healthProfileSummary"`
+	TopScoreDrops        []DBHealthDigestScoreDrop      `json:"topScoreDrops"`
+	TopCapacityRisks     []DBHealthDigestCapacityRisk   `json:"topCapacityRisks"`
+	MarkdownPreview      string                         `json:"markdownPreview"`
 }

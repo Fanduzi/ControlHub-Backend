@@ -361,8 +361,9 @@ func (s *DBDiagnosticsService) sweepOneTarget(
 				summary.PersistErrors++
 			}
 		}
-		// Bounded best-effort table workload collection (never slows or breaks overview sweep).
+		// Bounded best-effort table workload & health profile collection (never slows or breaks overview sweep).
 		s.collectSweepTableWorkload(ctx, state, dsn, pin, probeDeadline)
+		s.collectSweepHealthProfile(ctx, state, ov, probeDeadline)
 	}
 	s.recordPollMetric(state.Target.Engine, ov.Status, elapsed)
 	summary.Probed++

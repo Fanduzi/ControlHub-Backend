@@ -160,6 +160,12 @@ func normalizeDigestSummary(summary *model.DBHealthDigestSummary, now time.Time,
 	if summary.TopSlowQueries == nil {
 		summary.TopSlowQueries = []model.DBHealthDigestSlowQuery{}
 	}
+	if summary.TopScoreDrops == nil {
+		summary.TopScoreDrops = []model.DBHealthDigestScoreDrop{}
+	}
+	if summary.TopCapacityRisks == nil {
+		summary.TopCapacityRisks = []model.DBHealthDigestCapacityRisk{}
+	}
 	summary.PendingApprovals.TotalPending = summary.PendingApprovals.PendingChanges +
 		summary.PendingApprovals.PendingDataExports +
 		summary.PendingApprovals.PendingQueryAccessRequests
@@ -184,6 +190,49 @@ func BuildDBHealthDigestMarkdown(s model.DBHealthDigestSummary) string {
 			s.PendingApprovals.PendingDisclosureReveals,
 		),
 	)
+
+	if s.HealthProfileSummary.ScoredTargets > 0 {
+		avgStr := "n/a"
+		if s.HealthProfileSummary.AverageScore != nil {
+			avgStr = fmt.Sprintf("%.1f/100", *s.HealthProfileSummary.AverageScore)
+		}
+		lines = append(lines, fmt.Sprintf("- **Health Profile Posture:** %d scored (avg %s) · A:%d B:%d C:%d D:%d F:%d (%d degraded)",
+			s.HealthProfileSummary.ScoredTargets, avgStr,
+			s.HealthProfileSummary.GradeA, s.HealthProfileSummary.GradeB,
+			s.HealthProfileSummary.GradeC, s.HealthProfileSummary.GradeD,
+			s.HealthProfileSummary.GradeF, s.HealthProfileSummary.DegradedCount))
+	}
+
+	if len(s.TopScoreDrops) > 0 {
+		lines = append(lines, "", "#### Top 24h Health Score Drops")
+		for _, drop := range s.TopScoreDrops {
+			label := drop.ResourceName
+			if label == "" {
+				label = fmt.Sprintf("resource#%d", drop.ResourceID)
+			}
+			line := fmt.Sprintf("- **%s** (`%s`, `%s`) — score=%d (grade %s, 24h %+d, critical=%d)",
+				label, drop.Engine, drop.EnvironmentSlug, drop.OverallScore, drop.Grade, drop.ScoreDelta24h, drop.CriticalFindings)
+			if drop.TopFindingSummary != "" {
+				line += " — " + drop.TopFindingSummary
+			}
+			lines = append(lines, line)
+		}
+	}
+
+	if len(s.TopCapacityRisks) > 0 {
+		lines = append(lines, "", "#### Top Capacity Runway Risks")
+		for _, risk := range s.TopCapacityRisks {
+			label := risk.ResourceName
+			if label == "" {
+				label = fmt.Sprintf("resource#%d", risk.ResourceID)
+			}
+			lines = append(lines, fmt.Sprintf("- **%s** (`%s`) — storage=%.2f GiB, growth=%+.2f GiB/day, runway=%d days",
+				label, risk.Engine,
+				float64(risk.TotalStorageBytes)/bytesPerGiB,
+				float64(risk.EstimatedDailyGrowthBytes)/bytesPerGiB,
+				risk.DaysUntilThreshold))
+		}
+	}
 
 	if len(s.TopDegradedTargets) > 0 {
 		lines = append(lines, "", "#### Top Degraded Targets")

@@ -66,16 +66,16 @@ func TestConsoleAssistantActionAndPageAssistantValidationAndInstructions(t *test
 		})
 	}
 
-	// ActionConsoleAssistant leaves AllowedTools empty so controlhub-mcp exposes all 38 governed tools.
+	// ActionConsoleAssistant leaves AllowedTools empty so controlhub-mcp exposes all 40 governed tools.
 	if tools := MCPToolsForAction(ActionConsoleAssistant); tools != nil {
-		t.Fatalf("MCPToolsForAction(console_assistant) = %v, want nil (all 38 governed tools)", tools)
+		t.Fatalf("MCPToolsForAction(console_assistant) = %v, want nil (all 40 governed tools)", tools)
 	}
 
 	instrWithMCP := BuildDeveloperInstructions(ActionConsoleAssistant, "controlhub_bridge_abc")
 	for _, want := range []string{
 		"console_assistant",
 		"controlhub_bridge_abc",
-		"38",
+		"40",
 		"slow-query evidence must come from supplied page context",
 		"[[WALKTHROUGH:<guideId>|<label>]]",
 		"[[NAVIGATE:<path>|<label>]]",
@@ -296,7 +296,7 @@ func TestServerMCPConfigureDeleteHotReloadPersistenceAndConcurrency(t *testing.T
 		t.Fatal(err)
 	}
 	rCfg.Body.Close()
-	if rCfg.StatusCode != http.StatusOK || !cfgCaps.MCPConfigured || cfgCaps.MCPToolCount != 38 || !cfgCaps.MCPBinaryAvailable || cfgCaps.MCPUnavailableReason != "" {
+	if rCfg.StatusCode != http.StatusOK || !cfgCaps.MCPConfigured || cfgCaps.MCPToolCount != 40 || !cfgCaps.MCPBinaryAvailable || cfgCaps.MCPUnavailableReason != "" {
 		t.Fatalf("POST /v1/mcp/configure = %d caps=%+v", rCfg.StatusCode, cfgCaps)
 	}
 
@@ -381,8 +381,8 @@ func TestServerMCPConfigureDeleteHotReloadPersistenceAndConcurrency(t *testing.T
 	var reloadedCaps BridgeCapabilities
 	_ = json.NewDecoder(rReloadedCaps.Body).Decode(&reloadedCaps)
 	rReloadedCaps.Body.Close()
-	if rReloadedCaps.StatusCode != http.StatusOK || !reloadedCaps.MCPConfigured || reloadedCaps.MCPToolCount != 38 {
-		t.Fatalf("capabilities after restart = %d %+v, want mcpConfigured=true toolCount=38", rReloadedCaps.StatusCode, reloadedCaps)
+	if rReloadedCaps.StatusCode != http.StatusOK || !reloadedCaps.MCPConfigured || reloadedCaps.MCPToolCount != 40 {
+		t.Fatalf("capabilities after restart = %d %+v, want mcpConfigured=true toolCount=40", rReloadedCaps.StatusCode, reloadedCaps)
 	}
 
 	// 4. DELETE /v1/mcp/configure disk removal failure -> 500 internal_error, memory cleared.

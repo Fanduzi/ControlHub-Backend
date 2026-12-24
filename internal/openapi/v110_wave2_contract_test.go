@@ -20,8 +20,8 @@ func TestOpenAPIContractV110Wave2GitOpsAndRollouts(t *testing.T) {
 	}
 
 	// Preserve info.version 1.9.0 during Wave 2 (bumped to 1.10.0 in Wave 4).
-	if doc.Info.Version != "1.21.0" {
-		t.Fatalf("info.version = %q, want 1.21.0", doc.Info.Version)
+	if doc.Info.Version != "1.22.0" {
+		t.Fatalf("info.version = %q, want 1.22.0", doc.Info.Version)
 	}
 
 	// Public GitOps webhook must declare security: [] (no operator JWT).

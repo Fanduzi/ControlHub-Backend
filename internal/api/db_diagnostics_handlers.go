@@ -31,6 +31,12 @@ type dbDiagnosticsAPI interface {
 	GetOverview(ctx context.Context, actor service.AuthenticatedUser, resourceID uint64) (model.DBDiagOverviewResponse, error)
 	GetHistory(ctx context.Context, actor service.AuthenticatedUser, resourceID uint64, page, pageSize int) (model.DBDiagHistoryResponse, error)
 	GetWorkloadAttribution(ctx context.Context, actor *service.AuthenticatedUser, resourceID uint64, query model.DBWorkloadQuery) (model.DBWorkloadAttributionResponse, error)
+	GetFleetHealthSummary(ctx context.Context, actor *service.AuthenticatedUser, environmentID *uint64, gradeFilter string) (model.DBFleetHealthSummaryResponse, error)
+	GetHealthProfile(ctx context.Context, actor *service.AuthenticatedUser, resourceID uint64, refresh bool) (model.DBHealthProfileResponse, error)
+	GetTableLifecycle(ctx context.Context, actor *service.AuthenticatedUser, resourceID uint64, query model.DBTableLifecycleQuery) (model.DBTableLifecycleResponse, error)
+	ListHealthScoringPolicies(ctx context.Context, actor service.AuthenticatedUser) (model.DBHealthScoringPolicyListResponse, error)
+	UpsertHealthScoringPolicy(ctx context.Context, actor service.AuthenticatedUser, scopeKey string, req model.DBHealthScoringPolicyUpsertRequest) (model.DBHealthScoringPolicy, error)
+	DeleteHealthScoringPolicy(ctx context.Context, actor service.AuthenticatedUser, scopeKey string) error
 	GetSlowQueriesTop(ctx context.Context, actor service.AuthenticatedUser, resourceID uint64, sortBy, schemaFilter string, limit int, includeSystem bool) (model.DBSlowQueryTopResponse, error)
 	GetSlowQueriesTrends(ctx context.Context, actor service.AuthenticatedUser, resourceID uint64, hours int, digestFilter, schemaFilter string) (model.DBSlowQueryTrendsResponse, error)
 	CreateSlowQueryIndexDraft(ctx context.Context, actor service.AuthenticatedUser, resourceID uint64, req model.DBSlowQueryDraftIndexRequest) (model.DBSlowQueryDraftIndexResponse, error)
@@ -512,6 +518,8 @@ func writeDBDiagnosticsError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusBadRequest, "db_remediation_handle_invalid", service.ErrDBRemediationHandleInvalid.Error())
 	case errors.Is(err, service.ErrDBRemediationNotFound):
 		writeJSONError(w, http.StatusNotFound, "db_remediation_not_found", service.ErrDBRemediationNotFound.Error())
+	case errors.Is(err, service.ErrDBHealthPolicyNotFound):
+		writeJSONError(w, http.StatusNotFound, "not_found", service.ErrDBHealthPolicyNotFound.Error())
 	case errors.Is(err, service.ErrDBSessionChanged):
 		writeJSONError(w, http.StatusConflict, "db_session_changed", service.ErrDBSessionChanged.Error())
 	case errors.Is(err, service.ErrValidationFailed):

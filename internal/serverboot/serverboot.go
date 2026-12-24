@@ -441,6 +441,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			WithSweepRepo(dbDiagRepo).
 			WithSlowQueryRepo(dbDiagRepo).
 			WithTableWorkloadRepo(dbDiagRepo).
+			WithHealthProfileRepo(dbDiagRepo).
 			WithDraftStore(mysql.NewChangeRequestRepository(db))
 		if userMFASvc != nil {
 			dbDiagnosticsSvc.WithStepUpVerifier(userMFASvc)

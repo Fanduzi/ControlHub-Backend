@@ -32,27 +32,32 @@ const (
 // By construction, it NEVER depends on QueryCredentialSecretRepository or
 // CompositeCredentialResolver.
 type DBDiagnosticsService struct {
-	repo               DBDiagnosticsRepository
-	remRepo            DBRemediationRepository
-	sweepRepo          DBDiagSweepRepository
-	slowQueryRepo      DBSlowQueryRepository
-	workloadRepo       DBTableWorkloadRepository
-	draftStore         ManagedSQLDraftStore
-	auditRules         SQLAuditRulePolicyResolver
-	stepUp             DBDiagStepUpVerifier
-	metrics            DBDiagMetricsObserver
-	keyring            *credvault.Keyring
-	collector          DBDiagCollector
-	workloadCollector  DBTableWorkloadCollector
-	pgAdvisorCollector DBPGMaintenanceAdvisorCollector
-	forensicsTrigger   func(ForensicsCaptureJob)
-	cfg                config.DBDiagnosticsConfig
-	clock              Clock
+	repo                   DBDiagnosticsRepository
+	remRepo                DBRemediationRepository
+	sweepRepo              DBDiagSweepRepository
+	slowQueryRepo          DBSlowQueryRepository
+	workloadRepo           DBTableWorkloadRepository
+	healthProfileRepo      DBHealthProfileRepository
+	lifecycleRepo          DBTableLifecycleRepository
+	blastRadius            DBTableLifecycleBlastRadiusAnalyzer
+	draftStore             ManagedSQLDraftStore
+	auditRules             SQLAuditRulePolicyResolver
+	stepUp                 DBDiagStepUpVerifier
+	metrics                DBDiagMetricsObserver
+	keyring                *credvault.Keyring
+	collector              DBDiagCollector
+	workloadCollector      DBTableWorkloadCollector
+	healthProfileCollector DBHealthProfileCollector
+	pgAdvisorCollector     DBPGMaintenanceAdvisorCollector
+	forensicsTrigger       func(ForensicsCaptureJob)
+	cfg                    config.DBDiagnosticsConfig
+	clock                  Clock
 
 	mu                  sync.Mutex
 	targetInFlight      map[uint64]int
 	totalInFlight       int
 	lastWorkloadRefresh map[uint64]time.Time
+	lastHealthRefresh   map[uint64]time.Time
 }
 
 // NewDBDiagnosticsService constructs a DBDiagnosticsService.
@@ -77,6 +82,7 @@ func NewDBDiagnosticsService(
 		clock:               clock,
 		targetInFlight:      make(map[uint64]int),
 		lastWorkloadRefresh: make(map[uint64]time.Time),
+		lastHealthRefresh:   make(map[uint64]time.Time),
 	}
 	if rr, ok := repo.(DBRemediationRepository); ok {
 		svc.remRepo = rr
@@ -89,6 +95,12 @@ func NewDBDiagnosticsService(
 	}
 	if wr, ok := repo.(DBTableWorkloadRepository); ok {
 		svc.workloadRepo = wr
+	}
+	if hpr, ok := repo.(DBHealthProfileRepository); ok {
+		svc.healthProfileRepo = hpr
+	}
+	if lcr, ok := repo.(DBTableLifecycleRepository); ok {
+		svc.lifecycleRepo = lcr
 	}
 	return svc
 }
