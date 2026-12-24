@@ -24,7 +24,7 @@ func (s *stubOnboardingSummaryBoundaryAPI) GetSummary(context.Context) (model.On
 	}
 	if s.resp.ServerVersion == "" {
 		return model.OnboardingSummaryResponse{
-			ServerVersion:   "v1.21.0",
+			ServerVersion:   "v1.22.0",
 			EnvironmentMode: model.EnvironmentModeProduction,
 			RuntimeFlags: model.OnboardingRuntimeFlags{
 				PGHTTPEntries:              true,
@@ -96,7 +96,7 @@ func TestOnboardingSummaryHandler_AccessControlHeadersAndPayload(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("unmarshal response: %v body=%s", err, rec.Body.String())
 	}
-	if payload.ServerVersion != "v1.21.0" || payload.EnvironmentMode != "production" {
+	if payload.ServerVersion != "v1.22.0" || payload.EnvironmentMode != "production" {
 		t.Fatalf("unexpected header metadata: %+v", payload)
 	}
 	if !payload.RuntimeFlags.PGHTTPEntries || !payload.RuntimeFlags.OIDCConfigured || payload.Assets.TotalActiveResources != 12 || payload.Integrations.ActiveSchedules != 4 {

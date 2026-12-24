@@ -400,21 +400,26 @@ func collectPGTableMaintenanceTx(ctx context.Context, tx pgx.Tx) ([]RawPGTableMa
 }
 
 func collectPGUnusedIndexesTx(ctx context.Context, tx pgx.Tx) ([]RawPGUnusedIndex, error) {
+	out, _, err := collectPGUnusedIndexesWithCheckTx(ctx, tx)
+	return out, err
+}
+
+func collectPGUnusedIndexesWithCheckTx(ctx context.Context, tx pgx.Tx) ([]RawPGUnusedIndex, model.DBHealthCheckStatus, error) {
 	sub, err := tx.Begin(ctx)
 	if err != nil {
-		return nil, err
+		return nil, model.DBHealthCheckStatus{}, err
 	}
 	defer func() { _ = sub.Rollback(context.Background()) }()
 
 	rows, err := sub.Query(ctx, pgUnusedIndexesQuery, model.PGAdvisorMaxUnusedIndexes)
 	if err != nil {
 		if ctx.Err() != nil || isPGTransportOrTimeoutError(err) {
-			return nil, err
+			return nil, model.DBHealthCheckStatus{}, err
 		}
 		if isPGPermissionDenied(err) {
-			return []RawPGUnusedIndex{}, nil
+			return []RawPGUnusedIndex{}, makeCheckStatus("unused_indexes", model.DBHealthCheckPermissionDenied, "Permission denied reading pg_stat_user_indexes / pg_index."), nil
 		}
-		return nil, err
+		return []RawPGUnusedIndex{}, makeCheckStatus("unused_indexes", model.DBHealthCheckUnavailable, "Unable to query PostgreSQL unused indexes."), nil
 	}
 	defer rows.Close()
 
@@ -429,7 +434,7 @@ func collectPGUnusedIndexesTx(ctx context.Context, tx pgx.Tx) ([]RawPGUnusedInde
 			&schemaName, &tableName, &indexName,
 			&sizeBytes, &idxSc, &isUnique, &isPrimary, &isPartition,
 		); scanErr != nil {
-			return nil, scanErr
+			return nil, model.DBHealthCheckStatus{}, scanErr
 		}
 		out = append(out, RawPGUnusedIndex{
 			SchemaName:     clampPGIdentLen(schemaName),
@@ -443,12 +448,12 @@ func collectPGUnusedIndexesTx(ctx context.Context, tx pgx.Tx) ([]RawPGUnusedInde
 		})
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, model.DBHealthCheckStatus{}, err
 	}
 	if err := sub.Commit(ctx); err != nil {
-		return nil, err
+		return nil, model.DBHealthCheckStatus{}, err
 	}
-	return out, nil
+	return out, makeCheckStatus("unused_indexes", model.DBHealthCheckAvailable, ""), nil
 }
 
 func collectPGSeqScanHotspotsTx(ctx context.Context, tx pgx.Tx) ([]RawPGSeqScanHotspot, error) {
@@ -501,9 +506,24 @@ func collectPGSeqScanHotspotsTx(ctx context.Context, tx pgx.Tx) ([]RawPGSeqScanH
 }
 
 func collectPGXIDHealthTx(ctx context.Context, tx pgx.Tx) (*RawPGXIDHealth, error) {
-	sub, err := tx.Begin(ctx)
+	out, _, err := collectPGXIDHealthWithCheckTx(ctx, tx)
 	if err != nil {
 		return nil, err
+	}
+	if out == nil {
+		return &RawPGXIDHealth{
+			XIDFreezeMaxAge:    200000000,
+			MXIDFreezeMaxAge:   400000000,
+			TopFreezeAgeTables: []model.DBDiagPGFreezeAgeTableItem{},
+		}, nil
+	}
+	return out, nil
+}
+
+func collectPGXIDHealthWithCheckTx(ctx context.Context, tx pgx.Tx) (*RawPGXIDHealth, model.DBHealthCheckStatus, error) {
+	sub, err := tx.Begin(ctx)
+	if err != nil {
+		return nil, model.DBHealthCheckStatus{}, err
 	}
 	defer func() { _ = sub.Rollback(context.Background()) }()
 
@@ -523,12 +543,12 @@ func collectPGXIDHealthTx(ctx context.Context, tx pgx.Tx) (*RawPGXIDHealth, erro
 		WHERE datallowconn
 	`).Scan(&xidAge, &xidFreezeMax, &mxidAge, &mxidFreezeMax); qErr != nil {
 		if ctx.Err() != nil || isPGTransportOrTimeoutError(qErr) {
-			return nil, qErr
+			return nil, model.DBHealthCheckStatus{}, qErr
 		}
 		if isPGPermissionDenied(qErr) {
-			return out, nil
+			return nil, makeCheckStatus("pg_xid_wraparound", model.DBHealthCheckPermissionDenied, "Permission denied reading pg_database XID wraparound age."), nil
 		}
-		return out, nil
+		return nil, makeCheckStatus("pg_xid_wraparound", model.DBHealthCheckUnavailable, "Unable to query PostgreSQL XID wraparound age."), nil
 	}
 	out.XIDAge = nonNegUint64(xidAge)
 	if xidFreezeMax > 0 {
@@ -542,16 +562,16 @@ func collectPGXIDHealthTx(ctx context.Context, tx pgx.Tx) (*RawPGXIDHealth, erro
 	tbls, tErr := collectPGTopFreezeAgeTables(ctx, sub)
 	if tErr != nil {
 		if ctx.Err() != nil || isPGTransportOrTimeoutError(tErr) {
-			return nil, tErr
+			return nil, model.DBHealthCheckStatus{}, tErr
 		}
 	} else if tbls != nil {
 		out.TopFreezeAgeTables = tbls
 	}
 
 	if err := sub.Commit(ctx); err != nil {
-		return nil, err
+		return nil, model.DBHealthCheckStatus{}, err
 	}
-	return out, nil
+	return out, makeCheckStatus("pg_xid_wraparound", model.DBHealthCheckAvailable, ""), nil
 }
 
 func collectPGIdleInTxTx(ctx context.Context, tx pgx.Tx, hasStatsRole bool) (*model.PGIdleInTxSummary, error) {
@@ -898,10 +918,7 @@ func nonNegUint64(v int64) uint64 {
 }
 
 func clampPGIdentLen(s string) string {
-	if len(s) > maxSanitizedFieldLength {
-		return s[:maxSanitizedFieldLength]
-	}
-	return s
+	return clampRunes(s, maxSanitizedFieldLength)
 }
 
 func cloneTimePtrUTC(t *time.Time) *time.Time {

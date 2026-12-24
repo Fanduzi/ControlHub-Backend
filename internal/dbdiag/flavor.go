@@ -174,23 +174,38 @@ func ParseTiDBSemver(rawVersion string) (int, int, int, bool) {
 	return maj, min, pat, true
 }
 
+func clampRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i]
+		}
+		count++
+	}
+	return s
+}
+
 func sanitizeBoundedText(s string, maxLen int) string {
+	if maxLen <= 0 {
+		return ""
+	}
 	trimmed := strings.TrimSpace(s)
 	var b strings.Builder
 	b.Grow(len(trimmed))
+	runeCount := 0
 	for _, r := range trimmed {
-		if r < 0x20 || r == 0x7f {
-			b.WriteByte(' ')
-			continue
-		}
-		b.WriteRune(r)
-		if b.Len() >= maxLen {
+		if runeCount >= maxLen {
 			break
 		}
+		if r < 0x20 || r == 0x7f {
+			b.WriteByte(' ')
+		} else {
+			b.WriteRune(r)
+		}
+		runeCount++
 	}
-	out := strings.TrimSpace(b.String())
-	if len(out) > maxLen {
-		out = out[:maxLen]
-	}
-	return out
+	return strings.TrimSpace(b.String())
 }

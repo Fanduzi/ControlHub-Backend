@@ -406,8 +406,8 @@ exit 1
 	if received.PgRepackVersion != "pg_repack 1.5.0" {
 		t.Fatalf("received.PgRepackVersion = %q, want %q", received.PgRepackVersion, "pg_repack 1.5.0")
 	}
-	if received.RunnerVersion != "v1.21.0" {
-		t.Fatalf("received.RunnerVersion = %q, want v1.21.0", received.RunnerVersion)
+	if received.RunnerVersion != "v1.22.0" {
+		t.Fatalf("received.RunnerVersion = %q, want v1.22.0", received.RunnerVersion)
 	}
 }
 

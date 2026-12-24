@@ -101,6 +101,9 @@ func buildOpsSubsystems(
 	oncallSvc := service.NewOncallService(oncallRepo, RealClock{})
 	escalationPolicySvc := service.NewEscalationPolicyService(escalationRepo, RealClock{})
 	blastRadiusSvc := service.NewBlastRadiusService(blastRadiusRepo, RealClock{})
+	if dbDiagnosticsSvc != nil {
+		dbDiagnosticsSvc.WithTableLifecycleDeps(dbDiagRepo, blastRadiusSvc)
+	}
 	probeConfigSvc := service.NewProbeConfigService(probeConfigRepo)
 
 	govWindowRepo := mysql.NewGovernanceWindowRepository(db)

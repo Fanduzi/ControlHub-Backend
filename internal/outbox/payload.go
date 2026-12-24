@@ -443,18 +443,46 @@ func MarshalSanitizedDBHealthDigestPayload(in DBHealthDigestPayloadInput) (strin
 		}
 		slowQueries = append(slowQueries, entry)
 	}
+	scoreDrops := make([]map[string]any, 0, len(in.Summary.TopScoreDrops))
+	for _, drop := range in.Summary.TopScoreDrops {
+		scoreDrops = append(scoreDrops, map[string]any{
+			"resourceId":        drop.ResourceID,
+			"resourceName":      sanitizeBoundedText(drop.ResourceName, 120),
+			"engine":            sanitizeBoundedText(drop.Engine, 16),
+			"environmentSlug":   sanitizeBoundedText(drop.EnvironmentSlug, 64),
+			"overallScore":      drop.OverallScore,
+			"grade":             sanitizeBoundedText(drop.Grade, 16),
+			"scoreDelta24h":     drop.ScoreDelta24h,
+			"criticalFindings":  drop.CriticalFindings,
+			"topFindingSummary": sanitizeBoundedText(drop.TopFindingSummary, 200),
+		})
+	}
+	capacityRisks := make([]map[string]any, 0, len(in.Summary.TopCapacityRisks))
+	for _, risk := range in.Summary.TopCapacityRisks {
+		capacityRisks = append(capacityRisks, map[string]any{
+			"resourceId":                risk.ResourceID,
+			"resourceName":              sanitizeBoundedText(risk.ResourceName, 120),
+			"engine":                    sanitizeBoundedText(risk.Engine, 16),
+			"totalStorageBytes":         risk.TotalStorageBytes,
+			"estimatedDailyGrowthBytes": risk.EstimatedDailyGrowthBytes,
+			"daysUntilThreshold":        risk.DaysUntilThreshold,
+		})
+	}
 	summary := map[string]any{
-		"jobId":              in.JobID,
-		"jobName":            sanitizeBoundedText(in.JobName, 128),
-		"generatedAt":        occurredAt.Format(time.RFC3339),
-		"lookbackHours":      in.Summary.LookbackHours,
-		"fleetHealth":        in.Summary.FleetHealth,
-		"topDegradedTargets": degraded,
-		"topSlowQueries":     slowQueries,
-		"pendingApprovals":   in.Summary.PendingApprovals,
-		"openIncidentsCount": in.Summary.OpenIncidentsCount,
-		"markdownPreview":    sanitizeMultilineBoundedText(in.Summary.MarkdownPreview, 3000),
-		"consolePath":        "/schedules",
+		"jobId":                in.JobID,
+		"jobName":              sanitizeBoundedText(in.JobName, 128),
+		"generatedAt":          occurredAt.Format(time.RFC3339),
+		"lookbackHours":        in.Summary.LookbackHours,
+		"fleetHealth":          in.Summary.FleetHealth,
+		"topDegradedTargets":   degraded,
+		"topSlowQueries":       slowQueries,
+		"pendingApprovals":     in.Summary.PendingApprovals,
+		"openIncidentsCount":   in.Summary.OpenIncidentsCount,
+		"healthProfileSummary": in.Summary.HealthProfileSummary,
+		"topScoreDrops":        scoreDrops,
+		"topCapacityRisks":     capacityRisks,
+		"markdownPreview":      sanitizeMultilineBoundedText(in.Summary.MarkdownPreview, 3000),
+		"consolePath":          "/schedules",
 	}
 	ev := model.GovernanceWebhookEvent{
 		EventType:  model.WebhookEventDBHealthDigest,

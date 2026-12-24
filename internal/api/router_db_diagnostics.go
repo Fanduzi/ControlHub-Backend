@@ -34,6 +34,10 @@ func registerDBDiagnosticsRoutes(
 		r.Post("/admin/db-diagnostic-targets", handleCreateDBDiagTarget(deps.DBDiagnosticsService))
 		r.Put("/admin/db-diagnostic-targets/{id}", handleUpdateDBDiagTarget(deps.DBDiagnosticsService))
 		r.Delete("/admin/db-diagnostic-targets/{id}", handleDeleteDBDiagTarget(deps.DBDiagnosticsService))
+
+		r.Get("/admin/db-health-scoring-policies", handleListDBHealthScoringPolicies(deps.DBDiagnosticsService))
+		r.Put("/admin/db-health-scoring-policies/{scopeKey}", handleUpsertDBHealthScoringPolicy(deps.DBDiagnosticsService))
+		r.Delete("/admin/db-health-scoring-policies/{scopeKey}", handleDeleteDBHealthScoringPolicy(deps.DBDiagnosticsService))
 	})
 
 	// Operator-session-only live diagnostics reads and controlled remediation
@@ -51,8 +55,12 @@ func registerDBDiagnosticsRoutes(
 		r.Post("/databases/{id}/remediations", handleCreateDatabaseRemediation(deps.DBDiagnosticsService))
 	})
 
-	// Cross-engine table workload attribution accepts fresh Operator Session OR
-	// personally owned ops:read Machine Credential (persisted snapshots only on tokens).
+	// Cross-engine table workload attribution, health profiles, fleet health
+	// summary, and single-table lifecycle timeline accept fresh Operator Session
+	// OR personally owned ops:read Machine Credential (persisted snapshots only on tokens).
 	opsRead := requireUserOrPersonalCredential(deps.MachineCredentialService, model.MachineScopeOpsRead, fresh)
+	router.With(opsRead).Get("/databases/health-summary", handleGetDatabasesHealthSummary(deps.DBDiagnosticsService, deps.PersonalQueryBudget))
+	router.With(opsRead).Get("/databases/{id}/health-profile", handleGetDatabaseHealthProfile(deps.DBDiagnosticsService, deps.PersonalQueryBudget))
+	router.With(opsRead).Get("/databases/{id}/tables/lifecycle", handleGetDatabaseTableLifecycle(deps.DBDiagnosticsService, deps.PersonalQueryBudget))
 	router.With(opsRead).Get("/databases/{id}/workload", handleGetDatabaseWorkload(deps.DBDiagnosticsService, deps.PersonalQueryBudget))
 }

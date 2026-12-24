@@ -88,6 +88,9 @@ func enumStringProp(desc string, values ...string) map[string]any {
 func maxLenStringProp(desc string, maxLen int) map[string]any {
 	return map[string]any{"type": "string", "maxLength": maxLen, "description": desc}
 }
+func boundedStringProp(desc string, minLen, maxLen int) map[string]any {
+	return map[string]any{"type": "string", "minLength": minLen, "maxLength": maxLen, "description": desc}
+}
 func uint64Prop(desc string) map[string]any {
 	return map[string]any{"type": "integer", "minimum": 0, "description": desc}
 }

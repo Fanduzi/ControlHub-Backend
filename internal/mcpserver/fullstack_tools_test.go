@@ -86,7 +86,7 @@ func TestServerToolSurfacesAndAnnotations(t *testing.T) {
 		}
 	})
 
-	t.Run("controlhub exposes exact 38 tools with expected annotations", func(t *testing.T) {
+	t.Run("controlhub exposes exact 40 tools with expected annotations", func(t *testing.T) {
 		cs := connectInMemory(t, NewFullServer(up))
 		info := cs.InitializeResult().ServerInfo
 		if info.Name != "controlhub" || info.Version != "1.0.0" {
@@ -138,6 +138,7 @@ func TestServerToolSurfacesAndAnnotations(t *testing.T) {
 			"explain_query",
 			"get_blast_radius",
 			"get_change",
+			"get_db_health_profile",
 			"get_db_workload_attribution",
 			"get_deployment_investigation",
 			"get_incident",
@@ -150,6 +151,7 @@ func TestServerToolSurfacesAndAnnotations(t *testing.T) {
 			"get_runbook",
 			"get_service_investigation",
 			"get_sre_metrics",
+			"get_table_lifecycle_timeline",
 			"lint_sql_change",
 			"list_changes",
 			"list_discovery_runs",

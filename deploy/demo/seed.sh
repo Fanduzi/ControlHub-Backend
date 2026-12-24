@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# ControlHub v1.21.0 — 6-Engine Local Playground Bootstrap & Seeder
+# ControlHub v1.22.0 — 6-Engine Local Playground Bootstrap & Seeder
 #
 # WARNING: LOCAL PLAYGROUND / DEMO ONLY — NOT FOR PRODUCTION.
 # Generates ephemeral local TLS certificates and local demo secrets under
@@ -231,7 +231,7 @@ fi
 # 2. Boot all containers and wait for readiness
 # ------------------------------------------------------------------------------
 prepare_state
-log "Starting ControlHub v1.21.0 + all 6 database engines via Docker Compose..."
+log "Starting ControlHub v1.22.0 + all 6 database engines via Docker Compose..."
 compose up -d --wait
 
 wait_http() {
@@ -1630,6 +1630,547 @@ assert d.get("latest") is not None and d["latest"].get("captureStatus") == "succ
 '
 api_expect "200" GET "/incidents/${PG_INCIDENT_ID}/forensics"
 
+log "Seeding v1.22.0 Cross-Engine Health Profiles, Multi-Day Size Curves & 2-Version Canonical DDL Snapshots..."
+# BEGIN v1.22.0 Health Profile & Table Lifecycle SQL
+compose exec -T controlhub-mysql mysql --default-character-set=utf8mb4 -ucontrolhub "-p${META_MYSQL_PASS}" controlhub <<SQL
+SET @mysql_gen := COALESCE((SELECT target_generation FROM db_diagnostic_targets WHERE resource_id = ${RES_MYSQL_SHOP} LIMIT 1), 1);
+SET @pg_gen := COALESCE((SELECT target_generation FROM db_diagnostic_targets WHERE resource_id = ${RES_PG_ANALYTICS} LIMIT 1), 1);
+
+-- 1. Multi-day table size curves (MySQL shop_demo.orders & PG public.orders) for capacity runway & lifecycle charts (idempotent)
+INSERT INTO db_table_size_snapshots (
+  resource_id, target_generation, engine, captured_at,
+  database_name, table_name, data_bytes, index_bytes,
+  free_or_dead_bytes, estimated_rows, bloat_ratio_pct
+)
+SELECT * FROM (
+  SELECT ${RES_MYSQL_SHOP} AS resource_id, @mysql_gen AS target_generation, 'mysql' AS engine,
+         UTC_TIMESTAMP(6) - INTERVAL 4 DAY AS captured_at, 'shop_demo' AS database_name, 'orders' AS table_name,
+         340000000 AS data_bytes, 130000000 AS index_bytes, 38000000 AS free_or_dead_bytes, 1020000 AS estimated_rows, 8.09 AS bloat_ratio_pct
+  UNION ALL
+  SELECT ${RES_MYSQL_SHOP}, @mysql_gen, 'mysql', UTC_TIMESTAMP(6) - INTERVAL 3 DAY, 'shop_demo', 'orders',
+         360000000, 140000000, 44000000, 1080000, 8.80
+  UNION ALL
+  SELECT ${RES_MYSQL_SHOP}, @mysql_gen, 'mysql', UTC_TIMESTAMP(6) - INTERVAL 2 DAY, 'shop_demo', 'orders',
+         385000000, 152000000, 52000000, 1150000, 9.68
+  UNION ALL
+  SELECT ${RES_MYSQL_SHOP}, @mysql_gen, 'mysql', UTC_TIMESTAMP(6) - INTERVAL 1 DAY, 'shop_demo', 'orders',
+         404000000, 160000000, 60000000, 1200000, 10.64
+  UNION ALL
+  SELECT ${RES_MYSQL_SHOP}, @mysql_gen, 'mysql', UTC_TIMESTAMP(6) - INTERVAL 10 MINUTE, 'shop_demo', 'orders',
+         422000000, 168000000, 68000000, 1255000, 11.53
+) seed_mysql_sizes
+WHERE NOT EXISTS (
+  SELECT 1 FROM db_table_size_snapshots s
+   WHERE s.resource_id = ${RES_MYSQL_SHOP} AND s.target_generation = @mysql_gen
+     AND s.database_name = 'shop_demo' AND s.table_name = 'orders'
+   LIMIT 1
+);
+
+INSERT INTO db_table_size_snapshots (
+  resource_id, target_generation, engine, captured_at,
+  database_name, table_name, data_bytes, index_bytes,
+  free_or_dead_bytes, estimated_rows, bloat_ratio_pct
+)
+SELECT * FROM (
+  SELECT ${RES_PG_ANALYTICS} AS resource_id, @pg_gen AS target_generation, 'postgresql' AS engine,
+         UTC_TIMESTAMP(6) - INTERVAL 4 DAY AS captured_at, 'public' AS database_name, 'orders' AS table_name,
+         260000000 AS data_bytes, 95000000 AS index_bytes, 31000000 AS free_or_dead_bytes, 840000 AS estimated_rows, 11.92 AS bloat_ratio_pct
+  UNION ALL
+  SELECT ${RES_PG_ANALYTICS}, @pg_gen, 'postgresql', UTC_TIMESTAMP(6) - INTERVAL 2 DAY, 'public', 'orders',
+         282000000, 104000000, 38000000, 910000, 13.48
+  UNION ALL
+  SELECT ${RES_PG_ANALYTICS}, @pg_gen, 'postgresql', UTC_TIMESTAMP(6) - INTERVAL 10 MINUTE, 'public', 'orders',
+         305000000, 112000000, 44000000, 985000, 14.43
+) seed_pg_sizes
+WHERE NOT EXISTS (
+  SELECT 1 FROM db_table_size_snapshots s
+   WHERE s.resource_id = ${RES_PG_ANALYTICS} AND s.target_generation = @pg_gen
+     AND s.database_name = 'public' AND s.table_name = 'orders'
+   LIMIT 1
+);
+
+-- 2. Two-version noise-filtered canonical DDL snapshots on shop_demo.orders (MySQL) and public.orders (PG)
+SET @mysql_ddl_v1 := CONCAT(
+  'CREATE TABLE \`orders\` (\n',
+  '  \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,\n',
+  '  \`customer_id\` bigint unsigned NOT NULL,\n',
+  '  \`status\` varchar(32) NOT NULL,\n',
+  '  \`total_cents\` bigint NOT NULL,\n',
+  '  \`created_at\` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\n',
+  '  PRIMARY KEY (\`id\`),\n',
+  '  KEY \`idx_orders_customer\` (\`customer_id\`)\n',
+  ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci'
+);
+SET @mysql_ddl_v2 := CONCAT(
+  'CREATE TABLE \`orders\` (\n',
+  '  \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,\n',
+  '  \`customer_id\` bigint unsigned NOT NULL,\n',
+  '  \`status\` varchar(32) NOT NULL,\n',
+  '  \`total_cents\` bigint NOT NULL,\n',
+  '  \`discount_cents\` bigint NOT NULL DEFAULT \'0\',\n',
+  '  \`created_at\` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\n',
+  '  PRIMARY KEY (\`id\`),\n',
+  '  KEY \`idx_orders_customer\` (\`customer_id\`),\n',
+  '  KEY \`idx_orders_customer_created\` (\`customer_id\`,\`created_at\`)\n',
+  ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci'
+);
+
+INSERT INTO db_table_schema_snapshots (
+  resource_id, target_generation, engine, database_name, table_name,
+  version_number, canonical_ddl_sha256, canonical_ddl, captured_at
+)
+SELECT ${RES_MYSQL_SHOP}, @mysql_gen, 'mysql', 'shop_demo', 'orders',
+       1, LOWER(SHA2(@mysql_ddl_v1, 256)), @mysql_ddl_v1, UTC_TIMESTAMP(6) - INTERVAL 3 DAY
+FROM DUAL
+WHERE NOT EXISTS (
+  SELECT 1 FROM db_table_schema_snapshots
+   WHERE resource_id = ${RES_MYSQL_SHOP} AND target_generation = @mysql_gen
+     AND database_name = 'shop_demo' AND table_name = 'orders' AND version_number = 1
+);
+
+INSERT INTO db_table_schema_snapshots (
+  resource_id, target_generation, engine, database_name, table_name,
+  version_number, canonical_ddl_sha256, canonical_ddl, captured_at
+)
+SELECT ${RES_MYSQL_SHOP}, @mysql_gen, 'mysql', 'shop_demo', 'orders',
+       2, LOWER(SHA2(@mysql_ddl_v2, 256)), @mysql_ddl_v2, UTC_TIMESTAMP(6) - INTERVAL 1 DAY
+FROM DUAL
+WHERE NOT EXISTS (
+  SELECT 1 FROM db_table_schema_snapshots
+   WHERE resource_id = ${RES_MYSQL_SHOP} AND target_generation = @mysql_gen
+     AND database_name = 'shop_demo' AND table_name = 'orders' AND version_number = 2
+);
+
+SET @pg_ddl_v1 := CONCAT(
+  'CREATE TABLE "public"."orders" (\n',
+  '  "id" bigint NOT NULL,\n',
+  '  "customer_id" bigint NOT NULL,\n',
+  '  "status" text NOT NULL,\n',
+  '  "created_at" timestamp with time zone NOT NULL DEFAULT now(),\n',
+  '  PRIMARY KEY ("id")\n',
+  ')'
+);
+SET @pg_ddl_v2 := CONCAT(
+  'CREATE TABLE "public"."orders" (\n',
+  '  "id" bigint NOT NULL,\n',
+  '  "customer_id" bigint NOT NULL,\n',
+  '  "status" text NOT NULL,\n',
+  '  "discount_cents" bigint NOT NULL DEFAULT 0,\n',
+  '  "created_at" timestamp with time zone NOT NULL DEFAULT now(),\n',
+  '  PRIMARY KEY ("id")\n',
+  ')\n',
+  'CREATE INDEX "idx_orders_status_created" ON "public"."orders" ("status", "created_at")'
+);
+
+INSERT INTO db_table_schema_snapshots (
+  resource_id, target_generation, engine, database_name, table_name,
+  version_number, canonical_ddl_sha256, canonical_ddl, captured_at
+)
+SELECT ${RES_PG_ANALYTICS}, @pg_gen, 'postgresql', 'public', 'orders',
+       1, LOWER(SHA2(@pg_ddl_v1, 256)), @pg_ddl_v1, UTC_TIMESTAMP(6) - INTERVAL 3 DAY
+FROM DUAL
+WHERE NOT EXISTS (
+  SELECT 1 FROM db_table_schema_snapshots
+   WHERE resource_id = ${RES_PG_ANALYTICS} AND target_generation = @pg_gen
+     AND database_name = 'public' AND table_name = 'orders' AND version_number = 1
+);
+
+INSERT INTO db_table_schema_snapshots (
+  resource_id, target_generation, engine, database_name, table_name,
+  version_number, canonical_ddl_sha256, canonical_ddl, captured_at
+)
+SELECT ${RES_PG_ANALYTICS}, @pg_gen, 'postgresql', 'public', 'orders',
+       2, LOWER(SHA2(@pg_ddl_v2, 256)), @pg_ddl_v2, UTC_TIMESTAMP(6) - INTERVAL 1 DAY
+FROM DUAL
+WHERE NOT EXISTS (
+  SELECT 1 FROM db_table_schema_snapshots
+   WHERE resource_id = ${RES_PG_ANALYTICS} AND target_generation = @pg_gen
+     AND database_name = 'public' AND table_name = 'orders' AND version_number = 2
+);
+
+-- 3. Historical + Current Health Profile snapshots for MySQL (76 -> 64, -12 delta) & PG (86 -> 82, -4 delta)
+INSERT INTO db_health_profile_snapshots (
+  resource_id, target_generation, engine, captured_at, capability_status,
+  overall_score, grade, policy_scope_key, policy_version,
+  total_storage_bytes, estimated_daily_growth_bytes, days_until_capacity_threshold, profile_json
+)
+SELECT
+  ${RES_MYSQL_SHOP}, @mysql_gen, 'mysql', UTC_TIMESTAMP(6) - INTERVAL 26 HOUR, 'available',
+  76, 'C', 'default', 1,
+  564000000, 29500000, 48,
+  JSON_OBJECT(
+    'dimensions', JSON_ARRAY(
+      JSON_OBJECT('key', 'schema_design', 'score', 85, 'weight', 20, 'deduction', 15, 'status', 'available', 'summary', '1 actionable finding(s) reducing dimension score by 15.'),
+      JSON_OBJECT('key', 'index_hygiene', 'score', 90, 'weight', 20, 'deduction', 10, 'status', 'available', 'summary', '1 redundant index reducing dimension score by 10.'),
+      JSON_OBJECT('key', 'storage_bloat', 'score', 88, 'weight', 20, 'deduction', 12, 'status', 'available', 'summary', 'Moderate table fragmentation.'),
+      JSON_OBJECT('key', 'capacity_runway', 'score', 80, 'weight', 20, 'deduction', 20, 'status', 'available', 'summary', 'Storage runway within warning band.'),
+      JSON_OBJECT('key', 'runtime_stability', 'score', 37, 'weight', 20, 'deduction', 63, 'status', 'available', 'summary', 'Recent lock contention observed.')
+    ),
+    'checks', JSON_ARRAY(
+      JSON_OBJECT('checkKey', 'missing_primary_key', 'status', 'available', 'reason', NULL),
+      JSON_OBJECT('checkKey', 'table_sizes_and_bloat', 'status', 'available', 'reason', NULL),
+      JSON_OBJECT('checkKey', 'unused_indexes', 'status', 'available', 'reason', NULL),
+      JSON_OBJECT('checkKey', 'redundant_indexes', 'status', 'available', 'reason', NULL),
+      JSON_OBJECT('checkKey', 'auto_increment_saturation', 'status', 'available', 'reason', NULL)
+    ),
+    'findings', JSON_ARRAY(),
+    'capacityForecast', JSON_OBJECT(
+      'totalStorageBytes', 564000000,
+      'thresholdBytes', 2000000000,
+      'estimatedDailyGrowthBytes', 29500000,
+      'daysUntilThreshold', 48,
+      'sampleCount', 4,
+      'status', 'available',
+      'reason', NULL,
+      'series', JSON_ARRAY()
+    ),
+    'workloadProfile', JSON_OBJECT(
+      'status', 'available',
+      'hotTables', JSON_ARRAY(),
+      'coldTables', JSON_ARRAY(),
+      'diurnalUtcHours', JSON_ARRAY(),
+      'peakHourUtc', 14,
+      'quietHourUtc', 3
+    ),
+    'criticalFindings', 1,
+    'warningFindings', 2
+  )
+FROM DUAL
+WHERE NOT EXISTS (
+  SELECT 1 FROM db_health_profile_snapshots
+   WHERE resource_id = ${RES_MYSQL_SHOP} AND target_generation = @mysql_gen
+     AND captured_at < UTC_TIMESTAMP(6) - INTERVAL 12 HOUR
+   LIMIT 1
+);
+
+INSERT INTO db_health_profile_snapshots (
+  resource_id, target_generation, engine, captured_at, capability_status,
+  overall_score, grade, policy_scope_key, policy_version,
+  total_storage_bytes, estimated_daily_growth_bytes, days_until_capacity_threshold, profile_json
+)
+SELECT
+  ${RES_MYSQL_SHOP}, @mysql_gen, 'mysql', UTC_TIMESTAMP(6) - INTERVAL 10 MINUTE, 'available',
+  64, 'D', 'default', 1,
+  590000000, 32500000, 43,
+  JSON_OBJECT(
+    'dimensions', JSON_ARRAY(
+      JSON_OBJECT('key', 'schema_design', 'score', 70, 'weight', 20, 'deduction', 30, 'status', 'available', 'summary', '1 table without PRIMARY KEY and auto-increment headroom warning.'),
+      JSON_OBJECT('key', 'index_hygiene', 'score', 80, 'weight', 20, 'deduction', 20, 'status', 'available', 'summary', 'Redundant prefix-covered index idx_orders_customer on shop_demo.orders.'),
+      JSON_OBJECT('key', 'storage_bloat', 'score', 75, 'weight', 20, 'deduction', 25, 'status', 'available', 'summary', 'Elevated fragmentation on shop_demo.orders.'),
+      JSON_OBJECT('key', 'capacity_runway', 'score', 65, 'weight', 20, 'deduction', 35, 'status', 'available', 'summary', 'Projected storage reaches threshold in 43 days.'),
+      JSON_OBJECT('key', 'runtime_stability', 'score', 30, 'weight', 20, 'deduction', 70, 'status', 'available', 'summary', 'Write-storm lock waits and replication lag elevated.')
+    ),
+    'checks', JSON_ARRAY(
+      JSON_OBJECT('checkKey', 'missing_primary_key', 'status', 'available', 'reason', NULL),
+      JSON_OBJECT('checkKey', 'table_sizes_and_bloat', 'status', 'available', 'reason', NULL),
+      JSON_OBJECT('checkKey', 'unused_indexes', 'status', 'available', 'reason', NULL),
+      JSON_OBJECT('checkKey', 'redundant_indexes', 'status', 'available', 'reason', NULL),
+      JSON_OBJECT('checkKey', 'auto_increment_saturation', 'status', 'available', 'reason', NULL)
+    ),
+    'findings', JSON_ARRAY(
+      JSON_OBJECT(
+        'id', 'missing_primary_key:shop_demo.audit_scratch',
+        'code', 'missing_primary_key',
+        'dimension', 'schema_design',
+        'severity', 'critical',
+        'deduction', 15,
+        'databaseName', 'shop_demo',
+        'tableName', 'audit_scratch',
+        'objectName', NULL,
+        'title', 'Table without primary key',
+        'summary', 'shop_demo.audit_scratch lacks a PRIMARY KEY, risking replication row-lookup stalls and online DDL incompatibility.',
+        'metrics', JSON_OBJECT('estimatedRows', 420000, 'totalBytes', 134217728),
+        'actionHint', JSON_OBJECT(
+          'kind', 'draft_ddl_change',
+          'label', 'Draft Primary Key DDL',
+          'href', CONCAT('/changes?create=1&resourceId=', ${RES_MYSQL_SHOP}, '&changeType=database_ddl'),
+          'lifecycleHref', CONCAT('/databases/dictionary?targetId=', ${RES_MYSQL_SHOP}, '&database=shop_demo&table=audit_scratch&panel=lifecycle'),
+          'suggestedSql', 'ALTER TABLE \`shop_demo\`.\`audit_scratch\` ADD COLUMN \`id\` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY FIRST;'
+        )
+      ),
+      JSON_OBJECT(
+        'id', 'redundant_index:shop_demo.orders:idx_orders_customer',
+        'code', 'redundant_index',
+        'dimension', 'index_hygiene',
+        'severity', 'warning',
+        'deduction', 10,
+        'databaseName', 'shop_demo',
+        'tableName', 'orders',
+        'objectName', 'idx_orders_customer',
+        'title', 'Redundant prefix-covered index',
+        'summary', 'Index idx_orders_customer (customer_id) on shop_demo.orders is leftmost-prefix covered by idx_orders_customer_created (customer_id, created_at).',
+        'metrics', JSON_OBJECT('coveredByIndex', 'idx_orders_customer_created'),
+        'actionHint', JSON_OBJECT(
+          'kind', 'draft_index_change',
+          'label', 'Draft Redundant Index Cleanup',
+          'href', CONCAT('/changes?create=1&resourceId=', ${RES_MYSQL_SHOP}, '&changeType=database_ddl'),
+          'lifecycleHref', CONCAT('/databases/dictionary?targetId=', ${RES_MYSQL_SHOP}, '&database=shop_demo&table=orders&panel=lifecycle'),
+          'suggestedSql', 'ALTER TABLE \`shop_demo\`.\`orders\` DROP INDEX \`idx_orders_customer\`;'
+        )
+      ),
+      JSON_OBJECT(
+        'id', 'capacity_runway_risk:instance',
+        'code', 'capacity_runway_risk',
+        'dimension', 'capacity_runway',
+        'severity', 'warning',
+        'deduction', 20,
+        'databaseName', '',
+        'tableName', '',
+        'objectName', NULL,
+        'title', 'Capacity runway approaching threshold',
+        'summary', 'Projected storage growth reaches the configured threshold in approximately 43 days.',
+        'metrics', JSON_OBJECT('daysUntilThreshold', 43, 'totalStorageBytes', 590000000, 'estimatedDailyGrowthBytes', 32500000),
+        'actionHint', JSON_OBJECT(
+          'kind', 'inspect_workload',
+          'label', 'Inspect High-Write Tables',
+          'href', CONCAT('/databases/', ${RES_MYSQL_SHOP}, '/diagnostics?tab=workload'),
+          'lifecycleHref', NULL,
+          'suggestedSql', NULL
+        )
+      )
+    ),
+    'capacityForecast', JSON_OBJECT(
+      'totalStorageBytes', 590000000,
+      'thresholdBytes', 2000000000,
+      'estimatedDailyGrowthBytes', 32500000,
+      'daysUntilThreshold', 43,
+      'sampleCount', 5,
+      'status', 'available',
+      'reason', NULL,
+      'series', JSON_ARRAY(
+        JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 4 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', 470000000, 'dataBytes', 340000000, 'indexBytes', 130000000),
+        JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 3 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', 500000000, 'dataBytes', 360000000, 'indexBytes', 140000000),
+        JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 2 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', 537000000, 'dataBytes', 385000000, 'indexBytes', 152000000),
+        JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 1 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', 564000000, 'dataBytes', 404000000, 'indexBytes', 160000000),
+        JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 10 MINUTE, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', 590000000, 'dataBytes', 422000000, 'indexBytes', 168000000)
+      )
+    ),
+    'workloadProfile', JSON_OBJECT(
+      'status', 'available',
+      'hotTables', JSON_ARRAY(
+        JSON_OBJECT(
+          'tableKey', 'shop_demo.orders',
+          'databaseName', 'shop_demo',
+          'tableName', 'orders',
+          'tier', 'hot',
+          'totalWrites24h', 182400,
+          'totalReads24h', 412000,
+          'writeRatioPct', 30.69,
+          'lifecycleHref', CONCAT('/databases/dictionary?targetId=', ${RES_MYSQL_SHOP}, '&database=shop_demo&table=orders&panel=lifecycle')
+        )
+      ),
+      'coldTables', JSON_ARRAY(),
+      'diurnalUtcHours', JSON_ARRAY(
+        JSON_OBJECT('hourUtc', 3, 'writeRows', 2400, 'readRows', 9500, 'sampleCount', 2),
+        JSON_OBJECT('hourUtc', 14, 'writeRows', 42800, 'readRows', 98000, 'sampleCount', 2)
+      ),
+      'peakHourUtc', 14,
+      'quietHourUtc', 3
+    ),
+    'criticalFindings', 1,
+    'warningFindings', 2
+  )
+FROM DUAL
+WHERE NOT EXISTS (
+  SELECT 1 FROM db_health_profile_snapshots
+   WHERE resource_id = ${RES_MYSQL_SHOP} AND target_generation = @mysql_gen
+     AND captured_at >= UTC_TIMESTAMP(6) - INTERVAL 12 HOUR
+   LIMIT 1
+);
+
+INSERT INTO db_health_profile_snapshots (
+  resource_id, target_generation, engine, captured_at, capability_status,
+  overall_score, grade, policy_scope_key, policy_version,
+  total_storage_bytes, estimated_daily_growth_bytes, days_until_capacity_threshold, profile_json
+)
+SELECT
+  ${RES_PG_ANALYTICS}, @pg_gen, 'postgresql', UTC_TIMESTAMP(6) - INTERVAL 26 HOUR, 'available',
+  86, 'B', 'default', 1,
+  386000000, 15500000, 104,
+  JSON_OBJECT(
+    'dimensions', JSON_ARRAY(
+      JSON_OBJECT('key', 'schema_design', 'score', 100, 'weight', 20, 'deduction', 0, 'status', 'available', 'summary', 'All user tables have primary keys.'),
+      JSON_OBJECT('key', 'index_hygiene', 'score', 92, 'weight', 20, 'deduction', 8, 'status', 'available', 'summary', '1 unused secondary index.'),
+      JSON_OBJECT('key', 'storage_bloat', 'score', 76, 'weight', 20, 'deduction', 24, 'status', 'available', 'summary', 'Dead-tuple bloat elevated on public.orders.'),
+      JSON_OBJECT('key', 'capacity_runway', 'score', 90, 'weight', 20, 'deduction', 10, 'status', 'available', 'summary', 'Healthy storage headroom.'),
+      JSON_OBJECT('key', 'runtime_stability', 'score', 72, 'weight', 20, 'deduction', 28, 'status', 'available', 'summary', 'Autovacuum pressure observed.')
+    ),
+    'checks', JSON_ARRAY(
+      JSON_OBJECT('checkKey', 'missing_primary_key', 'status', 'available', 'reason', NULL),
+      JSON_OBJECT('checkKey', 'table_sizes_and_bloat', 'status', 'available', 'reason', NULL),
+      JSON_OBJECT('checkKey', 'unused_indexes', 'status', 'available', 'reason', NULL),
+      JSON_OBJECT('checkKey', 'redundant_indexes', 'status', 'available', 'reason', NULL),
+      JSON_OBJECT('checkKey', 'pg_xid_wraparound', 'status', 'available', 'reason', NULL)
+    ),
+    'findings', JSON_ARRAY(),
+    'capacityForecast', JSON_OBJECT(
+      'totalStorageBytes', 386000000,
+      'thresholdBytes', 2000000000,
+      'estimatedDailyGrowthBytes', 15500000,
+      'daysUntilThreshold', 104,
+      'sampleCount', 2,
+      'status', 'available',
+      'reason', NULL,
+      'series', JSON_ARRAY()
+    ),
+    'workloadProfile', JSON_OBJECT(
+      'status', 'available',
+      'hotTables', JSON_ARRAY(),
+      'coldTables', JSON_ARRAY(),
+      'diurnalUtcHours', JSON_ARRAY(),
+      'peakHourUtc', 15,
+      'quietHourUtc', 4
+    ),
+    'criticalFindings', 0,
+    'warningFindings', 2
+  )
+FROM DUAL
+WHERE NOT EXISTS (
+  SELECT 1 FROM db_health_profile_snapshots
+   WHERE resource_id = ${RES_PG_ANALYTICS} AND target_generation = @pg_gen
+     AND captured_at < UTC_TIMESTAMP(6) - INTERVAL 12 HOUR
+   LIMIT 1
+);
+
+INSERT INTO db_health_profile_snapshots (
+  resource_id, target_generation, engine, captured_at, capability_status,
+  overall_score, grade, policy_scope_key, policy_version,
+  total_storage_bytes, estimated_daily_growth_bytes, days_until_capacity_threshold, profile_json
+)
+SELECT
+  ${RES_PG_ANALYTICS}, @pg_gen, 'postgresql', UTC_TIMESTAMP(6) - INTERVAL 10 MINUTE, 'available',
+  82, 'B', 'default', 1,
+  417000000, 15500000, 102,
+  JSON_OBJECT(
+    'dimensions', JSON_ARRAY(
+      JSON_OBJECT('key', 'schema_design', 'score', 100, 'weight', 20, 'deduction', 0, 'status', 'available', 'summary', 'All user tables have primary keys.'),
+      JSON_OBJECT('key', 'index_hygiene', 'score', 92, 'weight', 20, 'deduction', 8, 'status', 'available', 'summary', '1 unused secondary index.'),
+      JSON_OBJECT('key', 'storage_bloat', 'score', 75, 'weight', 20, 'deduction', 25, 'status', 'available', 'summary', 'Dead-tuple bloat elevated on public.orders.'),
+      JSON_OBJECT('key', 'capacity_runway', 'score', 85, 'weight', 20, 'deduction', 15, 'status', 'available', 'summary', 'Projected runway 102 days.'),
+      JSON_OBJECT('key', 'runtime_stability', 'score', 58, 'weight', 20, 'deduction', 42, 'status', 'available', 'summary', 'Autovacuum lag observed on high-churn tables.')
+    ),
+    'checks', JSON_ARRAY(
+      JSON_OBJECT('checkKey', 'missing_primary_key', 'status', 'available', 'reason', NULL),
+      JSON_OBJECT('checkKey', 'table_sizes_and_bloat', 'status', 'available', 'reason', NULL),
+      JSON_OBJECT('checkKey', 'unused_indexes', 'status', 'available', 'reason', NULL),
+      JSON_OBJECT('checkKey', 'redundant_indexes', 'status', 'available', 'reason', NULL),
+      JSON_OBJECT('checkKey', 'pg_xid_wraparound', 'status', 'available', 'reason', NULL)
+    ),
+    'findings', JSON_ARRAY(
+      JSON_OBJECT(
+        'id', 'table_bloat_fragmentation:public.orders',
+        'code', 'table_bloat_fragmentation',
+        'dimension', 'storage_bloat',
+        'severity', 'warning',
+        'deduction', 12,
+        'databaseName', 'public',
+        'tableName', 'orders',
+        'objectName', NULL,
+        'title', 'High table bloat / fragmentation',
+        'summary', 'public.orders shows 14.43% dead-tuple bloat; inspect PG Maintenance Advisor for VACUUM/pg_repack.',
+        'metrics', JSON_OBJECT('bloatRatioPct', 14.43, 'totalBytes', 417000000),
+        'actionHint', JSON_OBJECT(
+          'kind', 'open_pg_advisor',
+          'label', 'Open PG Maintenance Advisor',
+          'href', CONCAT('/databases/', ${RES_PG_ANALYTICS}, '/diagnostics?tab=pgMaintenance'),
+          'lifecycleHref', CONCAT('/databases/dictionary?targetId=', ${RES_PG_ANALYTICS}, '&database=public&table=orders&panel=lifecycle'),
+          'suggestedSql', NULL
+        )
+      )
+    ),
+    'capacityForecast', JSON_OBJECT(
+      'totalStorageBytes', 417000000,
+      'thresholdBytes', 2000000000,
+      'estimatedDailyGrowthBytes', 15500000,
+      'daysUntilThreshold', 102,
+      'sampleCount', 3,
+      'status', 'available',
+      'reason', NULL,
+      'series', JSON_ARRAY(
+        JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 4 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', 355000000, 'dataBytes', 260000000, 'indexBytes', 95000000),
+        JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 2 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', 386000000, 'dataBytes', 282000000, 'indexBytes', 104000000),
+        JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 10 MINUTE, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', 417000000, 'dataBytes', 305000000, 'indexBytes', 112000000)
+      )
+    ),
+    'workloadProfile', JSON_OBJECT(
+      'status', 'available',
+      'hotTables', JSON_ARRAY(
+        JSON_OBJECT(
+          'tableKey', 'public.orders',
+          'databaseName', 'public',
+          'tableName', 'orders',
+          'tier', 'hot',
+          'totalWrites24h', 64200,
+          'totalReads24h', 190000,
+          'writeRatioPct', 25.26,
+          'lifecycleHref', CONCAT('/databases/dictionary?targetId=', ${RES_PG_ANALYTICS}, '&database=public&table=orders&panel=lifecycle')
+        )
+      ),
+      'coldTables', JSON_ARRAY(),
+      'diurnalUtcHours', JSON_ARRAY(
+        JSON_OBJECT('hourUtc', 4, 'writeRows', 1100, 'readRows', 4200, 'sampleCount', 2),
+        JSON_OBJECT('hourUtc', 15, 'writeRows', 19400, 'readRows', 52000, 'sampleCount', 2)
+      ),
+      'peakHourUtc', 15,
+      'quietHourUtc', 4
+    ),
+    'criticalFindings', 0,
+    'warningFindings', 1
+  )
+FROM DUAL
+WHERE NOT EXISTS (
+  SELECT 1 FROM db_health_profile_snapshots
+   WHERE resource_id = ${RES_PG_ANALYTICS} AND target_generation = @pg_gen
+     AND captured_at >= UTC_TIMESTAMP(6) - INTERVAL 12 HOUR
+   LIMIT 1
+);
+SQL
+# END v1.22.0 Health Profile & Table Lifecycle SQL
+
+# Verify live v1.22.0 Health Profile, Fleet Summary, Table Lifecycle & Digest APIs
+api_expect "200" GET "/databases/health-summary"
+printf '%s' "${API_RESP_BODY}" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert "error" not in d, "unexpected health-summary error: {}".format(d)
+assert d.get("counts", {}).get("total", 0) >= 2, "expected >= 2 targets in health-summary: {}".format(d)
+'
+api_expect "200" GET "/databases/${RES_MYSQL_SHOP}/health-profile"
+printf '%s' "${API_RESP_BODY}" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d.get("overallScore") is not None and d.get("grade") in ("A", "B", "C", "D", "F"), "unexpected MySQL health profile: {}".format(d)
+assert len(d.get("dimensions", [])) == 5, "expected 5 dimensions: {}".format(d)
+assert d.get("capacityForecast", {}).get("daysUntilThreshold") == 43, "expected 43 days runway: {}".format(d.get("capacityForecast"))
+'
+api_expect "200" GET "/databases/${RES_PG_ANALYTICS}/health-profile"
+printf '%s' "${API_RESP_BODY}" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d.get("overallScore") is not None and d.get("grade") in ("A", "B", "C", "D", "F"), "unexpected PG health profile: {}".format(d)
+'
+api_expect "200" GET "/databases/${RES_MYSQL_SHOP}/tables/lifecycle?database=shop_demo&table=orders&days=30"
+printf '%s' "${API_RESP_BODY}" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+vers = d.get("schemaVersions", [])
+assert len(vers) >= 2, "expected >= 2 MySQL canonical DDL versions: {}".format(d)
+assert vers[0].get("addedLines", 0) >= 1, "expected non-empty adjacent DDL diff on latest version: {}".format(vers[0])
+assert len(d.get("storageSummary", {}).get("series", [])) >= 3, "expected multi-day size curve: {}".format(d)
+'
+api_expect "200" GET "/databases/${RES_PG_ANALYTICS}/tables/lifecycle?database=public&table=orders&days=30"
+printf '%s' "${API_RESP_BODY}" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert len(d.get("schemaVersions", [])) >= 2, "expected >= 2 PG canonical DDL versions: {}".format(d)
+'
+api_expect "200" GET "/ops/db-health-digest/preview"
+printf '%s' "${API_RESP_BODY}" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d.get("healthProfileSummary", {}).get("scoredTargets", 0) >= 2, "expected scoredTargets >= 2 in digest: {}".format(d)
+'
+
 # Built-in HA schedules
 api_expect "200,201,409" POST /ops/schedules '{"name":"Demo DB Diagnostics Sweep","description":"Periodic snapshot collection across demo MySQL & PostgreSQL targets","jobKind":"db_diagnostics_sweep","cronExpr":"*/15 * * * *","timezone":"UTC","enabled":true,"isGlobal":true,"configJson":{}}'
 api_expect "200,201,409" POST /ops/schedules '{"name":"Demo Daily DB Health Digest","description":"Daily summary of DB health, slow queries, open incidents, and pending approvals","jobKind":"db_health_digest","cronExpr":"0 9 * * *","timezone":"UTC","enabled":true,"isGlobal":true,"configJson":{"topLimit":5}}'
@@ -1706,7 +2247,7 @@ if not any(s.get("name") == "Platform Primary On-Call" for s in items):
 cat <<SUMMARY
 
 ================================================================================
- ControlHub v1.21.0 — 6-Engine Local Playground Ready! (DEMO ONLY)
+ ControlHub v1.22.0 — 6-Engine Local Playground Ready! (DEMO ONLY)
 ================================================================================
  Console URL:   http://localhost:${CONTROLHUB_PORT}
  Admin login:   ${ADMIN_EMAIL}  /  ${ADMIN_PASSWORD}

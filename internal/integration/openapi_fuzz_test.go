@@ -219,6 +219,8 @@ func TestOpenAPIFuzz(t *testing.T) {
 		WithSweepRepo(dbDiagRepo).
 		WithSlowQueryRepo(dbDiagRepo).
 		WithTableWorkloadRepo(dbDiagRepo).
+		WithHealthProfileRepo(dbDiagRepo).
+		WithTableLifecycleDeps(dbDiagRepo, blastRadiusSvc).
 		WithDraftStore(mysql.NewChangeRequestRepository(db)).
 		WithSQLAuditRuleService(sqlAuditRuleSvc)
 	sqlExecCredRepo := mysql.NewDBExecCredentialRepository(db)
@@ -317,7 +319,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 		OnboardingSummaryService: service.NewOnboardingSummaryService(
 			mysql.NewOnboardingSummaryRepository(db),
 			service.OnboardingSummaryConfig{
-				ServerVersion:   "v1.21.0",
+				ServerVersion:   "v1.22.0",
 				EnvironmentMode: model.EnvironmentModeNonProduction,
 			},
 			wallClock{},
@@ -552,6 +554,12 @@ func TestOpenAPIFuzz(t *testing.T) {
 		{http.MethodPost, "/admin/db-diagnostic-targets"},
 		{http.MethodPut, "/admin/db-diagnostic-targets/1"},
 		{http.MethodDelete, "/admin/db-diagnostic-targets/1"},
+		{http.MethodGet, "/admin/db-health-scoring-policies"},
+		{http.MethodPut, "/admin/db-health-scoring-policies/default"},
+		{http.MethodDelete, "/admin/db-health-scoring-policies/engine:mysql"},
+		{http.MethodGet, "/databases/health-summary"},
+		{http.MethodGet, "/databases/1/health-profile"},
+		{http.MethodGet, "/databases/1/tables/lifecycle"},
 		{http.MethodGet, "/databases/1/diagnostics/overview"},
 		{http.MethodGet, "/databases/1/diagnostics/history"},
 		{http.MethodGet, "/databases/1/pg-maintenance-advisor"},

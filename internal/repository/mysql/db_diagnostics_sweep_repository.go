@@ -221,6 +221,13 @@ func (r *DBDiagnosticsRepository) PruneOldSnapshots(ctx context.Context, cutoff 
 			totalDeleted += twDeleted
 		}
 	}
+	if ctx.Err() == nil {
+		if hpDeleted, hpErr := r.PruneOldHealthProfileData(ctx, cutoff, batchLimit); hpErr != nil {
+			return totalDeleted, hpErr
+		} else {
+			totalDeleted += hpDeleted
+		}
+	}
 	return totalDeleted, nil
 }
 
