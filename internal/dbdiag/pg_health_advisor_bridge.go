@@ -3,8 +3,8 @@ package dbdiag
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"math"
-	"sort"
 	"strings"
 	"time"
 
@@ -75,7 +75,7 @@ func (c *PGCollector) CollectHealthProfile(
 		return RawHealthProfileCollectResult{}, ErrTargetUnreachable
 	}
 
-	// 1 & 2. Table sizes, dead-tuple bloat, and missing PK/unique key.
+	// 1 & 2. Table sizes, dead-tuple bloat, full-database storage total, and missing PK/unique key.
 	pgSizes, missingPK, sizeCheck, pkCheck, err := collectPGHealthTablesTx(ctx, tx, trackCountsOn)
 	if err != nil || ctx.Err() != nil {
 		return RawHealthProfileCollectResult{}, ErrTargetUnreachable
@@ -83,12 +83,19 @@ func (c *PGCollector) CollectHealthProfile(
 	res.TableSizes = pgSizes
 	res.MissingPrimaryKeyTables = missingPK
 	res.Checks = append(res.Checks, pkCheck, sizeCheck)
+	if sizeCheck.Status == model.DBHealthCheckAvailable || sizeCheck.Status == model.DBHealthCheckPartial {
+		totalStorage, totErr := collectPGTotalUserStorageTx(ctx, tx)
+		if totErr != nil || ctx.Err() != nil {
+			return RawHealthProfileCollectResult{}, ErrTargetUnreachable
+		}
+		res.TotalUserStorage = totalStorage
+	}
 
-	// 3. Unused indexes (reusing pg_maintenance_advisor query).
+	// 3. Unused indexes (reusing pg_maintenance_advisor query with honest availability status).
 	if !trackCountsOn {
 		res.Checks = append(res.Checks, makeCheckStatus("unused_indexes", model.DBHealthCheckUnavailable, "PostgreSQL track_counts is off; index scan statistics are disabled."))
 	} else {
-		unusedRaw, uErr := collectPGUnusedIndexesTx(ctx, tx)
+		unusedRaw, unusedCheck, uErr := collectPGUnusedIndexesWithCheckTx(ctx, tx)
 		if uErr != nil || ctx.Err() != nil {
 			return RawHealthProfileCollectResult{}, ErrTargetUnreachable
 		}
@@ -104,7 +111,7 @@ func (c *PGCollector) CollectHealthProfile(
 				IndexSizeBytes: &sz,
 			})
 		}
-		res.Checks = append(res.Checks, makeCheckStatus("unused_indexes", model.DBHealthCheckAvailable, ""))
+		res.Checks = append(res.Checks, unusedCheck)
 	}
 
 	// 4. Redundant / prefix-covered indexes from pg_index + pg_attribute.
@@ -123,13 +130,13 @@ func (c *PGCollector) CollectHealthProfile(
 	res.AutoIncRisks = seqRisks
 	res.Checks = append(res.Checks, seqCheck)
 
-	// 6. XID / MultiXact freeze age & idle-in-tx (reusing pg_maintenance_advisor).
-	xidHealth, xErr := collectPGXIDHealthTx(ctx, tx)
+	// 6. XID / MultiXact freeze age & idle-in-tx (reusing pg_maintenance_advisor with honest status).
+	xidHealth, xidCheck, xErr := collectPGXIDHealthWithCheckTx(ctx, tx)
 	if xErr != nil || ctx.Err() != nil {
 		return RawHealthProfileCollectResult{}, ErrTargetUnreachable
 	}
 	res.PGXIDHealth = xidHealth
-	res.Checks = append(res.Checks, makeCheckStatus("pg_xid_wraparound", model.DBHealthCheckAvailable, ""))
+	res.Checks = append(res.Checks, xidCheck)
 
 	idleInTx, iErr := collectPGIdleInTxTx(ctx, tx, hasStatsRole)
 	if iErr != nil || ctx.Err() != nil {
@@ -138,7 +145,7 @@ func (c *PGCollector) CollectHealthProfile(
 	res.PGIdleInTx = idleInTx
 
 	// 7. Bounded canonical CREATE TABLE synthesis from pg_catalog for top tables.
-	captures, ddlCheck, err := capturePGTopTableDDLsTx(ctx, tx, pgSizes, healthMaxSchemaCaptures)
+	captures, ddlCheck, err := capturePGTopTableDDLsTx(ctx, tx, sizeCheck, pgSizes, healthMaxSchemaCaptures)
 	if err != nil || ctx.Err() != nil {
 		return RawHealthProfileCollectResult{}, ErrTargetUnreachable
 	}
@@ -188,62 +195,120 @@ func (c *PGCollector) CollectSingleTableSnapshot(
 	resolvedSchema := strings.TrimSpace(schemaName)
 	tblName := strings.TrimSpace(tableName)
 	if dot := strings.LastIndexByte(resolvedSchema, '.'); dot > 0 && dot < len(resolvedSchema)-1 {
-		resolvedSchema = resolvedSchema[dot+1:]
-	}
-	if resolvedSchema == "" {
-		resolvedSchema = "public"
+		resolvedSchema = strings.TrimSpace(resolvedSchema[dot+1:])
 	}
 
+	type pgSingleMatch struct {
+		oid       uint32
+		schema    string
+		dataBytes int64
+		idxBytes  int64
+		liveTup   int64
+		deadTup   int64
+	}
 	var (
-		oid                 uint32
-		foundSchema         string
-		dataBytes, idxBytes int64
-		liveTup, deadTup    int64
+		rows pgx.Rows
+		qErr error
 	)
-	err = tx.QueryRow(ctx, `
-		SELECT c.oid,
-		       n.nspname::text,
-		       GREATEST(COALESCE(pg_catalog.pg_table_size(c.oid), 0), 0)::bigint,
-		       GREATEST(COALESCE(pg_catalog.pg_indexes_size(c.oid), 0), 0)::bigint,
-		       GREATEST(COALESCE(s.n_live_tup, 0), 0)::bigint,
-		       GREATEST(COALESCE(s.n_dead_tup, 0), 0)::bigint
-		FROM pg_catalog.pg_class c
-		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-		LEFT JOIN pg_catalog.pg_stat_user_tables s ON s.relid = c.oid
-		WHERE c.relkind IN ('r', 'p')
-		  AND n.nspname = $1
-		  AND c.relname = $2
-		  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
-		  AND NOT pg_catalog.starts_with(n.nspname, 'pg_toast')
-		  AND NOT pg_catalog.starts_with(n.nspname, 'pg_temp')
-		LIMIT 1
-	`, resolvedSchema, tblName).Scan(&oid, &foundSchema, &dataBytes, &idxBytes, &liveTup, &deadTup)
-	if err != nil {
-		if err == pgx.ErrNoRows {
-			return SingleTableCaptureResult{
-				CapturedAt:   now,
-				DatabaseName: resolvedSchema,
-				TableName:    tblName,
-			}, nil
-		}
-		if ctx.Err() != nil || isPGTransportOrTimeoutError(err) {
+	if resolvedSchema != "" {
+		rows, qErr = tx.Query(ctx, `
+			SELECT c.oid,
+			       n.nspname::text,
+			       GREATEST(COALESCE(pg_catalog.pg_table_size(c.oid), 0), 0)::bigint,
+			       GREATEST(COALESCE(pg_catalog.pg_indexes_size(c.oid), 0), 0)::bigint,
+			       GREATEST(COALESCE(s.n_live_tup, 0), 0)::bigint,
+			       GREATEST(COALESCE(s.n_dead_tup, 0), 0)::bigint
+			FROM pg_catalog.pg_class c
+			JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+			LEFT JOIN pg_catalog.pg_stat_user_tables s ON s.relid = c.oid
+			WHERE c.relkind IN ('r', 'p')
+			  AND n.nspname = $1
+			  AND c.relname = $2
+			  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+			  AND NOT pg_catalog.starts_with(n.nspname, 'pg_toast')
+			  AND NOT pg_catalog.starts_with(n.nspname, 'pg_temp')
+			LIMIT 1
+		`, resolvedSchema, tblName)
+	} else {
+		rows, qErr = tx.Query(ctx, `
+			SELECT c.oid,
+			       n.nspname::text,
+			       GREATEST(COALESCE(pg_catalog.pg_table_size(c.oid), 0), 0)::bigint,
+			       GREATEST(COALESCE(pg_catalog.pg_indexes_size(c.oid), 0), 0)::bigint,
+			       GREATEST(COALESCE(s.n_live_tup, 0), 0)::bigint,
+			       GREATEST(COALESCE(s.n_dead_tup, 0), 0)::bigint
+			FROM pg_catalog.pg_class c
+			JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+			LEFT JOIN pg_catalog.pg_stat_user_tables s ON s.relid = c.oid
+			WHERE c.relkind IN ('r', 'p')
+			  AND c.relname = $1
+			  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+			  AND NOT pg_catalog.starts_with(n.nspname, 'pg_toast')
+			  AND NOT pg_catalog.starts_with(n.nspname, 'pg_temp')
+			ORDER BY n.nspname COLLATE "C" ASC
+			LIMIT 2
+		`, tblName)
+	}
+	if qErr != nil {
+		if ctx.Err() != nil || isPGTransportOrTimeoutError(qErr) {
 			return SingleTableCaptureResult{}, ErrTargetUnreachable
 		}
-		return SingleTableCaptureResult{}, err
+		return SingleTableCaptureResult{}, qErr
+	}
+	defer rows.Close()
+
+	matches := make([]pgSingleMatch, 0, 2)
+	for rows.Next() {
+		var m pgSingleMatch
+		if scanErr := rows.Scan(&m.oid, &m.schema, &m.dataBytes, &m.idxBytes, &m.liveTup, &m.deadTup); scanErr != nil {
+			if ctx.Err() != nil || isPGTransportOrTimeoutError(scanErr) {
+				return SingleTableCaptureResult{}, ErrTargetUnreachable
+			}
+			return SingleTableCaptureResult{}, scanErr
+		}
+		matches = append(matches, m)
+	}
+	if rErr := rows.Err(); rErr != nil {
+		if ctx.Err() != nil || isPGTransportOrTimeoutError(rErr) {
+			return SingleTableCaptureResult{}, ErrTargetUnreachable
+		}
+		return SingleTableCaptureResult{}, rErr
+	}
+	rows.Close()
+
+	if len(matches) == 0 {
+		return SingleTableCaptureResult{
+			CapturedAt:   now,
+			DatabaseName: resolvedSchema,
+			TableName:    tblName,
+		}, nil
+	}
+	if resolvedSchema == "" && len(matches) > 1 {
+		return SingleTableCaptureResult{}, fmt.Errorf("%w: table %q matches multiple PostgreSQL schemas (%s, %s)", ErrAmbiguousTableDatabase, tblName, matches[0].schema, matches[1].schema)
 	}
 
-	sample := buildPGTableSizeSample(foundSchema, tblName, nonNegUint64(dataBytes), nonNegUint64(idxBytes), nonNegUint64(liveTup), nonNegUint64(deadTup), true)
-	rawDDL, ddlErr := synthesizePGCreateTableTx(ctx, tx, oid, foundSchema, tblName)
-	if ddlErr != nil && (ctx.Err() != nil || isPGTransportOrTimeoutError(ddlErr)) {
-		return SingleTableCaptureResult{}, ErrTargetUnreachable
+	m := matches[0]
+	sample := buildPGTableSizeSample(m.schema, tblName, nonNegUint64(m.dataBytes), nonNegUint64(m.idxBytes), nonNegUint64(m.liveTup), nonNegUint64(m.deadTup), true)
+	rawDDL, ddlErr := synthesizePGCreateTableTx(ctx, tx, m.oid, m.schema, tblName)
+	var ddlReason string
+	if ddlErr != nil {
+		if ctx.Err() != nil || isPGTransportOrTimeoutError(ddlErr) {
+			return SingleTableCaptureResult{}, ErrTargetUnreachable
+		}
+		if isPGPermissionDenied(ddlErr) {
+			ddlReason = "Permission denied reading pg_catalog metadata for canonical DDL synthesis during single-table refresh."
+		} else {
+			ddlReason = "Unable to synthesize canonical PostgreSQL DDL during single-table refresh."
+		}
 	}
 
 	return SingleTableCaptureResult{
-		CapturedAt:   now,
-		DatabaseName: foundSchema,
-		TableName:    tblName,
-		SizeSample:   &sample,
-		RawDDL:       rawDDL,
+		CapturedAt:           now,
+		DatabaseName:         m.schema,
+		TableName:            tblName,
+		SizeSample:           &sample,
+		RawDDL:               rawDDL,
+		DDLUnavailableReason: ddlReason,
 	}, nil
 }
 
@@ -364,6 +429,49 @@ func collectPGHealthTablesTx(
 	return sizes, missingPK, sizeCheck, makeCheckStatus("missing_primary_key", model.DBHealthCheckAvailable, ""), nil
 }
 
+// collectPGTotalUserStorageTx sums pg_table_size, pg_indexes_size, and
+// pg_total_relation_size across all user ordinary/materialized relations
+// (relkind IN ('r','m')) so targets with >200 tables are never under-counted.
+func collectPGTotalUserStorageTx(ctx context.Context, tx pgx.Tx) (*RawTargetStorageTotal, error) {
+	sub, err := tx.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = sub.Rollback(context.Background()) }()
+
+	var dataBytes, indexBytes, totalBytes int64
+	if qErr := sub.QueryRow(ctx, `
+		SELECT GREATEST(COALESCE(SUM(GREATEST(COALESCE(pg_catalog.pg_table_size(c.oid), 0), 0)), 0), 0)::bigint,
+		       GREATEST(COALESCE(SUM(GREATEST(COALESCE(pg_catalog.pg_indexes_size(c.oid), 0), 0)), 0), 0)::bigint,
+		       GREATEST(COALESCE(SUM(GREATEST(COALESCE(pg_catalog.pg_total_relation_size(c.oid), 0), 0)), 0), 0)::bigint
+		FROM pg_catalog.pg_class c
+		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.relkind IN ('r', 'm')
+		  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+		  AND NOT pg_catalog.starts_with(n.nspname, 'pg_toast')
+		  AND NOT pg_catalog.starts_with(n.nspname, 'pg_temp')
+	`).Scan(&dataBytes, &indexBytes, &totalBytes); qErr != nil {
+		if ctx.Err() != nil || isPGTransportOrTimeoutError(qErr) {
+			return nil, qErr
+		}
+		return nil, nil
+	}
+	if err := sub.Commit(ctx); err != nil {
+		return nil, err
+	}
+	d := nonNegUint64(dataBytes)
+	ix := nonNegUint64(indexBytes)
+	tot := nonNegUint64(totalBytes)
+	if tot == 0 && (d+ix) > 0 {
+		tot = d + ix
+	}
+	return &RawTargetStorageTotal{
+		DataBytes:  d,
+		IndexBytes: ix,
+		TotalBytes: tot,
+	}, nil
+}
+
 func collectPGRedundantIndexesTx(ctx context.Context, tx pgx.Tx) ([]RawRedundantIndex, model.DBHealthCheckStatus, error) {
 	sub, err := tx.Begin(ctx)
 	if err != nil {
@@ -397,7 +505,7 @@ func collectPGRedundantIndexesTx(ctx context.Context, tx pgx.Tx) ([]RawRedundant
 		  AND NOT pg_catalog.starts_with(n.nspname, 'pg_temp')
 		ORDER BY n.nspname COLLATE "C" ASC, t.relname COLLATE "C" ASC, ic.relname COLLATE "C" ASC, k.ord ASC
 		LIMIT $1
-	`, healthMaxStatisticsRows)
+	`, healthMaxStatisticsRows+1)
 	if err != nil {
 		if ctx.Err() != nil || isPGTransportOrTimeoutError(err) {
 			return nil, model.DBHealthCheckStatus{}, err
@@ -422,14 +530,11 @@ func collectPGRedundantIndexesTx(ctx context.Context, tx pgx.Tx) ([]RawRedundant
 		if isPGSystemSchemaName(schemaName) {
 			continue
 		}
-		normIdxName := clampPGIdentLen(idxName)
-		if isPrimary {
-			normIdxName = "PRIMARY"
-		}
 		cols = append(cols, RawIndexColumn{
 			DatabaseName: clampPGIdentLen(schemaName),
 			TableName:    clampPGIdentLen(tblName),
-			IndexName:    normIdxName,
+			IndexName:    clampPGIdentLen(idxName),
+			IsPrimary:    isPrimary,
 			NonUnique:    !isUnique && !isPrimary,
 			SeqInIndex:   ord,
 			ColumnName:   clampPGIdentLen(colName),
@@ -442,7 +547,16 @@ func collectPGRedundantIndexesTx(ctx context.Context, tx pgx.Tx) ([]RawRedundant
 	if err := sub.Commit(ctx); err != nil {
 		return nil, model.DBHealthCheckStatus{}, err
 	}
-	return FindRedundantIndexes(cols), makeCheckStatus("redundant_indexes", model.DBHealthCheckAvailable, ""), nil
+	trimmedCols, truncated := trimTruncatedTrailingIndexGroup(cols, healthMaxStatisticsRows)
+	check := makeCheckStatus("redundant_indexes", model.DBHealthCheckAvailable, "")
+	if truncated {
+		check = makeCheckStatus(
+			"redundant_indexes",
+			model.DBHealthCheckPartial,
+			"Index catalog scan reached the 3,000 key-part limit; trailing incomplete index definitions were excluded.",
+		)
+	}
+	return FindRedundantIndexesForEngine(model.DBDiagEnginePostgreSQL, trimmedCols), check, nil
 }
 
 func collectPGSequenceSaturationTx(ctx context.Context, tx pgx.Tx) ([]RawAutoIncRisk, model.DBHealthCheckStatus, error) {
@@ -522,9 +636,17 @@ func collectPGSequenceSaturationTx(ctx context.Context, tx pgx.Tx) ([]RawAutoInc
 func capturePGTopTableDDLsTx(
 	ctx context.Context,
 	tx pgx.Tx,
+	sizeCheck model.DBHealthCheckStatus,
 	sizes []RawTableSizeSample,
 	limit int,
 ) ([]RawTableSchemaCapture, model.DBHealthCheckStatus, error) {
+	if sizeCheck.Status != model.DBHealthCheckAvailable && sizeCheck.Status != model.DBHealthCheckPartial {
+		return []RawTableSchemaCapture{}, makeCheckStatus(
+			"schema_snapshot",
+			sizeCheck.Status,
+			"Skipped DDL synthesis because table size discovery did not succeed.",
+		), nil
+	}
 	if limit <= 0 || len(sizes) == 0 {
 		return []RawTableSchemaCapture{}, makeCheckStatus("schema_snapshot", model.DBHealthCheckAvailable, ""), nil
 	}
@@ -533,6 +655,7 @@ func capturePGTopTableDDLsTx(
 		n = limit
 	}
 	out := make([]RawTableSchemaCapture, 0, n)
+	deniedCount := 0
 	for i := 0; i < n; i++ {
 		if ctx.Err() != nil {
 			return nil, model.DBHealthCheckStatus{}, ctx.Err()
@@ -555,6 +678,9 @@ func capturePGTopTableDDLsTx(
 			if ctx.Err() != nil || isPGTransportOrTimeoutError(err) {
 				return nil, model.DBHealthCheckStatus{}, err
 			}
+			if isPGPermissionDenied(err) {
+				deniedCount++
+			}
 			continue
 		}
 		ddl, ddlErr := synthesizePGCreateTableTx(ctx, sub, oid, s.DatabaseName, s.TableName)
@@ -562,6 +688,9 @@ func capturePGTopTableDDLsTx(
 			_ = sub.Rollback(context.Background())
 			if ctx.Err() != nil || isPGTransportOrTimeoutError(ddlErr) {
 				return nil, model.DBHealthCheckStatus{}, ddlErr
+			}
+			if isPGPermissionDenied(ddlErr) {
+				deniedCount++
 			}
 			continue
 		}
@@ -574,29 +703,50 @@ func capturePGTopTableDDLsTx(
 			})
 		}
 	}
+	if len(out) == 0 && deniedCount > 0 {
+		return out, makeCheckStatus("schema_snapshot", model.DBHealthCheckPermissionDenied, "Permission denied reading pg_catalog metadata for canonical DDL synthesis."), nil
+	}
+	if deniedCount > 0 {
+		return out, makeCheckStatus("schema_snapshot", model.DBHealthCheckPartial, "Canonical DDL synthesis denied on one or more user tables."), nil
+	}
 	return out, makeCheckStatus("schema_snapshot", model.DBHealthCheckAvailable, ""), nil
 }
 
-// synthesizePGCreateTableTx synthesizes a deterministic canonical PostgreSQL
-// CREATE TABLE statement from pg_catalog using schemadiff.RenderCreateTable.
-func synthesizePGCreateTableTx(ctx context.Context, tx pgx.Tx, relOID uint32, schemaName, tableName string) (string, error) {
-	tblMeta := schemadiff.TableMeta{
-		Name:    tableName,
-		Columns: make([]schemadiff.ColumnMeta, 0, 16),
-		Indexes: make([]schemadiff.IndexMeta, 0, 8),
-	}
+type pgCanonicalColumnDef struct {
+	AttNum        int
+	Name          string
+	FormattedType string
+	NotNull       bool
+	DefaultExpr   string
+	Identity      string
+	Generated     string
+	Comment       string
+}
 
+type pgCanonicalConstraintDef struct {
+	Name       string
+	Type       string
+	Definition string
+}
+
+// synthesizePGCreateTableTx renders a deterministic canonical PostgreSQL
+// CREATE TABLE statement directly from pg_catalog metadata, preserving exact
+// DEFAULT expressions (e.g., DEFAULT 1 vs DEFAULT 2), GENERATED ALWAYS AS (...)
+// STORED expressions, format_type(...), NOT NULL, table constraints, secondary
+// index definitions (pg_get_indexdef), and table/column comments.
+func synthesizePGCreateTableTx(ctx context.Context, tx pgx.Tx, relOID uint32, schemaName, tableName string) (string, error) {
 	var tblComment sql.NullString
-	_ = tx.QueryRow(ctx, `SELECT pg_catalog.obj_description($1::oid, 'pg_class')`, relOID).Scan(&tblComment)
-	if tblComment.Valid {
-		tblMeta.TableComment = tblComment.String
+	if err := tx.QueryRow(ctx, `SELECT pg_catalog.obj_description($1::oid, 'pg_class')`, relOID).Scan(&tblComment); err != nil {
+		if ctx.Err() != nil || isPGTransportOrTimeoutError(err) {
+			return "", err
+		}
 	}
 
 	colRows, err := tx.Query(ctx, `
 		SELECT a.attnum::int,
 		       a.attname::text,
 		       pg_catalog.format_type(a.atttypid, a.atttypmod),
-		       NOT a.attnotnull,
+		       a.attnotnull,
 		       COALESCE(pg_catalog.pg_get_expr(ad.adbin, ad.adrelid), ''),
 		       COALESCE(a.attidentity::text, ''),
 		       COALESCE(a.attgenerated::text, ''),
@@ -614,56 +764,68 @@ func synthesizePGCreateTableTx(ctx context.Context, tx pgx.Tx, relOID uint32, sc
 	}
 	defer colRows.Close()
 
-	attNames := make(map[int]string)
+	cols := make([]pgCanonicalColumnDef, 0, 16)
 	for colRows.Next() {
-		var (
-			attnum                                      int
-			colName, fmtType, defExpr, ident, gen, comm string
-			nullable                                    bool
-		)
-		if scanErr := colRows.Scan(&attnum, &colName, &fmtType, &nullable, &defExpr, &ident, &gen, &comm); scanErr != nil {
+		var c pgCanonicalColumnDef
+		if scanErr := colRows.Scan(&c.AttNum, &c.Name, &c.FormattedType, &c.NotNull, &c.DefaultExpr, &c.Identity, &c.Generated, &c.Comment); scanErr != nil {
 			return "", scanErr
 		}
-		attNames[attnum] = colName
-		col := schemadiff.ColumnMeta{
-			Name:            colName,
-			OrdinalPosition: attnum,
-			DataType:        fmtType,
-			ColumnType:      fmtType,
-			Nullable:        nullable,
-			Identity:        ident,
-			Comment:         comm,
-		}
-		if gen != "" && defExpr != "" {
-			col.GeneratedExpr = defExpr
-			col.DefaultKind = schemadiff.DefaultNone
-		} else if defExpr != "" {
-			col.DefaultKind = schemadiff.DefaultExpression
-			col.DefaultValue = defExpr
-		} else {
-			col.DefaultKind = schemadiff.DefaultNone
-		}
-		tblMeta.Columns = append(tblMeta.Columns, col)
+		cols = append(cols, c)
 	}
 	if err := colRows.Err(); err != nil {
 		return "", err
 	}
+	colRows.Close()
+
+	conRows, err := tx.Query(ctx, `
+		SELECT conname::text,
+		       contype::text,
+		       pg_catalog.pg_get_constraintdef(oid, true)
+		FROM pg_catalog.pg_constraint
+		WHERE conrelid = $1::oid
+		  AND contype IN ('p', 'u', 'c', 'f', 'x')
+		ORDER BY CASE contype
+		             WHEN 'p' THEN 0
+		             WHEN 'u' THEN 1
+		             WHEN 'c' THEN 2
+		             WHEN 'f' THEN 3
+		             ELSE 4
+		         END ASC,
+		         conname COLLATE "C" ASC
+		LIMIT 256
+	`, relOID)
+	if err != nil {
+		return "", err
+	}
+	defer conRows.Close()
+
+	constraints := make([]pgCanonicalConstraintDef, 0, 8)
+	for conRows.Next() {
+		var con pgCanonicalConstraintDef
+		if scanErr := conRows.Scan(&con.Name, &con.Type, &con.Definition); scanErr != nil {
+			return "", scanErr
+		}
+		constraints = append(constraints, con)
+	}
+	if err := conRows.Err(); err != nil {
+		return "", err
+	}
+	conRows.Close()
 
 	idxRows, err := tx.Query(ctx, `
-		SELECT ic.relname::text,
-		       i.indisprimary,
-		       i.indisunique,
-		       am.amname::text,
-		       i.indnkeyatts::int,
-		       i.indkey::int2[],
-		       COALESCE(pg_catalog.pg_get_expr(i.indpred, i.indrelid), '')
+		SELECT pg_catalog.pg_get_indexdef(i.indexrelid)
 		FROM pg_catalog.pg_index i
 		JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
-		JOIN pg_catalog.pg_am am ON am.oid = ic.relam
 		WHERE i.indrelid = $1::oid
 		  AND i.indisvalid
 		  AND i.indisready
-		ORDER BY i.indisprimary DESC, ic.relname COLLATE "C" ASC
+		  AND NOT EXISTS (
+		      SELECT 1
+		      FROM pg_catalog.pg_constraint c
+		      WHERE c.conrelid = i.indrelid
+		        AND c.conindid = i.indexrelid
+		  )
+		ORDER BY ic.relname COLLATE "C" ASC
 		LIMIT $2
 	`, relOID, schemadiff.MaxIndexesPerTable)
 	if err != nil {
@@ -671,53 +833,117 @@ func synthesizePGCreateTableTx(ctx context.Context, tx pgx.Tx, relOID uint32, sc
 	}
 	defer idxRows.Close()
 
+	indexDefs := make([]string, 0, 8)
 	for idxRows.Next() {
-		var (
-			idxName, amName, pred string
-			isPrimary, isUnique   bool
-			nKeyAtts              int
-			indKey                []int16
-		)
-		if scanErr := idxRows.Scan(&idxName, &isPrimary, &isUnique, &amName, &nKeyAtts, &indKey, &pred); scanErr != nil {
+		var def string
+		if scanErr := idxRows.Scan(&def); scanErr != nil {
 			return "", scanErr
 		}
-		idx := schemadiff.IndexMeta{
-			Name:        idxName,
-			Primary:     isPrimary,
-			Unique:      isUnique,
-			IndexMethod: amName,
-			Predicate:   pred,
-			Valid:       true,
+		if trimmed := strings.TrimSpace(def); trimmed != "" {
+			indexDefs = append(indexDefs, trimmed)
 		}
-		if nKeyAtts <= 0 || nKeyAtts > len(indKey) {
-			nKeyAtts = len(indKey)
-		}
-		for pos := 0; pos < nKeyAtts; pos++ {
-			att := int(indKey[pos])
-			if name, ok := attNames[att]; ok && att > 0 {
-				idx.Columns = append(idx.Columns, schemadiff.IndexColumnMeta{
-					ColumnName:   name,
-					OrdinalInKey: pos + 1,
-				})
-			} else {
-				idx.Columns = append(idx.Columns, schemadiff.IndexColumnMeta{
-					Expression:   "<expr>",
-					OrdinalInKey: pos + 1,
-				})
-			}
-		}
-		for pos := nKeyAtts; pos < len(indKey); pos++ {
-			att := int(indKey[pos])
-			if name, ok := attNames[att]; ok && att > 0 {
-				idx.IncludedColumns = append(idx.IncludedColumns, name)
-			}
-		}
-		tblMeta.Indexes = append(tblMeta.Indexes, idx)
 	}
 	if err := idxRows.Err(); err != nil {
 		return "", err
 	}
+	idxRows.Close()
 
-	sort.Slice(tblMeta.Columns, func(i, j int) bool { return tblMeta.Columns[i].OrdinalPosition < tblMeta.Columns[j].OrdinalPosition })
-	return schemadiff.RenderCreateTable(schemadiff.FamilyPostgreSQL, schemadiff.Endpoint{Schema: schemaName}, tblMeta), nil
+	return renderPGCanonicalCreateTable(schemaName, tableName, tblComment.String, cols, constraints, indexDefs)
+}
+
+func renderPGCanonicalCreateTable(
+	schemaName, tableName, tableComment string,
+	cols []pgCanonicalColumnDef,
+	constraints []pgCanonicalConstraintDef,
+	indexDefs []string,
+) (string, error) {
+	qTbl, err := schemadiff.QuotePGIdent(tableName)
+	if err != nil {
+		return "", err
+	}
+	tableRef := qTbl
+	if strings.TrimSpace(schemaName) != "" {
+		qSch, sErr := schemadiff.QuotePGIdent(schemaName)
+		if sErr != nil {
+			return "", sErr
+		}
+		tableRef = qSch + "." + qTbl
+	}
+
+	bodyLines := make([]string, 0, len(cols)+len(constraints))
+	for _, c := range cols {
+		qCol, cErr := schemadiff.QuotePGIdent(c.Name)
+		if cErr != nil {
+			return "", cErr
+		}
+		var lb strings.Builder
+		lb.WriteString("  ")
+		lb.WriteString(qCol)
+		lb.WriteByte(' ')
+		lb.WriteString(strings.TrimSpace(c.FormattedType))
+
+		ident := strings.ToLower(strings.TrimSpace(c.Identity))
+		gen := strings.ToLower(strings.TrimSpace(c.Generated))
+		defExpr := strings.TrimSpace(c.DefaultExpr)
+		switch {
+		case ident == "a":
+			lb.WriteString(" GENERATED ALWAYS AS IDENTITY")
+		case ident == "d":
+			lb.WriteString(" GENERATED BY DEFAULT AS IDENTITY")
+		case gen == "s" && defExpr != "":
+			lb.WriteString(" GENERATED ALWAYS AS (")
+			lb.WriteString(defExpr)
+			lb.WriteString(") STORED")
+		case gen != "" && defExpr != "":
+			lb.WriteString(" GENERATED ALWAYS AS (")
+			lb.WriteString(defExpr)
+			lb.WriteString(")")
+		case defExpr != "":
+			lb.WriteString(" DEFAULT ")
+			lb.WriteString(defExpr)
+		}
+		if c.NotNull {
+			lb.WriteString(" NOT NULL")
+		}
+		bodyLines = append(bodyLines, lb.String())
+	}
+
+	for _, con := range constraints {
+		qCon, cErr := schemadiff.QuotePGIdent(con.Name)
+		if cErr != nil {
+			return "", cErr
+		}
+		conDef := strings.TrimSpace(con.Definition)
+		if conDef == "" {
+			continue
+		}
+		bodyLines = append(bodyLines, fmt.Sprintf("  CONSTRAINT %s %s", qCon, conDef))
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "CREATE TABLE %s (\n", tableRef)
+	b.WriteString(strings.Join(bodyLines, ",\n"))
+	b.WriteString("\n);")
+
+	for _, idxDef := range indexDefs {
+		b.WriteByte('\n')
+		b.WriteString(strings.TrimSuffix(strings.TrimSpace(idxDef), ";"))
+		b.WriteByte(';')
+	}
+
+	if tc := strings.TrimSpace(tableComment); tc != "" {
+		fmt.Fprintf(&b, "\nCOMMENT ON TABLE %s IS %s;", tableRef, quotePGSQLLiteral(tc))
+	}
+	for _, c := range cols {
+		if cc := strings.TrimSpace(c.Comment); cc != "" {
+			if qCol, cErr := schemadiff.QuotePGIdent(c.Name); cErr == nil {
+				fmt.Fprintf(&b, "\nCOMMENT ON COLUMN %s.%s IS %s;", tableRef, qCol, quotePGSQLLiteral(cc))
+			}
+		}
+	}
+	return b.String(), nil
+}
+
+func quotePGSQLLiteral(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }

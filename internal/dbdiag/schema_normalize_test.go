@@ -105,3 +105,63 @@ func TestComputeLineUnifiedDiff_IdenticalAndModified(t *testing.T) {
 		t.Fatalf("expected discount_cents added and varchar(32) removed in diff: %+v", lines)
 	}
 }
+
+func TestNormalizeCanonicalDDL_QuoteAwareTableComments(t *testing.T) {
+	// P1 #08: AUTO_INCREMENT= inside COMMENT='...' MUST NOT be stripped, and whitespace
+	// inside quoted comments must be preserved verbatim while outer AUTO_INCREMENT is stripped.
+	ddl7 := "CREATE TABLE `orders` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB AUTO_INCREMENT=99 COMMENT='AUTO_INCREMENT=7'"
+	ddl8 := "CREATE TABLE `orders` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB AUTO_INCREMENT=123 COMMENT='AUTO_INCREMENT=8'"
+	ddl7Later := "CREATE TABLE `orders` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB AUTO_INCREMENT=456 AVG_ROW_LENGTH=512 COMMENT='AUTO_INCREMENT=7';"
+
+	c7, h7, err := NormalizeCanonicalDDL(model.DBDiagEngineMySQL, ddl7)
+	if err != nil {
+		t.Fatalf("normalize ddl7: %v", err)
+	}
+	c8, h8, err := NormalizeCanonicalDDL(model.DBDiagEngineMySQL, ddl8)
+	if err != nil {
+		t.Fatalf("normalize ddl8: %v", err)
+	}
+	c7Later, h7Later, err := NormalizeCanonicalDDL(model.DBDiagEngineMySQL, ddl7Later)
+	if err != nil {
+		t.Fatalf("normalize ddl7Later: %v", err)
+	}
+
+	if h7 == h8 || c7 == c8 {
+		t.Fatalf("comment change AUTO_INCREMENT=7 vs =8 MUST produce distinct hashes:\nc7=%q (%s)\nc8=%q (%s)", c7, h7, c8, h8)
+	}
+	if !strings.Contains(c7, "COMMENT='AUTO_INCREMENT=7'") || !strings.Contains(c8, "COMMENT='AUTO_INCREMENT=8'") {
+		t.Fatalf("quoted comments must be preserved verbatim:\nc7=%q\nc8=%q", c7, c8)
+	}
+	if h7 != h7Later || c7 != c7Later {
+		t.Fatalf("outer AUTO_INCREMENT/AVG_ROW_LENGTH drift with same comment must match:\nc7=%q\nc7Later=%q", c7, c7Later)
+	}
+	diffLines, added, removed := ComputeLineUnifiedDiff(c7, c8, 1)
+	if added != 1 || removed != 1 || len(diffLines) == 0 {
+		t.Fatalf("expected +1/-1 diff for comment change, got +%d/-%d lines=%+v", added, removed, diffLines)
+	}
+
+	// Whitespace & escaped quotes inside COMMENT must survive while trailing escaped backslash ends the literal.
+	ddlEsc1 := "CREATE TABLE `t` (\n  `id` int NOT NULL\n) ENGINE=InnoDB COMMENT='keep  two   spaces it\\'s AUTO_INCREMENT=7' AUTO_INCREMENT=88"
+	ddlEsc2 := "CREATE TABLE `t` (\n  `id` int NOT NULL\n) ENGINE=InnoDB COMMENT='keep  two   spaces it\\'s AUTO_INCREMENT=7' AUTO_INCREMENT=99"
+	ce1, he1, err := NormalizeCanonicalDDL(model.DBDiagEngineMySQL, ddlEsc1)
+	if err != nil {
+		t.Fatalf("normalize esc1: %v", err)
+	}
+	ce2, he2, err := NormalizeCanonicalDDL(model.DBDiagEngineMySQL, ddlEsc2)
+	if err != nil {
+		t.Fatalf("normalize esc2: %v", err)
+	}
+	if he1 != he2 || !strings.Contains(ce1, "COMMENT='keep  two   spaces it\\'s AUTO_INCREMENT=7'") || strings.Contains(ce1, "AUTO_INCREMENT=88") {
+		t.Fatalf("escaped quote / whitespace normalization broken: ce1=%q ce2=%q", ce1, ce2)
+	}
+
+	// Doubled-quote escape ('') and trailing escaped backslash (\\')
+	ddlSlash := "CREATE TABLE `t` (\n  `id` int NOT NULL\n) ENGINE=InnoDB COMMENT='end\\\\' AUTO_INCREMENT=77"
+	cs, _, err := NormalizeCanonicalDDL(model.DBDiagEngineMySQL, ddlSlash)
+	if err != nil {
+		t.Fatalf("normalize slash: %v", err)
+	}
+	if !strings.Contains(cs, "COMMENT='end\\\\'") || strings.Contains(cs, "AUTO_INCREMENT=77") {
+		t.Fatalf("escaped backslash closing quote failed: %q", cs)
+	}
+}

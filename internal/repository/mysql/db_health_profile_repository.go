@@ -565,8 +565,10 @@ func (r *DBDiagnosticsRepository) ListHealthProfileScoreHistory(
 	return out, nil
 }
 
-// ListTargetStorageSeries aggregates total data+index bytes per capture timestamp
-// from db_table_size_snapshots for linear-regression capacity forecasting.
+// ListTargetStorageSeries returns chronological full-target total storage points
+// strictly from db_health_profile_snapshots.total_storage_bytes (never from
+// db_table_size_snapshots) so single-table lifecycle refreshes and per-table
+// top-N caps never distort target-level capacity forecasting.
 func (r *DBDiagnosticsRepository) ListTargetStorageSeries(
 	ctx context.Context,
 	resourceID, targetGeneration uint64,
@@ -578,12 +580,14 @@ func (r *DBDiagnosticsRepository) ListTargetStorageSeries(
 	}
 	rows, err := r.db.QueryContext(ctx, `
 		SELECT captured_at,
-		       SUM(data_bytes) AS sum_data,
-		       SUM(index_bytes) AS sum_index
-		FROM db_table_size_snapshots
-		WHERE resource_id = ? AND target_generation = ? AND captured_at >= ?
-		GROUP BY captured_at
-		ORDER BY captured_at DESC
+		       total_storage_bytes,
+		       profile_json
+		FROM db_health_profile_snapshots
+		WHERE resource_id = ?
+		  AND target_generation = ?
+		  AND captured_at >= ?
+		  AND total_storage_bytes IS NOT NULL
+		ORDER BY captured_at DESC, id DESC
 		LIMIT ?
 	`, resourceID, targetGeneration, since.UTC().Truncate(time.Microsecond), limit)
 	if err != nil {
@@ -591,20 +595,39 @@ func (r *DBDiagnosticsRepository) ListTargetStorageSeries(
 	}
 	defer rows.Close()
 
+	type profileSeriesEnvelope struct {
+		CapacityForecast struct {
+			Series []model.DBHealthCapacityPoint `json:"series"`
+		} `json:"capacityForecast"`
+	}
+
 	out := make([]model.DBHealthCapacityPoint, 0, limit)
 	for rows.Next() {
 		var (
-			ts                 time.Time
-			dataBytes, idxByte uint64
+			ts         time.Time
+			totalBytes uint64
+			profileRaw []byte
 		)
-		if scanErr := rows.Scan(&ts, &dataBytes, &idxByte); scanErr != nil {
+		if scanErr := rows.Scan(&ts, &totalBytes, &profileRaw); scanErr != nil {
 			return nil, fmt.Errorf("scan target storage series: %w", scanErr)
+		}
+		dataBytes := totalBytes
+		idxBytes := uint64(0)
+		if len(profileRaw) > 0 {
+			var env profileSeriesEnvelope
+			if json.Unmarshal(profileRaw, &env) == nil && len(env.CapacityForecast.Series) > 0 {
+				last := env.CapacityForecast.Series[len(env.CapacityForecast.Series)-1]
+				if last.TotalBytes == totalBytes {
+					dataBytes = last.DataBytes
+					idxBytes = last.IndexBytes
+				}
+			}
 		}
 		out = append(out, model.DBHealthCapacityPoint{
 			CapturedAt: ts.UTC(),
-			TotalBytes: dataBytes + idxByte,
+			TotalBytes: totalBytes,
 			DataBytes:  dataBytes,
-			IndexBytes: idxByte,
+			IndexBytes: idxBytes,
 		})
 	}
 	if err := rows.Err(); err != nil {

@@ -1,12 +1,18 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
+	mysqldriver "github.com/go-sql-driver/mysql"
+
 	"github.com/fan/controlhub/internal/config"
+	"github.com/fan/controlhub/internal/credvault"
 	"github.com/fan/controlhub/internal/dbdiag"
 	"github.com/fan/controlhub/internal/model"
 )
@@ -258,4 +264,271 @@ func TestHealthScoringPolicyAdminAuthAndValidation(t *testing.T) {
 
 type stubHealthPolicyRepo struct {
 	DBHealthProfileRepository
+	recordedRow *model.DBHealthProfileSnapshotRow
+	series      []model.DBHealthCapacityPoint
+}
+
+func (r *stubHealthPolicyRepo) ListHealthScoringPolicies(context.Context) ([]model.DBHealthScoringPolicy, error) {
+	return nil, nil
+}
+func (r *stubHealthPolicyRepo) RecordTableSizeSnapshotBatch(context.Context, uint64, uint64, string, time.Time, []dbdiag.RawTableSizeSample) (bool, error) {
+	return true, nil
+}
+func (r *stubHealthPolicyRepo) RecordTableSchemaSnapshotsIfChanged(context.Context, uint64, uint64, string, time.Time, []TableSchemaCanonicalWrite) (int, error) {
+	return 0, nil
+}
+func (r *stubHealthPolicyRepo) ListTargetStorageSeries(context.Context, uint64, uint64, time.Time, int) ([]model.DBHealthCapacityPoint, error) {
+	return r.series, nil
+}
+func (r *stubHealthPolicyRepo) GetLatestDiagnosticRuntimeSignals(context.Context, uint64, uint64) (DBDiagRuntimeStabilitySignals, error) {
+	return DBDiagRuntimeStabilitySignals{}, nil
+}
+func (r *stubHealthPolicyRepo) RecordHealthProfileSnapshot(_ context.Context, _, _ uint64, row model.DBHealthProfileSnapshotRow) (bool, error) {
+	cp := row
+	r.recordedRow = &cp
+	return true, nil
+}
+
+type stubTruncatedWorkloadRepo struct {
+	DBTableWorkloadRepository
+	rows      []model.DBTableWorkloadSnapshotRow
+	truncated bool
+}
+
+func (r *stubTruncatedWorkloadRepo) ListTableWorkloadSnapshots(context.Context, uint64, uint64, time.Time, time.Time, string) ([]model.DBTableWorkloadSnapshotRow, bool, error) {
+	return r.rows, r.truncated, nil
+}
+
+type stubHealthCollector struct {
+	res dbdiag.RawHealthProfileCollectResult
+}
+
+func (c *stubHealthCollector) CollectHealthProfile(context.Context, string, string, dbdiag.DSNPolicy, dbdiag.TargetPin) (dbdiag.RawHealthProfileCollectResult, error) {
+	return c.res, nil
+}
+func (c *stubHealthCollector) CollectSingleTableSnapshot(context.Context, string, string, dbdiag.DSNPolicy, dbdiag.TargetPin, string, string) (dbdiag.SingleTableCaptureResult, error) {
+	return dbdiag.SingleTableCaptureResult{}, nil
+}
+
+func TestEvaluateHealthProfileScore_CountsAndRanksAllFindingsBeforeCap(t *testing.T) {
+	// P1 #12: 80 small missing-PK warnings + 1 critical capacity exhaustion finding.
+	missingPKs := make([]dbdiag.RawMissingPKTable, 80)
+	for i := 0; i < 80; i++ {
+		missingPKs[i] = dbdiag.RawMissingPKTable{
+			DatabaseName:  "shop",
+			TableName:     fmt.Sprintf("small_no_pk_%02d", i),
+			EstimatedRows: 10,
+			TotalBytes:    16384,
+		}
+	}
+	raw := dbdiag.RawHealthProfileCollectResult{
+		Checks: []model.DBHealthCheckStatus{
+			{CheckKey: "missing_primary_key", Status: model.DBHealthCheckAvailable},
+			{CheckKey: "table_sizes_and_bloat", Status: model.DBHealthCheckAvailable},
+		},
+		MissingPrimaryKeyTables: missingPKs,
+	}
+	t0 := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	capFC := ComputeLinearRegressionCapacityForecast([]model.DBHealthCapacityPoint{
+		{CapturedAt: t0, TotalBytes: 110 << 30},
+		{CapturedAt: t0.Add(24 * time.Hour), TotalBytes: 120 << 30},
+	}, 100)
+
+	_, _, _, _, stored := EvaluateHealthProfileScore(
+		102,
+		model.DBDiagEngineMySQL,
+		raw,
+		DBDiagRuntimeStabilitySignals{},
+		capFC,
+		ComputeWorkloadDiurnalProfile(102, nil),
+		model.DBHealthPolicyScopeDefault,
+		1,
+		model.DefaultDBHealthScoringWeights(),
+		model.DefaultDBHealthScoringThresholds(),
+	)
+
+	if stored.CriticalFindings != 1 || stored.WarningFindings != 80 {
+		t.Fatalf("expected CriticalFindings=1 WarningFindings=80 across all findings before cap, got crit=%d warn=%d",
+			stored.CriticalFindings, stored.WarningFindings)
+	}
+	if len(stored.Findings) != maxHealthFindings {
+		t.Fatalf("expected capped findings len=%d, got %d", maxHealthFindings, len(stored.Findings))
+	}
+	if stored.Findings[0].Code != model.DBHealthFindingCapacityRunwayRisk || stored.Findings[0].Severity != model.DBHealthSeverityCritical {
+		t.Fatalf("critical capacity finding must rank #1 and survive 80-item cap, got %+v", stored.Findings[0])
+	}
+	for _, dim := range stored.Dimensions {
+		if dim.Key == model.DBHealthDimCapacityRunway {
+			if !strings.Contains(dim.Summary, "1 actionable finding") {
+				t.Fatalf("capacity_runway dimension summary must reflect finding (not 'within limits'): %q", dim.Summary)
+			}
+		}
+	}
+}
+
+func TestCollectorToScoring_AllChecksDeniedYieldsNilScoreUnknownNeverZeroF(t *testing.T) {
+	// P1 #13: Full MySQL collector -> scoring path under permission denied.
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock: %v", err)
+	}
+	defer db.Close()
+
+	denied := &mysqldriver.MySQLError{Number: 1142, Message: "SELECT command denied"}
+	mock.ExpectQuery("FROM information_schema.TABLES t").WillReturnError(denied)
+	mock.ExpectQuery("SELECT TABLE_SCHEMA").WillReturnError(denied)
+	mock.ExpectQuery("SELECT @@performance_schema").WillReturnRows(sqlmock.NewRows([]string{"@@performance_schema"}).AddRow(1))
+	mock.ExpectQuery("FROM performance_schema.table_io_waits_summary_by_index_usage").WillReturnError(denied)
+	mock.ExpectQuery("FROM information_schema.STATISTICS").WillReturnError(denied)
+	mock.ExpectQuery("LOWER\\(c.EXTRA\\) LIKE '%auto_increment%'").WillReturnError(denied)
+
+	raw, err := dbdiag.CollectMySQLHealthProfileFromDB(context.Background(), db, dbdiag.ServerInfo{Flavor: model.DBDiagFlavorMySQL80}, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("CollectMySQLHealthProfileFromDB: %v", err)
+	}
+	capSt, _, score, grade, _ := EvaluateHealthProfileScore(
+		102,
+		model.DBDiagEngineMySQL,
+		raw,
+		DBDiagRuntimeStabilitySignals{},
+		ComputeLinearRegressionCapacityForecast(nil, 100),
+		ComputeWorkloadDiurnalProfile(102, nil),
+		model.DBHealthPolicyScopeDefault,
+		1,
+		model.DefaultDBHealthScoringWeights(),
+		model.DefaultDBHealthScoringThresholds(),
+	)
+	if score != nil || grade != model.DBHealthGradeUnknown || capSt != model.DBHealthCapPermissionDenied {
+		t.Fatalf("all-denied collector->scoring must yield nil/unknown/permission_denied, got score=%v grade=%s cap=%s", score, grade, capSt)
+	}
+
+	// Defense-in-depth: even if an unscored check reports available while zero scored dimensions are measurable,
+	// EvaluateHealthProfileScore MUST still return nil / unknown (never 0 / F).
+	rawOnlyUnscored := dbdiag.RawHealthProfileCollectResult{
+		Checks: []model.DBHealthCheckStatus{
+			{CheckKey: "missing_primary_key", Status: model.DBHealthCheckPermissionDenied},
+			{CheckKey: "schema_snapshot", Status: model.DBHealthCheckAvailable},
+		},
+	}
+	_, _, score2, grade2, _ := EvaluateHealthProfileScore(
+		102,
+		model.DBDiagEngineMySQL,
+		rawOnlyUnscored,
+		DBDiagRuntimeStabilitySignals{},
+		ComputeLinearRegressionCapacityForecast(nil, 100),
+		ComputeWorkloadDiurnalProfile(102, nil),
+		model.DBHealthPolicyScopeDefault,
+		1,
+		model.DefaultDBHealthScoringWeights(),
+		model.DefaultDBHealthScoringThresholds(),
+	)
+	if score2 != nil || grade2 != model.DBHealthGradeUnknown {
+		t.Fatalf("zero measurable scored dimensions must yield nil/unknown, got score=%v grade=%s", score2, grade2)
+	}
+}
+
+func TestEvaluateHealthProfileScore_UnusedIndexMinMibHandlesSmallLargeUnknown(t *testing.T) {
+	// P1 #14: Known-small filtered out, known-large flagged, unknown size flagged with honest metadata.
+	smallBytes := uint64(2 << 20)
+	largeBytes := uint64(64 << 20)
+	raw := dbdiag.RawHealthProfileCollectResult{
+		Checks: []model.DBHealthCheckStatus{
+			{CheckKey: "unused_indexes", Status: model.DBHealthCheckPartial},
+		},
+		UnusedIndexes: []dbdiag.RawUnusedIndex{
+			{DatabaseName: "shop", TableName: "orders", IndexName: "idx_small", IndexSizeBytes: &smallBytes},
+			{DatabaseName: "shop", TableName: "orders", IndexName: "idx_large", IndexSizeBytes: &largeBytes},
+			{DatabaseName: "shop", TableName: "orders", IndexName: "idx_unknown", IndexSizeBytes: nil},
+		},
+	}
+	thresholds := model.DefaultDBHealthScoringThresholds() // UnusedIndexMinMiB = 10
+	_, _, _, _, stored := EvaluateHealthProfileScore(
+		102,
+		model.DBDiagEngineMySQL,
+		raw,
+		DBDiagRuntimeStabilitySignals{},
+		ComputeLinearRegressionCapacityForecast(nil, 100),
+		ComputeWorkloadDiurnalProfile(102, nil),
+		model.DBHealthPolicyScopeDefault,
+		1,
+		model.DefaultDBHealthScoringWeights(),
+		thresholds,
+	)
+	if len(stored.Findings) != 2 {
+		t.Fatalf("expected 2 findings (idx_large + idx_unknown, excluding idx_small), got %d: %+v", len(stored.Findings), stored.Findings)
+	}
+	foundLarge, foundUnknown := false, false
+	for _, f := range stored.Findings {
+		if f.ObjectName == nil {
+			continue
+		}
+		switch *f.ObjectName {
+		case "idx_small":
+			t.Fatal("known-small index below unusedIndexMinMib must be excluded")
+		case "idx_large":
+			foundLarge = true
+		case "idx_unknown":
+			foundUnknown = true
+			if f.Metrics["indexSizeKnown"] != false || !strings.Contains(f.Summary, "unusedIndexMinMib") {
+				t.Fatalf("unknown-size unused index must disclose unmeasured threshold: %+v", f)
+			}
+		}
+	}
+	if !foundLarge || !foundUnknown {
+		t.Fatalf("missing expected findings: large=%v unknown=%v", foundLarge, foundUnknown)
+	}
+}
+
+func TestCaptureHealthProfile_TruncatedWorkloadMarksWorkloadProfilePartial(t *testing.T) {
+	// P2 #1: Truncated 24h workload query propagates into workloadProfile.status = "partial".
+	kr, err := credvault.NewKeyring("k1", bytes.Repeat([]byte{0x42}, credvault.KeySizeBytes), nil)
+	if err != nil {
+		t.Fatalf("NewKeyring: %v", err)
+	}
+	aad := DBDiagCredentialAAD(model.DBDiagCredKindDiagnosticRO, "ref-1")
+	ct, _, err := kr.EncryptContext(context.Background(), aad, "user:pass@tcp(127.0.0.1:3306)/")
+	if err != nil {
+		t.Fatalf("EncryptContext: %v", err)
+	}
+
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	u := func(v uint64) *uint64 { return &v }
+	hpRepo := &stubHealthPolicyRepo{}
+	wlRepo := &stubTruncatedWorkloadRepo{
+		truncated: true,
+		rows: []model.DBTableWorkloadSnapshotRow{
+			{DatabaseName: "shop", TableName: "orders", CapturedAt: now.Add(-time.Hour), DeltaInsertRows: u(500), DeltaSelectRows: u(1000)},
+		},
+	}
+	hc := &stubHealthCollector{
+		res: dbdiag.RawHealthProfileCollectResult{
+			CapturedAt: now,
+			Checks: []model.DBHealthCheckStatus{
+				{CheckKey: "missing_primary_key", Status: model.DBHealthCheckAvailable},
+				{CheckKey: "table_sizes_and_bloat", Status: model.DBHealthCheckAvailable},
+			},
+			TotalUserStorage: &dbdiag.RawTargetStorageTotal{DataBytes: 50 << 30, IndexBytes: 10 << 30, TotalBytes: 60 << 30},
+		},
+	}
+
+	svc := NewDBDiagnosticsService(nil, kr, nil, config.DBDiagnosticsConfig{}, nil).
+		WithHealthProfileRepo(hpRepo).
+		WithHealthProfileCollector(hc).
+		WithTableWorkloadRepo(wlRepo)
+	state := &DBDiagTargetWithLiveState{
+		Target: model.DBDiagTarget{ResourceID: 102, TargetGeneration: 1, Engine: model.DBDiagEngineMySQL, Enabled: true},
+		Live:   DBDiagLiveResourceInfo{ResourceID: 102, ProfileHost: "127.0.0.1", ProfilePort: 3306, EnvironmentTier: "staging"},
+		DiagCred: model.DBDiagCredentialRecord{
+			DBDiagCredential: model.DBDiagCredential{CredentialKind: model.DBDiagCredKindDiagnosticRO},
+			SecretRef:        "ref-1",
+			DSNCiphertext:    ct,
+		},
+	}
+
+	if err := svc.captureAndPersistHealthProfile(context.Background(), state, nil, time.Time{}, false); err != nil {
+		t.Fatalf("captureAndPersistHealthProfile: %v", err)
+	}
+	if hpRepo.recordedRow == nil || hpRepo.recordedRow.Profile.WorkloadProfile.Status != model.DBHealthCheckPartial {
+		t.Fatalf("expected workloadProfile.Status=partial when workload query truncated, got %+v", hpRepo.recordedRow)
+	}
 }

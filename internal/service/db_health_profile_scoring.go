@@ -408,9 +408,7 @@ func EvaluateHealthProfileScore(
 
 	addFinding := func(f model.DBHealthFinding) {
 		dimDeductions[f.Dimension] += f.Deduction
-		if len(findings) < maxHealthFindings {
-			findings = append(findings, f)
-		}
+		findings = append(findings, f)
 	}
 
 	// --- Dimension 1: schema_design (missing_primary_key + auto_increment_saturation) ---
@@ -523,8 +521,12 @@ func EvaluateHealthProfileScore(
 		tableRef := model.FormatTableKey(ui.DatabaseName, ui.TableName)
 		idxCopy := ui.IndexName
 		metrics := map[string]any{"indexName": ui.IndexName}
+		summary := fmt.Sprintf("Index %s on %s has zero observed reads since stats reset, adding write and storage overhead.", ui.IndexName, tableRef)
 		if ui.IndexSizeBytes != nil {
 			metrics["indexSizeBytes"] = *ui.IndexSizeBytes
+		} else {
+			metrics["indexSizeKnown"] = false
+			summary = fmt.Sprintf("Index %s on %s has zero observed reads since stats reset (index size unavailable; unusedIndexMinMib threshold could not be evaluated).", ui.IndexName, tableRef)
 		}
 		var suggestedSQL *string
 		if eng == model.DBDiagEnginePostgreSQL {
@@ -550,7 +552,7 @@ func EvaluateHealthProfileScore(
 			TableName:    ui.TableName,
 			ObjectName:   &idxCopy,
 			Title:        "Unused secondary index",
-			Summary:      fmt.Sprintf("Index %s on %s has zero observed reads since stats reset, adding write and storage overhead.", ui.IndexName, tableRef),
+			Summary:      summary,
 			Metrics:      metrics,
 			ActionHint: model.DBHealthActionHint{
 				Kind:          model.DBHealthActionDraftIndexChange,
@@ -883,7 +885,21 @@ func EvaluateHealthProfileScore(
 		})
 	}
 
-	// Sort findings deterministically: critical -> warning -> info, higher deduction first, then ID.
+	// Count across ALL findings and sort strictly (critical > warning > info,
+	// deduction DESC, ID ASC) BEFORE applying the 80-item display cap so critical
+	// issues like capacity exhaustion are never dropped behind warnings.
+	critCount := 0
+	warnCount := 0
+	dimFindingCount := map[string]int{}
+	for _, f := range findings {
+		dimFindingCount[f.Dimension]++
+		if f.Severity == model.DBHealthSeverityCritical {
+			critCount++
+		} else if f.Severity == model.DBHealthSeverityWarning {
+			warnCount++
+		}
+	}
+
 	sevRank := func(s string) int {
 		switch s {
 		case model.DBHealthSeverityCritical:
@@ -903,17 +919,8 @@ func EvaluateHealthProfileScore(
 		}
 		return findings[i].ID < findings[j].ID
 	})
-
-	critCount := 0
-	warnCount := 0
-	dimFindingCount := map[string]int{}
-	for _, f := range findings {
-		dimFindingCount[f.Dimension]++
-		if f.Severity == model.DBHealthSeverityCritical {
-			critCount++
-		} else if f.Severity == model.DBHealthSeverityWarning {
-			warnCount++
-		}
+	if len(findings) > maxHealthFindings {
+		findings = findings[:maxHealthFindings]
 	}
 
 	// Build 5 canonical dimensions in stable order.
@@ -988,15 +995,22 @@ func EvaluateHealthProfileScore(
 		}
 	}
 
-	if succeededChecks == 0 {
+	measurableDimensions := 0
+	for _, d := range dimensions {
+		if d.Score != nil {
+			measurableDimensions++
+		}
+	}
+
+	if succeededChecks == 0 || measurableDimensions == 0 {
 		overallScore = nil
 		grade = model.DBHealthGradeUnknown
 		if deniedChecks > 0 {
 			capabilityStatus = model.DBHealthCapPermissionDenied
-			capabilityReason = healthStrPtr("All health profile checks were denied by target database privileges.")
+			capabilityReason = healthStrPtr("All scored health profile checks were denied by target database privileges.")
 		} else {
 			capabilityStatus = model.DBHealthCapUnavailable
-			capabilityReason = healthStrPtr("No health profile checks succeeded against the target database.")
+			capabilityReason = healthStrPtr("No scored health profile dimensions succeeded against the target database.")
 		}
 	} else {
 		var finalScore int

@@ -34,19 +34,19 @@ func NormalizeCanonicalDDL(engine, rawDDL string) (string, string, error) {
 	}
 
 	eng := strings.ToLower(strings.TrimSpace(engine))
+	isMySQLFamily := eng == "" || eng == model.DBDiagEngineMySQL || eng == model.DBDiagEngineTiDB
 	lines := strings.Split(cleaned, "\n")
 	outLines := make([]string, 0, len(lines))
+	inSingleQuote := false
 	for _, line := range lines {
-		l := strings.TrimRight(line, " \t")
-		if eng == "" || eng == model.DBDiagEngineMySQL || eng == model.DBDiagEngineTiDB {
-			if strings.HasPrefix(strings.TrimLeft(l, " \t"), ")") {
-				l = reVolatileAutoInc.ReplaceAllString(l, "")
-				l = reVolatileAvgRowLen.ReplaceAllString(l, "")
-				l = reMultiInlineSpaces.ReplaceAllString(l, " ")
-				l = reSpaceBeforeOptEnd.ReplaceAllString(l, "$1")
-				l = strings.TrimRight(l, " \t")
+		l := line
+		if !inSingleQuote {
+			l = strings.TrimRight(l, " \t")
+			if isMySQLFamily && strings.HasPrefix(strings.TrimLeft(l, " \t"), ")") {
+				l = normalizeMySQLTableOptionsLine(l)
 			}
 		}
+		inSingleQuote = advanceMySQLSingleQuoteState(line, inSingleQuote)
 		outLines = append(outLines, l)
 	}
 
@@ -70,6 +70,136 @@ func NormalizeCanonicalDDL(engine, rawDDL string) (string, string, error) {
 	canonical = capCanonicalDDLBytes(canonical, model.MaxCanonicalDDLBytes)
 	sum := sha256.Sum256([]byte(canonical))
 	return canonical, hex.EncodeToString(sum[:]), nil
+}
+
+// advanceMySQLSingleQuoteState tracks whether a single-quoted string literal
+// remains open at the end of line (handling backslash and doubled-quote escapes).
+func advanceMySQLSingleQuoteState(line string, inSingleQuote bool) bool {
+	n := len(line)
+	for i := 0; i < n; {
+		ch := line[i]
+		if inSingleQuote {
+			if ch == '\\' && i+1 < n {
+				i += 2
+				continue
+			}
+			if ch == '\'' {
+				if i+1 < n && line[i+1] == '\'' {
+					i += 2
+					continue
+				}
+				inSingleQuote = false
+			}
+			i++
+			continue
+		}
+		if ch == '\'' {
+			inSingleQuote = true
+			i++
+			continue
+		}
+		if ch == '`' {
+			i++
+			for i < n {
+				if line[i] == '`' {
+					if i+1 < n && line[i+1] == '`' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if ch == '"' {
+			i++
+			for i < n {
+				if line[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if line[i] == '"' {
+					if i+1 < n && line[i+1] == '"' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		i++
+	}
+	return inSingleQuote
+}
+
+// normalizeMySQLTableOptionsLine strips volatile MySQL/TiDB table-level options
+// (AUTO_INCREMENT=<n>, AVG_ROW_LENGTH=<n>) and collapses extra inline spaces
+// ONLY outside quoted literals ('...', "...", `...`), preserving quoted table
+// comments and their internal whitespace verbatim.
+func normalizeMySQLTableOptionsLine(line string) string {
+	type segment struct {
+		text   string
+		quoted bool
+	}
+	n := len(line)
+	segs := make([]segment, 0, 4)
+	segStart := 0
+	for i := 0; i < n; {
+		ch := line[i]
+		if ch == '\'' || ch == '"' || ch == '`' {
+			if i > segStart {
+				segs = append(segs, segment{text: line[segStart:i], quoted: false})
+			}
+			quoteStart := i
+			quote := ch
+			i++
+			for i < n {
+				if quote != '`' && line[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if line[i] == quote {
+					if i+1 < n && line[i+1] == quote {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			segs = append(segs, segment{text: line[quoteStart:i], quoted: true})
+			segStart = i
+			continue
+		}
+		i++
+	}
+	if segStart < n {
+		segs = append(segs, segment{text: line[segStart:], quoted: false})
+	}
+
+	var b strings.Builder
+	b.Grow(len(line))
+	for idx, seg := range segs {
+		if seg.quoted {
+			b.WriteString(seg.text)
+			continue
+		}
+		part := reVolatileAutoInc.ReplaceAllString(seg.text, "")
+		part = reVolatileAvgRowLen.ReplaceAllString(part, "")
+		part = reMultiInlineSpaces.ReplaceAllString(part, " ")
+		if idx == len(segs)-1 {
+			part = reSpaceBeforeOptEnd.ReplaceAllString(part, "$1")
+			part = strings.TrimRight(part, " \t")
+		}
+		b.WriteString(part)
+	}
+	return b.String()
 }
 
 func capCanonicalDDLBytes(s string, maxBytes int) string {

@@ -203,10 +203,21 @@ func GradeForHealthScore(score *int) string {
 	}
 }
 
-// Validate validates weights (all >= 0 and summing strictly to 100).
+// Validate validates weights (each integer in 0..100 and summing strictly to 100).
 func (w DBHealthScoringWeights) Validate() error {
-	if w.SchemaDesign < 0 || w.IndexHygiene < 0 || w.StorageBloat < 0 || w.CapacityRunway < 0 || w.RuntimeStability < 0 {
-		return errors.New("all scoring weights must be non-negative integers")
+	for _, field := range []struct {
+		name string
+		val  int
+	}{
+		{"schemaDesign", w.SchemaDesign},
+		{"indexHygiene", w.IndexHygiene},
+		{"storageBloat", w.StorageBloat},
+		{"capacityRunway", w.CapacityRunway},
+		{"runtimeStability", w.RuntimeStability},
+	} {
+		if field.val < 0 || field.val > 100 {
+			return fmt.Errorf("weights.%s must be an integer between 0 and 100", field.name)
+		}
 	}
 	sum := w.SchemaDesign + w.IndexHygiene + w.StorageBloat + w.CapacityRunway + w.RuntimeStability
 	if sum != 100 {

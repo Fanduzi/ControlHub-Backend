@@ -69,13 +69,20 @@ func CollectMySQLHealthProfileFromDB(
 	res.MissingPrimaryKeyTables = missingPK
 	res.Checks = append(res.Checks, pkCheck)
 
-	// 2. Table sizes & InnoDB fragmentation/bloat.
+	// 2. Table sizes & InnoDB fragmentation/bloat (+ full-target storage total).
 	sizes, sizeCheck, err := queryMySQLTableSizes(ctx, db, true)
 	if err != nil {
 		return RawHealthProfileCollectResult{}, ErrTargetUnreachable
 	}
 	res.TableSizes = sizes
 	res.Checks = append(res.Checks, sizeCheck)
+	if sizeCheck.Status == model.DBHealthCheckAvailable || sizeCheck.Status == model.DBHealthCheckPartial {
+		totalStorage, totErr := queryMySQLTotalUserStorage(ctx, db)
+		if totErr != nil {
+			return RawHealthProfileCollectResult{}, ErrTargetUnreachable
+		}
+		res.TotalUserStorage = totalStorage
+	}
 
 	// 3. Unused non-PRIMARY, non-UNIQUE indexes via performance_schema.
 	unused, unusedCheck, err := queryMySQLUnusedIndexes(ctx, db)
@@ -102,7 +109,7 @@ func CollectMySQLHealthProfileFromDB(
 	res.Checks = append(res.Checks, aiCheck)
 
 	// 6. Bounded SHOW CREATE TABLE capture for top largest user tables.
-	captures, ddlCheck, err := captureMySQLTopTableDDLs(ctx, db, sizes, healthMaxSchemaCaptures)
+	captures, ddlCheck, err := captureMySQLTopTableDDLs(ctx, db, sizeCheck, sizes, healthMaxSchemaCaptures)
 	if err != nil {
 		return RawHealthProfileCollectResult{}, ErrTargetUnreachable
 	}
@@ -148,13 +155,6 @@ func collectMySQLOrTiDBSingleTable(
 	dbName := strings.TrimSpace(databaseName)
 	tblName := strings.TrimSpace(tableName)
 
-	var (
-		resolvedDB string
-		dataLen    sql.NullInt64
-		idxLen     sql.NullInt64
-		dataFree   sql.NullInt64
-		tblRows    sql.NullInt64
-	)
 	query := `
 		SELECT TABLE_SCHEMA,
 		       COALESCE(DATA_LENGTH, 0),
@@ -166,39 +166,90 @@ func collectMySQLOrTiDBSingleTable(
 		  AND TABLE_SCHEMA NOT IN ` + mysqlSystemSchemasSQL + `
 		  AND TABLE_NAME = ?`
 	args := []any{tblName}
+	limit := 2
 	if dbName != "" {
 		query += ` AND TABLE_SCHEMA = ?`
 		args = append(args, dbName)
+		limit = 1
 	}
-	query += ` ORDER BY (COALESCE(DATA_LENGTH, 0) + COALESCE(INDEX_LENGTH, 0)) DESC, TABLE_SCHEMA ASC LIMIT 1`
+	query += ` ORDER BY TABLE_SCHEMA ASC LIMIT ?`
+	args = append(args, limit)
 
-	err := db.QueryRowContext(ctx, query, args...).Scan(&resolvedDB, &dataLen, &idxLen, &dataFree, &tblRows)
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
-		if err == sql.ErrNoRows {
-			return SingleTableCaptureResult{
-				CapturedAt:   now,
-				DatabaseName: dbName,
-				TableName:    tblName,
-			}, nil
-		}
 		if ctx.Err() != nil || isMySQLTransportOrTimeoutError(err) {
 			return SingleTableCaptureResult{}, ErrTargetUnreachable
 		}
 		return SingleTableCaptureResult{}, err
 	}
+	defer rows.Close()
 
-	sample := buildMySQLTableSizeSample(resolvedDB, tblName, dataLen.Int64, idxLen.Int64, dataFree.Int64, tblRows.Int64, includeDataFree)
-	rawDDL, ddlErr := showCreateMySQLTable(ctx, db, resolvedDB, tblName)
-	if ddlErr != nil && (ctx.Err() != nil || isMySQLTransportOrTimeoutError(ddlErr)) {
-		return SingleTableCaptureResult{}, ErrTargetUnreachable
+	type matchRow struct {
+		db       string
+		dataLen  int64
+		idxLen   int64
+		dataFree int64
+		tblRows  int64
+	}
+	matches := make([]matchRow, 0, limit)
+	for rows.Next() {
+		var (
+			rDB                                string
+			dataLen, idxLen, dataFree, tblRows sql.NullInt64
+		)
+		if scanErr := rows.Scan(&rDB, &dataLen, &idxLen, &dataFree, &tblRows); scanErr != nil {
+			if ctx.Err() != nil || isMySQLTransportOrTimeoutError(scanErr) {
+				return SingleTableCaptureResult{}, ErrTargetUnreachable
+			}
+			return SingleTableCaptureResult{}, scanErr
+		}
+		matches = append(matches, matchRow{
+			db:       clampIdent(rDB),
+			dataLen:  dataLen.Int64,
+			idxLen:   idxLen.Int64,
+			dataFree: dataFree.Int64,
+			tblRows:  tblRows.Int64,
+		})
+	}
+	if rErr := rows.Err(); rErr != nil {
+		if ctx.Err() != nil || isMySQLTransportOrTimeoutError(rErr) {
+			return SingleTableCaptureResult{}, ErrTargetUnreachable
+		}
+		return SingleTableCaptureResult{}, rErr
+	}
+	if len(matches) == 0 {
+		return SingleTableCaptureResult{
+			CapturedAt:   now,
+			DatabaseName: dbName,
+			TableName:    tblName,
+		}, nil
+	}
+	if dbName == "" && len(matches) > 1 {
+		return SingleTableCaptureResult{}, fmt.Errorf("%w: table %q matches multiple databases (%s, %s)", ErrAmbiguousTableDatabase, tblName, matches[0].db, matches[1].db)
+	}
+
+	m := matches[0]
+	sample := buildMySQLTableSizeSample(m.db, tblName, m.dataLen, m.idxLen, m.dataFree, m.tblRows, includeDataFree)
+	rawDDL, ddlErr := showCreateMySQLTable(ctx, db, m.db, tblName)
+	var ddlReason string
+	if ddlErr != nil {
+		if ctx.Err() != nil || isMySQLTransportOrTimeoutError(ddlErr) {
+			return SingleTableCaptureResult{}, ErrTargetUnreachable
+		}
+		if isMySQLAccessDenied(ddlErr) {
+			ddlReason = "Permission denied executing SHOW CREATE TABLE during single-table refresh."
+		} else {
+			ddlReason = "Unable to capture SHOW CREATE TABLE DDL during single-table refresh."
+		}
 	}
 
 	return SingleTableCaptureResult{
-		CapturedAt:   now,
-		DatabaseName: resolvedDB,
-		TableName:    tblName,
-		SizeSample:   &sample,
-		RawDDL:       rawDDL,
+		CapturedAt:           now,
+		DatabaseName:         m.db,
+		TableName:            tblName,
+		SizeSample:           &sample,
+		RawDDL:               rawDDL,
+		DDLUnavailableReason: ddlReason,
 	}, nil
 }
 
@@ -310,6 +361,30 @@ func queryMySQLTableSizes(ctx context.Context, db *sql.DB, includeDataFree bool)
 	return out, makeCheckStatus(checkKey, model.DBHealthCheckAvailable, ""), nil
 }
 
+// queryMySQLTotalUserStorage sums DATA_LENGTH and INDEX_LENGTH across ALL
+// non-system user base tables so targets with >200 tables are never under-counted
+// in capacity forecasting.
+func queryMySQLTotalUserStorage(ctx context.Context, db *sql.DB) (*RawTargetStorageTotal, error) {
+	query := `
+		SELECT CAST(COALESCE(SUM(COALESCE(DATA_LENGTH, 0)), 0) AS UNSIGNED),
+		       CAST(COALESCE(SUM(COALESCE(INDEX_LENGTH, 0)), 0) AS UNSIGNED)
+		FROM information_schema.TABLES
+		WHERE TABLE_TYPE = 'BASE TABLE'
+		  AND TABLE_SCHEMA NOT IN ` + mysqlSystemSchemasSQL
+	var dataBytes, indexBytes uint64
+	if err := db.QueryRowContext(ctx, query).Scan(&dataBytes, &indexBytes); err != nil {
+		if ctx.Err() != nil || isMySQLTransportOrTimeoutError(err) {
+			return nil, err
+		}
+		return nil, nil
+	}
+	return &RawTargetStorageTotal{
+		DataBytes:  dataBytes,
+		IndexBytes: indexBytes,
+		TotalBytes: dataBytes + indexBytes,
+	}, nil
+}
+
 // ComputeMySQLBloatRatioPct computes DATA_FREE / (DATA_LENGTH + INDEX_LENGTH) * 100
 // clamped cleanly to [0, 100] and rounded to 2 decimal places when denominator > 0.
 func ComputeMySQLBloatRatioPct(dataBytes, indexBytes, dataFreeBytes uint64) *float64 {
@@ -416,7 +491,92 @@ func queryMySQLUnusedIndexes(ctx context.Context, db *sql.DB) ([]RawUnusedIndex,
 			return nil, model.DBHealthCheckStatus{}, rErr
 		}
 	}
+	if len(out) == 0 {
+		return out, makeCheckStatus("unused_indexes", model.DBHealthCheckAvailable, ""), nil
+	}
+
+	// Enrich unused secondary index candidates with real InnoDB page sizes from
+	// mysql.innodb_index_stats (stat_name = 'size' * @@innodb_page_size) so
+	// unusedIndexMinMib filters accurately.
+	knownCount, statsReadable, statsErr := enrichMySQLUnusedIndexSizes(ctx, db, out)
+	if statsErr != nil {
+		return nil, model.DBHealthCheckStatus{}, statsErr
+	}
+	if !statsReadable {
+		return out, makeCheckStatus(
+			"unused_indexes",
+			model.DBHealthCheckPartial,
+			"Unused secondary indexes were detected via performance_schema, but mysql.innodb_index_stats was unreadable; unusedIndexMinMib threshold could not be evaluated.",
+		), nil
+	}
+	if knownCount < len(out) {
+		return out, makeCheckStatus(
+			"unused_indexes",
+			model.DBHealthCheckPartial,
+			"One or more unused secondary indexes lacked mysql.innodb_index_stats size telemetry; unusedIndexMinMib threshold applied only where size was known.",
+		), nil
+	}
 	return out, makeCheckStatus("unused_indexes", model.DBHealthCheckAvailable, ""), nil
+}
+
+func enrichMySQLUnusedIndexSizes(ctx context.Context, db *sql.DB, items []RawUnusedIndex) (knownCount int, readable bool, transportErr error) {
+	if len(items) == 0 {
+		return 0, true, nil
+	}
+	placeholders := make([]string, len(items))
+	args := make([]any, 0, len(items)*3)
+	for i, it := range items {
+		placeholders[i] = "(?, ?, ?)"
+		args = append(args, it.DatabaseName, it.TableName, it.IndexName)
+	}
+	query := `
+		SELECT database_name,
+		       table_name,
+		       index_name,
+		       CAST(COALESCE(stat_value, 0) AS UNSIGNED) * CAST(COALESCE(@@innodb_page_size, 16384) AS UNSIGNED)
+		FROM mysql.innodb_index_stats
+		WHERE stat_name = 'size'
+		  AND (database_name, table_name, index_name) IN (` + strings.Join(placeholders, ", ") + `)`
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		if ctx.Err() != nil || isMySQLTransportOrTimeoutError(err) {
+			return 0, false, err
+		}
+		return 0, false, nil
+	}
+	defer rows.Close()
+
+	sizeByKey := make(map[string]uint64, len(items))
+	keyFn := func(dbN, tblN, idxN string) string {
+		return strings.ToLower(dbN) + "\x00" + strings.ToLower(tblN) + "\x00" + strings.ToLower(idxN)
+	}
+	for rows.Next() {
+		var (
+			dbN, tblN, idxN string
+			sizeBytes       uint64
+		)
+		if scanErr := rows.Scan(&dbN, &tblN, &idxN, &sizeBytes); scanErr != nil {
+			if ctx.Err() != nil || isMySQLTransportOrTimeoutError(scanErr) {
+				return 0, false, scanErr
+			}
+			return 0, false, nil
+		}
+		sizeByKey[keyFn(dbN, tblN, idxN)] = sizeBytes
+	}
+	if rErr := rows.Err(); rErr != nil {
+		if ctx.Err() != nil || isMySQLTransportOrTimeoutError(rErr) {
+			return 0, false, rErr
+		}
+		return 0, false, nil
+	}
+	for i := range items {
+		if sz, ok := sizeByKey[keyFn(items[i].DatabaseName, items[i].TableName, items[i].IndexName)]; ok {
+			v := sz
+			items[i].IndexSizeBytes = &v
+			knownCount++
+		}
+	}
+	return knownCount, true, nil
 }
 
 func queryMySQLRedundantIndexes(ctx context.Context, db *sql.DB) ([]RawRedundantIndex, model.DBHealthCheckStatus, error) {
@@ -433,7 +593,7 @@ func queryMySQLRedundantIndexes(ctx context.Context, db *sql.DB) ([]RawRedundant
 		WHERE TABLE_SCHEMA NOT IN ` + mysqlSystemSchemasSQL + `
 		ORDER BY TABLE_SCHEMA ASC, TABLE_NAME ASC, INDEX_NAME ASC, SEQ_IN_INDEX ASC
 		LIMIT ?`
-	rows, err := db.QueryContext(ctx, query, healthMaxStatisticsRows)
+	rows, err := db.QueryContext(ctx, query, healthMaxStatisticsRows+1)
 	if err != nil {
 		if ctx.Err() != nil || isMySQLTransportOrTimeoutError(err) {
 			return nil, model.DBHealthCheckStatus{}, err
@@ -463,10 +623,12 @@ func queryMySQLRedundantIndexes(ctx context.Context, db *sql.DB) ([]RawRedundant
 			v := int(subPart.Int64)
 			sp = &v
 		}
+		clampedIdx := clampIdent(idxName)
 		cols = append(cols, RawIndexColumn{
 			DatabaseName: clampIdent(schemaName),
 			TableName:    clampIdent(tblName),
-			IndexName:    clampIdent(idxName),
+			IndexName:    clampedIdx,
+			IsPrimary:    strings.EqualFold(clampedIdx, "PRIMARY"),
 			NonUnique:    nonUnique != 0,
 			SeqInIndex:   seqInIdx,
 			ColumnName:   clampIdent(colName),
@@ -479,14 +641,59 @@ func queryMySQLRedundantIndexes(ctx context.Context, db *sql.DB) ([]RawRedundant
 			return nil, model.DBHealthCheckStatus{}, rErr
 		}
 	}
-	return FindRedundantIndexes(cols), makeCheckStatus("redundant_indexes", model.DBHealthCheckAvailable, ""), nil
+	trimmedCols, truncated := trimTruncatedTrailingIndexGroup(cols, healthMaxStatisticsRows)
+	check := makeCheckStatus("redundant_indexes", model.DBHealthCheckAvailable, "")
+	if truncated {
+		check = makeCheckStatus(
+			"redundant_indexes",
+			model.DBHealthCheckPartial,
+			"Index catalog scan reached the 3,000 key-part limit; trailing incomplete index definitions were excluded.",
+		)
+	}
+	return FindRedundantIndexesForEngine(model.DBDiagEngineMySQL, trimmedCols), check, nil
+}
+
+// trimTruncatedTrailingIndexGroup drops any potentially incomplete trailing
+// (DatabaseName, TableName, IndexName) group when an ordered catalog query
+// returns more than maxRows rows (fetched with LIMIT maxRows+1).
+func trimTruncatedTrailingIndexGroup(rows []RawIndexColumn, maxRows int) ([]RawIndexColumn, bool) {
+	if maxRows <= 0 || len(rows) <= maxRows {
+		return rows, false
+	}
+	bounded := rows[:maxRows]
+	last := bounded[len(bounded)-1]
+	cut := len(bounded)
+	for cut > 0 {
+		cur := bounded[cut-1]
+		if cur.DatabaseName == last.DatabaseName && cur.TableName == last.TableName && cur.IndexName == last.IndexName {
+			cut--
+			continue
+		}
+		break
+	}
+	return bounded[:cut], true
 }
 
 // FindRedundantIndexes detects strictly redundant / leftmost-prefix-covered
-// indexes while NEVER suggesting dropping a PRIMARY KEY or a UNIQUE constraint
-// that is not fully enforced by another PRIMARY/UNIQUE index on the exact same
-// key columns.
+// indexes using MySQL/TiDB case-insensitive column-name semantics.
 func FindRedundantIndexes(rows []RawIndexColumn) []RawRedundantIndex {
+	return FindRedundantIndexesForEngine(model.DBDiagEngineMySQL, rows)
+}
+
+// FindRedundantIndexesForEngine detects strictly redundant / leftmost-prefix-covered
+// indexes using engine-specific identifier semantics (case-sensitive column names
+// for PostgreSQL; case-insensitive for MySQL/TiDB) while NEVER suggesting dropping
+// a PRIMARY KEY or a UNIQUE constraint that is not fully enforced by another
+// PRIMARY/UNIQUE index on the exact same key columns.
+func FindRedundantIndexesForEngine(engine string, rows []RawIndexColumn) []RawRedundantIndex {
+	caseSensitiveCols := strings.EqualFold(strings.TrimSpace(engine), model.DBDiagEnginePostgreSQL)
+	colsEqual := func(a, b string) bool {
+		if caseSensitiveCols {
+			return a == b
+		}
+		return strings.EqualFold(a, b)
+	}
+
 	type idxCol struct {
 		seq     int
 		name    string
@@ -524,12 +731,16 @@ func FindRedundantIndexes(rows []RawIndexColumn) []RawRedundantIndex {
 			if idxType == "" {
 				idxType = "BTREE"
 			}
+			isPrim := r.IsPrimary
+			if !caseSensitiveCols && strings.EqualFold(r.IndexName, "PRIMARY") {
+				isPrim = true
+			}
 			def = &idxDef{
 				dbName:    r.DatabaseName,
 				tblName:   r.TableName,
 				indexName: r.IndexName,
-				isPrimary: strings.EqualFold(r.IndexName, "PRIMARY"),
-				nonUnique: r.NonUnique,
+				isPrimary: isPrim,
+				nonUnique: r.NonUnique && !isPrim,
 				indexType: idxType,
 			}
 			idxMap[k] = def
@@ -578,7 +789,7 @@ func FindRedundantIndexes(rows []RawIndexColumn) []RawRedundantIndex {
 			return false
 		}
 		for i := range cand.cols {
-			if !strings.EqualFold(cand.cols[i].name, cover.cols[i].name) {
+			if !colsEqual(cand.cols[i].name, cover.cols[i].name) {
 				return false
 			}
 			if !subPartCovered(cand.cols[i].subPart, cover.cols[i].subPart) {
@@ -760,8 +971,20 @@ func queryMySQLAutoIncSaturation(ctx context.Context, db *sql.DB) ([]RawAutoIncR
 		 AND LOWER(c.EXTRA) LIKE '%auto_increment%'
 		WHERE t.TABLE_TYPE = 'BASE TABLE'
 		  AND t.AUTO_INCREMENT IS NOT NULL
+		  AND LOWER(c.DATA_TYPE) IN ('tinyint','smallint','mediumint','int','integer','bigint')
 		  AND t.TABLE_SCHEMA NOT IN ` + mysqlSystemSchemasSQL + `
-		ORDER BY t.AUTO_INCREMENT DESC, t.TABLE_SCHEMA ASC, t.TABLE_NAME ASC
+		ORDER BY (
+			CAST(t.AUTO_INCREMENT AS DECIMAL(30,6)) /
+			CASE LOWER(c.DATA_TYPE)
+				WHEN 'tinyint' THEN CASE WHEN LOWER(c.COLUMN_TYPE) LIKE '%unsigned%' THEN 255.0 ELSE 127.0 END
+				WHEN 'smallint' THEN CASE WHEN LOWER(c.COLUMN_TYPE) LIKE '%unsigned%' THEN 65535.0 ELSE 32767.0 END
+				WHEN 'mediumint' THEN CASE WHEN LOWER(c.COLUMN_TYPE) LIKE '%unsigned%' THEN 16777215.0 ELSE 8388607.0 END
+				WHEN 'int' THEN CASE WHEN LOWER(c.COLUMN_TYPE) LIKE '%unsigned%' THEN 4294967295.0 ELSE 2147483647.0 END
+				WHEN 'integer' THEN CASE WHEN LOWER(c.COLUMN_TYPE) LIKE '%unsigned%' THEN 4294967295.0 ELSE 2147483647.0 END
+				WHEN 'bigint' THEN CASE WHEN LOWER(c.COLUMN_TYPE) LIKE '%unsigned%' THEN 18446744073709551615.0 ELSE 9223372036854775807.0 END
+				ELSE NULL
+			END
+		) DESC, t.TABLE_SCHEMA ASC, t.TABLE_NAME ASC
 		LIMIT ?`
 	rows, err := db.QueryContext(ctx, query, healthMaxAutoIncTables)
 	if err != nil {
@@ -825,9 +1048,17 @@ func queryMySQLAutoIncSaturation(ctx context.Context, db *sql.DB) ([]RawAutoIncR
 func captureMySQLTopTableDDLs(
 	ctx context.Context,
 	db *sql.DB,
+	sizeCheck model.DBHealthCheckStatus,
 	sizes []RawTableSizeSample,
 	limit int,
 ) ([]RawTableSchemaCapture, model.DBHealthCheckStatus, error) {
+	if sizeCheck.Status != model.DBHealthCheckAvailable && sizeCheck.Status != model.DBHealthCheckPartial {
+		return []RawTableSchemaCapture{}, makeCheckStatus(
+			"schema_snapshot",
+			sizeCheck.Status,
+			"Skipped DDL capture because table size discovery did not succeed.",
+		), nil
+	}
 	if limit <= 0 || len(sizes) == 0 {
 		return []RawTableSchemaCapture{}, makeCheckStatus("schema_snapshot", model.DBHealthCheckAvailable, ""), nil
 	}
@@ -887,9 +1118,5 @@ func showCreateMySQLTable(ctx context.Context, db *sql.DB, databaseName, tableNa
 }
 
 func clampIdent(s string) string {
-	trimmed := strings.TrimSpace(s)
-	if len(trimmed) > model.MaxLifecycleIdentLen {
-		return trimmed[:model.MaxLifecycleIdentLen]
-	}
-	return trimmed
+	return clampRunes(strings.TrimSpace(s), model.MaxLifecycleIdentLen)
 }

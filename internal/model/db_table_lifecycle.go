@@ -87,11 +87,11 @@ func (q DBTableLifecycleQuery) ValidateAndNormalize() (DBTableLifecycleQuery, er
 	if out.Table == "" {
 		return out, errors.New("table is required")
 	}
-	if len(out.Table) > MaxLifecycleIdentLen || !utf8.ValidString(out.Table) || strings.IndexByte(out.Table, 0) >= 0 {
-		return out, fmt.Errorf("table must be a valid UTF-8 identifier of at most %d bytes", MaxLifecycleIdentLen)
+	if !isValidLifecycleIdent(out.Table) {
+		return out, fmt.Errorf("table must be a valid UTF-8 identifier of at most %d characters", MaxLifecycleIdentLen)
 	}
-	if len(out.Database) > MaxLifecycleIdentLen || !utf8.ValidString(out.Database) || strings.IndexByte(out.Database, 0) >= 0 {
-		return out, fmt.Errorf("database must be a valid UTF-8 identifier of at most %d bytes", MaxLifecycleIdentLen)
+	if out.Database != "" && !isValidLifecycleIdent(out.Database) {
+		return out, fmt.Errorf("database must be a valid UTF-8 identifier of at most %d characters", MaxLifecycleIdentLen)
 	}
 	if out.Days == 0 {
 		out.Days = DefaultDBTableLifecycleDays
@@ -115,6 +115,18 @@ func (q DBTableLifecycleQuery) ValidateAndNormalize() (DBTableLifecycleQuery, er
 		out.EventTypes = validated
 	}
 	return out, nil
+}
+
+func isValidLifecycleIdent(s string) bool {
+	if utf8.RuneCountInString(s) > MaxLifecycleIdentLen || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 // DBTableSizeSnapshotRow represents one persisted row in db_table_size_snapshots.

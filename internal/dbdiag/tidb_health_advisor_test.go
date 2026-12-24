@@ -23,15 +23,18 @@ func TestCollectTiDBHealthProfileFromDB_HonestUnsupportedAndStaleStats(t *testin
 		WithArgs(healthMaxMissingPKTables).
 		WillReturnRows(sqlmock.NewRows([]string{"TABLE_SCHEMA", "TABLE_NAME", "TABLE_ROWS", "TOTAL_BYTES"}))
 
-	// 2. table_sizes (DATA_FREE ignored on TiDB -> BloatRatioPct must stay nil)
+	// 2. table_sizes (DATA_FREE ignored on TiDB -> BloatRatioPct must stay nil) + full-target total storage
 	mock.ExpectQuery("SELECT TABLE_SCHEMA").
 		WithArgs(healthMaxTableSizes).
 		WillReturnRows(sqlmock.NewRows([]string{"TABLE_SCHEMA", "TABLE_NAME", "DATA_LENGTH", "INDEX_LENGTH", "DATA_FREE", "TABLE_ROWS"}).
 			AddRow("ledger_demo", "entries", 5000000, 1000000, 999999, 100000))
+	mock.ExpectQuery("SUM\\(COALESCE\\(DATA_LENGTH, 0\\)\\)").
+		WillReturnRows(sqlmock.NewRows([]string{"DATA_TOTAL", "INDEX_TOTAL"}).
+			AddRow(uint64(5000000), uint64(1000000)))
 
-	// 3. redundant_indexes
+	// 3. redundant_indexes (fetches max+1 to detect truncation)
 	mock.ExpectQuery("FROM information_schema.STATISTICS").
-		WithArgs(healthMaxStatisticsRows).
+		WithArgs(healthMaxStatisticsRows + 1).
 		WillReturnRows(sqlmock.NewRows([]string{"TABLE_SCHEMA", "TABLE_NAME", "INDEX_NAME", "NON_UNIQUE", "SEQ_IN_INDEX", "COLUMN_NAME", "SUB_PART", "INDEX_TYPE"}))
 
 	// 4. auto_increment_saturation

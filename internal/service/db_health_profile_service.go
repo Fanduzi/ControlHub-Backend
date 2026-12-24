@@ -570,23 +570,42 @@ func (s *DBDiagnosticsService) captureAndPersistHealthProfile(
 	}
 	scopeKey, policyVer, weights, thresholds := ResolveHealthScoringPolicy(policies, state.Target.Engine, tier)
 
-	// 4. Compute capacity forecast from persisted size snapshots (last 30 days).
-	series, err := s.healthProfileRepo.ListTargetStorageSeries(
-		ctx,
-		state.Target.ResourceID,
-		state.Target.TargetGeneration,
-		capturedAt.Add(-dbHealthForecastLookbackDays*24*time.Hour),
-		120,
-	)
-	if err != nil {
-		return err
+	// 4. Compute capacity forecast strictly from full-target health profile
+	// storage history (db_health_profile_snapshots.total_storage_bytes) plus the
+	// current full-target aggregate (never distorted by single-table refreshes
+	// or the 200-table per-table size sample cap).
+	var capacityForecast model.DBHealthCapacityForecast
+	if raw.TotalUserStorage != nil {
+		series, sErr := s.healthProfileRepo.ListTargetStorageSeries(
+			ctx,
+			state.Target.ResourceID,
+			state.Target.TargetGeneration,
+			capturedAt.Add(-dbHealthForecastLookbackDays*24*time.Hour),
+			120,
+		)
+		if sErr != nil {
+			return sErr
+		}
+		currentPt := model.DBHealthCapacityPoint{
+			CapturedAt: capturedAt,
+			TotalBytes: raw.TotalUserStorage.TotalBytes,
+			DataBytes:  raw.TotalUserStorage.DataBytes,
+			IndexBytes: raw.TotalUserStorage.IndexBytes,
+		}
+		if len(series) > 0 && series[len(series)-1].CapturedAt.Equal(capturedAt) {
+			series[len(series)-1] = currentPt
+		} else {
+			series = append(series, currentPt)
+		}
+		capacityForecast = ComputeLinearRegressionCapacityForecast(series, thresholds.CapacityTargetGiB)
+	} else {
+		capacityForecast = ComputeLinearRegressionCapacityForecast(nil, thresholds.CapacityTargetGiB)
 	}
-	capacityForecast := ComputeLinearRegressionCapacityForecast(series, thresholds.CapacityTargetGiB)
 
 	// 5. Compute hot/cold & 24h UTC diurnal profile from Phase 1 workload snapshots.
 	var workloadProfile model.DBHealthWorkloadProfile
 	if s.workloadRepo != nil {
-		wlRows, _, wlErr := s.workloadRepo.ListTableWorkloadSnapshots(
+		wlRows, wlTruncated, wlErr := s.workloadRepo.ListTableWorkloadSnapshots(
 			ctx,
 			state.Target.ResourceID,
 			state.Target.TargetGeneration,
@@ -596,6 +615,9 @@ func (s *DBDiagnosticsService) captureAndPersistHealthProfile(
 		)
 		if wlErr == nil {
 			workloadProfile = ComputeWorkloadDiurnalProfile(state.Target.ResourceID, wlRows)
+			if wlTruncated && workloadProfile.Status == model.DBHealthCheckAvailable {
+				workloadProfile.Status = model.DBHealthCheckPartial
+			}
 		} else {
 			workloadProfile = ComputeWorkloadDiurnalProfile(state.Target.ResourceID, nil)
 		}

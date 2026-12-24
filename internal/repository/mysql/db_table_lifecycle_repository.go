@@ -7,11 +7,62 @@ import (
 	"fmt"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/service"
+	"github.com/fan/controlhub/internal/sqllint"
 )
+
+const (
+	lifecycleSchemaHistoryFetchLimit = 201
+	lifecycleGovernanceScanMaxRows   = 1000
+)
+
+// ListTableCandidateDatabases returns up to 10 distinct non-empty database_name
+// values persisted for (resourceID, targetGeneration, tableName) across size and
+// canonical schema snapshots, ordered ascending.
+func (r *DBDiagnosticsRepository) ListTableCandidateDatabases(
+	ctx context.Context,
+	resourceID, targetGeneration uint64,
+	tableName string,
+) ([]string, error) {
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT database_name
+		FROM (
+			SELECT DISTINCT database_name
+			FROM db_table_size_snapshots
+			WHERE resource_id = ?
+			  AND target_generation = ?
+			  AND table_name = ?
+			  AND database_name <> ''
+			UNION
+			SELECT DISTINCT database_name
+			FROM db_table_schema_snapshots
+			WHERE resource_id = ?
+			  AND target_generation = ?
+			  AND table_name = ?
+			  AND database_name <> ''
+		) d
+		ORDER BY database_name ASC
+		LIMIT 10
+	`, resourceID, targetGeneration, tableName, resourceID, targetGeneration, tableName)
+	if err != nil {
+		return nil, fmt.Errorf("list table candidate databases: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]string, 0, 2)
+	for rows.Next() {
+		var dbName string
+		if scanErr := rows.Scan(&dbName); scanErr != nil {
+			return nil, fmt.Errorf("scan table candidate database: %w", scanErr)
+		}
+		if trimmed := strings.TrimSpace(dbName); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out, rows.Err()
+}
 
 // ListTableSizeSnapshots returns chronological table size snapshots for one table
 // inside (resourceID, targetGeneration) since the requested cutoff.
@@ -83,8 +134,9 @@ func (r *DBDiagnosticsRepository) ListTableSizeSnapshots(
 	return out, nil
 }
 
-// ListTableSchemaSnapshots returns all deduplicated canonical DDL versions for
-// one table ordered by version_number ASC.
+// ListTableSchemaSnapshots fetches the newest bounded window of canonical DDL
+// versions (up to 200 newest versions + 1 predecessor row for the oldest
+// returned diff) ordered newest-first in SQL, then reverses to chronological ASC.
 func (r *DBDiagnosticsRepository) ListTableSchemaSnapshots(
 	ctx context.Context,
 	resourceID, targetGeneration uint64,
@@ -103,7 +155,8 @@ func (r *DBDiagnosticsRepository) ListTableSchemaSnapshots(
 		query += ` AND database_name = ?`
 		args = append(args, databaseName)
 	}
-	query += ` ORDER BY version_number ASC, id ASC LIMIT 200`
+	query += ` ORDER BY version_number DESC, id DESC LIMIT ?`
+	args = append(args, lifecycleSchemaHistoryFetchLimit)
 
 	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -124,13 +177,20 @@ func (r *DBDiagnosticsRepository) ListTableSchemaSnapshots(
 		row.CapturedAt = row.CapturedAt.UTC()
 		out = append(out, row)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, nil
 }
 
 // ListScopedTableGovernanceEvents gathers strictly AccessScope-filtered SQL
 // change requests, progressive SQL rollouts, managed SQL/maintenance executions,
 // and column disclosure policy audit events referencing (resourceID, databaseName, tableName).
-// Strictly zero PII plaintext or raw SQL parameter literals are returned.
+// Table matching uses AST/structured SQL relation extraction (never free-text
+// titles/descriptions or string literals) and emits zero free-text PII.
 func (r *DBDiagnosticsRepository) ListScopedTableGovernanceEvents(
 	ctx context.Context,
 	resourceID uint64,
@@ -175,6 +235,22 @@ func (r *DBDiagnosticsRepository) ListScopedTableGovernanceEvents(
 	return events, nil
 }
 
+func governanceScanLimit(limit int) int {
+	scan := limit * 10
+	if scan < 200 {
+		scan = 200
+	}
+	if scan > lifecycleGovernanceScanMaxRows {
+		scan = lifecycleGovernanceScanMaxRows
+	}
+	return scan
+}
+
+func escapeSQLLikeLiteral(s string) string {
+	r := strings.NewReplacer("|", "||", "%", "|%", "_", "|_")
+	return r.Replace(strings.ToLower(strings.TrimSpace(s)))
+}
+
 func (r *DBDiagnosticsRepository) listScopedTableSQLChanges(
 	ctx context.Context,
 	resourceID uint64,
@@ -183,28 +259,32 @@ func (r *DBDiagnosticsRepository) listScopedTableSQLChanges(
 	limit int,
 ) ([]model.DBTableLifecycleEvent, error) {
 	query := `
-		SELECT c.id, c.change_key, c.title, c.change_type, c.risk_level, c.status,
-		       c.created_at,
-		       COALESCE(NULLIF(u.display_name, ''), CONCAT('user#', c.requester_user_id)),
-		       COALESCE(p.database_name, ''), COALESCE(p.schema_name, ''), COALESCE(p.sql_text, ''),
-		       COALESCE(c.description, '')
+		SELECT c.id, c.change_key, c.change_type, c.risk_level, c.status,
+		       c.created_at, c.requester_user_id,
+		       COALESCE(u.display_name, ''),
+		       p.engine, COALESCE(p.database_name, ''), COALESCE(p.schema_name, ''), COALESCE(p.sql_text, '')
 		FROM change_requests c
-		LEFT JOIN users u ON u.id = c.requester_user_id
-		LEFT JOIN (
-			SELECT change_request_id, database_name, schema_name, sql_text,
+		INNER JOIN (
+			SELECT change_request_id, engine, database_name, schema_name, sql_text,
 			       ROW_NUMBER() OVER (PARTITION BY change_request_id ORDER BY id DESC) AS rn
 			FROM change_sql_prechecks
 		) p ON p.change_request_id = c.id AND p.rn = 1
+		LEFT JOIN users u ON u.id = c.requester_user_id
 		WHERE c.resource_id = ?
 		  AND c.created_at >= ?
+		  AND LOWER(p.sql_text) LIKE ? ESCAPE '|'
 	`
-	args := []any{resourceID, since}
+	args := []any{resourceID, since, "%" + escapeSQLLikeLiteral(tableName) + "%"}
+	if db := strings.TrimSpace(databaseName); db != "" {
+		query += ` AND (LOWER(p.database_name) = LOWER(?) OR LOWER(p.schema_name) = LOWER(?) OR LOWER(p.sql_text) LIKE ? ESCAPE '|')`
+		args = append(args, db, db, "%"+escapeSQLLikeLiteral(db)+"%")
+	}
 	if pred, predArgs, restricted := denormalizedScopePredicate(ctx, "c.scope_environment_id", "c.scope_owner_id", "c.owning_team_id"); restricted {
 		query += " AND (" + pred + ")"
 		args = append(args, predArgs...)
 	}
 	query += " ORDER BY c.created_at DESC, c.id DESC LIMIT ?"
-	args = append(args, limit*3)
+	args = append(args, governanceScanLimit(limit))
 
 	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -215,28 +295,24 @@ func (r *DBDiagnosticsRepository) listScopedTableSQLChanges(
 	out := make([]model.DBTableLifecycleEvent, 0)
 	for rows.Next() {
 		var (
-			id                                                                 uint64
-			key, title, changeType, risk, status, actor, pDB, pSch, sqlT, desc string
-			createdAt                                                          time.Time
+			id, requesterID                                             uint64
+			key, changeType, risk, status, actor, pEng, pDB, pSch, sqlT string
+			createdAt                                                   time.Time
 		)
-		if scanErr := rows.Scan(&id, &key, &title, &changeType, &risk, &status, &createdAt, &actor, &pDB, &pSch, &sqlT, &desc); scanErr != nil {
+		if scanErr := rows.Scan(&id, &key, &changeType, &risk, &status, &createdAt, &requesterID, &actor, &pEng, &pDB, &pSch, &sqlT); scanErr != nil {
 			return nil, fmt.Errorf("scan table sql change: %w", scanErr)
 		}
-		if !matchesDatabaseScope(databaseName, pDB, pSch) {
-			continue
-		}
-		if !textMentionsTable(sqlT, tableName) && !textMentionsTable(title, tableName) && !textMentionsTable(desc, tableName) {
+		if !sqlReferencesTable(pEng, sqlT, pDB, pSch, databaseName, tableName) {
 			continue
 		}
 		href := fmt.Sprintf("/changes/%d", id)
-		actorCopy := actor
 		out = append(out, model.DBTableLifecycleEvent{
 			ID:         fmt.Sprintf("sql_change:%d", id),
 			EventType:  model.DBLifecycleEventSQLChange,
 			OccurredAt: createdAt.UTC(),
-			Title:      fmt.Sprintf("%s: %s", key, truncateSafeText(title, 140)),
+			Title:      fmt.Sprintf("%s · %s (%s)", key, changeType, status),
 			Status:     status,
-			ActorLabel: &actorCopy,
+			ActorLabel: sanitizeLifecycleActorLabel(actor, requesterID, 0),
 			Summary:    fmt.Sprintf("Governed %s change (%s risk, status %s).", changeType, risk, status),
 			Href:       &href,
 		})
@@ -255,24 +331,32 @@ func (r *DBDiagnosticsRepository) listScopedTableSQLRollouts(
 	limit int,
 ) ([]model.DBTableLifecycleEvent, error) {
 	query := `
-		SELECT sr.id, sr.run_key, sr.title, sr.change_type, sr.status, sr.created_at,
-		       COALESCE(NULLIF(u.display_name, ''), CONCAT('user#', sr.created_by_user_id)),
-		       t.database_name, t.schema_name, t.stage_name, t.execution_mode,
+		SELECT sr.id, sr.run_key, sr.change_type, sr.status, sr.created_at,
+		       sr.created_by_user_id,
+		       COALESCE(u.display_name, ''),
+		       COALESCE(ec.engine, ''),
+		       t.database_name, t.schema_name, t.stage_ordinal, t.execution_mode,
 		       sr.sql_text
 		FROM sql_rollout_run_targets t
 		JOIN sql_rollout_runs sr ON sr.id = t.rollout_run_id
 		JOIN change_requests c ON c.id = t.change_request_id
+		LEFT JOIN db_execution_credentials ec ON ec.id = t.exec_credential_id
 		LEFT JOIN users u ON u.id = sr.created_by_user_id
 		WHERE t.target_resource_id = ?
 		  AND sr.created_at >= ?
+		  AND LOWER(sr.sql_text) LIKE ? ESCAPE '|'
 	`
-	args := []any{resourceID, since}
+	args := []any{resourceID, since, "%" + escapeSQLLikeLiteral(tableName) + "%"}
+	if db := strings.TrimSpace(databaseName); db != "" {
+		query += ` AND (LOWER(t.database_name) = LOWER(?) OR LOWER(t.schema_name) = LOWER(?) OR LOWER(sr.sql_text) LIKE ? ESCAPE '|')`
+		args = append(args, db, db, "%"+escapeSQLLikeLiteral(db)+"%")
+	}
 	if pred, predArgs, restricted := denormalizedScopePredicate(ctx, "c.scope_environment_id", "c.scope_owner_id", "c.owning_team_id"); restricted {
 		query += " AND (" + pred + ")"
 		args = append(args, predArgs...)
 	}
 	query += " ORDER BY sr.created_at DESC, sr.id DESC LIMIT ?"
-	args = append(args, limit*3)
+	args = append(args, governanceScanLimit(limit))
 
 	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -284,33 +368,37 @@ func (r *DBDiagnosticsRepository) listScopedTableSQLRollouts(
 	out := make([]model.DBTableLifecycleEvent, 0)
 	for rows.Next() {
 		var (
-			id                                                                   uint64
-			runKey, title, changeType, status, actor, dbN, schN, stg, mode, sqlT string
-			createdAt                                                            time.Time
+			id, createdByID                                               uint64
+			stageOrd                                                      uint32
+			runKey, changeType, status, actor, eng, dbN, schN, mode, sqlT string
+			createdAt                                                     time.Time
 		)
-		if scanErr := rows.Scan(&id, &runKey, &title, &changeType, &status, &createdAt, &actor, &dbN, &schN, &stg, &mode, &sqlT); scanErr != nil {
+		if scanErr := rows.Scan(&id, &runKey, &changeType, &status, &createdAt, &createdByID, &actor, &eng, &dbN, &schN, &stageOrd, &mode, &sqlT); scanErr != nil {
 			return nil, fmt.Errorf("scan table sql rollout: %w", scanErr)
 		}
 		if _, dup := seenRun[id]; dup {
 			continue
 		}
-		if !matchesDatabaseScope(databaseName, dbN, schN) {
-			continue
+		if strings.TrimSpace(eng) == "" {
+			if mode == "pg_safe_ddl" {
+				eng = model.DBDiagEnginePostgreSQL
+			} else {
+				eng = model.DBDiagEngineMySQL
+			}
 		}
-		if !textMentionsTable(sqlT, tableName) && !textMentionsTable(title, tableName) {
+		if !sqlReferencesTable(eng, sqlT, dbN, schN, databaseName, tableName) {
 			continue
 		}
 		seenRun[id] = struct{}{}
 		href := fmt.Sprintf("/changes/rollouts/%d", id)
-		actorCopy := actor
 		out = append(out, model.DBTableLifecycleEvent{
 			ID:         fmt.Sprintf("sql_rollout:%d", id),
 			EventType:  model.DBLifecycleEventSQLRollout,
 			OccurredAt: createdAt.UTC(),
-			Title:      fmt.Sprintf("%s: %s", runKey, truncateSafeText(title, 140)),
+			Title:      fmt.Sprintf("%s · %s (%s)", runKey, changeType, status),
 			Status:     status,
-			ActorLabel: &actorCopy,
-			Summary:    fmt.Sprintf("Progressive %s rollout (stage %s, mode %s, status %s).", changeType, stg, mode, status),
+			ActorLabel: sanitizeLifecycleActorLabel(actor, createdByID, 0),
+			Summary:    fmt.Sprintf("Progressive %s rollout (stage %d, mode %s, status %s).", changeType, stageOrd, mode, status),
 			Href:       &href,
 		})
 		if len(out) >= limit {
@@ -328,25 +416,30 @@ func (r *DBDiagnosticsRepository) listScopedTableSQLExecutions(
 	limit int,
 ) ([]model.DBTableLifecycleEvent, error) {
 	query := `
-		SELECT e.id, e.execution_key, e.change_request_id, e.execution_mode, e.status,
+		SELECT e.id, e.execution_key, e.change_request_id, e.engine, e.execution_mode, e.status,
 		       e.rows_affected, COALESCE(e.finished_at, e.started_at, e.created_at),
-		       COALESCE(NULLIF(u.display_name, ''), CONCAT('user#', e.initiated_by_user_id)),
-		       COALESCE(p.database_name, ''), COALESCE(p.schema_name, ''), COALESCE(p.sql_text, ''),
-		       COALESCE(c.title, '')
+		       e.initiated_by_user_id,
+		       COALESCE(u.display_name, ''),
+		       COALESCE(p.engine, ''), COALESCE(p.database_name, ''), COALESCE(p.schema_name, ''), COALESCE(p.sql_text, '')
 		FROM change_sql_executions e
 		JOIN change_requests c ON c.id = e.change_request_id
-		LEFT JOIN change_sql_prechecks p ON p.id = e.precheck_id
+		INNER JOIN change_sql_prechecks p ON p.id = e.precheck_id
 		LEFT JOIN users u ON u.id = e.initiated_by_user_id
 		WHERE e.target_resource_id = ?
 		  AND e.created_at >= ?
+		  AND LOWER(p.sql_text) LIKE ? ESCAPE '|'
 	`
-	args := []any{resourceID, since}
+	args := []any{resourceID, since, "%" + escapeSQLLikeLiteral(tableName) + "%"}
+	if db := strings.TrimSpace(databaseName); db != "" {
+		query += ` AND (LOWER(p.database_name) = LOWER(?) OR LOWER(p.schema_name) = LOWER(?) OR LOWER(p.sql_text) LIKE ? ESCAPE '|')`
+		args = append(args, db, db, "%"+escapeSQLLikeLiteral(db)+"%")
+	}
 	if pred, predArgs, restricted := denormalizedScopePredicate(ctx, "c.scope_environment_id", "c.scope_owner_id", "c.owning_team_id"); restricted {
 		query += " AND (" + pred + ")"
 		args = append(args, predArgs...)
 	}
 	query += " ORDER BY e.created_at DESC, e.id DESC LIMIT ?"
-	args = append(args, limit*3)
+	args = append(args, governanceScanLimit(limit))
 
 	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -357,28 +450,28 @@ func (r *DBDiagnosticsRepository) listScopedTableSQLExecutions(
 	out := make([]model.DBTableLifecycleEvent, 0)
 	for rows.Next() {
 		var (
-			id, changeID, rowsAff                                      uint64
-			execKey, mode, status, actor, pDB, pSch, sqlT, changeTitle string
-			occurredAt                                                 time.Time
+			id, changeID, rowsAff, initiatorID                           uint64
+			execKey, execEng, mode, status, actor, pEng, pDB, pSch, sqlT string
+			occurredAt                                                   time.Time
 		)
-		if scanErr := rows.Scan(&id, &execKey, &changeID, &mode, &status, &rowsAff, &occurredAt, &actor, &pDB, &pSch, &sqlT, &changeTitle); scanErr != nil {
+		if scanErr := rows.Scan(&id, &execKey, &changeID, &execEng, &mode, &status, &rowsAff, &occurredAt, &initiatorID, &actor, &pEng, &pDB, &pSch, &sqlT); scanErr != nil {
 			return nil, fmt.Errorf("scan table sql execution: %w", scanErr)
 		}
-		if !matchesDatabaseScope(databaseName, pDB, pSch) {
-			continue
+		eng := strings.TrimSpace(execEng)
+		if eng == "" {
+			eng = pEng
 		}
-		if !textMentionsTable(sqlT, tableName) && !textMentionsTable(changeTitle, tableName) {
+		if !sqlReferencesTable(eng, sqlT, pDB, pSch, databaseName, tableName) {
 			continue
 		}
 		href := fmt.Sprintf("/changes/%d", changeID)
-		actorCopy := actor
 		out = append(out, model.DBTableLifecycleEvent{
 			ID:         fmt.Sprintf("maintenance_execution:%d", id),
 			EventType:  model.DBLifecycleEventMaintenanceExecution,
 			OccurredAt: occurredAt.UTC(),
 			Title:      fmt.Sprintf("%s (%s)", execKey, mode),
 			Status:     status,
-			ActorLabel: &actorCopy,
+			ActorLabel: sanitizeLifecycleActorLabel(actor, initiatorID, 0),
 			Summary:    fmt.Sprintf("Managed SQL/maintenance execution finished with status %s (%d rows affected).", status, rowsAff),
 			Href:       &href,
 		})
@@ -398,20 +491,18 @@ func (r *DBDiagnosticsRepository) listScopedTableDisclosureAudits(
 ) ([]model.DBTableLifecycleEvent, error) {
 	query := `
 		SELECT a.id, a.event_type, a.result, a.created_at, a.changes,
-		       CASE
-		           WHEN a.actor_user_id IS NOT NULL THEN COALESCE(NULLIF(u.display_name, ''), CONCAT('user#', a.actor_user_id))
-		           WHEN a.actor_machine_principal_id IS NOT NULL THEN CONCAT('machine#', a.actor_machine_principal_id)
-		           ELSE ''
-		       END AS actor_label
+		       a.actor_user_id, a.actor_machine_principal_id,
+		       COALESCE(u.display_name, '')
 		FROM audit_events a
 		LEFT JOIN users u ON u.id = a.actor_user_id
 		WHERE a.target_resource_id = ?
 		  AND (a.event_type LIKE 'query.disclosure_policy.%' OR a.event_type LIKE 'query_result_disclosure_policy.%')
 		  AND a.created_at >= ?
+		  AND LOWER(CAST(a.changes AS CHAR)) LIKE ? ESCAPE '|'
 		ORDER BY a.created_at DESC, a.id DESC
 		LIMIT ?
 	`
-	rows, err := r.db.QueryContext(ctx, query, resourceID, since, limit*4)
+	rows, err := r.db.QueryContext(ctx, query, resourceID, since, "%"+escapeSQLLikeLiteral(tableName)+"%", governanceScanLimit(limit))
 	if err != nil {
 		return nil, fmt.Errorf("list table disclosure audit events: %w", err)
 	}
@@ -420,25 +511,31 @@ func (r *DBDiagnosticsRepository) listScopedTableDisclosureAudits(
 	out := make([]model.DBTableLifecycleEvent, 0)
 	for rows.Next() {
 		var (
-			id                            uint64
-			eventType, result, actorLabel string
-			createdAt                     time.Time
-			changesRaw                    sql.NullString
+			id                           uint64
+			eventType, result, actorName string
+			createdAt                    time.Time
+			changesRaw                   sql.NullString
+			actorUserID, actorMachineID  sql.Null[uint64]
 		)
-		if scanErr := rows.Scan(&id, &eventType, &result, &createdAt, &changesRaw, &actorLabel); scanErr != nil {
+		if scanErr := rows.Scan(&id, &eventType, &result, &createdAt, &changesRaw, &actorUserID, &actorMachineID, &actorName); scanErr != nil {
 			return nil, fmt.Errorf("scan table disclosure audit: %w", scanErr)
 		}
 		matched, colName, modeName := matchDisclosureAuditChanges(changesRaw.String, databaseName, tableName)
 		if !matched {
 			continue
 		}
-		var actorPtr *string
-		if strings.TrimSpace(actorLabel) != "" {
-			aCopy := actorLabel
-			actorPtr = &aCopy
+		var uid, mid uint64
+		if actorUserID.Valid {
+			uid = actorUserID.V
 		}
+		if actorMachineID.Valid {
+			mid = actorMachineID.V
+		}
+		actorPtr := sanitizeLifecycleActorLabel(actorName, uid, mid)
 		summary := fmt.Sprintf("Disclosure policy event %s recorded for table %s.", eventType, tableName)
-		if colName != "" && modeName != "" {
+		if strings.HasSuffix(eventType, ".bulk_updated") {
+			summary = fmt.Sprintf("Bulk disclosure policy update included table %s (%s).", tableName, eventType)
+		} else if colName != "" && modeName != "" {
 			summary = fmt.Sprintf("Column %s disclosure mode set to %s (%s).", colName, modeName, eventType)
 		} else if colName != "" {
 			summary = fmt.Sprintf("Column %s disclosure policy updated (%s).", colName, eventType)
@@ -497,54 +594,85 @@ func (r *DBDiagnosticsRepository) GetTeamNamesByOwnerIDs(ctx context.Context, ow
 	return out, rows.Err()
 }
 
-func matchesDatabaseScope(filterDB, rowDB, rowSchema string) bool {
-	f := strings.TrimSpace(filterDB)
-	if f == "" {
-		return true
+// sqlReferencesTable checks whether sqlText structurally references tableName
+// (and matches filterDB via either an explicit SQL table qualifier or a known
+// non-empty precheck/rollout database/schema scope) using AST extraction.
+func sqlReferencesTable(engine, sqlText, rowDB, rowSchema, filterDB, tableName string) bool {
+	tbl := strings.TrimSpace(tableName)
+	if tbl == "" || strings.TrimSpace(sqlText) == "" {
+		return false
 	}
-	if rowDB == "" && rowSchema == "" {
-		return true
+	eng := strings.ToLower(strings.TrimSpace(engine))
+	if eng == "" {
+		eng = model.DBDiagEngineMySQL
 	}
-	if strings.EqualFold(rowDB, f) || strings.EqualFold(rowSchema, f) {
-		return true
+	isPG := eng == model.DBDiagEnginePostgreSQL
+	fDB := strings.TrimSpace(filterDB)
+	if isPG {
+		if dot := strings.LastIndexByte(fDB, '.'); dot > 0 && dot < len(fDB)-1 {
+			fDB = strings.TrimSpace(fDB[dot+1:])
+		}
 	}
-	if rowDB != "" && rowSchema != "" && strings.EqualFold(rowDB+"."+rowSchema, f) {
-		return true
+
+	identMatches := func(a, b string) bool {
+		if isPG {
+			return a == b
+		}
+		return strings.EqualFold(a, b)
+	}
+
+	refs := sqllint.ExtractTableRefs(eng, sqlText)
+	for _, ref := range refs {
+		if !identMatches(ref.Table, tbl) {
+			continue
+		}
+		if fDB == "" {
+			return true
+		}
+		if ref.Schema != "" {
+			if identMatches(ref.Schema, fDB) {
+				return true
+			}
+			continue
+		}
+		// Unqualified table reference in SQL: require known matching context DB/schema
+		// and NEVER accept an unknown empty (rowDB="", rowSchema="") scope.
+		if matchesKnownDatabaseContext(isPG, fDB, rowDB, rowSchema) {
+			return true
+		}
 	}
 	return false
 }
 
-// textMentionsTable performs an identifier-boundary-aware case-insensitive match
-// so looking up table "orders" matches "`orders`" / "shop_demo.orders" / "orders"
-// without falsely matching "customer_orders_archive".
-func textMentionsTable(text, tableName string) bool {
-	t := strings.ToLower(strings.TrimSpace(tableName))
-	if t == "" || strings.TrimSpace(text) == "" {
+func matchesKnownDatabaseContext(isPG bool, filterDB, rowDB, rowSchema string) bool {
+	f := strings.TrimSpace(filterDB)
+	if f == "" {
+		return true
+	}
+	rDB := strings.TrimSpace(rowDB)
+	rSch := strings.TrimSpace(rowSchema)
+	if rDB == "" && rSch == "" {
 		return false
 	}
-	hay := strings.ToLower(text)
-	offset := 0
-	for {
-		idx := strings.Index(hay[offset:], t)
-		if idx < 0 {
-			return false
+	if isPG {
+		if rSch != "" {
+			return rSch == f
 		}
-		pos := offset + idx
-		leftOK := pos == 0 || !isIdentChar(rune(hay[pos-1]))
-		end := pos + len(t)
-		rightOK := end >= len(hay) || !isIdentChar(rune(hay[end]))
-		if leftOK && rightOK {
-			return true
+		if dot := strings.LastIndexByte(rDB, '.'); dot > 0 && dot < len(rDB)-1 {
+			return strings.TrimSpace(rDB[dot+1:]) == f
 		}
-		offset = pos + len(t)
-		if offset >= len(hay) {
-			return false
-		}
+		return rDB == f
 	}
-}
-
-func isIdentChar(r rune) bool {
-	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
+	if rDB != "" && strings.EqualFold(rDB, f) {
+		return true
+	}
+	if rDB == "" && rSch != "" && strings.EqualFold(rSch, f) {
+		return true
+	}
+	if rDB != "" && rSch != "" && strings.EqualFold(rDB+"."+rSch, f) {
+		return true
+	}
+	return false
 }
 
 func matchDisclosureAuditChanges(rawJSON, filterDB, tableName string) (matched bool, colName, modeName string) {
@@ -555,7 +683,12 @@ func matchDisclosureAuditChanges(rawJSON, filterDB, tableName string) (matched b
 	if err := json.Unmarshal([]byte(rawJSON), &changes); err != nil {
 		return false, "", ""
 	}
-	var obj, dbN, schN, col, mode string
+	var (
+		obj       string
+		bulkObjs  []string
+		dbN, schN string
+		col, mode string
+	)
 	valStr := func(c model.AuditChange) string {
 		if s, ok := c.After.(string); ok && strings.TrimSpace(s) != "" {
 			return strings.TrimSpace(s)
@@ -565,10 +698,29 @@ func matchDisclosureAuditChanges(rawJSON, filterDB, tableName string) (matched b
 		}
 		return ""
 	}
+	extractStrSlice := func(v any) []string {
+		rawList, ok := v.([]any)
+		if !ok {
+			return nil
+		}
+		out := make([]string, 0, len(rawList))
+		for _, item := range rawList {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+		return out
+	}
 	for _, ch := range changes {
 		switch ch.Field {
 		case "objectName", "tableName":
 			obj = valStr(ch)
+		case "objectNames", "tableNames":
+			if list := extractStrSlice(ch.After); len(list) > 0 {
+				bulkObjs = append(bulkObjs, list...)
+			} else if list := extractStrSlice(ch.Before); len(list) > 0 {
+				bulkObjs = append(bulkObjs, list...)
+			}
 		case "databaseName":
 			dbN = valStr(ch)
 		case "schemaName":
@@ -579,13 +731,71 @@ func matchDisclosureAuditChanges(rawJSON, filterDB, tableName string) (matched b
 			mode = valStr(ch)
 		}
 	}
-	if !strings.EqualFold(obj, tableName) {
+
+	tableMatched := false
+	if obj != "" && strings.EqualFold(obj, tableName) {
+		tableMatched = true
+	}
+	if !tableMatched {
+		for _, candidate := range bulkObjs {
+			if strings.EqualFold(candidate, tableName) {
+				tableMatched = true
+				break
+			}
+		}
+	}
+	if !tableMatched {
 		return false, "", ""
 	}
-	if !matchesDatabaseScope(filterDB, dbN, schN) {
-		return false, "", ""
+	if strings.TrimSpace(filterDB) != "" {
+		f := strings.TrimSpace(filterDB)
+		if dbN == "" && schN == "" {
+			return false, "", ""
+		}
+		dbOK := strings.EqualFold(dbN, f) ||
+			strings.EqualFold(schN, f) ||
+			(dbN != "" && schN != "" && strings.EqualFold(dbN+"."+schN, f))
+		if !dbOK {
+			return false, "", ""
+		}
 	}
 	return true, col, mode
+}
+
+// sanitizeLifecycleActorLabel guarantees zero email-like PII leaks in timeline
+// actor labels, falling back to opaque numeric actor IDs when display names
+// contain email addresses or are empty.
+func sanitizeLifecycleActorLabel(rawDisplayName string, userID, machineID uint64) *string {
+	clean := strings.TrimSpace(rawDisplayName)
+	if clean != "" && !looksEmailLike(clean) {
+		return &clean
+	}
+	if userID > 0 {
+		s := fmt.Sprintf("user#%d", userID)
+		return &s
+	}
+	if machineID > 0 {
+		s := fmt.Sprintf("machine#%d", machineID)
+		return &s
+	}
+	if clean != "" {
+		s := "redacted"
+		return &s
+	}
+	return nil
+}
+
+func looksEmailLike(s string) bool {
+	at := strings.IndexByte(s, '@')
+	if at <= 0 || at >= len(s)-1 {
+		return false
+	}
+	// Check for non-whitespace immediately before and after '@' and a dot after '@'.
+	after := s[at+1:]
+	if after[0] == ' ' || after[0] == '\t' || s[at-1] == ' ' || s[at-1] == '\t' {
+		return false
+	}
+	return strings.Contains(after, ".")
 }
 
 func formatDisclosureEventTitle(eventType, colName string) string {
@@ -602,14 +812,6 @@ func formatDisclosureEventTitle(eventType, colName string) string {
 		return fmt.Sprintf("%s (%s)", action, colName)
 	}
 	return action
-}
-
-func truncateSafeText(s string, maxLen int) string {
-	trimmed := strings.TrimSpace(s)
-	if len(trimmed) <= maxLen {
-		return trimmed
-	}
-	return trimmed[:maxLen] + "..."
 }
 
 var _ service.DBTableLifecycleRepository = (*DBDiagnosticsRepository)(nil)

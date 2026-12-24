@@ -1,7 +1,9 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
@@ -258,6 +260,118 @@ func handleListDBHealthScoringPolicies(svc dbDiagnosticsAPI) http.HandlerFunc {
 	}
 }
 
+type dbHealthScoringWeightsInput struct {
+	SchemaDesign     *int `json:"schemaDesign"`
+	IndexHygiene     *int `json:"indexHygiene"`
+	StorageBloat     *int `json:"storageBloat"`
+	CapacityRunway   *int `json:"capacityRunway"`
+	RuntimeStability *int `json:"runtimeStability"`
+}
+
+type dbHealthScoringThresholdsInput struct {
+	LargeTableGiB     *float64 `json:"largeTableGib"`
+	BloatPctWarn      *float64 `json:"bloatPctWarn"`
+	BloatPctCrit      *float64 `json:"bloatPctCrit"`
+	AutoIncPctWarn    *float64 `json:"autoIncPctWarn"`
+	AutoIncPctCrit    *float64 `json:"autoIncPctCrit"`
+	UnusedIndexMinMiB *float64 `json:"unusedIndexMinMib"`
+	CapacityTargetGiB *float64 `json:"capacityTargetGib"`
+	RunwayDaysWarn    *int     `json:"runwayDaysWarn"`
+	RunwayDaysCrit    *int     `json:"runwayDaysCrit"`
+}
+
+type dbHealthScoringPolicyUpsertInput struct {
+	Weights         *dbHealthScoringWeightsInput    `json:"weights"`
+	Thresholds      *dbHealthScoringThresholdsInput `json:"thresholds"`
+	ExpectedVersion json.RawMessage                 `json:"expectedVersion,omitempty"`
+}
+
+func (in dbHealthScoringPolicyUpsertInput) toRequest() (model.DBHealthScoringPolicyUpsertRequest, error) {
+	if in.Weights == nil {
+		return model.DBHealthScoringPolicyUpsertRequest{}, errors.New("weights is required")
+	}
+	if in.Weights.SchemaDesign == nil {
+		return model.DBHealthScoringPolicyUpsertRequest{}, errors.New("weights.schemaDesign is required")
+	}
+	if in.Weights.IndexHygiene == nil {
+		return model.DBHealthScoringPolicyUpsertRequest{}, errors.New("weights.indexHygiene is required")
+	}
+	if in.Weights.StorageBloat == nil {
+		return model.DBHealthScoringPolicyUpsertRequest{}, errors.New("weights.storageBloat is required")
+	}
+	if in.Weights.CapacityRunway == nil {
+		return model.DBHealthScoringPolicyUpsertRequest{}, errors.New("weights.capacityRunway is required")
+	}
+	if in.Weights.RuntimeStability == nil {
+		return model.DBHealthScoringPolicyUpsertRequest{}, errors.New("weights.runtimeStability is required")
+	}
+
+	if in.Thresholds == nil {
+		return model.DBHealthScoringPolicyUpsertRequest{}, errors.New("thresholds is required")
+	}
+	if in.Thresholds.LargeTableGiB == nil {
+		return model.DBHealthScoringPolicyUpsertRequest{}, errors.New("thresholds.largeTableGib is required")
+	}
+	if in.Thresholds.BloatPctWarn == nil {
+		return model.DBHealthScoringPolicyUpsertRequest{}, errors.New("thresholds.bloatPctWarn is required")
+	}
+	if in.Thresholds.BloatPctCrit == nil {
+		return model.DBHealthScoringPolicyUpsertRequest{}, errors.New("thresholds.bloatPctCrit is required")
+	}
+	if in.Thresholds.AutoIncPctWarn == nil {
+		return model.DBHealthScoringPolicyUpsertRequest{}, errors.New("thresholds.autoIncPctWarn is required")
+	}
+	if in.Thresholds.AutoIncPctCrit == nil {
+		return model.DBHealthScoringPolicyUpsertRequest{}, errors.New("thresholds.autoIncPctCrit is required")
+	}
+	if in.Thresholds.UnusedIndexMinMiB == nil {
+		return model.DBHealthScoringPolicyUpsertRequest{}, errors.New("thresholds.unusedIndexMinMib is required")
+	}
+	if in.Thresholds.CapacityTargetGiB == nil {
+		return model.DBHealthScoringPolicyUpsertRequest{}, errors.New("thresholds.capacityTargetGib is required")
+	}
+	if in.Thresholds.RunwayDaysWarn == nil {
+		return model.DBHealthScoringPolicyUpsertRequest{}, errors.New("thresholds.runwayDaysWarn is required")
+	}
+	if in.Thresholds.RunwayDaysCrit == nil {
+		return model.DBHealthScoringPolicyUpsertRequest{}, errors.New("thresholds.runwayDaysCrit is required")
+	}
+
+	var expectedVer *uint64
+	if rawVer := bytes.TrimSpace(in.ExpectedVersion); len(rawVer) > 0 {
+		if bytes.Equal(rawVer, []byte("null")) {
+			return model.DBHealthScoringPolicyUpsertRequest{}, errors.New("expectedVersion must be a positive integer")
+		}
+		var v uint64
+		if err := json.Unmarshal(rawVer, &v); err != nil || v == 0 {
+			return model.DBHealthScoringPolicyUpsertRequest{}, errors.New("expectedVersion must be a positive integer")
+		}
+		expectedVer = &v
+	}
+
+	return model.DBHealthScoringPolicyUpsertRequest{
+		Weights: model.DBHealthScoringWeights{
+			SchemaDesign:     *in.Weights.SchemaDesign,
+			IndexHygiene:     *in.Weights.IndexHygiene,
+			StorageBloat:     *in.Weights.StorageBloat,
+			CapacityRunway:   *in.Weights.CapacityRunway,
+			RuntimeStability: *in.Weights.RuntimeStability,
+		},
+		Thresholds: model.DBHealthScoringThresholds{
+			LargeTableGiB:     *in.Thresholds.LargeTableGiB,
+			BloatPctWarn:      *in.Thresholds.BloatPctWarn,
+			BloatPctCrit:      *in.Thresholds.BloatPctCrit,
+			AutoIncPctWarn:    *in.Thresholds.AutoIncPctWarn,
+			AutoIncPctCrit:    *in.Thresholds.AutoIncPctCrit,
+			UnusedIndexMinMiB: *in.Thresholds.UnusedIndexMinMiB,
+			CapacityTargetGiB: *in.Thresholds.CapacityTargetGiB,
+			RunwayDaysWarn:    *in.Thresholds.RunwayDaysWarn,
+			RunwayDaysCrit:    *in.Thresholds.RunwayDaysCrit,
+		},
+		ExpectedVersion: expectedVer,
+	}, nil
+}
+
 func handleUpsertDBHealthScoringPolicy(svc dbDiagnosticsAPI) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -270,9 +384,14 @@ func handleUpsertDBHealthScoringPolicy(svc dbDiagnosticsAPI) http.HandlerFunc {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
 		}
-		var req model.DBHealthScoringPolicyUpsertRequest
-		if status, code, msg, ok := decodeGovernanceJSONBody(r, dbDiagMaxBodyBytes, false, &req); !ok {
+		var rawIn dbHealthScoringPolicyUpsertInput
+		if status, code, msg, ok := decodeGovernanceJSONBody(r, dbDiagMaxBodyBytes, false, &rawIn); !ok {
 			writeJSONError(w, status, code, msg)
+			return
+		}
+		req, err := rawIn.toRequest()
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
 		}
 		updated, err := svc.UpsertHealthScoringPolicy(r.Context(), actor, scopeKey, req)

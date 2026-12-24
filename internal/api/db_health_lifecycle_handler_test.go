@@ -227,4 +227,57 @@ func TestDBHealthProfileAndLifecycleHandlers(t *testing.T) {
 		}
 		spy.policyErr = nil
 	})
+
+	t.Run("PUT scoring policy enforces strict required field presence while allowing explicit zero weights and unusedIndexMinMib", func(t *testing.T) {
+		// P1 #16: Omitting required weight or threshold fields MUST fail 400 validation_failed.
+		invalidBodies := []struct {
+			name string
+			body string
+		}{
+			{
+				"omitted 4 weights with schemaDesign=100",
+				`{"weights":{"schemaDesign":100},"thresholds":{"largeTableGib":50,"bloatPctWarn":20,"bloatPctCrit":40,"autoIncPctWarn":70,"autoIncPctCrit":85,"unusedIndexMinMib":10,"capacityTargetGib":100,"runwayDaysWarn":60,"runwayDaysCrit":14}}`,
+			},
+			{
+				"omitted unusedIndexMinMib",
+				`{"weights":{"schemaDesign":20,"indexHygiene":20,"storageBloat":20,"capacityRunway":20,"runtimeStability":20},"thresholds":{"largeTableGib":50,"bloatPctWarn":20,"bloatPctCrit":40,"autoIncPctWarn":70,"autoIncPctCrit":85,"capacityTargetGib":100,"runwayDaysWarn":60,"runwayDaysCrit":14}}`,
+			},
+			{
+				"explicit null unusedIndexMinMib",
+				`{"weights":{"schemaDesign":20,"indexHygiene":20,"storageBloat":20,"capacityRunway":20,"runtimeStability":20},"thresholds":{"largeTableGib":50,"bloatPctWarn":20,"bloatPctCrit":40,"autoIncPctWarn":70,"autoIncPctCrit":85,"unusedIndexMinMib":null,"capacityTargetGib":100,"runwayDaysWarn":60,"runwayDaysCrit":14}}`,
+			},
+			{
+				"explicit null expectedVersion",
+				`{"weights":{"schemaDesign":20,"indexHygiene":20,"storageBloat":20,"capacityRunway":20,"runtimeStability":20},"thresholds":{"largeTableGib":50,"bloatPctWarn":20,"bloatPctCrit":40,"autoIncPctWarn":70,"autoIncPctCrit":85,"unusedIndexMinMib":10,"capacityTargetGib":100,"runwayDaysWarn":60,"runwayDaysCrit":14},"expectedVersion":null}`,
+			},
+			{
+				"missing thresholds object",
+				`{"weights":{"schemaDesign":20,"indexHygiene":20,"storageBloat":20,"capacityRunway":20,"runtimeStability":20}}`,
+			},
+		}
+		for _, tc := range invalidBodies {
+			req := httptest.NewRequest(http.MethodPut, "/admin/db-health-scoring-policies/default", strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer "+adminToken)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"error":"validation_failed"`) {
+				t.Fatalf("%s => %d %s, want 400 validation_failed", tc.name, rec.Code, rec.Body.String())
+			}
+		}
+
+		// Explicit 0 weights summing to 100 and explicit unusedIndexMinMib: 0 MUST succeed!
+		validExplicitZeros := `{"weights":{"schemaDesign":100,"indexHygiene":0,"storageBloat":0,"capacityRunway":0,"runtimeStability":0},"thresholds":{"largeTableGib":50,"bloatPctWarn":20,"bloatPctCrit":40,"autoIncPctWarn":70,"autoIncPctCrit":85,"unusedIndexMinMib":0,"capacityTargetGib":100,"runwayDaysWarn":60,"runwayDaysCrit":14}}`
+		req := httptest.NewRequest(http.MethodPut, "/admin/db-health-scoring-policies/default", strings.NewReader(validExplicitZeros))
+		req.Header.Set("Authorization", "Bearer "+adminToken)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("explicit zero weights + unusedIndexMinMib=0 => %d %s, want 200", rec.Code, rec.Body.String())
+		}
+		if spy.gotPolicyReq.Weights.SchemaDesign != 100 || spy.gotPolicyReq.Weights.IndexHygiene != 0 || spy.gotPolicyReq.Thresholds.UnusedIndexMinMiB != 0 {
+			t.Fatalf("unexpected decoded explicit-zero policy req: %+v", spy.gotPolicyReq)
+		}
+	})
 }

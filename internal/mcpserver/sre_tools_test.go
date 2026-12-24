@@ -77,9 +77,13 @@ func TestSREToolsEndToEndAndLeastPrivilegeCeiling(t *testing.T) {
 			model.NormalizeDBHealthProfileResponse(&resp)
 			_ = json.NewEncoder(w).Encode(resp)
 		case r.Method == http.MethodGet && r.URL.Path == "/databases/42/tables/lifecycle":
+			tbl := r.URL.Query().Get("table")
+			if tbl == "" {
+				tbl = "orders"
+			}
 			resp := model.DBTableLifecycleResponse{
 				ResourceID: 42, ResourceName: "Shop Demo MySQL", Engine: model.DBDiagEngineMySQL, TargetGeneration: 1,
-				DatabaseName: "shop_demo", TableName: "orders", Days: 14, CapabilityStatus: model.DBHealthCapAvailable,
+				DatabaseName: "shop_demo", TableName: tbl, Days: 14, CapabilityStatus: model.DBHealthCapAvailable,
 			}
 			model.NormalizeDBTableLifecycleResponse(&resp)
 			_ = json.NewEncoder(w).Encode(resp)
@@ -152,6 +156,7 @@ func TestSREToolsEndToEndAndLeastPrivilegeCeiling(t *testing.T) {
 		{"get_db_workload_attribution", map[string]any{"resourceId": 42, "window": "1h", "op": "write", "metric": "rows_affected", "limit": 10}, `"/databases/42/diagnostics?tab=workload"`},
 		{"get_db_health_profile", map[string]any{"resourceId": 42}, `"/databases/42/diagnostics?tab=health"`},
 		{"get_table_lifecycle_timeline", map[string]any{"resourceId": 42, "database": "shop_demo", "table": "orders", "days": 14, "eventType": "schema_change"}, `panel=lifecycle`},
+		{"get_table_lifecycle_timeline", map[string]any{"resourceId": 42, "table": strings.Repeat("表", 43)}, strings.Repeat("表", 43)},
 		{"get_blast_radius", map[string]any{"resourceId": 42, "depth": 3}, `"rootResourceId":42`},
 		{"list_changes", map[string]any{"status": "approved"}, `"CHG-000021"`},
 		{"get_change", map[string]any{"changeId": 21}, `"/changes/21"`},
@@ -252,12 +257,19 @@ func TestSRETools_ForensicsAndWorkloadStrictValidationZeroHTTPRequests(t *testin
 		{"get_db_workload_attribution", map[string]any{"resourceId": 42, "metric": "cpu"}},
 		{"get_db_workload_attribution", map[string]any{"resourceId": 42, "table": ""}},
 		{"get_db_health_profile", map[string]any{"resourceId": 0}},
+		{"get_db_health_profile", map[string]any{"resourceId": nil}},
 		{"get_table_lifecycle_timeline", map[string]any{"resourceId": 0, "table": "orders"}},
+		{"get_table_lifecycle_timeline", map[string]any{"resourceId": nil, "table": "orders"}},
 		{"get_table_lifecycle_timeline", map[string]any{"resourceId": 42, "table": ""}},
+		{"get_table_lifecycle_timeline", map[string]any{"resourceId": 42, "table": nil}},
+		{"get_table_lifecycle_timeline", map[string]any{"resourceId": 42, "table": strings.Repeat("表", 129)}},
 		{"get_table_lifecycle_timeline", map[string]any{"resourceId": 42, "table": "orders", "database": ""}},
+		{"get_table_lifecycle_timeline", map[string]any{"resourceId": 42, "table": "orders", "database": nil}},
 		{"get_table_lifecycle_timeline", map[string]any{"resourceId": 42, "table": "orders", "days": 0}},
 		{"get_table_lifecycle_timeline", map[string]any{"resourceId": 42, "table": "orders", "days": 91}},
+		{"get_table_lifecycle_timeline", map[string]any{"resourceId": 42, "table": "orders", "days": nil}},
 		{"get_table_lifecycle_timeline", map[string]any{"resourceId": 42, "table": "orders", "eventType": ""}},
+		{"get_table_lifecycle_timeline", map[string]any{"resourceId": 42, "table": "orders", "eventType": nil}},
 		{"get_table_lifecycle_timeline", map[string]any{"resourceId": 42, "table": "orders", "eventType": "invalid_kind"}},
 	}
 	for _, tc := range rejected {

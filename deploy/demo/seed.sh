@@ -1851,13 +1851,13 @@ INSERT INTO db_health_profile_snapshots (
 SELECT
   ${RES_MYSQL_SHOP}, @mysql_gen, 'mysql', UTC_TIMESTAMP(6) - INTERVAL 10 MINUTE, 'available',
   64, 'D', 'default', 1,
-  590000000, 32500000, 42,
+  590000000, 32500000, 43,
   JSON_OBJECT(
     'dimensions', JSON_ARRAY(
       JSON_OBJECT('key', 'schema_design', 'score', 70, 'weight', 20, 'deduction', 30, 'status', 'available', 'summary', '1 table without PRIMARY KEY and auto-increment headroom warning.'),
       JSON_OBJECT('key', 'index_hygiene', 'score', 80, 'weight', 20, 'deduction', 20, 'status', 'available', 'summary', 'Redundant prefix-covered index idx_orders_customer on shop_demo.orders.'),
       JSON_OBJECT('key', 'storage_bloat', 'score', 75, 'weight', 20, 'deduction', 25, 'status', 'available', 'summary', 'Elevated fragmentation on shop_demo.orders.'),
-      JSON_OBJECT('key', 'capacity_runway', 'score', 65, 'weight', 20, 'deduction', 35, 'status', 'available', 'summary', 'Projected storage reaches threshold in 42 days.'),
+      JSON_OBJECT('key', 'capacity_runway', 'score', 65, 'weight', 20, 'deduction', 35, 'status', 'available', 'summary', 'Projected storage reaches threshold in 43 days.'),
       JSON_OBJECT('key', 'runtime_stability', 'score', 30, 'weight', 20, 'deduction', 70, 'status', 'available', 'summary', 'Write-storm lock waits and replication lag elevated.')
     ),
     'checks', JSON_ARRAY(
@@ -1918,8 +1918,8 @@ SELECT
         'tableName', '',
         'objectName', NULL,
         'title', 'Capacity runway approaching threshold',
-        'summary', 'Projected storage growth reaches the configured threshold in approximately 42 days.',
-        'metrics', JSON_OBJECT('daysUntilThreshold', 42, 'totalStorageBytes', 590000000, 'estimatedDailyGrowthBytes', 32500000),
+        'summary', 'Projected storage growth reaches the configured threshold in approximately 43 days.',
+        'metrics', JSON_OBJECT('daysUntilThreshold', 43, 'totalStorageBytes', 590000000, 'estimatedDailyGrowthBytes', 32500000),
         'actionHint', JSON_OBJECT(
           'kind', 'inspect_workload',
           'label', 'Inspect High-Write Tables',
@@ -1933,7 +1933,7 @@ SELECT
       'totalStorageBytes', 590000000,
       'thresholdBytes', 2000000000,
       'estimatedDailyGrowthBytes', 32500000,
-      'daysUntilThreshold', 42,
+      'daysUntilThreshold', 43,
       'sampleCount', 5,
       'status', 'available',
       'reason', NULL,
@@ -2141,6 +2141,7 @@ import json, sys
 d = json.load(sys.stdin)
 assert d.get("overallScore") is not None and d.get("grade") in ("A", "B", "C", "D", "F"), "unexpected MySQL health profile: {}".format(d)
 assert len(d.get("dimensions", [])) == 5, "expected 5 dimensions: {}".format(d)
+assert d.get("capacityForecast", {}).get("daysUntilThreshold") == 43, "expected 43 days runway: {}".format(d.get("capacityForecast"))
 '
 api_expect "200" GET "/databases/${RES_PG_ANALYTICS}/health-profile"
 printf '%s' "${API_RESP_BODY}" | python3 -c '

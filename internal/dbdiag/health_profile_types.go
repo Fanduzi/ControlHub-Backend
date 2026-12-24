@@ -2,11 +2,16 @@ package dbdiag
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
 )
+
+// ErrAmbiguousTableDatabase indicates an unqualified table lookup matched more
+// than one database or schema on the target instance.
+var ErrAmbiguousTableDatabase = errors.New("table exists in multiple databases; specify database explicitly")
 
 const (
 	healthMaxMissingPKTables = 200
@@ -46,11 +51,20 @@ type RawUnusedIndex struct {
 	IndexSizeBytes *uint64
 }
 
+// RawTargetStorageTotal captures the full-instance/database user-table storage
+// total independently of any per-table top-N sample cap.
+type RawTargetStorageTotal struct {
+	DataBytes  uint64
+	IndexBytes uint64
+	TotalBytes uint64
+}
+
 // RawIndexColumn holds one column key-part row from information_schema.STATISTICS or pg_index.
 type RawIndexColumn struct {
 	DatabaseName string
 	TableName    string
 	IndexName    string
+	IsPrimary    bool
 	NonUnique    bool
 	SeqInIndex   int
 	ColumnName   string
@@ -114,6 +128,7 @@ type RawHealthProfileCollectResult struct {
 	Checks                  []model.DBHealthCheckStatus
 	MissingPrimaryKeyTables []RawMissingPKTable
 	TableSizes              []RawTableSizeSample
+	TotalUserStorage        *RawTargetStorageTotal
 	UnusedIndexes           []RawUnusedIndex
 	RedundantIndexes        []RawRedundantIndex
 	AutoIncRisks            []RawAutoIncRisk
@@ -127,11 +142,12 @@ type RawHealthProfileCollectResult struct {
 // SingleTableCaptureResult carries one single-table bounded size + DDL sample
 // for GET /databases/{id}/tables/lifecycle?refresh=true.
 type SingleTableCaptureResult struct {
-	CapturedAt   time.Time
-	DatabaseName string
-	TableName    string
-	SizeSample   *RawTableSizeSample
-	RawDDL       string
+	CapturedAt           time.Time
+	DatabaseName         string
+	TableName            string
+	SizeSample           *RawTableSizeSample
+	RawDDL               string
+	DDLUnavailableReason string
 }
 
 // CollectHealthProfile dispatches cross-engine read-only health profile metadata

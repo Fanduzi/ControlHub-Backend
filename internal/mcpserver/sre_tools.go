@@ -1,10 +1,12 @@
 package mcpserver
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -252,6 +254,19 @@ type getDBHealthProfileInput struct {
 	ResourceID uint64 `json:"resourceId"`
 }
 
+func (in *getDBHealthProfileInput) UnmarshalJSON(data []byte) error {
+	if err := rejectExplicitNullJSONFields(data); err != nil {
+		return err
+	}
+	type alias getDBHealthProfileInput
+	var a alias
+	if err := decodeStrictToolObject(data, &a); err != nil {
+		return err
+	}
+	*in = getDBHealthProfileInput(a)
+	return nil
+}
+
 type dbHealthProfileOutput struct {
 	model.DBHealthProfileResponse
 	ReviewPath string `json:"reviewPath"`
@@ -283,6 +298,68 @@ type getTableLifecycleTimelineInput struct {
 	EventType  *string `json:"eventType,omitempty"`
 }
 
+func (in *getTableLifecycleTimelineInput) UnmarshalJSON(data []byte) error {
+	if err := rejectExplicitNullJSONFields(data); err != nil {
+		return err
+	}
+	type alias getTableLifecycleTimelineInput
+	var a alias
+	if err := decodeStrictToolObject(data, &a); err != nil {
+		return err
+	}
+	*in = getTableLifecycleTimelineInput(a)
+	return nil
+}
+
+// rejectExplicitNullJSONFields inspects every top-level JSON object key in data
+// and rejects any key whose raw JSON value is literally "null" (including
+// duplicate keys), distinguishing omitted optional arguments from explicit null.
+func rejectExplicitNullJSONFields(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return errors.New("tool arguments must be a JSON object")
+	}
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return errors.New("invalid JSON object key")
+		}
+		var rawVal json.RawMessage
+		if err := dec.Decode(&rawVal); err != nil {
+			return err
+		}
+		if bytes.Equal(bytes.TrimSpace(rawVal), []byte("null")) {
+			return fmt.Errorf("%s must not be null", key)
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func decodeStrictToolObject(data []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		return errors.New("invalid tool arguments")
+	}
+	return nil
+}
+
 type dbTableLifecycleOutput struct {
 	model.DBTableLifecycleResponse
 	ReviewPath string `json:"reviewPath"`
@@ -293,8 +370,8 @@ func (c *client) getTableLifecycleTimeline(ctx context.Context, in getTableLifec
 		return nil, errors.New("resourceId must be a positive integer")
 	}
 	tbl := strings.TrimSpace(in.Table)
-	if tbl == "" || len(tbl) > model.MaxLifecycleIdentLen || !utf8.ValidString(tbl) {
-		return nil, errors.New("table must be a non-empty identifier of at most 128 bytes")
+	if tbl == "" || utf8.RuneCountInString(tbl) > model.MaxLifecycleIdentLen || !utf8.ValidString(tbl) {
+		return nil, errors.New("table must be a non-empty identifier of at most 128 characters")
 	}
 	for _, r := range tbl {
 		if r < 0x20 || r == 0x7f {
@@ -308,8 +385,8 @@ func (c *client) getTableLifecycleTimeline(ctx context.Context, in getTableLifec
 	reviewDB := ""
 	if in.Database != nil {
 		dbName := strings.TrimSpace(*in.Database)
-		if dbName == "" || len(dbName) > model.MaxLifecycleIdentLen || !utf8.ValidString(dbName) {
-			return nil, errors.New("database must be a non-empty identifier of at most 128 bytes when specified")
+		if dbName == "" || utf8.RuneCountInString(dbName) > model.MaxLifecycleIdentLen || !utf8.ValidString(dbName) {
+			return nil, errors.New("database must be a non-empty identifier of at most 128 characters when specified")
 		}
 		for _, r := range dbName {
 			if r < 0x20 || r == 0x7f {

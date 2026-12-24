@@ -75,6 +75,13 @@ func CollectTiDBHealthProfileFromDB(
 	}
 	res.TableSizes = sizes
 	res.Checks = append(res.Checks, sizeCheck)
+	if sizeCheck.Status == model.DBHealthCheckAvailable || sizeCheck.Status == model.DBHealthCheckPartial {
+		totalStorage, totErr := queryMySQLTotalUserStorage(ctx, db)
+		if totErr != nil {
+			return RawHealthProfileCollectResult{}, ErrTargetUnreachable
+		}
+		res.TotalUserStorage = totalStorage
+	}
 	res.Checks = append(res.Checks, makeCheckStatus(
 		"table_bloat_fragmentation",
 		model.DBHealthCheckUnsupported,
@@ -121,7 +128,7 @@ func CollectTiDBHealthProfileFromDB(
 	res.Checks = append(res.Checks, regionCheck)
 
 	// 8. Bounded SHOW CREATE TABLE capture.
-	captures, ddlCheck, err := captureMySQLTopTableDDLs(ctx, db, sizes, healthMaxSchemaCaptures)
+	captures, ddlCheck, err := captureMySQLTopTableDDLs(ctx, db, sizeCheck, sizes, healthMaxSchemaCaptures)
 	if err != nil {
 		return RawHealthProfileCollectResult{}, ErrTargetUnreachable
 	}

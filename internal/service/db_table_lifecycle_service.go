@@ -13,13 +13,22 @@ import (
 )
 
 const (
-	dbLifecycleBlastRadiusDepth = 3
-	dbLifecycleMaxEventsPerKind = 50
+	dbLifecycleBlastRadiusDepth        = 3
+	dbLifecycleMaxEventsPerKind        = 50
+	dbLifecycleMaxSchemaVersions       = 25
+	dbLifecycleMaxSchemaPayloadBytes   = 512 * 1024
+	dbLifecycleMaxSingleDiffBytes      = 128 * 1024
+	dbLifecycleMaxFetchedSchemaHistory = 200
 )
 
 // DBTableLifecycleRepository queries per-table storage history, canonical DDL
 // versions, and strictly scoped governance events for a single database table.
 type DBTableLifecycleRepository interface {
+	ListTableCandidateDatabases(
+		ctx context.Context,
+		resourceID, targetGeneration uint64,
+		tableName string,
+	) ([]string, error)
 	ListTableSizeSnapshots(
 		ctx context.Context,
 		resourceID, targetGeneration uint64,
@@ -124,6 +133,30 @@ func (s *DBDiagnosticsService) GetTableLifecycle(
 	} else {
 		engine = state.Target.Engine
 		targetGen = state.Target.TargetGeneration
+	}
+
+	// Normalize qualified PostgreSQL database key (e.g. "app.public" -> "public")
+	// once at entry before ALL live refreshes and persisted lookups.
+	query.Database = normalizeLifecycleDatabaseKey(engine, query.Database)
+
+	// Resolve unambiguous candidate database before any live write or history read.
+	var persistedCandidates []string
+	if query.Database == "" && targetGen > 0 {
+		persistedCandidates, err = s.lifecycleRepo.ListTableCandidateDatabases(ctx, resourceID, targetGen, query.Table)
+		if err != nil {
+			return model.DBTableLifecycleResponse{}, err
+		}
+		if len(persistedCandidates) > 1 {
+			return model.DBTableLifecycleResponse{}, fmt.Errorf(
+				"%w: table %q matches multiple databases (%s); specify the database query parameter",
+				ErrValidationFailed,
+				query.Table,
+				strings.Join(persistedCandidates, ", "),
+			)
+		}
+	}
+
+	if state != nil && !state.OutOfScope {
 		if !state.Target.Enabled {
 			capStatus = model.DBHealthCapUnconfigured
 			capReason = healthStrPtr("Database diagnostic target is disabled; showing persisted lifecycle history.")
@@ -142,18 +175,26 @@ func (s *DBDiagnosticsService) GetTableLifecycle(
 				capReason = healthStrPtr("Diagnostic target endpoint drifted from live CMDB profile.")
 			} else if query.Refresh && !isPersonalToken && actor != nil && actor.ID > 0 {
 				// Human-only throttled single-table live size + normalized DDL capture.
-				resolvedDB, rErr := s.refreshSingleTableSnapshot(ctx, state, query.Database, query.Table, now)
+				resolvedDB, partialReason, rErr := s.refreshSingleTableSnapshot(ctx, state, query.Database, query.Table, persistedCandidates, now)
 				if rErr != nil {
 					return model.DBTableLifecycleResponse{}, rErr
 				}
 				if query.Database == "" && resolvedDB != "" {
-					query.Database = resolvedDB
+					query.Database = normalizeLifecycleDatabaseKey(engine, resolvedDB)
+				}
+				if partialReason != "" {
+					capStatus = model.DBHealthCapPartial
+					capReason = healthStrPtr(partialReason)
 				}
 			}
 		}
 	}
 
 	resolvedDatabase := query.Database
+	if resolvedDatabase == "" && len(persistedCandidates) == 1 {
+		resolvedDatabase = persistedCandidates[0]
+	}
+
 	var sizeRows []model.DBTableSizeSnapshotRow
 	var schemaRows []model.DBTableSchemaSnapshotRow
 	if targetGen > 0 {
@@ -161,23 +202,39 @@ func (s *DBDiagnosticsService) GetTableLifecycle(
 		if err != nil {
 			return model.DBTableLifecycleResponse{}, err
 		}
-		if resolvedDatabase == "" && len(sizeRows) > 0 {
-			resolvedDatabase = sizeRows[len(sizeRows)-1].DatabaseName
+		if resolvedDatabase == "" {
+			if ambErr := ensureUnambiguousRowDatabases(query.Table, sizeRows, nil); ambErr != nil {
+				return model.DBTableLifecycleResponse{}, ambErr
+			}
+			if len(sizeRows) > 0 {
+				resolvedDatabase = sizeRows[len(sizeRows)-1].DatabaseName
+			}
 		}
 		schemaRows, err = s.lifecycleRepo.ListTableSchemaSnapshots(ctx, resourceID, targetGen, resolvedDatabase, query.Table)
 		if err != nil {
 			return model.DBTableLifecycleResponse{}, err
 		}
-		if resolvedDatabase == "" && len(schemaRows) > 0 {
-			resolvedDatabase = schemaRows[len(schemaRows)-1].DatabaseName
+		if resolvedDatabase == "" {
+			if ambErr := ensureUnambiguousRowDatabases(query.Table, sizeRows, schemaRows); ambErr != nil {
+				return model.DBTableLifecycleResponse{}, ambErr
+			}
+			if len(schemaRows) > 0 {
+				resolvedDatabase = schemaRows[len(schemaRows)-1].DatabaseName
+			}
 		}
 	}
 
 	// 2. Build storage curve & daily growth projection.
 	storageSummary := buildTableStorageSummary(sizeRows)
 
-	// 3. Build schema versions with adjacent unified line diffs (newest-first display order).
-	schemaVersions, schemaEvents := buildTableSchemaVersionsAndEvents(schemaRows, since)
+	// 3. Build bounded schema versions with adjacent unified line diffs (newest-first display order).
+	schemaVersions, schemaEvents, versionsTruncated := buildTableSchemaVersionsAndEvents(schemaRows, since)
+	if versionsTruncated && capReason == nil {
+		capReason = healthStrPtr(fmt.Sprintf(
+			"Showing the latest %d schema version(s) within the bounded lifecycle payload limit.",
+			len(schemaVersions),
+		))
+	}
 
 	// 4. Load strictly scoped governance events (sql_change, sql_rollout, maintenance_execution, disclosure_policy).
 	govEvents, err := s.lifecycleRepo.ListScopedTableGovernanceEvents(ctx, resourceID, resolvedDatabase, query.Table, since, dbLifecycleMaxEventsPerKind)
@@ -230,25 +287,74 @@ func (s *DBDiagnosticsService) GetTableLifecycle(
 	return resp, nil
 }
 
+func normalizeLifecycleDatabaseKey(engine, rawDatabase string) string {
+	db := strings.TrimSpace(rawDatabase)
+	if db == "" {
+		return ""
+	}
+	if strings.EqualFold(strings.TrimSpace(engine), model.DBDiagEnginePostgreSQL) {
+		if dot := strings.LastIndexByte(db, '.'); dot > 0 && dot < len(db)-1 {
+			return strings.TrimSpace(db[dot+1:])
+		}
+	}
+	return db
+}
+
+func ensureUnambiguousRowDatabases(
+	tableName string,
+	sizeRows []model.DBTableSizeSnapshotRow,
+	schemaRows []model.DBTableSchemaSnapshotRow,
+) error {
+	seen := make(map[string]struct{})
+	dbs := make([]string, 0, 2)
+	add := func(db string) {
+		d := strings.TrimSpace(db)
+		if d == "" {
+			return
+		}
+		if _, ok := seen[d]; !ok {
+			seen[d] = struct{}{}
+			dbs = append(dbs, d)
+		}
+	}
+	for _, r := range sizeRows {
+		add(r.DatabaseName)
+	}
+	for _, r := range schemaRows {
+		add(r.DatabaseName)
+	}
+	if len(dbs) > 1 {
+		sort.Strings(dbs)
+		return fmt.Errorf(
+			"%w: table %q matches multiple databases (%s); specify the database query parameter",
+			ErrValidationFailed,
+			tableName,
+			strings.Join(dbs, ", "),
+		)
+	}
+	return nil
+}
+
 func (s *DBDiagnosticsService) refreshSingleTableSnapshot(
 	ctx context.Context,
 	state *DBDiagTargetWithLiveState,
 	databaseName, tableName string,
+	persistedCandidates []string,
 	now time.Time,
-) (string, error) {
+) (string, string, error) {
 	hc := s.resolveHealthProfileCollector()
 	if hc == nil || s.keyring == nil || s.healthProfileRepo == nil {
-		return databaseName, nil
+		return databaseName, "", nil
 	}
 	release, slotErr := s.reserveHealthRefreshSlot(state.Target.ResourceID, now)
 	if slotErr != nil {
-		return databaseName, slotErr
+		return databaseName, "", slotErr
 	}
 	defer release()
 
 	dsn, err := s.keyring.DecryptContext(ctx, DBDiagCredentialAAD(state.DiagCred.CredentialKind, state.DiagCred.SecretRef), state.DiagCred.DSNCiphertext)
 	if err != nil {
-		return databaseName, errors.New("failed to decrypt diagnostic credential")
+		return databaseName, "", errors.New("failed to decrypt diagnostic credential")
 	}
 	tier := strings.TrimSpace(state.Live.EnvironmentTier)
 	timeout := dbDiagNonProdTimeout
@@ -261,15 +367,28 @@ func (s *DBDiagnosticsService) refreshSingleTableSnapshot(
 	cancel()
 	if collectErr != nil {
 		switch {
+		case errors.Is(collectErr, dbdiag.ErrAmbiguousTableDatabase):
+			return databaseName, "", fmt.Errorf("%w: %v", ErrValidationFailed, collectErr)
 		case errors.Is(collectErr, dbdiag.ErrDSNHostPortMismatch):
-			return databaseName, ErrDBDiagTargetDrift
+			return databaseName, "", ErrDBDiagTargetDrift
 		case errors.Is(collectErr, dbdiag.ErrUnsupportedEngine):
-			return databaseName, ErrDBDiagTargetUnsupported
+			return databaseName, "", ErrDBDiagTargetUnsupported
 		case errors.Is(collectErr, dbdiag.ErrCredentialOverprivileged):
-			return databaseName, ErrDBDiagCredentialOverprivileged
+			return databaseName, "", ErrDBDiagCredentialOverprivileged
 		default:
-			return databaseName, ErrDBDiagUnreachable
+			return databaseName, "", ErrDBDiagUnreachable
 		}
+	}
+
+	resolvedDB := normalizeLifecycleDatabaseKey(state.Target.Engine, capRes.DatabaseName)
+	if databaseName == "" && resolvedDB != "" && len(persistedCandidates) == 1 && persistedCandidates[0] != resolvedDB {
+		return "", "", fmt.Errorf(
+			"%w: table %q matches multiple databases (%s, %s); specify the database query parameter",
+			ErrValidationFailed,
+			tableName,
+			persistedCandidates[0],
+			resolvedDB,
+		)
 	}
 
 	capturedAt := capRes.CapturedAt
@@ -277,24 +396,36 @@ func (s *DBDiagnosticsService) refreshSingleTableSnapshot(
 		capturedAt = now
 	}
 	if capRes.SizeSample != nil {
+		sample := *capRes.SizeSample
+		if resolvedDB != "" {
+			sample.DatabaseName = resolvedDB
+		}
 		persisted, wErr := s.healthProfileRepo.RecordTableSizeSnapshotBatch(
 			ctx,
 			state.Target.ResourceID,
 			state.Target.TargetGeneration,
 			state.Target.Engine,
 			capturedAt,
-			[]dbdiag.RawTableSizeSample{*capRes.SizeSample},
+			[]dbdiag.RawTableSizeSample{sample},
 		)
 		if wErr != nil {
-			return capRes.DatabaseName, wErr
+			return resolvedDB, "", wErr
 		}
 		if !persisted {
-			return capRes.DatabaseName, ErrDBDiagTargetDrift
+			return resolvedDB, "", ErrDBDiagTargetDrift
 		}
 	}
-	if strings.TrimSpace(capRes.RawDDL) != "" {
-		if canon, sha, nErr := dbdiag.NormalizeCanonicalDDL(state.Target.Engine, capRes.RawDDL); nErr == nil {
-			_, _ = s.healthProfileRepo.RecordTableSchemaSnapshotsIfChanged(
+
+	var partialReason string
+	switch {
+	case strings.TrimSpace(capRes.DDLUnavailableReason) != "":
+		partialReason = strings.TrimSpace(capRes.DDLUnavailableReason)
+	case strings.TrimSpace(capRes.RawDDL) != "":
+		canon, sha, nErr := dbdiag.NormalizeCanonicalDDL(state.Target.Engine, capRes.RawDDL)
+		if nErr != nil {
+			partialReason = "Failed to normalize captured table DDL during single-table refresh."
+		} else {
+			if _, sErr := s.healthProfileRepo.RecordTableSchemaSnapshotsIfChanged(
 				ctx,
 				state.Target.ResourceID,
 				state.Target.TargetGeneration,
@@ -302,16 +433,20 @@ func (s *DBDiagnosticsService) refreshSingleTableSnapshot(
 				capturedAt,
 				[]TableSchemaCanonicalWrite{
 					{
-						DatabaseName:       capRes.DatabaseName,
+						DatabaseName:       resolvedDB,
 						TableName:          capRes.TableName,
 						CanonicalDDLSHA256: sha,
 						CanonicalDDL:       canon,
 					},
 				},
-			)
+			); sErr != nil {
+				return resolvedDB, "", fmt.Errorf("persist single-table schema snapshot: %w", sErr)
+			}
 		}
+	case capRes.SizeSample != nil:
+		partialReason = "Live DDL capture returned empty output during single-table refresh."
 	}
-	return capRes.DatabaseName, nil
+	return resolvedDB, partialReason, nil
 }
 
 func buildTableStorageSummary(rows []model.DBTableSizeSnapshotRow) model.DBTableStorageSummary {
@@ -349,7 +484,7 @@ func buildTableStorageSummary(rows []model.DBTableSizeSnapshotRow) model.DBTable
 func buildTableSchemaVersionsAndEvents(
 	rows []model.DBTableSchemaSnapshotRow,
 	since time.Time,
-) ([]model.DBTableSchemaVersion, []model.DBTableLifecycleEvent) {
+) ([]model.DBTableSchemaVersion, []model.DBTableLifecycleEvent, bool) {
 	sorted := append([]model.DBTableSchemaSnapshotRow(nil), rows...)
 	sort.Slice(sorted, func(i, j int) bool {
 		if sorted[i].VersionNumber != sorted[j].VersionNumber {
@@ -358,11 +493,21 @@ func buildTableSchemaVersionsAndEvents(
 		return sorted[i].ID < sorted[j].ID
 	})
 
-	versions := make([]model.DBTableSchemaVersion, 0, len(sorted))
-	events := make([]model.DBTableLifecycleEvent, 0, len(sorted))
+	// When the repository returned the extra predecessor row (201st row for the
+	// oldest returned version's diff), use index 0 solely as the diff baseline.
+	startIdx := 0
+	truncated := false
+	if len(sorted) > dbLifecycleMaxFetchedSchemaHistory {
+		startIdx = 1
+		truncated = true
+	}
+
+	allVersions := make([]model.DBTableSchemaVersion, 0, len(sorted)-startIdx)
+	events := make([]model.DBTableLifecycleEvent, 0, len(sorted)-startIdx)
 	schemaHref := "/databases/schema-diff"
 
-	for i, row := range sorted {
+	for i := startIdx; i < len(sorted); i++ {
+		row := sorted[i]
 		ver := model.DBTableSchemaVersion{
 			ID:                 row.ID,
 			VersionNumber:      row.VersionNumber,
@@ -376,11 +521,11 @@ func buildTableSchemaVersionsAndEvents(
 			prevVer := prev.VersionNumber
 			ver.PreviousVersionNumber = &prevVer
 			diffLines, added, removed := dbdiag.ComputeLineUnifiedDiff(prev.CanonicalDDL, row.CanonicalDDL, 3)
-			ver.DiffLines = diffLines
+			ver.DiffLines = capSchemaDiffLinesBytes(diffLines, dbLifecycleMaxSingleDiffBytes)
 			ver.AddedLines = added
 			ver.RemovedLines = removed
 		}
-		versions = append(versions, ver)
+		allVersions = append(allVersions, ver)
 
 		if !row.CapturedAt.Before(since) {
 			verNum := row.VersionNumber
@@ -404,11 +549,52 @@ func buildTableSchemaVersionsAndEvents(
 		}
 	}
 
-	// Present schemaVersions newest-first for UI convenience.
-	for i, j := 0, len(versions)-1; i < j; i, j = i+1, j-1 {
-		versions[i], versions[j] = versions[j], versions[i]
+	// Present newest-first, bounded to at most 25 versions AND <= 512 KiB of
+	// serialized DDL + diff payload so MCP responses stay safely under 1 MiB.
+	versions := make([]model.DBTableSchemaVersion, 0, min(len(allVersions), dbLifecycleMaxSchemaVersions))
+	usedBytes := 0
+	for i := len(allVersions) - 1; i >= 0; i-- {
+		if len(versions) >= dbLifecycleMaxSchemaVersions {
+			truncated = true
+			break
+		}
+		ver := allVersions[i]
+		verBytes := schemaVersionPayloadBytes(ver)
+		if len(versions) > 0 && usedBytes+verBytes > dbLifecycleMaxSchemaPayloadBytes {
+			truncated = true
+			break
+		}
+		versions = append(versions, ver)
+		usedBytes += verBytes
 	}
-	return versions, events
+	return versions, events, truncated
+}
+
+func schemaVersionPayloadBytes(v model.DBTableSchemaVersion) int {
+	total := len(v.CanonicalDDL)
+	for _, dl := range v.DiffLines {
+		total += len(dl.Line) + len(dl.Kind) + 24
+	}
+	return total
+}
+
+func capSchemaDiffLinesBytes(lines []model.DBTableSchemaDiffLine, maxBytes int) []model.DBTableSchemaDiffLine {
+	if len(lines) == 0 || maxBytes <= 0 {
+		return lines
+	}
+	used := 0
+	for i, dl := range lines {
+		used += len(dl.Line) + len(dl.Kind) + 24
+		if used > maxBytes {
+			trimmed := append([]model.DBTableSchemaDiffLine(nil), lines[:i]...)
+			trimmed = append(trimmed, model.DBTableSchemaDiffLine{
+				Kind: model.DBSchemaDiffLineContext,
+				Line: "-- [diff truncated for response size limit]",
+			})
+			return trimmed
+		}
+	}
+	return lines
 }
 
 func (s *DBDiagnosticsService) loadLifecycleUpstreamServices(

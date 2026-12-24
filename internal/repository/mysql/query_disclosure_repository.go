@@ -472,11 +472,37 @@ func (r *MySQLQueryDisclosureRepository) BulkUpsertWithAudit(
 		upserted++
 	}
 
+	const maxAuditedBulkObjectNames = 50
+	uniqueObjects := make([]string, 0, len(items))
+	seenObj := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		obj := strings.TrimSpace(item.ObjectName)
+		if obj == "" {
+			continue
+		}
+		if _, ok := seenObj[obj]; !ok {
+			seenObj[obj] = struct{}{}
+			uniqueObjects = append(uniqueObjects, obj)
+		}
+	}
+	sort.Strings(uniqueObjects)
+	objectsTruncated := false
+	if len(uniqueObjects) > maxAuditedBulkObjectNames {
+		uniqueObjects = uniqueObjects[:maxAuditedBulkObjectNames]
+		objectsTruncated = true
+	}
+
 	changes := []model.AuditChange{
 		{Field: "databaseName", Operation: model.AuditChangeUpdate, After: req.DatabaseName},
 		{Field: "upsertedCount", Operation: model.AuditChangeUpdate, After: upserted},
 		{Field: "deletedCount", Operation: model.AuditChangeUpdate, After: deleted},
 		{Field: "totalCount", Operation: model.AuditChangeUpdate, After: len(items)},
+	}
+	if len(uniqueObjects) > 0 {
+		changes = append(changes, model.AuditChange{Field: "objectNames", Operation: model.AuditChangeUpdate, After: uniqueObjects})
+	}
+	if objectsTruncated {
+		changes = append(changes, model.AuditChange{Field: "objectNamesTruncated", Operation: model.AuditChangeUpdate, After: true})
 	}
 	if req.SchemaName != "" {
 		changes = append(changes, model.AuditChange{Field: "schemaName", Operation: model.AuditChangeUpdate, After: req.SchemaName})
