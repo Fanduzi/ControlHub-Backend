@@ -1181,12 +1181,23 @@ INSERT INTO db_table_workload_snapshots (
 SELECT * FROM (
   SELECT
     ${RES_MYSQL_SHOP} AS resource_id, @mysql_gen AS target_generation, 'mysql' AS engine,
-    UTC_TIMESTAMP(6) - INTERVAL 50 MINUTE AS captured_at, NULL AS interval_sec,
+    UTC_TIMESTAMP(6) - INTERVAL 50 MINUTE AS captured_at, CAST(NULL AS UNSIGNED) AS interval_sec,
     'shop_demo' AS database_name, 'orders' AS table_name, 'hybrid' AS attribution_source,
-    1200, 4800, 120, 6500, 2100, 1420.50, 24000,
-    NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-    CAST(NULL AS JSON) AS op_breakdown_json,
-    JSON_ARRAY(JSON_OBJECT('digest','demo_ord_upd_join_01','digestText','UPDATE orders o JOIN customers c ON o.customer_id = c.id SET o.status = ?, o.discount_cents = ? WHERE c.tier IN (?)','opType','update','stmtCount',1200,'rowsAffected',4800,'totalLatencyMs',980.25,'rowsExamined',18000,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY('shop_demo.customers'))) AS top_digests_json,
+    1200 AS cum_insert_rows, 4800 AS cum_update_rows, 120 AS cum_delete_rows, 6500 AS cum_select_rows,
+    2100 AS cum_stmt_count, 1420.50 AS cum_latency_ms, 24000 AS cum_rows_examined,
+    CAST(NULL AS UNSIGNED) AS delta_insert_rows, CAST(NULL AS UNSIGNED) AS delta_update_rows,
+    CAST(NULL AS UNSIGNED) AS delta_delete_rows, CAST(NULL AS UNSIGNED) AS delta_select_rows,
+    CAST(NULL AS UNSIGNED) AS delta_stmt_count, CAST(NULL AS DECIMAL(18,2)) AS delta_latency_ms,
+    CAST(NULL AS UNSIGNED) AS delta_rows_examined,
+    JSON_OBJECT('cum', JSON_OBJECT(
+      'insert', JSON_OBJECT('stmtCount', 600, 'rowsAffected', 1200, 'latencyMs', 300.0, 'rowsExamined', 1200),
+      'update', JSON_OBJECT('stmtCount', 1200, 'rowsAffected', 4800, 'latencyMs', 980.25, 'rowsExamined', 18000),
+      'delete', JSON_OBJECT('stmtCount', 60, 'rowsAffected', 120, 'latencyMs', 40.25, 'rowsExamined', 480),
+      'select', JSON_OBJECT('stmtCount', 240, 'rowsAffected', 6500, 'latencyMs', 100.0, 'rowsExamined', 4320)
+    )) AS op_breakdown_json,
+    JSON_OBJECT('cum', JSON_ARRAY(
+      JSON_OBJECT('digest','demo_ord_upd_join_01','digestText','UPDATE orders o JOIN customers c ON o.customer_id = c.id SET o.status = ?, o.discount_cents = ? WHERE c.tier IN (?)','opType','update','stmtCount',1200,'rowsAffected',4800,'totalLatencyMs',980.25,'rowsExamined',18000,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY('shop_demo.customers'))
+    )) AS top_digests_json,
     'update' AS dominant_op, 0 AS counter_reset_detected
   UNION ALL
   SELECT
@@ -1195,8 +1206,28 @@ SELECT * FROM (
     'shop_demo', 'orders', 'hybrid',
     1850, 9600, 180, 11800, 3950, 2940.00, 49500,
     650, 4800, 60, 5300, 1850, 1519.50, 25500,
-    JSON_OBJECT('insert',JSON_OBJECT('stmtCount',320,'rowsAffected',650,'latencyMs',180.5,'rowsExamined',650),'update',JSON_OBJECT('stmtCount',1100,'rowsAffected',4800,'latencyMs',1120.0,'rowsExamined',19200),'delete',JSON_OBJECT('stmtCount',30,'rowsAffected',60,'latencyMs',39.0,'rowsExamined',240),'select',JSON_OBJECT('stmtCount',400,'rowsAffected',5300,'latencyMs',180.0,'rowsExamined',5410)),
-    JSON_ARRAY(JSON_OBJECT('digest','demo_ord_upd_join_01','digestText','UPDATE orders o JOIN customers c ON o.customer_id = c.id SET o.status = ?, o.discount_cents = ? WHERE c.tier IN (?)','opType','update','stmtCount',1100,'rowsAffected',4800,'totalLatencyMs',1120.00,'rowsExamined',19200,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY('shop_demo.customers'))),
+    JSON_OBJECT(
+      'cum', JSON_OBJECT(
+        'insert', JSON_OBJECT('stmtCount', 920, 'rowsAffected', 1850, 'latencyMs', 480.5, 'rowsExamined', 1850),
+        'update', JSON_OBJECT('stmtCount', 2300, 'rowsAffected', 9600, 'latencyMs', 2100.25, 'rowsExamined', 37200),
+        'delete', JSON_OBJECT('stmtCount', 90, 'rowsAffected', 180, 'latencyMs', 79.25, 'rowsExamined', 720),
+        'select', JSON_OBJECT('stmtCount', 640, 'rowsAffected', 11800, 'latencyMs', 280.0, 'rowsExamined', 9730)
+      ),
+      'delta', JSON_OBJECT(
+        'insert', JSON_OBJECT('stmtCount', 320, 'rowsAffected', 650, 'latencyMs', 180.5, 'rowsExamined', 650),
+        'update', JSON_OBJECT('stmtCount', 1100, 'rowsAffected', 4800, 'latencyMs', 1120.0, 'rowsExamined', 19200),
+        'delete', JSON_OBJECT('stmtCount', 30, 'rowsAffected', 60, 'latencyMs', 39.0, 'rowsExamined', 240),
+        'select', JSON_OBJECT('stmtCount', 400, 'rowsAffected', 5300, 'latencyMs', 180.0, 'rowsExamined', 5410)
+      )
+    ),
+    JSON_OBJECT(
+      'cum', JSON_ARRAY(
+        JSON_OBJECT('digest','demo_ord_upd_join_01','digestText','UPDATE orders o JOIN customers c ON o.customer_id = c.id SET o.status = ?, o.discount_cents = ? WHERE c.tier IN (?)','opType','update','stmtCount',2300,'rowsAffected',9600,'totalLatencyMs',2100.25,'rowsExamined',37200,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY('shop_demo.customers'))
+      ),
+      'delta', JSON_ARRAY(
+        JSON_OBJECT('digest','demo_ord_upd_join_01','digestText','UPDATE orders o JOIN customers c ON o.customer_id = c.id SET o.status = ?, o.discount_cents = ? WHERE c.tier IN (?)','opType','update','stmtCount',1100,'rowsAffected',4800,'totalLatencyMs',1120.00,'rowsExamined',19200,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY('shop_demo.customers'))
+      )
+    ),
     'update', 0
   UNION ALL
   SELECT
@@ -1205,8 +1236,30 @@ SELECT * FROM (
     'shop_demo', 'orders', 'hybrid',
     2900, 34600, 480, 18400, 12450, 14680.50, 198500,
     1050, 25000, 300, 6600, 8500, 11740.50, 149000,
-    JSON_OBJECT('insert',JSON_OBJECT('stmtCount',520,'rowsAffected',1050,'latencyMs',410.5,'rowsExamined',1050),'update',JSON_OBJECT('stmtCount',7200,'rowsAffected',25000,'latencyMs',10620.0,'rowsExamined',139000),'delete',JSON_OBJECT('stmtCount',180,'rowsAffected',300,'latencyMs',210.0,'rowsExamined',1950),'select',JSON_OBJECT('stmtCount',600,'rowsAffected',6600,'latencyMs',500.0,'rowsExamined',7000)),
-    JSON_ARRAY(JSON_OBJECT('digest','demo_ord_upd_join_01','digestText','UPDATE orders o JOIN customers c ON o.customer_id = c.id SET o.status = ?, o.discount_cents = ? WHERE c.tier IN (?)','opType','update','stmtCount',7200,'rowsAffected',25000,'totalLatencyMs',10620.00,'rowsExamined',139000,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY('shop_demo.customers')),JSON_OBJECT('digest','demo_ord_ins_02','digestText','INSERT INTO orders (order_no, customer_id, status, total_cents) VALUES (?, ?, ?, ?)','opType','insert','stmtCount',520,'rowsAffected',1050,'totalLatencyMs',410.50,'rowsExamined',1050,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY())),
+    JSON_OBJECT(
+      'cum', JSON_OBJECT(
+        'insert', JSON_OBJECT('stmtCount', 1440, 'rowsAffected', 2900, 'latencyMs', 891.0, 'rowsExamined', 2900),
+        'update', JSON_OBJECT('stmtCount', 9500, 'rowsAffected', 34600, 'latencyMs', 12720.25, 'rowsExamined', 176200),
+        'delete', JSON_OBJECT('stmtCount', 270, 'rowsAffected', 480, 'latencyMs', 289.25, 'rowsExamined', 2670),
+        'select', JSON_OBJECT('stmtCount', 1240, 'rowsAffected', 18400, 'latencyMs', 780.0, 'rowsExamined', 16730)
+      ),
+      'delta', JSON_OBJECT(
+        'insert', JSON_OBJECT('stmtCount', 520, 'rowsAffected', 1050, 'latencyMs', 410.5, 'rowsExamined', 1050),
+        'update', JSON_OBJECT('stmtCount', 7200, 'rowsAffected', 25000, 'latencyMs', 10620.0, 'rowsExamined', 139000),
+        'delete', JSON_OBJECT('stmtCount', 180, 'rowsAffected', 300, 'latencyMs', 210.0, 'rowsExamined', 1950),
+        'select', JSON_OBJECT('stmtCount', 600, 'rowsAffected', 6600, 'latencyMs', 500.0, 'rowsExamined', 7000)
+      )
+    ),
+    JSON_OBJECT(
+      'cum', JSON_ARRAY(
+        JSON_OBJECT('digest','demo_ord_upd_join_01','digestText','UPDATE orders o JOIN customers c ON o.customer_id = c.id SET o.status = ?, o.discount_cents = ? WHERE c.tier IN (?)','opType','update','stmtCount',9500,'rowsAffected',34600,'totalLatencyMs',12720.25,'rowsExamined',176200,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY('shop_demo.customers')),
+        JSON_OBJECT('digest','demo_ord_ins_02','digestText','INSERT INTO orders (order_no, customer_id, status, total_cents) VALUES (?, ?, ?, ?)','opType','insert','stmtCount',1440,'rowsAffected',2900,'totalLatencyMs',891.00,'rowsExamined',2900,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY())
+      ),
+      'delta', JSON_ARRAY(
+        JSON_OBJECT('digest','demo_ord_upd_join_01','digestText','UPDATE orders o JOIN customers c ON o.customer_id = c.id SET o.status = ?, o.discount_cents = ? WHERE c.tier IN (?)','opType','update','stmtCount',7200,'rowsAffected',25000,'totalLatencyMs',10620.00,'rowsExamined',139000,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY('shop_demo.customers')),
+        JSON_OBJECT('digest','demo_ord_ins_02','digestText','INSERT INTO orders (order_no, customer_id, status, total_cents) VALUES (?, ?, ?, ?)','opType','insert','stmtCount',520,'rowsAffected',1050,'totalLatencyMs',410.50,'rowsExamined',1050,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY())
+      )
+    ),
     'update', 0
   UNION ALL
   SELECT
@@ -1215,25 +1268,47 @@ SELECT * FROM (
     'shop_demo', 'orders', 'hybrid',
     4200, 72600, 980, 26100, 25950, 32910.75, 412500,
     1300, 38000, 500, 7700, 13500, 18230.25, 214000,
-    JSON_OBJECT('insert',JSON_OBJECT('stmtCount',650,'rowsAffected',1300,'latencyMs',520.25,'rowsExamined',1300),'update',JSON_OBJECT('stmtCount',11900,'rowsAffected',38000,'latencyMs',16890.0,'rowsExamined',201000),'delete',JSON_OBJECT('stmtCount',250,'rowsAffected',500,'latencyMs',310.0,'rowsExamined',3700),'select',JSON_OBJECT('stmtCount',700,'rowsAffected',7700,'latencyMs',510.0,'rowsExamined',8000)),
-    JSON_ARRAY(JSON_OBJECT('digest','demo_ord_upd_join_01','digestText','UPDATE orders o JOIN customers c ON o.customer_id = c.id SET o.status = ?, o.discount_cents = ? WHERE c.tier IN (?)','opType','update','stmtCount',11900,'rowsAffected',38000,'totalLatencyMs',16890.00,'rowsExamined',201000,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY('shop_demo.customers')),JSON_OBJECT('digest','demo_ord_ins_02','digestText','INSERT INTO orders (order_no, customer_id, status, total_cents) VALUES (?, ?, ?, ?)','opType','insert','stmtCount',650,'rowsAffected',1300,'totalLatencyMs',520.25,'rowsExamined',1300,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY())),
+    JSON_OBJECT(
+      'cum', JSON_OBJECT(
+        'insert', JSON_OBJECT('stmtCount', 2090, 'rowsAffected', 4200, 'latencyMs', 1411.25, 'rowsExamined', 4200),
+        'update', JSON_OBJECT('stmtCount', 21400, 'rowsAffected', 72600, 'latencyMs', 29610.25, 'rowsExamined', 377200),
+        'delete', JSON_OBJECT('stmtCount', 520, 'rowsAffected', 980, 'latencyMs', 599.25, 'rowsExamined', 6370),
+        'select', JSON_OBJECT('stmtCount', 1940, 'rowsAffected', 26100, 'latencyMs', 1290.0, 'rowsExamined', 24730)
+      ),
+      'delta', JSON_OBJECT(
+        'insert', JSON_OBJECT('stmtCount', 650, 'rowsAffected', 1300, 'latencyMs', 520.25, 'rowsExamined', 1300),
+        'update', JSON_OBJECT('stmtCount', 11900, 'rowsAffected', 38000, 'latencyMs', 16890.0, 'rowsExamined', 201000),
+        'delete', JSON_OBJECT('stmtCount', 250, 'rowsAffected', 500, 'latencyMs', 310.0, 'rowsExamined', 3700),
+        'select', JSON_OBJECT('stmtCount', 700, 'rowsAffected', 7700, 'latencyMs', 510.0, 'rowsExamined', 8000)
+      )
+    ),
+    JSON_OBJECT(
+      'cum', JSON_ARRAY(
+        JSON_OBJECT('digest','demo_ord_upd_join_01','digestText','UPDATE orders o JOIN customers c ON o.customer_id = c.id SET o.status = ?, o.discount_cents = ? WHERE c.tier IN (?)','opType','update','stmtCount',21400,'rowsAffected',72600,'totalLatencyMs',29610.25,'rowsExamined',377200,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY('shop_demo.customers')),
+        JSON_OBJECT('digest','demo_ord_ins_02','digestText','INSERT INTO orders (order_no, customer_id, status, total_cents) VALUES (?, ?, ?, ?)','opType','insert','stmtCount',2090,'rowsAffected',4200,'totalLatencyMs',1411.25,'rowsExamined',4200,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY())
+      ),
+      'delta', JSON_ARRAY(
+        JSON_OBJECT('digest','demo_ord_upd_join_01','digestText','UPDATE orders o JOIN customers c ON o.customer_id = c.id SET o.status = ?, o.discount_cents = ? WHERE c.tier IN (?)','opType','update','stmtCount',11900,'rowsAffected',38000,'totalLatencyMs',16890.00,'rowsExamined',201000,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY('shop_demo.customers')),
+        JSON_OBJECT('digest','demo_ord_ins_02','digestText','INSERT INTO orders (order_no, customer_id, status, total_cents) VALUES (?, ?, ?, ?)','opType','insert','stmtCount',650,'rowsAffected',1300,'totalLatencyMs',520.25,'rowsExamined',1300,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY())
+      )
+    ),
     'update', 0
   UNION ALL
   SELECT
     ${RES_MYSQL_SHOP}, @mysql_gen, 'mysql',
     UTC_TIMESTAMP(6) - INTERVAL 35 MINUTE, 900,
     'shop_demo', 'customers', 'table_io',
-    120, 45, 0, 28500, 950, 310.00, 28500,
-    40, 15, 0, 14200, 480, 160.00, 14200,
-    NULL, JSON_ARRAY(), 'select', 0
+    120, 45, 0, 28500, 0, 310.00, 0,
+    40, 15, 0, 14200, NULL, 160.00, NULL,
+    NULL, NULL, 'select', 0
   UNION ALL
   SELECT
     ${RES_MYSQL_SHOP}, @mysql_gen, 'mysql',
     UTC_TIMESTAMP(6) - INTERVAL 5 MINUTE, 1800,
     'shop_demo', 'customers', 'table_io',
-    180, 70, 0, 61200, 1980, 690.00, 61200,
-    60, 25, 0, 32700, 1030, 380.00, 32700,
-    NULL, JSON_ARRAY(), 'select', 0
+    180, 70, 0, 61200, 0, 690.00, 0,
+    60, 25, 0, 32700, NULL, 380.00, NULL,
+    NULL, NULL, 'select', 0
 ) AS seed_mysql
 WHERE NOT EXISTS (
   SELECT 1 FROM db_table_workload_snapshots
@@ -1254,12 +1329,23 @@ INSERT INTO db_table_workload_snapshots (
 SELECT * FROM (
   SELECT
     ${RES_PG_ANALYTICS} AS resource_id, @pg_gen AS target_generation, 'postgresql' AS engine,
-    UTC_TIMESTAMP(6) - INTERVAL 40 MINUTE AS captured_at, NULL AS interval_sec,
+    UTC_TIMESTAMP(6) - INTERVAL 40 MINUTE AS captured_at, CAST(NULL AS UNSIGNED) AS interval_sec,
     'public' AS database_name, 'orders' AS table_name, 'hybrid' AS attribution_source,
-    120000, 60000, 0, 240000, 420, 4800.00, 240000,
-    NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-    CAST(NULL AS JSON) AS op_breakdown_json,
-    JSON_ARRAY(JSON_OBJECT('digest','demo_pg_ord_upd_01','digestText','UPDATE public.orders SET status = \$1, amount_cents = amount_cents + \$2 WHERE id <= \$3','opType','update','stmtCount',120,'rowsAffected',60000,'totalLatencyMs',3620.00,'rowsExamined',60000,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY())) AS top_digests_json,
+    120000 AS cum_insert_rows, 60000 AS cum_update_rows, 0 AS cum_delete_rows, 240000 AS cum_select_rows,
+    420 AS cum_stmt_count, 4800.00 AS cum_latency_ms, 240000 AS cum_rows_examined,
+    CAST(NULL AS UNSIGNED) AS delta_insert_rows, CAST(NULL AS UNSIGNED) AS delta_update_rows,
+    CAST(NULL AS UNSIGNED) AS delta_delete_rows, CAST(NULL AS UNSIGNED) AS delta_select_rows,
+    CAST(NULL AS UNSIGNED) AS delta_stmt_count, CAST(NULL AS DECIMAL(18,2)) AS delta_latency_ms,
+    CAST(NULL AS UNSIGNED) AS delta_rows_examined,
+    JSON_OBJECT('cum', JSON_OBJECT(
+      'insert', JSON_OBJECT('stmtCount', 0, 'rowsAffected', 0, 'latencyMs', 0, 'rowsExamined', 0),
+      'update', JSON_OBJECT('stmtCount', 120, 'rowsAffected', 60000, 'latencyMs', 3620.0, 'rowsExamined', 60000),
+      'delete', JSON_OBJECT('stmtCount', 0, 'rowsAffected', 0, 'latencyMs', 0, 'rowsExamined', 0),
+      'select', JSON_OBJECT('stmtCount', 300, 'rowsAffected', 240000, 'latencyMs', 1180.0, 'rowsExamined', 240000)
+    )) AS op_breakdown_json,
+    JSON_OBJECT('cum', JSON_ARRAY(
+      JSON_OBJECT('digest','demo_pg_ord_upd_01','digestText','UPDATE public.orders SET status = \$1, amount_cents = amount_cents + \$2 WHERE id <= \$3','opType','update','stmtCount',120,'rowsAffected',60000,'totalLatencyMs',3620.00,'rowsExamined',60000,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY())
+    )) AS top_digests_json,
     'update' AS dominant_op, 0 AS counter_reset_detected
   UNION ALL
   SELECT
@@ -1268,8 +1354,28 @@ SELECT * FROM (
     'public', 'orders', 'hybrid',
     120000, 110000, 0, 410000, 880, 9850.50, 410000,
     0, 50000, 0, 170000, 460, 5050.50, 170000,
-    JSON_OBJECT('insert',JSON_OBJECT('stmtCount',0,'rowsAffected',0,'latencyMs',0,'rowsExamined',0),'update',JSON_OBJECT('stmtCount',210,'rowsAffected',50000,'latencyMs',4120.5,'rowsExamined',50000),'delete',JSON_OBJECT('stmtCount',0,'rowsAffected',0,'latencyMs',0,'rowsExamined',0),'select',JSON_OBJECT('stmtCount',250,'rowsAffected',170000,'latencyMs',930.0,'rowsExamined',170000)),
-    JSON_ARRAY(JSON_OBJECT('digest','demo_pg_ord_upd_01','digestText','UPDATE public.orders SET status = \$1, amount_cents = amount_cents + \$2 WHERE id <= \$3','opType','update','stmtCount',210,'rowsAffected',50000,'totalLatencyMs',4120.50,'rowsExamined',50000,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY())),
+    JSON_OBJECT(
+      'cum', JSON_OBJECT(
+        'insert', JSON_OBJECT('stmtCount', 0, 'rowsAffected', 0, 'latencyMs', 0, 'rowsExamined', 0),
+        'update', JSON_OBJECT('stmtCount', 330, 'rowsAffected', 110000, 'latencyMs', 7740.5, 'rowsExamined', 110000),
+        'delete', JSON_OBJECT('stmtCount', 0, 'rowsAffected', 0, 'latencyMs', 0, 'rowsExamined', 0),
+        'select', JSON_OBJECT('stmtCount', 550, 'rowsAffected', 410000, 'latencyMs', 2110.0, 'rowsExamined', 410000)
+      ),
+      'delta', JSON_OBJECT(
+        'insert', JSON_OBJECT('stmtCount', 0, 'rowsAffected', 0, 'latencyMs', 0, 'rowsExamined', 0),
+        'update', JSON_OBJECT('stmtCount', 210, 'rowsAffected', 50000, 'latencyMs', 4120.5, 'rowsExamined', 50000),
+        'delete', JSON_OBJECT('stmtCount', 0, 'rowsAffected', 0, 'latencyMs', 0, 'rowsExamined', 0),
+        'select', JSON_OBJECT('stmtCount', 250, 'rowsAffected', 170000, 'latencyMs', 930.0, 'rowsExamined', 170000)
+      )
+    ),
+    JSON_OBJECT(
+      'cum', JSON_ARRAY(
+        JSON_OBJECT('digest','demo_pg_ord_upd_01','digestText','UPDATE public.orders SET status = \$1, amount_cents = amount_cents + \$2 WHERE id <= \$3','opType','update','stmtCount',330,'rowsAffected',110000,'totalLatencyMs',7740.50,'rowsExamined',110000,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY())
+      ),
+      'delta', JSON_ARRAY(
+        JSON_OBJECT('digest','demo_pg_ord_upd_01','digestText','UPDATE public.orders SET status = \$1, amount_cents = amount_cents + \$2 WHERE id <= \$3','opType','update','stmtCount',210,'rowsAffected',50000,'totalLatencyMs',4120.50,'rowsExamined',50000,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY())
+      )
+    ),
     'update', 0
 ) AS seed_pg
 WHERE NOT EXISTS (
@@ -1278,17 +1384,17 @@ WHERE NOT EXISTS (
    LIMIT 1
 );
 
--- 3. Rich MySQL incident forensics black-box snapshot + forensics_captured timeline event (idempotent)
+-- 3. Rich MySQL incident forensics black-box snapshot + neutral forensics_captured timeline event (idempotent)
 INSERT INTO incident_forensics_snapshots (
   incident_id, alert_id, resource_id, target_generation, engine,
-  trigger_source, capture_status, captured_at, capture_duration_ms,
+  trigger_source, capture_status, captured_at, is_clone, source_captured_at, capture_duration_ms,
   cooldown_bucket_key, summary_headline, primary_root_cause_code, primary_confidence,
   rca_conclusions_json, snapshot_json, error_code, error_summary,
   created_by_user_id, created_at
 )
 SELECT
   ${MYSQL_INCIDENT_ID}, NULL, ${RES_MYSQL_SHOP}, @mysql_gen, 'mysql',
-  'alert_created', 'succeeded', UTC_TIMESTAMP(6) - INTERVAL 3 MINUTE, 412,
+  'alert_created', 'succeeded', UTC_TIMESTAMP(6) - INTERVAL 3 MINUTE, 0, UTC_TIMESTAMP(6) - INTERVAL 3 MINUTE, 412,
   CONCAT('res:', ${RES_MYSQL_SHOP}, ':gen:', @mysql_gen),
   'InnoDB lock blocking chain led by session 4821 (14 blocked) alongside 4.9x UPDATE write storm on shop_demo.orders',
   'lock_blocking_chain', 92,
@@ -1389,8 +1495,11 @@ INSERT INTO incident_timeline_events (
 )
 SELECT
   ${MYSQL_INCIDENT_ID}, 'forensics_captured', NULL,
-  'Auto-forensics captured (succeeded, 412ms): InnoDB lock blocking chain led by session 4821 (14 blocked) alongside 4.9x UPDATE write storm on shop_demo.orders',
-  JSON_OBJECT('captureStatus', 'succeeded', 'primaryRootCauseCode', 'lock_blocking_chain', 'primaryConfidence', 92, 'triggerSource', 'alert_created'),
+  'Database forensics snapshot captured',
+  JSON_OBJECT(
+    'forensicsSnapshotId', (SELECT id FROM incident_forensics_snapshots WHERE incident_id = ${MYSQL_INCIDENT_ID} ORDER BY id DESC LIMIT 1),
+    'captureStatus', 'succeeded'
+  ),
   UTC_TIMESTAMP(6) - INTERVAL 3 MINUTE
 FROM DUAL
 WHERE NOT EXISTS (
@@ -1400,10 +1509,29 @@ WHERE NOT EXISTS (
 );
 SQL
 
-# Verify live v1.21.0 Forensics & Table Workload API responses
-api_expect "200" GET "/databases/${RES_MYSQL_SHOP}/workload?window=1h&op=write"
+# Verify live v1.21.0 Forensics & Table Workload API responses & seeded metrics
+api_expect "200" GET "/databases/${RES_MYSQL_SHOP}/workload?window=1h&op=update"
+printf '%s' "${API_RESP_BODY}" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+tbl = next((t for t in d.get("tables", []) if t.get("tableKey") == "shop_demo.orders"), None)
+assert tbl is not None, f"missing shop_demo.orders in {d}"
+assert tbl["rowsAffected"] >= 67800, f"unexpected update rowsAffected: {tbl}"
+assert tbl["qps"] >= 7.0, f"expected op_breakdown delta QPS >= 7.0, got {tbl}"
+assert len(tbl.get("topDigests", [])) >= 1, f"expected topDigests: {tbl}"
+'
 api_expect "200" GET "/databases/${RES_PG_ANALYTICS}/workload?window=1h"
+printf '%s' "${API_RESP_BODY}" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d.get("sampleCount", 0) >= 2, f"expected PG workload samples: {d}"
+'
 api_expect "200" GET "/incidents/${MYSQL_INCIDENT_ID}/forensics"
+printf '%s' "${API_RESP_BODY}" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d.get("latest") is not None and d["latest"].get("captureStatus") == "succeeded", f"expected forensics snapshot: {d}"
+'
 api_expect "200" GET "/incidents/${PG_INCIDENT_ID}/forensics"
 
 # Built-in HA schedules

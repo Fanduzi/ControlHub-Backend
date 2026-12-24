@@ -15,9 +15,10 @@ import (
 )
 
 const (
-	maxTableWorkloadRows    = 100
-	maxWorkloadDigestRows   = 200
-	maxPersistedTableSample = 50
+	maxTableWorkloadRows        = 100
+	maxWorkloadDigestRows       = 200
+	maxPersistedTableSample     = 50
+	maxCollectedDigestsPerTable = 20
 )
 
 // TableWorkloadCollectResult holds one read-only cross-engine table workload
@@ -57,32 +58,37 @@ func (m *MultiEngineCollector) CollectTableWorkload(
 }
 
 type rawTableIORow struct {
-	DatabaseName string
-	TableName    string
-	InsertRows   uint64
-	UpdateRows   uint64
-	DeleteRows   uint64
-	SelectRows   uint64
-	TotalOps     uint64
-	LatencyMs    float64
-	RowsExamined uint64
+	DatabaseName    string
+	TableName       string
+	InsertRows      uint64
+	UpdateRows      uint64
+	DeleteRows      uint64
+	SelectRows      uint64
+	TotalOps        uint64
+	LatencyMs       float64
+	RowsExamined    uint64
+	HasLatency      bool
+	HasRowsExamined bool
 }
 
 type rawWorkloadDigestRow struct {
-	SchemaName   string
-	Digest       string
-	DigestText   string
-	StmtCount    uint64
-	LatencyMs    float64
-	RowsAffected uint64
-	RowsExamined uint64
-	RowsSent     uint64
+	SchemaName    string
+	Digest        string
+	DigestText    string
+	StmtCount     uint64
+	LatencyMs     float64
+	RowsAffected  uint64
+	RowsExamined  uint64
+	RowsSent      uint64
+	IntervalEpoch string
 }
 
 // buildTableWorkloadSamples merges table-level I/O counters (when available)
 // with AST-attributed statement digests, strictly crediting writes only to
 // AST-verified write targets and keeping joined/source tables in
-// ReadOnlyJoinedTables.
+// ReadOnlyJoinedTables. Source metrics are accumulated separately and combined
+// once per metric so hybrid PostgreSQL latency and multi-digest MySQL examined
+// rows are never lost.
 func buildTableWorkloadSamples(
 	engine string,
 	ioRows []rawTableIORow,
@@ -90,42 +96,68 @@ func buildTableWorkloadSamples(
 	defaultSchemaFallback string,
 ) []model.DBTableWorkloadSample {
 	type acc struct {
-		sample       model.DBTableWorkloadSample
-		hasTableIO   bool
-		hasDigestAST bool
-		breakdown    model.DBWorkloadOpBreakdown
-		digests      []model.DBWorkloadDigestItem
+		dbName, tblName string
+		hasTableIO      bool
+		hasDigestAST    bool
+
+		// Table I/O source totals
+		ioInsertRows   uint64
+		ioUpdateRows   uint64
+		ioDeleteRows   uint64
+		ioSelectRows   uint64
+		ioLatencyMs    float64
+		ioRowsExamined uint64
+		ioHasLatency   bool
+		ioHasExamined  bool
+
+		// Digest AST source totals
+		digInsertRows   uint64
+		digUpdateRows   uint64
+		digDeleteRows   uint64
+		digSelectRows   uint64
+		digStmtCount    uint64
+		digLatencyMs    float64
+		digRowsExamined uint64
+
+		intervalEpoch string
+		breakdown     model.DBWorkloadOpBreakdown
+		digests       []model.DBWorkloadDigestItem
 	}
 	byKey := make(map[string]*acc, len(ioRows)+len(digestRows))
 	getOrCreate := func(dbName, tblName string) *acc {
 		dbName = sanitizeBoundedText(strings.TrimSpace(dbName), maxSanitizedFieldLength)
 		tblName = sanitizeBoundedText(strings.TrimSpace(tblName), maxSanitizedFieldLength)
-		key := strings.ToLower(model.FormatTableKey(dbName, tblName))
+		// Preserve physical identifier case matching utf8mb4_0900_bin storage.
+		key := model.FormatTableKey(dbName, tblName)
 		if existing, ok := byKey[key]; ok {
 			return existing
 		}
 		a := &acc{
-			sample: model.DBTableWorkloadSample{
-				DatabaseName: dbName,
-				TableName:    tblName,
-			},
+			dbName:  dbName,
+			tblName: tblName,
 		}
 		byKey[key] = a
 		return a
 	}
 
 	for _, ioRow := range ioRows {
-		if strings.TrimSpace(ioRow.TableName) == "" || IsWorkloadSystemSchema(ioRow.DatabaseName) {
+		if strings.TrimSpace(ioRow.TableName) == "" || IsWorkloadSystemSchemaForEngine(engine, ioRow.DatabaseName) {
 			continue
 		}
 		a := getOrCreate(ioRow.DatabaseName, ioRow.TableName)
 		a.hasTableIO = true
-		a.sample.CumInsertRows += ioRow.InsertRows
-		a.sample.CumUpdateRows += ioRow.UpdateRows
-		a.sample.CumDeleteRows += ioRow.DeleteRows
-		a.sample.CumSelectRows += ioRow.SelectRows
-		a.sample.CumLatencyMs = model.RoundTwoDecimals(a.sample.CumLatencyMs + ioRow.LatencyMs)
-		a.sample.CumRowsExamined += ioRow.RowsExamined
+		a.ioInsertRows += ioRow.InsertRows
+		a.ioUpdateRows += ioRow.UpdateRows
+		a.ioDeleteRows += ioRow.DeleteRows
+		a.ioSelectRows += ioRow.SelectRows
+		a.ioLatencyMs = model.RoundTwoDecimals(a.ioLatencyMs + ioRow.LatencyMs)
+		a.ioRowsExamined += ioRow.RowsExamined
+		if ioRow.HasLatency || ioRow.LatencyMs > 0 {
+			a.ioHasLatency = true
+		}
+		if ioRow.HasRowsExamined || ioRow.RowsExamined > 0 {
+			a.ioHasExamined = true
+		}
 	}
 
 	for _, d := range digestRows {
@@ -169,35 +201,38 @@ func buildTableWorkloadSamples(
 		splitExamined := d.RowsExamined / nTargets
 		splitSent := d.RowsSent / nTargets
 		splitLatency := model.RoundTwoDecimals(d.LatencyMs / float64(nTargets))
+		epoch := strings.TrimSpace(d.IntervalEpoch)
 
 		for _, tgt := range targets {
-			if IsWorkloadSystemSchema(tgt.DatabaseName) || strings.TrimSpace(tgt.TableName) == "" {
+			if IsWorkloadSystemSchemaForEngine(engine, tgt.DatabaseName) || strings.TrimSpace(tgt.TableName) == "" {
 				continue
 			}
 			a := getOrCreate(tgt.DatabaseName, tgt.TableName)
 			a.hasDigestAST = true
-			a.sample.CumStmtCount += splitStmt
-			if !a.hasTableIO {
-				a.sample.CumLatencyMs = model.RoundTwoDecimals(a.sample.CumLatencyMs + splitLatency)
-				a.sample.CumRowsExamined += splitExamined
-				switch attr.OpType {
-				case model.DBWorkloadOpInsert:
-					a.sample.CumInsertRows += splitAffected
-				case model.DBWorkloadOpUpdate:
-					a.sample.CumUpdateRows += splitAffected
-				case model.DBWorkloadOpDelete:
-					a.sample.CumDeleteRows += splitAffected
-				case model.DBWorkloadOpSelect:
-					if splitSent > 0 {
-						a.sample.CumSelectRows += splitSent
-					} else {
-						a.sample.CumSelectRows += splitExamined
-					}
+			a.digStmtCount += splitStmt
+			a.digLatencyMs = model.RoundTwoDecimals(a.digLatencyMs + splitLatency)
+			a.digRowsExamined += splitExamined
+			switch attr.OpType {
+			case model.DBWorkloadOpInsert:
+				a.digInsertRows += splitAffected
+			case model.DBWorkloadOpUpdate:
+				a.digUpdateRows += splitAffected
+			case model.DBWorkloadOpDelete:
+				a.digDeleteRows += splitAffected
+			case model.DBWorkloadOpSelect:
+				if splitSent > 0 {
+					a.digSelectRows += splitSent
+				} else {
+					a.digSelectRows += splitExamined
 				}
-			} else {
-				// Hybrid enrichment: add digest rows_examined if table_io didn't report examined rows.
-				if a.sample.CumRowsExamined == 0 && splitExamined > 0 {
-					a.sample.CumRowsExamined += splitExamined
+			}
+			if epoch != "" {
+				if strings.HasPrefix(epoch, "mixed") {
+					a.intervalEpoch = "mixed"
+				} else if a.intervalEpoch == "" {
+					a.intervalEpoch = epoch
+				} else if a.intervalEpoch != epoch {
+					a.intervalEpoch = "mixed"
 				}
 			}
 
@@ -227,22 +262,56 @@ func buildTableWorkloadSamples(
 
 	out := make([]model.DBTableWorkloadSample, 0, len(byKey))
 	for _, a := range byKey {
+		sample := model.DBTableWorkloadSample{
+			DatabaseName:        a.dbName,
+			TableName:           a.tblName,
+			SourceIntervalEpoch: a.intervalEpoch,
+		}
+		if a.hasTableIO {
+			sample.CumInsertRows = a.ioInsertRows
+			sample.CumUpdateRows = a.ioUpdateRows
+			sample.CumDeleteRows = a.ioDeleteRows
+			sample.CumSelectRows = a.ioSelectRows
+		} else {
+			sample.CumInsertRows = a.digInsertRows
+			sample.CumUpdateRows = a.digUpdateRows
+			sample.CumDeleteRows = a.digDeleteRows
+			sample.CumSelectRows = a.digSelectRows
+		}
+		// Statement execution counts always come from digest telemetry.
+		sample.CumStmtCount = a.digStmtCount
+		// Latency: prefer table I/O when that source reports latency (MySQL);
+		// otherwise carry summed digest latency (PostgreSQL hybrid, TiDB).
+		if a.hasTableIO && a.ioHasLatency {
+			sample.CumLatencyMs = a.ioLatencyMs
+		} else {
+			sample.CumLatencyMs = a.digLatencyMs
+		}
+		// Rows examined: prefer table I/O when that source reports examined/read
+		// tuples (PostgreSQL); otherwise carry summed digest rows_examined
+		// across ALL matching digests (MySQL hybrid, TiDB).
+		if a.hasTableIO && a.ioHasExamined {
+			sample.CumRowsExamined = a.ioRowsExamined
+		} else {
+			sample.CumRowsExamined = a.digRowsExamined
+		}
+
 		switch {
 		case a.hasTableIO && a.hasDigestAST:
-			a.sample.AttributionSource = model.DBWorkloadSourceHybrid
+			sample.AttributionSource = model.DBWorkloadSourceHybrid
 		case a.hasTableIO:
-			a.sample.AttributionSource = model.DBWorkloadSourceTableIO
+			sample.AttributionSource = model.DBWorkloadSourceTableIO
 		default:
-			a.sample.AttributionSource = model.DBWorkloadSourceDigestAST
+			sample.AttributionSource = model.DBWorkloadSourceDigestAST
 		}
 		if a.hasDigestAST {
 			bd := a.breakdown
-			a.sample.OpBreakdown = &bd
-			a.sample.TopDigests = topWorkloadDigests(a.digests, model.MaxDBWorkloadDigestsTable)
+			sample.OpBreakdown = &bd
+			sample.TopDigests = topWorkloadDigests(a.digests, maxCollectedDigestsPerTable)
 		} else {
-			a.sample.TopDigests = []model.DBWorkloadDigestItem{}
+			sample.TopDigests = []model.DBWorkloadDigestItem{}
 		}
-		out = append(out, a.sample)
+		out = append(out, sample)
 	}
 
 	sort.Slice(out, func(i, j int) bool {
@@ -464,14 +533,16 @@ func queryMySQLTableIOWaits(ctx context.Context, db *sql.DB) ([]rawTableIORow, s
 			return nil, model.DBWorkloadCapUnavailable, nil
 		}
 		out = append(out, rawTableIORow{
-			DatabaseName: schemaName,
-			TableName:    tableName,
-			InsertRows:   ins,
-			UpdateRows:   upd,
-			DeleteRows:   del,
-			SelectRows:   fetch,
-			TotalOps:     totalOps,
-			LatencyMs:    picoToMs(sumTimerWaitPic),
+			DatabaseName:    schemaName,
+			TableName:       tableName,
+			InsertRows:      ins,
+			UpdateRows:      upd,
+			DeleteRows:      del,
+			SelectRows:      fetch,
+			TotalOps:        totalOps,
+			LatencyMs:       picoToMs(sumTimerWaitPic),
+			HasLatency:      true,
+			HasRowsExamined: false,
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -623,7 +694,9 @@ func CollectPGTableWorkload(ctx context.Context, conn *pgx.Conn, now time.Time) 
 		return out, nil
 	}
 
-	out.Samples = buildTableWorkloadSamples(model.DBDiagEnginePostgreSQL, ioRows, digestRows, "public")
+	// Leave default schema empty for PostgreSQL digests so unqualified SQL
+	// never fabricates "public.<table>" when search_path targets another schema.
+	out.Samples = buildTableWorkloadSamples(model.DBDiagEnginePostgreSQL, ioRows, digestRows, "")
 	return out, nil
 }
 
@@ -669,14 +742,16 @@ func queryPGTableStatIO(ctx context.Context, conn *pgx.Conn) ([]rawTableIORow, s
 			return nil, model.DBWorkloadCapUnavailable, scanErr
 		}
 		out = append(out, rawTableIORow{
-			DatabaseName: schemaName,
-			TableName:    tableName,
-			InsertRows:   clampNonNegInt64(ins),
-			UpdateRows:   clampNonNegInt64(upd),
-			DeleteRows:   clampNonNegInt64(del),
-			SelectRows:   clampNonNegInt64(tupRead),
-			TotalOps:     clampNonNegInt64(scanCount),
-			RowsExamined: clampNonNegInt64(tupRead),
+			DatabaseName:    schemaName,
+			TableName:       tableName,
+			InsertRows:      clampNonNegInt64(ins),
+			UpdateRows:      clampNonNegInt64(upd),
+			DeleteRows:      clampNonNegInt64(del),
+			SelectRows:      clampNonNegInt64(tupRead),
+			TotalOps:        clampNonNegInt64(scanCount),
+			RowsExamined:    clampNonNegInt64(tupRead),
+			HasLatency:      false,
+			HasRowsExamined: true,
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -754,7 +829,7 @@ func queryPGWorkloadDigests(ctx context.Context, conn *pgx.Conn) ([]rawWorkloadD
 			continue
 		}
 		out = append(out, rawWorkloadDigestRow{
-			SchemaName:   "public",
+			SchemaName:   "",
 			Digest:       qid,
 			DigestText:   trimmed,
 			StmtCount:    clampNonNegInt64(calls),
@@ -863,7 +938,10 @@ func queryTiDBWorkloadDigests(ctx context.Context, db *sql.DB, tableName string)
 		       COALESCE(SUM(COALESCE(EXEC_COUNT, 0)), 0) AS sum_exec,
 		       COALESCE(SUM(COALESCE(SUM_LATENCY, 0)), 0) AS sum_lat,
 		       COALESCE(SUM(COALESCE(AVG_AFFECTED_ROWS, 0) * COALESCE(EXEC_COUNT, 0)), 0) AS sum_affected,
-		       COALESCE(SUM(COALESCE(AVG_PROCESSED_KEYS, 0) * COALESCE(EXEC_COUNT, 0)), 0) AS sum_proc_keys
+		       COALESCE(SUM(COALESCE(AVG_PROCESSED_KEYS, 0) * COALESCE(EXEC_COUNT, 0)), 0) AS sum_proc_keys,
+		       COALESCE(DATE_FORMAT(MIN(SUMMARY_BEGIN_TIME), '%%Y-%%m-%%dT%%H:%%i:%%sZ'), '') AS min_begin_time,
+		       COALESCE(DATE_FORMAT(MAX(SUMMARY_BEGIN_TIME), '%%Y-%%m-%%dT%%H:%%i:%%sZ'), '') AS max_begin_time,
+		       COUNT(DISTINCT SUMMARY_BEGIN_TIME) AS epoch_count
 		FROM %s
 		WHERE DIGEST IS NOT NULL AND DIGEST <> ''
 		  AND DIGEST_TEXT IS NOT NULL AND DIGEST_TEXT <> ''
@@ -884,8 +962,10 @@ func queryTiDBWorkloadDigests(ctx context.Context, db *sql.DB, tableName string)
 			digestText         sql.NullString
 			execCount, sumNs   uint64
 			sumAff, sumKeys    float64
+			minBegin, maxBegin string
+			epochCount         uint64
 		)
-		if scanErr := rows.Scan(&schemaName, &digest, &digestText, &execCount, &sumNs, &sumAff, &sumKeys); scanErr != nil {
+		if scanErr := rows.Scan(&schemaName, &digest, &digestText, &execCount, &sumNs, &sumAff, &sumKeys, &minBegin, &maxBegin, &epochCount); scanErr != nil {
 			return nil, scanErr
 		}
 		if !digestText.Valid || strings.TrimSpace(digestText.String) == "" {
@@ -898,15 +978,20 @@ func queryTiDBWorkloadDigests(ctx context.Context, db *sql.DB, tableName string)
 		if sumKeys > 0 {
 			examined = uint64(math.Round(sumKeys))
 		}
+		epoch := strings.TrimSpace(minBegin)
+		if epochCount > 1 || (minBegin != "" && maxBegin != "" && minBegin != maxBegin) {
+			epoch = "mixed:" + strings.TrimSpace(minBegin) + ":" + strings.TrimSpace(maxBegin)
+		}
 		out = append(out, rawWorkloadDigestRow{
-			SchemaName:   schemaName,
-			Digest:       digest,
-			DigestText:   digestText.String,
-			StmtCount:    execCount,
-			LatencyMs:    nanoToMs(sumNs),
-			RowsAffected: affected,
-			RowsExamined: examined,
-			RowsSent:     affected,
+			SchemaName:    schemaName,
+			Digest:        digest,
+			DigestText:    digestText.String,
+			StmtCount:     execCount,
+			LatencyMs:     nanoToMs(sumNs),
+			RowsAffected:  affected,
+			RowsExamined:  examined,
+			RowsSent:      affected,
+			IntervalEpoch: epoch,
 		})
 	}
 	return out, rows.Err()

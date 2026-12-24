@@ -99,51 +99,62 @@ func EvaluateDeterministicForensicsRCA(in ForensicsRCAInput) ForensicsRCAResult 
 	}
 
 	// Rule 2: write_storm_replication_lag
-	if p.ReplicationLagMs != nil && *p.ReplicationLagMs >= 2000 && topWrite != nil && (topWrite.WriteSharePct >= 30.0 || topWrite.SurgeRatio >= 2.0) {
+	topSurge, hasTopSurge := derefFloat64(topWriteSurge(topWrite))
+	if p.ReplicationLagMs != nil && *p.ReplicationLagMs >= 2000 && topWrite != nil && (topWrite.WriteSharePct >= 30.0 || (hasTopSurge && topSurge >= 2.0)) {
 		lagMs := *p.ReplicationLagMs
 		sev := model.ForensicsRCASeverityWarning
 		conf := 80
-		if lagMs >= 10000 || (lagMs >= 5000 && topWrite.SurgeRatio >= 3.0) {
+		if lagMs >= 10000 || (lagMs >= 5000 && hasTopSurge && topSurge >= 3.0) {
 			sev = model.ForensicsRCASeverityCritical
 			conf = 91
 		}
+		ev := []model.ForensicsRCAEvidence{
+			{Label: "replicationLagMs", Value: strconv.FormatInt(lagMs, 10)},
+			{Label: "culpritTable", Value: topWrite.TableKey},
+			{Label: "writeSharePct", Value: fmt.Sprintf("%.1f%%", topWrite.WriteSharePct)},
+		}
+		summary := fmt.Sprintf("Replication lag reached %dms while %s drove %.1f%% of writes.", lagMs, topWrite.TableKey, topWrite.WriteSharePct)
+		if hasTopSurge {
+			ev = append(ev, model.ForensicsRCAEvidence{Label: "surgeRatio", Value: fmt.Sprintf("%.1fx", topSurge)})
+			summary = fmt.Sprintf("Replication lag reached %dms while %s drove %.1f%% of writes (%.1fx baseline).", lagMs, topWrite.TableKey, topWrite.WriteSharePct, topSurge)
+		}
 		conclusions = append(conclusions, model.ForensicsRCAConclusion{
-			Code:       model.ForensicsRCAWriteStormReplicationLag,
-			Severity:   sev,
-			Confidence: conf,
-			Title:      "Write Storm Driving Replication Lag",
-			Summary:    fmt.Sprintf("Replication lag reached %dms while %s drove %.1f%% of writes (%.1fx baseline).", lagMs, topWrite.TableKey, topWrite.WriteSharePct, topWrite.SurgeRatio),
-			Evidence: []model.ForensicsRCAEvidence{
-				{Label: "replicationLagMs", Value: strconv.FormatInt(lagMs, 10)},
-				{Label: "culpritTable", Value: topWrite.TableKey},
-				{Label: "writeSharePct", Value: fmt.Sprintf("%.1f%%", topWrite.WriteSharePct)},
-				{Label: "surgeRatio", Value: fmt.Sprintf("%.1fx", topWrite.SurgeRatio)},
-			},
+			Code:              model.ForensicsRCAWriteStormReplicationLag,
+			Severity:          sev,
+			Confidence:        conf,
+			Title:             "Write Storm Driving Replication Lag",
+			Summary:           summary,
+			Evidence:          ev,
 			RecommendedAction: "Throttle batch writes on the culprit table and review table workload attribution digests.",
 			DiagnosticsPath:   diagBase + "?tab=workload&table=" + topWrite.TableKey,
 		})
 	}
 
 	// Rule 3: table_write_storm
-	if topWrite != nil && (topWrite.SurgeRatio >= 2.5 || (topWrite.RowsAffected >= 10000 && topWrite.WriteSharePct >= 50.0)) {
+	if topWrite != nil && ((hasTopSurge && topSurge >= 2.5) || (topWrite.RowsAffected >= 10000 && topWrite.WriteSharePct >= 50.0)) {
 		sev := model.ForensicsRCASeverityWarning
 		conf := 76
-		if topWrite.SurgeRatio >= 4.0 || topWrite.RowsAffected >= 100000 {
+		if (hasTopSurge && topSurge >= 4.0) || topWrite.RowsAffected >= 100000 {
 			sev = model.ForensicsRCASeverityCritical
 			conf = 88
 		}
+		ev := []model.ForensicsRCAEvidence{
+			{Label: "tableKey", Value: topWrite.TableKey},
+			{Label: "dominantOp", Value: topWrite.DominantOp},
+			{Label: "rowsAffected", Value: strconv.FormatUint(topWrite.RowsAffected, 10)},
+		}
+		summary := fmt.Sprintf("%s experienced heavy %s write load (%d rows, %.1f%% write share).", topWrite.TableKey, topWrite.DominantOp, topWrite.RowsAffected, topWrite.WriteSharePct)
+		if hasTopSurge {
+			ev = append(ev, model.ForensicsRCAEvidence{Label: "surgeRatio", Value: fmt.Sprintf("%.1fx", topSurge)})
+			summary = fmt.Sprintf("%s experienced a %s surge (%d rows, %.1f%% write share, %.1fx baseline).", topWrite.TableKey, topWrite.DominantOp, topWrite.RowsAffected, topWrite.WriteSharePct, topSurge)
+		}
 		conclusions = append(conclusions, model.ForensicsRCAConclusion{
-			Code:       model.ForensicsRCATableWriteStorm,
-			Severity:   sev,
-			Confidence: conf,
-			Title:      "Table Write Storm Attributed",
-			Summary:    fmt.Sprintf("%s experienced a %s surge (%d rows, %.1f%% write share, %.1fx baseline).", topWrite.TableKey, topWrite.DominantOp, topWrite.RowsAffected, topWrite.WriteSharePct, topWrite.SurgeRatio),
-			Evidence: []model.ForensicsRCAEvidence{
-				{Label: "tableKey", Value: topWrite.TableKey},
-				{Label: "dominantOp", Value: topWrite.DominantOp},
-				{Label: "rowsAffected", Value: strconv.FormatUint(topWrite.RowsAffected, 10)},
-				{Label: "surgeRatio", Value: fmt.Sprintf("%.1fx", topWrite.SurgeRatio)},
-			},
+			Code:              model.ForensicsRCATableWriteStorm,
+			Severity:          sev,
+			Confidence:        conf,
+			Title:             "Table Write Storm Attributed",
+			Summary:           summary,
+			Evidence:          ev,
 			RecommendedAction: "Inspect AST-attributed write digests in the Table Workload tab and throttle offending batch jobs.",
 			DiagnosticsPath:   diagBase + "?tab=workload&table=" + topWrite.TableKey,
 		})
@@ -427,7 +438,10 @@ func buildForensicsHeadline(top model.ForensicsRCAConclusion, p model.ForensicsS
 	case model.ForensicsRCATableWriteStorm:
 		if len(p.WriteStormTables) > 0 {
 			t := p.WriteStormTables[0]
-			return fmt.Sprintf("Table write storm on %s (%s, %.1fx baseline)", t.TableKey, t.DominantOp, t.SurgeRatio)
+			if t.SurgeRatio != nil {
+				return fmt.Sprintf("Table write storm on %s (%s, %.1fx baseline)", t.TableKey, t.DominantOp, *t.SurgeRatio)
+			}
+			return fmt.Sprintf("Table write storm on %s (%s, %.1f%% write share)", t.TableKey, t.DominantOp, t.WriteSharePct)
 		}
 		return top.Title
 	case model.ForensicsRCALongRunningTransaction:
@@ -455,4 +469,18 @@ func buildForensicsHeadline(top model.ForensicsRCAConclusion, p model.ForensicsS
 	default:
 		return model.CleanAlertText(top.Summary, 256, false)
 	}
+}
+
+func topWriteSurge(t *model.ForensicsWriteStormTable) *float64 {
+	if t == nil {
+		return nil
+	}
+	return t.SurgeRatio
+}
+
+func derefFloat64(p *float64) (float64, bool) {
+	if p == nil {
+		return 0, false
+	}
+	return *p, true
 }

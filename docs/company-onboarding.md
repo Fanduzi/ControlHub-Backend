@@ -15,7 +15,7 @@ Administrators can track live workspace progress at any time in the Console Onbo
 3. **Turn On Automated CMDB Discovery**: Kubernetes (`collect k8s`), Cloud (`collect cloud`), Linux Hosts (`collect host`), and Git Service Catalog (`controlhub-catalog-sync`).
 4. **Connect Databases & Governance**: MySQL, TiDB, PostgreSQL, Redis, MongoDB, ClickHouse + Live Diagnostics + PII Auto-Discovery + Pull-Mode `controlhub-ddl-runner`.
 5. **Wire Observability, Alerts & IM Approvals**: Prometheus `/metrics`, Alertmanager intake, Deployment Investigation, Feishu/DingTalk/WeCom/Slack interactive approvals, and Daily DB Health Digest.
-6. **Roll Out Local BYOA AI**: One-click `controlhub-agent-bridge` + 36-tool `controlhub-mcp` with per-developer personal read-only/draft tokens.
+6. **Roll Out Local BYOA AI**: One-click `controlhub-agent-bridge` + 38-tool `controlhub-mcp` (including `get_incident_forensics` and `get_db_workload_attribution`) with per-developer personal read-only/draft tokens.
 
 ---
 
@@ -389,7 +389,7 @@ Create a CI/CD webhook channel (`POST /admin/ci-integrations`) for GitHub Action
 
 ---
 
-## Phase 6: Local BYOA AI Rollout (`agent-bridge` + 36-Tool `controlhub-mcp`)
+## Phase 6: Local BYOA AI Rollout (`agent-bridge` + 38-Tool `controlhub-mcp`)
 
 ControlHub **never hosts LLMs on the server** and **never exposes database credentials to AI models**. Developers pair the Console with their own local **Codex**, **Pi Coding Agent**, or **ACP** runtime via loopback-only `controlhub-agent-bridge` + `controlhub-mcp`:
 

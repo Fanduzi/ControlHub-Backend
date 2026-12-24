@@ -67,6 +67,7 @@ func TestOpenAPIV1210ForensicsAndWorkloadContract(t *testing.T) {
 		"DBWorkloadCapabilityStatus":  {"available", "partial", "unavailable", "permission_denied", "unconfigured", "drift", "unsupported"},
 		"DBWorkloadAttributionSource": {"table_io", "digest_ast", "hybrid"},
 		"DBWorkloadMarkerKind":        {"alert", "incident", "change", "rollout", "maintenance"},
+		"DBWorkloadObservedOp":        {"insert", "update", "delete", "select"},
 		"ForensicsTriggerSource":      {"alert_created", "alert_escalated", "db_diag_auto_incident", "manual"},
 		"ForensicsCaptureStatus":      {"succeeded", "partial", "timeout", "unconfigured", "permission_denied", "unreachable", "unsupported", "drift"},
 		"ForensicsRCASeverity":        {"critical", "warning", "info"},
@@ -99,5 +100,30 @@ func TestOpenAPIV1210ForensicsAndWorkloadContract(t *testing.T) {
 		if s.Value.AdditionalProperties.Has == nil || *s.Value.AdditionalProperties.Has {
 			t.Fatalf("%s must enforce additionalProperties: false", name)
 		}
+	}
+
+	// 6. Verify nullable surgeRatio, string workload engine, optional truncated boolean, and closed 4-value observed op refs.
+	for _, name := range []string{"DBWorkloadTableSeries", "DBWorkloadTableSummary", "DBWorkloadLagCulprit", "ForensicsWriteStormTable"} {
+		prop := doc.Components.Schemas[name].Value.Properties["surgeRatio"]
+		if prop == nil || prop.Value == nil || len(prop.Value.OneOf) != 2 {
+			t.Fatalf("%s.surgeRatio must be nullable oneOf, got %+v", name, prop)
+		}
+		dom := doc.Components.Schemas[name].Value.Properties["dominantOp"]
+		if dom == nil || dom.Ref != "#/components/schemas/DBWorkloadObservedOp" {
+			t.Fatalf("%s.dominantOp must ref DBWorkloadObservedOp, got %+v", name, dom)
+		}
+	}
+	if digOp := doc.Components.Schemas["DBWorkloadDigestItem"].Value.Properties["opType"]; digOp == nil || digOp.Ref != "#/components/schemas/DBWorkloadObservedOp" {
+		t.Fatalf("DBWorkloadDigestItem.opType must ref DBWorkloadObservedOp, got %+v", digOp)
+	}
+	wlResp := doc.Components.Schemas["DBWorkloadAttributionResponse"].Value
+	if eng := wlResp.Properties["engine"]; eng == nil || eng.Value == nil || !eng.Value.Type.Is("string") || len(eng.Value.Enum) != 0 {
+		t.Fatalf("DBWorkloadAttributionResponse.engine must remain an open string for unsupported engines, got %+v", eng)
+	}
+	if trunc := wlResp.Properties["truncated"]; trunc == nil || trunc.Value == nil || !trunc.Value.Type.Is("boolean") {
+		t.Fatalf("DBWorkloadAttributionResponse.truncated must be optional boolean, got %+v", trunc)
+	}
+	if slices.Contains(wlResp.Required, "truncated") {
+		t.Fatal("DBWorkloadAttributionResponse.truncated must be optional")
 	}
 }

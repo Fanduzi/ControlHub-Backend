@@ -16,6 +16,7 @@ import (
 const (
 	dbWorkloadRefreshMinInterval = 15 * time.Second
 	dbWorkloadSweepSubTimeout    = 2500 * time.Millisecond
+	maxWorkloadChartSeriesPoints = 300
 )
 
 // DBTableWorkloadCollector collects cross-engine per-table workload counters
@@ -30,7 +31,8 @@ type DBTableWorkloadCollector interface {
 }
 
 // DBTableWorkloadRepository defines generation-isolated persistence and scoped
-// time-series reads for db_table_workload_snapshots and overlay markers.
+// time-series reads for db_table_workload_snapshots, per-generation status,
+// and overlay markers.
 type DBTableWorkloadRepository interface {
 	GetLiveResourceInfoWithScope(ctx context.Context, resourceID uint64) (*DBDiagLiveResourceInfo, error)
 	RecordTableWorkloadSnapshotBatch(
@@ -40,17 +42,19 @@ type DBTableWorkloadRepository interface {
 		capturedAt time.Time,
 		samples []model.DBTableWorkloadSample,
 	) (bool, error)
+	UpsertTableWorkloadStatus(ctx context.Context, status model.DBTableWorkloadStatus) error
+	GetTableWorkloadStatus(ctx context.Context, resourceID, targetGeneration uint64) (*model.DBTableWorkloadStatus, error)
 	ListTableWorkloadSnapshots(
 		ctx context.Context,
 		resourceID, targetGeneration uint64,
 		from, to time.Time,
 		tableFilter string,
-	) ([]model.DBTableWorkloadSnapshotRow, error)
+	) ([]model.DBTableWorkloadSnapshotRow, bool, error)
 	ListDiagnosticLagPoints(
 		ctx context.Context,
 		resourceID, targetGeneration uint64,
 		from, to time.Time,
-	) ([]model.DBWorkloadReplicationLagPoint, error)
+	) ([]model.DBWorkloadReplicationLagPoint, bool, error)
 	ListScopedWorkloadTimelineMarkers(
 		ctx context.Context,
 		resourceID uint64,
@@ -135,9 +139,9 @@ func (s *DBDiagnosticsService) reserveWorkloadRefreshSlot(resourceID uint64, now
 // GetWorkloadAttribution serves GET /databases/{id}/workload with live
 // AccessScope 404 isolation, fail-closed production MFA, optional operator-only
 // throttled live refresh, multi-table time series, previous-equal-window surge
-// ratios, replication lag overlay & culprits, scoped timeline markers, binlog
-// integration hints (zero URL/token leakage), and whole-instance redaction for
-// scoped non-admin readers.
+// ratios, unfiltered lag-time-aligned replication lag culprits, scoped timeline
+// markers, binlog integration hints (zero URL/token leakage), and whole-instance
+// redaction for scoped non-admin readers.
 func (s *DBDiagnosticsService) GetWorkloadAttribution(
 	ctx context.Context,
 	actor *AuthenticatedUser,
@@ -247,6 +251,7 @@ func (s *DBDiagnosticsService) GetWorkloadAttribution(
 
 	capStatus := model.DBWorkloadCapAvailable
 	capReason := ""
+	didLiveRefresh := false
 
 	// Personal ops:read tokens ALWAYS read persisted snapshots only (never live DB probes).
 	// Fresh Operator Sessions may pass refresh=true under 15s per-target throttle + target slot.
@@ -276,6 +281,14 @@ func (s *DBDiagnosticsService) GetWorkloadAttribution(
 					return model.DBWorkloadAttributionResponse{}, ErrDBDiagTargetDrift
 				}
 				if errors.Is(collectErr, dbdiag.ErrUnsupportedEngine) {
+					_ = s.workloadRepo.UpsertTableWorkloadStatus(ctx, model.DBTableWorkloadStatus{
+						ResourceID:       state.Target.ResourceID,
+						TargetGeneration: state.Target.TargetGeneration,
+						Engine:           state.Target.Engine,
+						CapabilityStatus: model.DBWorkloadCapUnsupported,
+						CapabilityReason: "Database engine is unsupported for table workload attribution.",
+						LastCollectedAt:  now,
+					})
 					return baseResp(state.Target.Engine, state.Target.TargetGeneration, model.DBWorkloadCapUnsupported, "Database engine is unsupported for table workload attribution."), nil
 				}
 				if errors.Is(collectErr, dbdiag.ErrCredentialOverprivileged) {
@@ -283,19 +296,62 @@ func (s *DBDiagnosticsService) GetWorkloadAttribution(
 				}
 				return model.DBWorkloadAttributionResponse{}, ErrDBDiagUnreachable
 			}
+
+			didLiveRefresh = true
 			capStatus = liveRes.CapabilityStatus
 			capReason = liveRes.CapabilityReason
+			collectedAt := liveRes.CapturedAt
+			if collectedAt.IsZero() {
+				collectedAt = now
+			}
 			if len(liveRes.Samples) > 0 {
-				_, _ = s.workloadRepo.RecordTableWorkloadSnapshotBatch(
+				_, writeErr := s.workloadRepo.RecordTableWorkloadSnapshotBatch(
 					ctx,
 					state.Target.ResourceID,
 					state.Target.TargetGeneration,
 					state.Target.Engine,
-					liveRes.CapturedAt,
+					collectedAt,
 					liveRes.Samples,
 				)
-				if liveRes.CapturedAt.After(toUTC) && norm.Window != model.DBWorkloadWindowCustom {
-					toUTC = liveRes.CapturedAt.UTC().Truncate(time.Microsecond)
+				if writeErr != nil {
+					_ = s.workloadRepo.UpsertTableWorkloadStatus(ctx, model.DBTableWorkloadStatus{
+						ResourceID:       state.Target.ResourceID,
+						TargetGeneration: state.Target.TargetGeneration,
+						Engine:           state.Target.Engine,
+						CapabilityStatus: capStatus,
+						CapabilityReason: capReason,
+						LastCollectedAt:  collectedAt,
+						LastWriteError:   "Failed to persist table workload snapshot batch.",
+					})
+					return model.DBWorkloadAttributionResponse{}, fmt.Errorf("persist refreshed table workload snapshots: %w", writeErr)
+				}
+				if collectedAt.After(toUTC) && norm.Window != model.DBWorkloadWindowCustom {
+					toUTC = collectedAt.UTC().Truncate(time.Microsecond)
+				}
+			}
+			if stErr := s.workloadRepo.UpsertTableWorkloadStatus(ctx, model.DBTableWorkloadStatus{
+				ResourceID:       state.Target.ResourceID,
+				TargetGeneration: state.Target.TargetGeneration,
+				Engine:           state.Target.Engine,
+				CapabilityStatus: capStatus,
+				CapabilityReason: capReason,
+				LastCollectedAt:  collectedAt,
+			}); stErr != nil {
+				return model.DBWorkloadAttributionResponse{}, fmt.Errorf("persist table workload capability status: %w", stErr)
+			}
+		}
+	}
+
+	if !didLiveRefresh {
+		if storedSt, stErr := s.workloadRepo.GetTableWorkloadStatus(ctx, state.Target.ResourceID, state.Target.TargetGeneration); stErr == nil && storedSt != nil {
+			capStatus = storedSt.CapabilityStatus
+			capReason = storedSt.CapabilityReason
+			if strings.TrimSpace(storedSt.LastWriteError) != "" {
+				if capStatus == model.DBWorkloadCapAvailable {
+					capStatus = model.DBWorkloadCapPartial
+				}
+				if strings.TrimSpace(capReason) == "" {
+					capReason = "Latest table workload persistence failed: " + storedSt.LastWriteError
 				}
 			}
 		}
@@ -305,15 +361,17 @@ func (s *DBDiagnosticsService) GetWorkloadAttribution(
 	prevFrom := fromUTC.Add(-span)
 	prevTo := fromUTC.Add(-time.Microsecond)
 
-	curRows, err := s.workloadRepo.ListTableWorkloadSnapshots(ctx, state.Target.ResourceID, state.Target.TargetGeneration, fromUTC, toUTC, norm.Table)
+	// Read unfiltered rows so totalWriteRowsAllTables and replicationLagCulprits
+	// are computed over true instance-wide write deltas before presentation filtering.
+	curRows, curTrunc, err := s.workloadRepo.ListTableWorkloadSnapshots(ctx, state.Target.ResourceID, state.Target.TargetGeneration, fromUTC, toUTC, "")
 	if err != nil {
 		return model.DBWorkloadAttributionResponse{}, err
 	}
-	prevRows, err := s.workloadRepo.ListTableWorkloadSnapshots(ctx, state.Target.ResourceID, state.Target.TargetGeneration, prevFrom, prevTo, norm.Table)
+	prevRows, prevTrunc, err := s.workloadRepo.ListTableWorkloadSnapshots(ctx, state.Target.ResourceID, state.Target.TargetGeneration, prevFrom, prevTo, "")
 	if err != nil {
 		return model.DBWorkloadAttributionResponse{}, err
 	}
-	lagSeries, err := s.workloadRepo.ListDiagnosticLagPoints(ctx, state.Target.ResourceID, state.Target.TargetGeneration, fromUTC, toUTC)
+	lagSeries, lagTrunc, err := s.workloadRepo.ListDiagnosticLagPoints(ctx, state.Target.ResourceID, state.Target.TargetGeneration, fromUTC, toUTC)
 	if err != nil {
 		return model.DBWorkloadAttributionResponse{}, err
 	}
@@ -336,6 +394,7 @@ func (s *DBDiagnosticsService) GetWorkloadAttribution(
 		capStatus,
 		capReason,
 		wholeInstanceRedacted,
+		curTrunc || prevTrunc || lagTrunc,
 		curRows,
 		prevRows,
 		lagSeries,
@@ -345,7 +404,8 @@ func (s *DBDiagnosticsService) GetWorkloadAttribution(
 }
 
 // collectSweepTableWorkload executes a bounded best-effort table workload
-// collection inside sweepOneTarget so it never slows or breaks the overview sweep.
+// collection inside sweepOneTarget and records the latest capability outcome
+// per target generation so persisted reads stay honest on denied/disabled views.
 func (s *DBDiagnosticsService) collectSweepTableWorkload(
 	ctx context.Context,
 	state *DBDiagTargetWithLiveState,
@@ -373,31 +433,76 @@ func (s *DBDiagnosticsService) collectSweepTableWorkload(
 	subCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	now := s.clock.Now().UTC().Truncate(time.Microsecond)
 	res, err := wc.CollectTableWorkload(subCtx, state.Target.Engine, dsn, s.dsnPolicy(dbDiagProdTimeout), pin)
-	if err != nil || len(res.Samples) == 0 {
+	if err != nil {
+		capSt := model.DBWorkloadCapUnavailable
+		reason := "Table workload collection failed during scheduled sweep."
+		if errors.Is(err, dbdiag.ErrUnsupportedEngine) {
+			capSt = model.DBWorkloadCapUnsupported
+			reason = "Database engine is unsupported for table workload attribution."
+		}
+		_ = s.workloadRepo.UpsertTableWorkloadStatus(ctx, model.DBTableWorkloadStatus{
+			ResourceID:       state.Target.ResourceID,
+			TargetGeneration: state.Target.TargetGeneration,
+			Engine:           state.Target.Engine,
+			CapabilityStatus: capSt,
+			CapabilityReason: reason,
+			LastCollectedAt:  now,
+		})
 		return
 	}
-	_, _ = s.workloadRepo.RecordTableWorkloadSnapshotBatch(
-		ctx,
-		state.Target.ResourceID,
-		state.Target.TargetGeneration,
-		state.Target.Engine,
-		res.CapturedAt,
-		res.Samples,
-	)
+	collectedAt := res.CapturedAt
+	if collectedAt.IsZero() {
+		collectedAt = now
+	}
+	writeErrSummary := ""
+	if len(res.Samples) > 0 {
+		if _, wErr := s.workloadRepo.RecordTableWorkloadSnapshotBatch(
+			ctx,
+			state.Target.ResourceID,
+			state.Target.TargetGeneration,
+			state.Target.Engine,
+			collectedAt,
+			res.Samples,
+		); wErr != nil {
+			writeErrSummary = "Failed to persist table workload snapshot batch."
+		}
+	}
+	_ = s.workloadRepo.UpsertTableWorkloadStatus(ctx, model.DBTableWorkloadStatus{
+		ResourceID:       state.Target.ResourceID,
+		TargetGeneration: state.Target.TargetGeneration,
+		Engine:           state.Target.Engine,
+		CapabilityStatus: res.CapabilityStatus,
+		CapabilityReason: res.CapabilityReason,
+		LastCollectedAt:  collectedAt,
+		LastWriteError:   writeErrSummary,
+	})
 }
 
-func extractRowOpMetrics(row model.DBTableWorkloadSnapshotRow, op string) (rowsAffected uint64, qps float64, latencyMs float64, rowsExamined uint64, writeRows uint64) {
+type rowOpExtraction struct {
+	rowsAffected    uint64
+	writeRows       uint64
+	stmtCount       uint64
+	hasStmtMeasured bool
+	intervalSec     uint64
+	qps             float64
+	latencyMs       float64
+	rowsExamined    uint64
+}
+
+func extractRowOpMetrics(row model.DBTableWorkloadSnapshotRow, op string) rowOpExtraction {
 	if row.CounterResetDetected {
-		return 0, 0, 0, 0, 0
+		return rowOpExtraction{}
 	}
-	var dIns, dUpd, dDel, dSel, dStmt, dExam uint64
-	var dLat float64
 	hasAnyDelta := row.DeltaInsertRows != nil || row.DeltaUpdateRows != nil || row.DeltaDeleteRows != nil ||
 		row.DeltaSelectRows != nil || row.DeltaStmtCount != nil || row.DeltaLatencyMs != nil || row.DeltaRowsExamined != nil
 	if !hasAnyDelta {
-		return 0, 0, 0, 0, 0
+		return rowOpExtraction{}
 	}
+
+	var dIns, dUpd, dDel, dSel, dStmt, dExam uint64
+	var dLat float64
 	if row.DeltaInsertRows != nil {
 		dIns = *row.DeltaInsertRows
 	}
@@ -420,15 +525,23 @@ func extractRowOpMetrics(row model.DBTableWorkloadSnapshotRow, op string) (rowsA
 		dExam = *row.DeltaRowsExamined
 	}
 
-	writeRows = dIns + dUpd + dDel
+	writeRows := dIns + dUpd + dDel
 	allRows := writeRows + dSel
 
-	intervalSec := float64(60)
+	var intervalSec uint64
 	if row.IntervalSec != nil && *row.IntervalSec > 0 {
-		intervalSec = float64(*row.IntervalSec)
+		intervalSec = uint64(*row.IntervalSec)
 	}
 
-	var opStmts uint64
+	var (
+		rowsAffected uint64
+		opStmts      uint64
+		latencyMs    float64
+		rowsExamined uint64
+		hasStmt      bool
+	)
+	hasRawStmt := row.DeltaStmtCount != nil && row.AttributionSource != model.DBWorkloadSourceTableIO
+
 	switch op {
 	case model.DBWorkloadOpInsert:
 		rowsAffected = dIns
@@ -436,6 +549,7 @@ func extractRowOpMetrics(row model.DBTableWorkloadSnapshotRow, op string) (rowsA
 			opStmts = row.OpBreakdown.Insert.StmtCount
 			latencyMs = row.OpBreakdown.Insert.LatencyMs
 			rowsExamined = row.OpBreakdown.Insert.RowsExamined
+			hasStmt = true
 		}
 	case model.DBWorkloadOpUpdate:
 		rowsAffected = dUpd
@@ -443,6 +557,7 @@ func extractRowOpMetrics(row model.DBTableWorkloadSnapshotRow, op string) (rowsA
 			opStmts = row.OpBreakdown.Update.StmtCount
 			latencyMs = row.OpBreakdown.Update.LatencyMs
 			rowsExamined = row.OpBreakdown.Update.RowsExamined
+			hasStmt = true
 		}
 	case model.DBWorkloadOpDelete:
 		rowsAffected = dDel
@@ -450,6 +565,7 @@ func extractRowOpMetrics(row model.DBTableWorkloadSnapshotRow, op string) (rowsA
 			opStmts = row.OpBreakdown.Delete.StmtCount
 			latencyMs = row.OpBreakdown.Delete.LatencyMs
 			rowsExamined = row.OpBreakdown.Delete.RowsExamined
+			hasStmt = true
 		}
 	case model.DBWorkloadOpSelect:
 		rowsAffected = dSel
@@ -457,6 +573,7 @@ func extractRowOpMetrics(row model.DBTableWorkloadSnapshotRow, op string) (rowsA
 			opStmts = row.OpBreakdown.Select.StmtCount
 			latencyMs = row.OpBreakdown.Select.LatencyMs
 			rowsExamined = row.OpBreakdown.Select.RowsExamined
+			hasStmt = true
 		}
 	case model.DBWorkloadOpWrite:
 		rowsAffected = writeRows
@@ -464,42 +581,68 @@ func extractRowOpMetrics(row model.DBTableWorkloadSnapshotRow, op string) (rowsA
 			opStmts = row.OpBreakdown.Insert.StmtCount + row.OpBreakdown.Update.StmtCount + row.OpBreakdown.Delete.StmtCount
 			latencyMs = row.OpBreakdown.Insert.LatencyMs + row.OpBreakdown.Update.LatencyMs + row.OpBreakdown.Delete.LatencyMs
 			rowsExamined = row.OpBreakdown.Insert.RowsExamined + row.OpBreakdown.Update.RowsExamined + row.OpBreakdown.Delete.RowsExamined
+			hasStmt = true
 		}
 	default: // all
 		rowsAffected = allRows
 		opStmts = dStmt
 		latencyMs = dLat
 		rowsExamined = dExam
+		hasStmt = hasRawStmt
 	}
 
-	// Fallback scaling when per-op breakdown wasn't present (table_io-only rows).
+	// Proportional scaling ONLY when OpBreakdown is absent and metric telemetry
+	// actually exists for the row (never fabricating QPS from affected rows!).
 	if row.OpBreakdown == nil && op != model.DBWorkloadOpAll && allRows > 0 && rowsAffected > 0 {
 		ratio := float64(rowsAffected) / float64(allRows)
-		opStmts = uint64(math.Round(float64(dStmt) * ratio))
+		if hasRawStmt {
+			opStmts = uint64(math.Round(float64(dStmt) * ratio))
+			hasStmt = true
+		}
 		latencyMs = model.RoundTwoDecimals(dLat * ratio)
 		rowsExamined = uint64(math.Round(float64(dExam) * ratio))
 	}
-	if opStmts == 0 && rowsAffected > 0 && dStmt == 0 {
-		// Table I/O without digest stmt_count: report row ops/sec conservatively.
-		qps = model.RoundTwoDecimals(float64(rowsAffected) / intervalSec)
-	} else {
-		qps = model.RoundTwoDecimals(float64(opStmts) / intervalSec)
+
+	var qps float64
+	hasStmtMeasured := hasStmt && intervalSec > 0
+	if hasStmtMeasured {
+		qps = model.RoundTwoDecimals(float64(opStmts) / float64(intervalSec))
 	}
-	latencyMs = model.RoundTwoDecimals(latencyMs)
-	return rowsAffected, qps, latencyMs, rowsExamined, writeRows
+
+	return rowOpExtraction{
+		rowsAffected:    rowsAffected,
+		writeRows:       writeRows,
+		stmtCount:       opStmts,
+		hasStmtMeasured: hasStmtMeasured,
+		intervalSec:     intervalSec,
+		qps:             qps,
+		latencyMs:       model.RoundTwoDecimals(latencyMs),
+		rowsExamined:    rowsExamined,
+	}
 }
 
-func selectWorkloadMetricValue(metric string, rowsAffected uint64, qps, latencyMs float64, rowsExamined uint64) float64 {
+func selectWorkloadMetricValue(metric string, ext rowOpExtraction) float64 {
 	switch metric {
 	case model.DBWorkloadMetricQPS:
-		return model.RoundTwoDecimals(qps)
+		return model.RoundTwoDecimals(ext.qps)
 	case model.DBWorkloadMetricLatencyMs:
-		return model.RoundTwoDecimals(latencyMs)
+		return model.RoundTwoDecimals(ext.latencyMs)
 	case model.DBWorkloadMetricRowsExamined:
-		return float64(rowsExamined)
+		return float64(ext.rowsExamined)
 	default:
-		return float64(rowsAffected)
+		return float64(ext.rowsAffected)
 	}
+}
+
+func matchesWorkloadTableFilter(dbName, tblName, filter string) bool {
+	tf := strings.TrimSpace(filter)
+	if tf == "" {
+		return true
+	}
+	if dot := strings.IndexByte(tf, '.'); dot > 0 && dot < len(tf)-1 {
+		return dbName == tf[:dot] && tblName == tf[dot+1:]
+	}
+	return tblName == tf
 }
 
 func aggregateTableWorkloadResponse(
@@ -508,10 +651,17 @@ func aggregateTableWorkloadResponse(
 	fromUTC, toUTC time.Time,
 	capStatus, capReason string,
 	wholeInstanceRedacted bool,
+	truncated bool,
 	curRows, prevRows []model.DBTableWorkloadSnapshotRow,
 	lagSeries []model.DBWorkloadReplicationLagPoint,
 	markers []model.DBWorkloadTimelineMarker,
 ) model.DBWorkloadAttributionResponse {
+	type prevMetricAgg struct {
+		totalValue      float64
+		stmtTotal       uint64
+		stmtDurationSec uint64
+		hasMeasuredVal  bool
+	}
 	type tblAgg struct {
 		tableKey          string
 		databaseName      string
@@ -525,32 +675,65 @@ func aggregateTableWorkloadResponse(
 		writeRows         uint64
 		totalLatencyMs    float64
 		rowsExamined      uint64
-		qpsSum            float64
-		qpsPoints         int
+		stmtTotal         uint64
+		stmtDurationSec   uint64
 		totalValue        float64
 		points            []model.DBWorkloadSeriesPoint
+		pointDurations    []uint64
+		pointStmts        []uint64
+		pointHasStmt      []bool
 		digestsByKey      map[string]*model.DBWorkloadDigestItem
+		hasAnyDeltaDigest bool
 	}
 
-	// Build previous-window baseline metric totals per table for surgeRatio.
-	prevTotals := make(map[string]float64)
-	prevCounts := make(map[string]int)
+	// 1. Compute unfiltered instance-wide write total & lag-time-aligned write culprits FIRST.
+	culprits := deriveReplicationLagCulpritsFromRows(curRows, prevRows, lagSeries)
+
+	var totalWriteRowsAllTables uint64
+	for _, row := range curRows {
+		ext := extractRowOpMetrics(row, model.DBWorkloadOpWrite)
+		totalWriteRowsAllTables += ext.writeRows
+	}
+
+	// 2. Build previous-window baseline metric totals per exact case-preserved tableKey.
+	prevByTable := make(map[string]*prevMetricAgg)
 	for _, row := range prevRows {
-		k := strings.ToLower(model.FormatTableKey(row.DatabaseName, row.TableName))
-		ra, qps, lat, ex, _ := extractRowOpMetrics(row, norm.Op)
-		val := selectWorkloadMetricValue(norm.Metric, ra, qps, lat, ex)
-		prevTotals[k] += val
-		prevCounts[k]++
+		if !matchesWorkloadTableFilter(row.DatabaseName, row.TableName, norm.Table) {
+			continue
+		}
+		k := model.FormatTableKey(row.DatabaseName, row.TableName)
+		p, ok := prevByTable[k]
+		if !ok {
+			p = &prevMetricAgg{}
+			prevByTable[k] = p
+		}
+		ext := extractRowOpMetrics(row, norm.Op)
+		if ext.hasStmtMeasured {
+			p.stmtTotal += ext.stmtCount
+			p.stmtDurationSec += ext.intervalSec
+		}
+		if !row.CounterResetDetected && (row.DeltaInsertRows != nil || row.DeltaUpdateRows != nil || row.DeltaDeleteRows != nil || row.DeltaSelectRows != nil || row.DeltaStmtCount != nil || row.DeltaLatencyMs != nil || row.DeltaRowsExamined != nil) {
+			p.totalValue += selectWorkloadMetricValue(norm.Metric, ext)
+			p.hasMeasuredVal = true
+		}
 	}
 
+	// 3. Aggregate filtered current-window rows per exact physical tableKey.
 	byTable := make(map[string]*tblAgg)
 	sampleTimes := make(map[time.Time]struct{})
 	var latestCaptured *time.Time
 	counterResetAny := false
-	var totalWriteRowsAllTables uint64
-	onlyTableIO := len(curRows) > 0
+	onlyTableIO := false
+	matchedRowCount := 0
 
 	for _, row := range curRows {
+		if !matchesWorkloadTableFilter(row.DatabaseName, row.TableName, norm.Table) {
+			continue
+		}
+		matchedRowCount++
+		if matchedRowCount == 1 {
+			onlyTableIO = true
+		}
 		sampleTimes[row.CapturedAt] = struct{}{}
 		if latestCaptured == nil || row.CapturedAt.After(*latestCaptured) {
 			ts := row.CapturedAt
@@ -564,8 +747,7 @@ func aggregateTableWorkloadResponse(
 		}
 
 		tableKey := model.FormatTableKey(row.DatabaseName, row.TableName)
-		k := strings.ToLower(tableKey)
-		agg, ok := byTable[k]
+		agg, ok := byTable[tableKey]
 		if !ok {
 			agg = &tblAgg{
 				tableKey:          tableKey,
@@ -573,15 +755,18 @@ func aggregateTableWorkloadResponse(
 				tableName:         row.TableName,
 				attributionSource: row.AttributionSource,
 				points:            make([]model.DBWorkloadSeriesPoint, 0, 16),
+				pointDurations:    make([]uint64, 0, 16),
+				pointStmts:        make([]uint64, 0, 16),
+				pointHasStmt:      make([]bool, 0, 16),
 				digestsByKey:      make(map[string]*model.DBWorkloadDigestItem),
 			}
-			byTable[k] = agg
+			byTable[tableKey] = agg
 		} else if row.AttributionSource == model.DBWorkloadSourceHybrid {
 			agg.attributionSource = model.DBWorkloadSourceHybrid
 		}
 
-		ra, qps, lat, ex, wRows := extractRowOpMetrics(row, norm.Op)
-		val := selectWorkloadMetricValue(norm.Metric, ra, qps, lat, ex)
+		ext := extractRowOpMetrics(row, norm.Op)
+		val := selectWorkloadMetricValue(norm.Metric, ext)
 		if !row.CounterResetDetected {
 			if row.DeltaInsertRows != nil {
 				agg.insRows += *row.DeltaInsertRows
@@ -596,66 +781,80 @@ func aggregateTableWorkloadResponse(
 				agg.selRows += *row.DeltaSelectRows
 			}
 		}
-		agg.rowsAffected += ra
-		agg.writeRows += wRows
-		totalWriteRowsAllTables += wRows
-		agg.totalLatencyMs = model.RoundTwoDecimals(agg.totalLatencyMs + lat)
-		agg.rowsExamined += ex
-		if qps > 0 || !row.CounterResetDetected {
-			agg.qpsSum += qps
-			agg.qpsPoints++
+		agg.rowsAffected += ext.rowsAffected
+		agg.writeRows += ext.writeRows
+		agg.totalLatencyMs = model.RoundTwoDecimals(agg.totalLatencyMs + ext.latencyMs)
+		agg.rowsExamined += ext.rowsExamined
+		if ext.hasStmtMeasured {
+			agg.stmtTotal += ext.stmtCount
+			agg.stmtDurationSec += ext.intervalSec
 		}
-		agg.totalValue = model.RoundTwoDecimals(agg.totalValue + val)
+		if norm.Metric != model.DBWorkloadMetricQPS {
+			agg.totalValue = model.RoundTwoDecimals(agg.totalValue + val)
+		}
 		agg.points = append(agg.points, model.DBWorkloadSeriesPoint{
 			CapturedAt:   row.CapturedAt,
 			Value:        val,
-			RowsAffected: ra,
-			QPS:          qps,
-			LatencyMs:    lat,
-			RowsExamined: ex,
+			RowsAffected: ext.rowsAffected,
+			QPS:          ext.qps,
+			LatencyMs:    ext.latencyMs,
+			RowsExamined: ext.rowsExamined,
 			CounterReset: row.CounterResetDetected,
 		})
+		agg.pointDurations = append(agg.pointDurations, ext.intervalSec)
+		agg.pointStmts = append(agg.pointStmts, ext.stmtCount)
+		agg.pointHasStmt = append(agg.pointHasStmt, ext.hasStmtMeasured)
 
-		for _, dig := range row.TopDigests {
-			if !digestMatchesOpFilter(dig.OpType, norm.Op) {
-				continue
+		if !row.CounterResetDetected {
+			if row.TopDigestsHasDelta {
+				agg.hasAnyDeltaDigest = true
 			}
-			dk := dig.Digest + ":" + dig.OpType
-			if curDig, exists := agg.digestsByKey[dk]; exists {
-				if dig.RowsAffected > curDig.RowsAffected {
-					curDig.RowsAffected = dig.RowsAffected
+			for _, dig := range row.TopDigests {
+				if !digestMatchesOpFilter(dig.OpType, norm.Op) {
+					continue
 				}
-				if dig.StmtCount > curDig.StmtCount {
-					curDig.StmtCount = dig.StmtCount
+				dk := dig.Digest + ":" + dig.OpType
+				if curDig, exists := agg.digestsByKey[dk]; exists {
+					curDig.RowsAffected += dig.RowsAffected
+					curDig.StmtCount += dig.StmtCount
+					curDig.TotalLatencyMs = model.RoundTwoDecimals(curDig.TotalLatencyMs + dig.TotalLatencyMs)
+					curDig.RowsExamined += dig.RowsExamined
+					if dig.WriteTargetConfirmed {
+						curDig.WriteTargetConfirmed = true
+					}
+				} else {
+					cp := dig
+					if cp.ReadOnlyJoinedTables == nil {
+						cp.ReadOnlyJoinedTables = []string{}
+					}
+					agg.digestsByKey[dk] = &cp
 				}
-				if dig.TotalLatencyMs > curDig.TotalLatencyMs {
-					curDig.TotalLatencyMs = dig.TotalLatencyMs
-				}
-				if dig.RowsExamined > curDig.RowsExamined {
-					curDig.RowsExamined = dig.RowsExamined
-				}
-				if dig.WriteTargetConfirmed {
-					curDig.WriteTargetConfirmed = true
-				}
-			} else {
-				cp := dig
-				if cp.ReadOnlyJoinedTables == nil {
-					cp.ReadOnlyJoinedTables = []string{}
-				}
-				agg.digestsByKey[dk] = &cp
 			}
 		}
 	}
 
-	if capStatus == model.DBWorkloadCapAvailable && onlyTableIO && state.Target.Engine == model.DBDiagEnginePostgreSQL {
+	if capStatus == model.DBWorkloadCapAvailable && onlyTableIO {
 		capStatus = model.DBWorkloadCapPartial
 		if capReason == "" {
-			capReason = "Table I/O counters are persisted from pg_stat_user_tables without pg_stat_statements digest attribution."
+			if state.Target.Engine == model.DBDiagEnginePostgreSQL {
+				capReason = "Table I/O counters are persisted from pg_stat_user_tables without pg_stat_statements digest attribution; statement QPS is unmeasured."
+			} else {
+				capReason = "Table I/O counters are persisted without statement digest attribution; statement QPS is unmeasured."
+			}
 		}
 	}
 
+	// Finalize duration-weighted QPS as TotalValue when metric=qps so ranking
+	// depends strictly on true statement rate rather than sample frequency.
 	ranked := make([]*tblAgg, 0, len(byTable))
 	for _, agg := range byTable {
+		if norm.Metric == model.DBWorkloadMetricQPS {
+			if agg.stmtDurationSec > 0 {
+				agg.totalValue = model.RoundTwoDecimals(float64(agg.stmtTotal) / float64(agg.stmtDurationSec))
+			} else {
+				agg.totalValue = 0
+			}
+		}
 		ranked = append(ranked, agg)
 	}
 	sort.Slice(ranked, func(i, j int) bool {
@@ -674,29 +873,29 @@ func aggregateTableWorkloadResponse(
 	series := make([]model.DBWorkloadTableSeries, 0, len(ranked))
 	tables := make([]model.DBWorkloadTableSummary, 0, len(ranked))
 	for _, agg := range ranked {
-		k := strings.ToLower(agg.tableKey)
-		var surgeRatio float64
+		var avgQPS float64
+		if agg.stmtDurationSec > 0 {
+			avgQPS = model.RoundTwoDecimals(float64(agg.stmtTotal) / float64(agg.stmtDurationSec))
+		}
+
+		var surgeRatio *float64
 		curCompare := agg.totalValue
-		prevCompare := prevTotals[k]
-		if norm.Metric == model.DBWorkloadMetricQPS {
-			if agg.qpsPoints > 0 {
-				curCompare = agg.qpsSum / float64(agg.qpsPoints)
-			}
-			if prevCounts[k] > 0 {
-				prevCompare = prevTotals[k] / float64(prevCounts[k])
+		prevCompare := 0.0
+		if pm, ok := prevByTable[agg.tableKey]; ok {
+			if norm.Metric == model.DBWorkloadMetricQPS {
+				if pm.stmtDurationSec > 0 {
+					prevCompare = float64(pm.stmtTotal) / float64(pm.stmtDurationSec)
+				}
+			} else if pm.hasMeasuredVal {
+				prevCompare = pm.totalValue
 			}
 		}
 		if prevCompare > 0 {
-			surgeRatio = math.Round((curCompare/prevCompare)*10) / 10
-		} else if curCompare > 0 {
-			surgeRatio = 1.0
+			v := math.Round((curCompare/prevCompare)*10) / 10
+			surgeRatio = &v
 		}
 
 		domOp := deriveDominantOp(agg.insRows, agg.updRows, agg.delRows, agg.selRows)
-		var avgQPS float64
-		if agg.qpsPoints > 0 {
-			avgQPS = model.RoundTwoDecimals(agg.qpsSum / float64(agg.qpsPoints))
-		}
 		var writeSharePct float64
 		if totalWriteRowsAllTables > 0 && agg.writeRows > 0 {
 			writeSharePct = math.Round((float64(agg.writeRows)/float64(totalWriteRowsAllTables))*1000) / 10
@@ -705,6 +904,9 @@ func aggregateTableWorkloadResponse(
 		digests := make([]model.DBWorkloadDigestItem, 0, len(agg.digestsByKey))
 		if !wholeInstanceRedacted {
 			for _, d := range agg.digestsByKey {
+				if agg.hasAnyDeltaDigest && d.RowsAffected == 0 && d.StmtCount == 0 && d.TotalLatencyMs == 0 && d.RowsExamined == 0 {
+					continue
+				}
 				digests = append(digests, *d)
 			}
 			sort.Slice(digests, func(i, j int) bool {
@@ -714,6 +916,9 @@ func aggregateTableWorkloadResponse(
 				if digests[i].TotalLatencyMs != digests[j].TotalLatencyMs {
 					return digests[i].TotalLatencyMs > digests[j].TotalLatencyMs
 				}
+				if digests[i].StmtCount != digests[j].StmtCount {
+					return digests[i].StmtCount > digests[j].StmtCount
+				}
 				return digests[i].Digest < digests[j].Digest
 			})
 			if len(digests) > model.MaxDBWorkloadDigestsTable {
@@ -721,6 +926,7 @@ func aggregateTableWorkloadResponse(
 			}
 		}
 
+		chartPoints := downsampleWorkloadPoints(agg.points, agg.pointStmts, agg.pointDurations, agg.pointHasStmt, norm.Metric, maxWorkloadChartSeriesPoints)
 		series = append(series, model.DBWorkloadTableSeries{
 			TableKey:     agg.tableKey,
 			DatabaseName: agg.databaseName,
@@ -728,7 +934,7 @@ func aggregateTableWorkloadResponse(
 			DominantOp:   domOp,
 			TotalValue:   agg.totalValue,
 			SurgeRatio:   surgeRatio,
-			Points:       agg.points,
+			Points:       chartPoints,
 		})
 		tables = append(tables, model.DBWorkloadTableSummary{
 			TableKey:          agg.tableKey,
@@ -745,8 +951,6 @@ func aggregateTableWorkloadResponse(
 			TopDigests:        digests,
 		})
 	}
-
-	culprits := deriveReplicationLagCulprits(tables, lagSeries)
 
 	var reasonPtr *string
 	if strings.TrimSpace(capReason) != "" {
@@ -789,6 +993,7 @@ func aggregateTableWorkloadResponse(
 		CapabilityReason:       reasonPtr,
 		WholeInstanceRedacted:  wholeInstanceRedacted,
 		CounterResetDetected:   counterResetAny,
+		Truncated:              truncated,
 		SampleCount:            len(sampleTimes),
 		LatestCapturedAt:       latestCaptured,
 		BinlogIntegration:      binlogHint,
@@ -798,6 +1003,64 @@ func aggregateTableWorkloadResponse(
 		Tables:                 tables,
 		ReplicationLagCulprits: culprits,
 	}
+}
+
+func downsampleWorkloadPoints(
+	points []model.DBWorkloadSeriesPoint,
+	stmts, durations []uint64,
+	hasStmt []bool,
+	metric string,
+	maxPoints int,
+) []model.DBWorkloadSeriesPoint {
+	if maxPoints <= 0 || len(points) <= maxPoints {
+		return points
+	}
+	n := len(points)
+	out := make([]model.DBWorkloadSeriesPoint, 0, maxPoints)
+	for b := range maxPoints {
+		start := b * n / maxPoints
+		end := (b + 1) * n / maxPoints
+		if start >= end {
+			continue
+		}
+		var (
+			rowsAff, rowsExam, sumStmts, sumDur uint64
+			sumLat                              float64
+			anyReset                            bool
+		)
+		for i := start; i < end; i++ {
+			rowsAff += points[i].RowsAffected
+			rowsExam += points[i].RowsExamined
+			sumLat = model.RoundTwoDecimals(sumLat + points[i].LatencyMs)
+			if hasStmt[i] && durations[i] > 0 {
+				sumStmts += stmts[i]
+				sumDur += durations[i]
+			}
+			if points[i].CounterReset {
+				anyReset = true
+			}
+		}
+		var qps float64
+		if sumDur > 0 {
+			qps = model.RoundTwoDecimals(float64(sumStmts) / float64(sumDur))
+		}
+		ext := rowOpExtraction{
+			rowsAffected: rowsAff,
+			qps:          qps,
+			latencyMs:    sumLat,
+			rowsExamined: rowsExam,
+		}
+		out = append(out, model.DBWorkloadSeriesPoint{
+			CapturedAt:   points[end-1].CapturedAt,
+			Value:        selectWorkloadMetricValue(metric, ext),
+			RowsAffected: rowsAff,
+			QPS:          qps,
+			LatencyMs:    sumLat,
+			RowsExamined: rowsExam,
+			CounterReset: anyReset,
+		})
+	}
+	return out
 }
 
 func digestMatchesOpFilter(opType, filter string) bool {
@@ -828,41 +1091,148 @@ func deriveDominantOp(ins, upd, del, sel uint64) string {
 	return op
 }
 
-func deriveReplicationLagCulprits(tables []model.DBWorkloadTableSummary, lagSeries []model.DBWorkloadReplicationLagPoint) []model.DBWorkloadLagCulprit {
-	var maxLagMs int64
-	hasLag := false
-	for _, pt := range lagSeries {
-		if pt.MaxLagMs != nil && *pt.MaxLagMs > maxLagMs {
-			maxLagMs = *pt.MaxLagMs
-			hasLag = true
+func workloadRowCoincidesWithLag(row model.DBTableWorkloadSnapshotRow, elevatedLagTimes []time.Time) bool {
+	interval := 5 * time.Minute
+	if row.IntervalSec != nil && *row.IntervalSec > 0 {
+		d := time.Duration(*row.IntervalSec) * time.Second
+		if d < time.Minute {
+			d = time.Minute
+		}
+		if d > time.Hour {
+			d = time.Hour
+		}
+		interval = d
+	}
+	afterSlack := interval
+	if afterSlack < 5*time.Minute {
+		afterSlack = 5 * time.Minute
+	}
+	winStart := row.CapturedAt.Add(-interval - time.Minute)
+	winEnd := row.CapturedAt.Add(afterSlack)
+	for _, lagTs := range elevatedLagTimes {
+		if !lagTs.Before(winStart) && !lagTs.After(winEnd) {
+			return true
 		}
 	}
-	if !hasLag || maxLagMs < 1000 || len(tables) == 0 {
+	return false
+}
+
+// deriveReplicationLagCulpritsFromRows computes replication lag culprits strictly
+// from UNFILTERED, write-only (INSERT/UPDATE/DELETE) deltas aligned to the
+// timestamps where elevated replication lag (>= 1000ms) actually occurred.
+// Presentation filters (?table=, ?op=, ?metric=) and read-only spikes NEVER
+// distort lag attribution.
+func deriveReplicationLagCulpritsFromRows(
+	curRows, prevRows []model.DBTableWorkloadSnapshotRow,
+	lagSeries []model.DBWorkloadReplicationLagPoint,
+) []model.DBWorkloadLagCulprit {
+	var (
+		maxLagMs         int64
+		elevatedLagTimes []time.Time
+	)
+	for _, pt := range lagSeries {
+		if pt.MaxLagMs != nil && *pt.MaxLagMs >= 1000 {
+			elevatedLagTimes = append(elevatedLagTimes, pt.CapturedAt)
+			if *pt.MaxLagMs > maxLagMs {
+				maxLagMs = *pt.MaxLagMs
+			}
+		}
+	}
+	if len(elevatedLagTimes) == 0 || maxLagMs < 1000 || len(curRows) == 0 {
 		return []model.DBWorkloadLagCulprit{}
 	}
 
+	prevWriteByTable := make(map[string]uint64)
+	for _, row := range prevRows {
+		k := model.FormatTableKey(row.DatabaseName, row.TableName)
+		ext := extractRowOpMetrics(row, model.DBWorkloadOpWrite)
+		prevWriteByTable[k] += ext.writeRows
+	}
+
+	type culpritAgg struct {
+		tableKey, dbName, tblName string
+		ins, upd, del             uint64
+		lagCoincidentWrites       uint64
+		totalWindowWrites         uint64
+	}
+	byTable := make(map[string]*culpritAgg)
+	var totalLagCoincidentWrites uint64
+
+	for _, row := range curRows {
+		ext := extractRowOpMetrics(row, model.DBWorkloadOpWrite)
+		if ext.writeRows == 0 {
+			continue
+		}
+		tk := model.FormatTableKey(row.DatabaseName, row.TableName)
+		a, ok := byTable[tk]
+		if !ok {
+			a = &culpritAgg{
+				tableKey: tk,
+				dbName:   row.DatabaseName,
+				tblName:  row.TableName,
+			}
+			byTable[tk] = a
+		}
+		a.totalWindowWrites += ext.writeRows
+		if workloadRowCoincidesWithLag(row, elevatedLagTimes) {
+			a.lagCoincidentWrites += ext.writeRows
+			totalLagCoincidentWrites += ext.writeRows
+			if row.DeltaInsertRows != nil {
+				a.ins += *row.DeltaInsertRows
+			}
+			if row.DeltaUpdateRows != nil {
+				a.upd += *row.DeltaUpdateRows
+			}
+			if row.DeltaDeleteRows != nil {
+				a.del += *row.DeltaDeleteRows
+			}
+		}
+	}
+
+	if totalLagCoincidentWrites == 0 {
+		return []model.DBWorkloadLagCulprit{}
+	}
+
+	candidates := make([]*culpritAgg, 0, len(byTable))
+	for _, a := range byTable {
+		if a.lagCoincidentWrites > 0 {
+			candidates = append(candidates, a)
+		}
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].lagCoincidentWrites != candidates[j].lagCoincidentWrites {
+			return candidates[i].lagCoincidentWrites > candidates[j].lagCoincidentWrites
+		}
+		return candidates[i].tableKey < candidates[j].tableKey
+	})
+
 	culprits := make([]model.DBWorkloadLagCulprit, 0, 5)
-	for _, t := range tables {
-		if t.WriteSharePct < 15.0 && t.SurgeRatio < 2.0 {
+	for _, a := range candidates {
+		share := math.Round((float64(a.lagCoincidentWrites)/float64(totalLagCoincidentWrites))*1000) / 10
+		var surgePtr *float64
+		if prev := prevWriteByTable[a.tableKey]; prev > 0 {
+			v := math.Round((float64(a.totalWindowWrites)/float64(prev))*10) / 10
+			surgePtr = &v
+		}
+		isSurge := surgePtr != nil && *surgePtr >= 2.0
+		if share < 15.0 && !isSurge {
 			continue
 		}
-		if t.DominantOp == model.DBWorkloadOpSelect && t.WriteSharePct < 20.0 {
-			continue
-		}
+		domWriteOp := deriveDominantOp(a.ins, a.upd, a.del, 0)
 		var reason string
-		if t.SurgeRatio >= 2.0 {
-			reason = fmt.Sprintf("Write surge (%.1fx baseline, %.1f%% of total writes) coincides with replication lag (%dms peak).", t.SurgeRatio, t.WriteSharePct, maxLagMs)
+		if isSurge {
+			reason = fmt.Sprintf("Write surge (%.1fx baseline, %.1f%% of lag-window writes) coincides with replication lag (%dms peak).", *surgePtr, share, maxLagMs)
 		} else {
-			reason = fmt.Sprintf("Heavy sustained %s volume (%.1f%% of total writes, %d rows) coincides with replication lag (%dms peak).", t.DominantOp, t.WriteSharePct, t.RowsAffected, maxLagMs)
+			reason = fmt.Sprintf("Heavy sustained %s volume (%.1f%% of lag-window writes, %d rows) coincides with replication lag (%dms peak).", domWriteOp, share, a.lagCoincidentWrites, maxLagMs)
 		}
 		culprits = append(culprits, model.DBWorkloadLagCulprit{
-			TableKey:      t.TableKey,
-			DatabaseName:  t.DatabaseName,
-			TableName:     t.TableName,
-			DominantOp:    t.DominantOp,
-			RowsAffected:  t.RowsAffected,
-			WriteSharePct: t.WriteSharePct,
-			SurgeRatio:    t.SurgeRatio,
+			TableKey:      a.tableKey,
+			DatabaseName:  a.dbName,
+			TableName:     a.tblName,
+			DominantOp:    domWriteOp,
+			RowsAffected:  a.lagCoincidentWrites,
+			WriteSharePct: share,
+			SurgeRatio:    surgePtr,
 			Reason:        reason,
 		})
 		if len(culprits) >= 5 {

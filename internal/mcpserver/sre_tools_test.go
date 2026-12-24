@@ -1,10 +1,12 @@
 package mcpserver
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -170,5 +172,75 @@ func TestSREToolsEndToEndAndLeastPrivilegeCeiling(t *testing.T) {
 		if _, err := ParseAllowedToolsEnv(forbidden); err == nil {
 			t.Fatalf("ParseAllowedToolsEnv(%q) must fail closed", forbidden)
 		}
+	}
+}
+
+func TestSRETools_ForensicsAndWorkloadStrictValidationZeroHTTPRequests(t *testing.T) {
+	const token = "chmp_sre_strict_validation_token"
+	var httpCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpCalls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+
+	up, err := NewUpstream(srv.URL, token, true)
+	if err != nil {
+		t.Fatalf("NewUpstream: %v", err)
+	}
+	cs := connectInMemory(t, NewFullServer(up))
+
+	// Verify published JSON input schemas carry exact minimum, maximum, and enum bounds.
+	listed, err := cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	schemas := make(map[string]map[string]any, len(listed.Tools))
+	for _, tool := range listed.Tools {
+		raw, _ := json.Marshal(tool.InputSchema)
+		var m map[string]any
+		_ = json.Unmarshal(raw, &m)
+		schemas[tool.Name] = m
+	}
+	forensicsProps := schemas["get_incident_forensics"]["properties"].(map[string]any)
+	if forensicsProps["snapshotId"].(map[string]any)["minimum"] != float64(1) {
+		t.Fatalf("get_incident_forensics.snapshotId must publish minimum=1, got %+v", forensicsProps["snapshotId"])
+	}
+	wlProps := schemas["get_db_workload_attribution"]["properties"].(map[string]any)
+	if wlProps["limit"].(map[string]any)["minimum"] != float64(1) || wlProps["limit"].(map[string]any)["maximum"] != float64(50) {
+		t.Fatalf("get_db_workload_attribution.limit must publish 1..50 bounds, got %+v", wlProps["limit"])
+	}
+	for _, field := range []string{"window", "op", "metric"} {
+		if _, ok := wlProps[field].(map[string]any)["enum"]; !ok {
+			t.Fatalf("get_db_workload_attribution.%s must publish closed enum, got %+v", field, wlProps[field])
+		}
+	}
+
+	// Verify rejected explicit zero, out-of-range, and invalid enum args fail BEFORE any HTTP call.
+	rejected := []struct {
+		tool string
+		args map[string]any
+	}{
+		{"get_incident_forensics", map[string]any{"incidentId": 0}},
+		{"get_incident_forensics", map[string]any{"incidentId": 11, "snapshotId": 0}},
+		{"get_db_workload_attribution", map[string]any{"resourceId": 0}},
+		{"get_db_workload_attribution", map[string]any{"resourceId": 42, "limit": 0}},
+		{"get_db_workload_attribution", map[string]any{"resourceId": 42, "limit": 51}},
+		{"get_db_workload_attribution", map[string]any{"resourceId": 42, "limit": -5}},
+		{"get_db_workload_attribution", map[string]any{"resourceId": 42, "window": "custom"}},
+		{"get_db_workload_attribution", map[string]any{"resourceId": 42, "window": ""}},
+		{"get_db_workload_attribution", map[string]any{"resourceId": 42, "op": "truncate"}},
+		{"get_db_workload_attribution", map[string]any{"resourceId": 42, "metric": "cpu"}},
+		{"get_db_workload_attribution", map[string]any{"resourceId": 42, "table": ""}},
+	}
+	for _, tc := range rejected {
+		txt, isErr := callToolText(t, cs, tc.tool, tc.args)
+		if !isErr {
+			t.Fatalf("%s(%+v) unexpectedly succeeded: %s", tc.tool, tc.args, txt)
+		}
+	}
+	if httpCalls.Load() != 0 {
+		t.Fatalf("rejected MCP calls sent %d HTTP requests, want 0", httpCalls.Load())
 	}
 }

@@ -96,13 +96,13 @@ type ForensicsReplicationSummary struct {
 
 // ForensicsWriteStormTable summarizes one hot write table captured in the forensics window.
 type ForensicsWriteStormTable struct {
-	TableKey      string  `json:"tableKey"`
-	DatabaseName  string  `json:"databaseName"`
-	TableName     string  `json:"tableName"`
-	DominantOp    string  `json:"dominantOp"`
-	RowsAffected  uint64  `json:"rowsAffected"`
-	WriteSharePct float64 `json:"writeSharePct"`
-	SurgeRatio    float64 `json:"surgeRatio"`
+	TableKey      string   `json:"tableKey"`
+	DatabaseName  string   `json:"databaseName"`
+	TableName     string   `json:"tableName"`
+	DominantOp    string   `json:"dominantOp"`
+	RowsAffected  uint64   `json:"rowsAffected"`
+	WriteSharePct float64  `json:"writeSharePct"`
+	SurgeRatio    *float64 `json:"surgeRatio"`
 }
 
 // ForensicsCorrelatedChange links a recent in-scope change, rollout, deployment, or execution.
@@ -145,6 +145,8 @@ type IncidentForensicsSnapshot struct {
 	TriggerSource        string                   `json:"triggerSource"`
 	CaptureStatus        string                   `json:"captureStatus"`
 	CapturedAt           time.Time                `json:"capturedAt"`
+	IsClone              bool                     `json:"-"`
+	SourceCapturedAt     *time.Time               `json:"-"`
 	CaptureDurationMs    uint64                   `json:"captureDurationMs"`
 	SummaryHeadline      string                   `json:"summaryHeadline"`
 	PrimaryRootCauseCode *string                  `json:"primaryRootCauseCode"`

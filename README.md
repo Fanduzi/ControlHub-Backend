@@ -467,7 +467,7 @@ ControlHub is a read-heavy resource management backend exposing dictionary-drive
 |--------|-------------|-----|
 | cmd/server | Application entry point, dependency wiring, graceful shutdown drain (Issue #37) | [README](cmd/server/README.md) |
 | cmd/controlhub-agent-bridge | Loopback-only BYOA agent bridge CLI connecting the Console to local Codex/ACP runtimes | [README](cmd/controlhub-agent-bridge/README.md) |
-| cmd/controlhub-mcp | Full-stack 36-tool ControlHub MCP stdio server (`controlhub`) | [README](cmd/controlhub-mcp/README.md) |
+| cmd/controlhub-mcp | Full-stack 38-tool ControlHub MCP stdio server (`controlhub`, including `get_incident_forensics` & `get_db_workload_attribution`) | [README](cmd/controlhub-mcp/README.md) |
 | cmd/controlhub-query-mcp | Backward-compatible 5-tool personal query MCP stdio server (`controlhub-query`) | [README](cmd/controlhub-query-mcp/README.md) |
 | cmd/controlhub-catalog-sync | One-shot committed Git declaration collector for the Staging service | [README](cmd/controlhub-catalog-sync/README.md) |
 | cmd/e2e-fixture-bootstrap | TEST/CI-ONLY admin+editor fixture provisioning for isolated E2E runs; refuses the retired 0002 seed identities | [README](cmd/e2e-fixture-bootstrap/README.md) |

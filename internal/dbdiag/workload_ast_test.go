@@ -106,6 +106,26 @@ func TestAnalyzeSQLWorkloadAST_MySQLAndTiDBWriteAttribution(t *testing.T) {
 			wantRead:      []string{},
 			wantConfirmed: false,
 		},
+		{
+			name:          "Ambiguous unqualified joined UPDATE leaves write targets empty instead of guessing left table",
+			engine:        model.DBDiagEngineMySQL,
+			sql:           "UPDATE customers c JOIN orders o ON o.customer_id = c.id SET shipped_at = ?",
+			defaultSchema: "shop_demo",
+			wantOp:        model.DBWorkloadOpUpdate,
+			wantWrites:    []string{},
+			wantReadOnly:  []string{},
+			wantConfirmed: false,
+		},
+		{
+			name:          "Mixed qualified and unqualified joined UPDATE attributes only qualified target and stays unconfirmed without labeling peer read-only",
+			engine:        model.DBDiagEngineMySQL,
+			sql:           "UPDATE customers c JOIN orders o ON o.customer_id = c.id SET o.status = ?, shipped_at = ?",
+			defaultSchema: "shop_demo",
+			wantOp:        model.DBWorkloadOpUpdate,
+			wantWrites:    []string{"shop_demo.orders"},
+			wantReadOnly:  []string{},
+			wantConfirmed: false,
+		},
 	}
 
 	for _, tc := range tests {
@@ -139,14 +159,15 @@ func TestAnalyzeSQLWorkloadAST_MySQLAndTiDBWriteAttribution(t *testing.T) {
 
 func TestAnalyzeSQLWorkloadAST_PostgreSQLWriteAttribution(t *testing.T) {
 	tests := []struct {
-		name          string
-		sql           string
-		defaultSchema string
-		wantOp        string
-		wantWrites    []string
-		wantReadOnly  []string
-		wantRead      []string
-		wantConfirmed bool
+		name             string
+		sql              string
+		defaultSchema    string
+		wantOp           string
+		wantWrites       []string
+		wantModCTEWrites []string
+		wantReadOnly     []string
+		wantRead         []string
+		wantConfirmed    bool
 	}{
 		{
 			name:          "PG UPDATE FROM distinguishes write target from read-only FROM table",
@@ -183,6 +204,50 @@ func TestAnalyzeSQLWorkloadAST_PostgreSQLWriteAttribution(t *testing.T) {
 			wantRead:      []string{"public.systems"},
 			wantConfirmed: false,
 		},
+		{
+			name:             "PG modifying CTE tracks nested DELETE target as modifying write and NOT readOnlyJoinedTables",
+			sql:              "WITH moved AS (DELETE FROM orders RETURNING *) INSERT INTO archive SELECT * FROM moved",
+			defaultSchema:    "",
+			wantOp:           model.DBWorkloadOpInsert,
+			wantWrites:       []string{"archive"},
+			wantModCTEWrites: []string{"orders"},
+			wantReadOnly:     []string{},
+			wantConfirmed:    true,
+		},
+		{
+			name:             "PG SELECT wrapping modifying CTE excludes modified table from ReadTables",
+			sql:              "WITH del AS (DELETE FROM public.orders WHERE status = $1 RETURNING id) SELECT count(*) FROM del",
+			defaultSchema:    "",
+			wantOp:           model.DBWorkloadOpSelect,
+			wantModCTEWrites: []string{"public.orders"},
+			wantRead:         []string{},
+			wantConfirmed:    false,
+		},
+		{
+			name:          "PG unqualified table leaves schema unresolved when defaultSchema is empty",
+			sql:           "UPDATE orders SET status = $1 WHERE id = $2",
+			defaultSchema: "",
+			wantOp:        model.DBWorkloadOpUpdate,
+			wantWrites:    []string{"orders"},
+			wantConfirmed: true,
+		},
+		{
+			name:          "PG preserves case of quoted identifiers distinct from lowercase tables",
+			sql:           `UPDATE public."Orders" o SET status = $1 FROM public.orders lo WHERE o.id = lo.id`,
+			defaultSchema: "",
+			wantOp:        model.DBWorkloadOpUpdate,
+			wantWrites:    []string{"public.Orders"},
+			wantReadOnly:  []string{"public.orders"},
+			wantConfirmed: true,
+		},
+		{
+			name:          "PG does NOT exclude user schema named sys (MySQL-only system schema)",
+			sql:           "UPDATE sys.orders SET status = $1 WHERE id = $2",
+			defaultSchema: "",
+			wantOp:        model.DBWorkloadOpUpdate,
+			wantWrites:    []string{"sys.orders"},
+			wantConfirmed: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -199,6 +264,11 @@ func TestAnalyzeSQLWorkloadAST_PostgreSQLWriteAttribution(t *testing.T) {
 			}
 			if gotW := workloadKeys(got.WriteTargets); !slices.Equal(gotW, tc.wantWrites) {
 				t.Fatalf("WriteTargets = %v, want %v", gotW, tc.wantWrites)
+			}
+			if len(tc.wantModCTEWrites) > 0 || len(got.ModifyingCTEWriteTargets) > 0 {
+				if gotMW := workloadKeys(got.ModifyingCTEWriteTargets); !slices.Equal(gotMW, tc.wantModCTEWrites) {
+					t.Fatalf("ModifyingCTEWriteTargets = %v, want %v", gotMW, tc.wantModCTEWrites)
+				}
 			}
 			if len(tc.wantReadOnly) > 0 || len(got.ReadOnlyJoinedTables) > 0 {
 				if gotRO := workloadKeys(got.ReadOnlyJoinedTables); !slices.Equal(gotRO, tc.wantReadOnly) {

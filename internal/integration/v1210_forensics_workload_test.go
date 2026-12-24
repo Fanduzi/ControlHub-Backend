@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -152,12 +154,12 @@ func TestV1210_Migration00073_GuardUpDownUpAndRepoDeltas(t *testing.T) {
 		t.Fatalf("out-of-order batch must be skipped, persisted=%v err=%v", pOld, err)
 	}
 
-	rows, err := wlRepo.ListTableWorkloadSnapshots(context.Background(), r1.ID, 1, t0.Add(-time.Minute), t2.Add(time.Minute), "")
+	rows, trunc, err := wlRepo.ListTableWorkloadSnapshots(context.Background(), r1.ID, 1, t0.Add(-time.Minute), t2.Add(time.Minute), "")
 	if err != nil {
 		t.Fatalf("ListTableWorkloadSnapshots: %v", err)
 	}
-	if len(rows) != 3 {
-		t.Fatalf("expected 3 snapshots, got %d", len(rows))
+	if trunc || len(rows) != 3 {
+		t.Fatalf("expected 3 non-truncated snapshots, got len=%d trunc=%v", len(rows), trunc)
 	}
 	if rows[0].DeltaUpdateRows != nil || rows[0].CounterResetDetected {
 		t.Fatalf("baseline row should have nil delta & reset=false, got %+v", rows[0])
@@ -234,9 +236,70 @@ func TestV1210_Migration00073_GuardUpDownUpAndRepoDeltas(t *testing.T) {
 	if err != nil || savedSnap.ID == 0 {
 		t.Fatalf("PersistForensicsSnapshotAndTimeline: id=%d err=%v", savedSnap.ID, err)
 	}
-	reused, err := forensicsRepo.FindRecentReusableSnapshot(context.Background(), r2.ID, now.Add(-90*time.Second))
+	reused, err := forensicsRepo.FindRecentReusableSnapshot(context.Background(), r2.ID, gen1, now.Add(-90*time.Second))
 	if err != nil || reused == nil || reused.ID != savedSnap.ID {
 		t.Fatalf("FindRecentReusableSnapshot: reused=%+v err=%v", reused, err)
+	}
+	// Generation 2 lookup must NOT reuse generation 1 snapshot!
+	if reusedGen2, err := forensicsRepo.FindRecentReusableSnapshot(context.Background(), r2.ID, 2, now.Add(-90*time.Second)); err != nil || reusedGen2 != nil {
+		t.Fatalf("generation 2 must not reuse generation 1 snapshot: reused=%+v err=%v", reusedGen2, err)
+	}
+	// Verify clone row (is_clone=1) is excluded from FindRecentReusableSnapshot, and real MySQL claim acquire/release/takeover works!
+	cloneSnap, err := forensicsRepo.PersistForensicsSnapshotAndTimeline(context.Background(), service.ForensicsSnapshotWrite{
+		IncidentID:        incID,
+		ResourceID:        &r2.ID,
+		TargetGeneration:  &gen1,
+		Engine:            model.DBDiagEngineMySQL,
+		TriggerSource:     model.ForensicsTriggerManual,
+		CaptureStatus:     model.ForensicsStatusSucceeded,
+		CapturedAt:        now.Add(60 * time.Second),
+		IsClone:           true,
+		SourceCapturedAt:  &now,
+		CaptureDurationMs: 5,
+		SummaryHeadline:   "Cloned headline",
+		Snapshot:          model.ForensicsSnapshotPayload{OverviewStatus: "warning", CooldownReused: true},
+	})
+	if err != nil || !cloneSnap.IsClone {
+		t.Fatalf("persist clone forensics snapshot: %+v err=%v", cloneSnap, err)
+	}
+	if reusedAfterOrigExp, err := forensicsRepo.FindRecentReusableSnapshot(context.Background(), r2.ID, gen1, now.Add(10*time.Second)); err != nil || reusedAfterOrigExp != nil {
+		t.Fatalf("clone at +60s must NOT be eligible once original at t=0 expired, got %+v err=%v", reusedAfterOrigExp, err)
+	}
+	// Verify forensics_captured timeline row stored neutral zero-telemetry message & metadata!
+	var tlMsg, tlMeta string
+	if err := db.QueryRow(`SELECT message, CAST(metadata_json AS CHAR) FROM incident_timeline_events WHERE incident_id = ? AND event_type = 'forensics_captured' ORDER BY id ASC LIMIT 1`, incID).Scan(&tlMsg, &tlMeta); err != nil {
+		t.Fatalf("query neutral forensics timeline: %v", err)
+	}
+	if tlMsg != "Database forensics snapshot captured" || strings.Contains(tlMeta, "billing.invoices") || strings.Contains(tlMeta, "mysql") || strings.Contains(tlMeta, "table_write_storm") {
+		t.Fatalf("forensics_captured timeline leaked telemetry: msg=%q meta=%s", tlMsg, tlMeta)
+	}
+	// Verify atomic claim acquisition, contention rejection, expired takeover, and release.
+	if acq, err := forensicsRepo.AcquireForensicsCaptureClaim(context.Background(), r2.ID, gen1, "tok-a", now, 5*time.Second); err != nil || !acq {
+		t.Fatalf("acquire claim tok-a: acq=%v err=%v", acq, err)
+	}
+	if acq2, err := forensicsRepo.AcquireForensicsCaptureClaim(context.Background(), r2.ID, gen1, "tok-b", now.Add(1*time.Second), 5*time.Second); err != nil || acq2 {
+		t.Fatalf("contending claim tok-b must be rejected: acq=%v err=%v", acq2, err)
+	}
+	if acqTakeover, err := forensicsRepo.AcquireForensicsCaptureClaim(context.Background(), r2.ID, gen1, "tok-b", now.Add(6*time.Second), 5*time.Second); err != nil || !acqTakeover {
+		t.Fatalf("expired claim takeover must succeed: acq=%v err=%v", acqTakeover, err)
+	}
+	if err := forensicsRepo.ReleaseForensicsCaptureClaim(context.Background(), r2.ID, "tok-b"); err != nil {
+		t.Fatalf("release claim tok-b: %v", err)
+	}
+	// Verify db_table_workload_status persistence & Down guard!
+	if err := wlRepo.UpsertTableWorkloadStatus(context.Background(), model.DBTableWorkloadStatus{
+		ResourceID:       r2.ID,
+		TargetGeneration: gen1,
+		Engine:           model.DBDiagEngineMySQL,
+		CapabilityStatus: model.DBWorkloadCapPermissionDenied,
+		CapabilityReason: "SELECT denied",
+		LastCollectedAt:  now,
+	}); err != nil {
+		t.Fatalf("UpsertTableWorkloadStatus: %v", err)
+	}
+	gotSt, err := wlRepo.GetTableWorkloadStatus(context.Background(), r2.ID, gen1)
+	if err != nil || gotSt == nil || gotSt.CapabilityStatus != model.DBWorkloadCapPermissionDenied {
+		t.Fatalf("GetTableWorkloadStatus = %+v err=%v", gotSt, err)
 	}
 
 	goose.SetBaseFS(migrations.FS)
@@ -255,6 +318,12 @@ func TestV1210_Migration00073_GuardUpDownUpAndRepoDeltas(t *testing.T) {
 	}
 	if _, err := db.Exec(`DELETE FROM db_table_workload_snapshots`); err != nil {
 		t.Fatalf("delete workload snapshots: %v", err)
+	}
+	if err := goose.DownTo(db, ".", 72); err == nil || !strings.Contains(err.Error(), "db_table_workload_status") {
+		t.Fatalf("expected guard_v121_down refusal on db_table_workload_status, got %v", err)
+	}
+	if _, err := db.Exec(`DELETE FROM db_table_workload_status`); err != nil {
+		t.Fatalf("delete workload status: %v", err)
 	}
 	if err := goose.DownTo(db, ".", 72); err != nil {
 		t.Fatalf("clean DownTo(72): %v", err)
@@ -772,5 +841,262 @@ func TestV1210_LiveMySQLAndPGWorkloadAndForensicsE2E(t *testing.T) {
 	_ = json.Unmarshal(pgCap2Rec.Body.Bytes(), &pgCap2)
 	if !pgCap2.ReusedExisting {
 		t.Fatalf("expected pg manual capture #2 reusedExisting=true, got %+v", pgCap2)
+	}
+
+	// 8. P1 #1 regression: Reassign mysqlRes to a different environment outside scopedEditor's live AccessScope.
+	// Scoped editor still retains visibility of the original incident via denormalized scope_environment_id,
+	// yet BOTH GET /incidents/{id} AND GET /incidents/{id}/forensics MUST hide all DB telemetry!
+	var otherEnvID uint64
+	if err := db.QueryRow(`SELECT id FROM environments WHERE id <> ? ORDER BY id ASC LIMIT 1`, stagingEnvID).Scan(&otherEnvID); err != nil {
+		t.Fatalf("find second environment: %v", err)
+	}
+	if _, err := db.Exec(`UPDATE resources SET environment_id = ? WHERE id = ?`, otherEnvID, mysqlRes.ID); err != nil {
+		t.Fatalf("reassign mysqlRes to other env: %v", err)
+	}
+	reassignedDetailRec := doWave2JSON(t, router, http.MethodGet, fmt.Sprintf("/incidents/%d", mysqlIncID), scopedEditorToken, nil)
+	if reassignedDetailRec.Code != http.StatusOK {
+		t.Fatalf("scoped GET /incidents/%d after DB reassignment = %d %s", mysqlIncID, reassignedDetailRec.Code, reassignedDetailRec.Body.String())
+	}
+	var reassignedDetail model.IncidentDetail
+	if err := json.Unmarshal(reassignedDetailRec.Body.Bytes(), &reassignedDetail); err != nil {
+		t.Fatalf("decode incident detail: %v", err)
+	}
+	if reassignedDetail.Resource == nil || !reassignedDetail.Resource.Restricted {
+		t.Fatalf("expected restricted resource stub after reassignment, got %+v", reassignedDetail.Resource)
+	}
+	for _, ev := range reassignedDetail.Timeline {
+		if ev.EventType == model.IncidentTimelineForensicsCaptured {
+			evRaw, _ := json.Marshal(ev)
+			for _, leak := range []string{targetSchema, "mysql", "primaryRootCauseCode", "lock_blocking_chain", "write_storm"} {
+				if strings.Contains(string(evRaw), leak) {
+					t.Fatalf("GET /incidents/{id} timeline leaked %q after DB left scope: %s", leak, string(evRaw))
+				}
+			}
+		}
+	}
+	reassignedForensicsRec := doWave2JSON(t, router, http.MethodGet, fmt.Sprintf("/incidents/%d/forensics", mysqlIncID), scopedEditorToken, nil)
+	if reassignedForensicsRec.Code != http.StatusOK {
+		t.Fatalf("scoped GET /incidents/%d/forensics after reassignment = %d %s", mysqlIncID, reassignedForensicsRec.Code, reassignedForensicsRec.Body.String())
+	}
+	var reassignedForensics model.IncidentForensicsResponse
+	_ = json.Unmarshal(reassignedForensicsRec.Body.Bytes(), &reassignedForensics)
+	if !reassignedForensics.ResourceRestricted || reassignedForensics.Latest != nil || len(reassignedForensics.History) != 0 {
+		t.Fatalf("GET /incidents/{id}/forensics must hide snapshot & history after DB left scope, got %+v", reassignedForensics)
+	}
+}
+
+func TestV1210_DemoSeedSQL_24hDenseWindowAndMaintenanceMarkerHref(t *testing.T) {
+	// Verifies:
+	// 1. P1 #21 & P2 #23: The EXACT SQL block from deploy/demo/seed.sh executes cleanly against real MySQL 8.0
+	//    (zero MySQL 1060 duplicate column errors) and reads back exact op_breakdown delta QPS & topDigests!
+	// 2. P1 #13: A 24h window with >5,000 rows retains the spike in the final capture (never silently dropped!).
+	// 3. FE P1 #10: Maintenance timeline markers emit href="/changes?tab=windows".
+	ctx := context.Background()
+	db := setupIsolatedV160DB(t, "ch_v1210_seed_it")
+	adminID := insertAuthzTestUser(t, db, "v1210-seed-admin@example.com", "admin")
+
+	var envID, ownerID uint64
+	if err := db.QueryRow(`SELECT id FROM environments WHERE tier <> 'production' ORDER BY id ASC LIMIT 1`).Scan(&envID); err != nil {
+		t.Fatalf("select env: %v", err)
+	}
+	if err := db.QueryRow(`SELECT id FROM owners ORDER BY id ASC LIMIT 1`).Scan(&ownerID); err != nil {
+		t.Fatalf("select owner: %v", err)
+	}
+	resRepo := mysql.NewResourceRepository(db)
+	mysqlRes, err := resRepo.CreateResource(ctx, model.ResourceCreateInput{
+		Name: "seed-shop-mysql", ResourceType: "database_instance", EnvironmentID: envID, OwnerID: ownerID, LifecycleStatus: "active",
+	})
+	if err != nil {
+		t.Fatalf("create mysql resource: %v", err)
+	}
+	if err := resRepo.UpsertDatabaseInstanceProfile(ctx, mysqlRes.ID, "mysql", "8.0.40", "10.0.0.50", 3306, "primary"); err != nil {
+		t.Fatalf("upsert mysql profile: %v", err)
+	}
+	pgRes, err := resRepo.CreateResource(ctx, model.ResourceCreateInput{
+		Name: "seed-analytics-pg", ResourceType: "database_instance", EnvironmentID: envID, OwnerID: ownerID, LifecycleStatus: "active",
+	})
+	if err != nil {
+		t.Fatalf("create pg resource: %v", err)
+	}
+	if err := resRepo.UpsertDatabaseInstanceProfile(ctx, pgRes.ID, "postgresql", "16", "10.0.0.51", 5432, "primary"); err != nil {
+		t.Fatalf("upsert pg profile: %v", err)
+	}
+
+	credExec, err := db.Exec(`
+		INSERT INTO db_diagnostic_credentials (
+			name, engine, credential_kind, secret_ref, dsn_ciphertext, key_id,
+			version, created_by_user_id, rotated_at, created_at, updated_at
+		) VALUES ('seed-ro', 'mysql', 'diagnostic_ro', '00112233445566778899aabbccddeeff', 'cv1.k1.stub', 'k1', 1, ?, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+	`, adminID)
+	if err != nil {
+		t.Fatalf("insert diag cred: %v", err)
+	}
+	credID, _ := credExec.LastInsertId()
+	for _, item := range []struct {
+		resID  uint64
+		engine string
+		host   string
+		port   int
+	}{
+		{mysqlRes.ID, "mysql", "10.0.0.50", 3306},
+		{pgRes.ID, "postgresql", "10.0.0.51", 5432},
+	} {
+		if _, err := db.Exec(`
+			INSERT INTO db_diagnostic_targets (
+				resource_id, target_generation, engine, bound_host, bound_port,
+				diag_credential_id, thresholds_json, auto_incident_enabled, enabled, version,
+				created_by_user_id, created_at, updated_at
+			) VALUES (?, 1, ?, ?, ?, ?, JSON_OBJECT(), 0, 1, 1, ?, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+		`, item.resID, item.engine, item.host, item.port, credID, adminID); err != nil {
+			t.Fatalf("seed target %d: %v", item.resID, err)
+		}
+	}
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	incExec, err := db.Exec(`
+		INSERT INTO incidents (incident_key, title, summary, severity, status, source, resource_id, scope_environment_id, triggered_at, created_at, updated_at)
+		VALUES ('INC-SEED-001', 'Seed forensics test', '', 'p2', 'triggered', 'manual', ?, ?, ?, ?, ?)
+	`, mysqlRes.ID, envID, now, now, now)
+	if err != nil {
+		t.Fatalf("seed incident: %v", err)
+	}
+	incIDInt, _ := incExec.LastInsertId()
+	incID := uint64(incIDInt)
+
+	// Extract and execute the EXACT v1.21.0 SQL block from deploy/demo/seed.sh!
+	seedPath := filepath.Join("..", "..", "deploy", "demo", "seed.sh")
+	seedRaw, err := os.ReadFile(seedPath)
+	if err != nil {
+		t.Fatalf("read deploy/demo/seed.sh: %v", err)
+	}
+	seedText := string(seedRaw)
+	startMarker := "SET @mysql_gen := COALESCE"
+	endMarker := "\nSQL\n"
+	startIdx := strings.Index(seedText, startMarker)
+	if startIdx < 0 {
+		t.Fatalf("could not locate v1.21.0 SQL block in %s", seedPath)
+	}
+	relEnd := strings.Index(seedText[startIdx:], endMarker)
+	if relEnd < 0 {
+		t.Fatalf("could not locate end of v1.21.0 SQL block in %s", seedPath)
+	}
+	sqlBlock := seedText[startIdx : startIdx+relEnd]
+	sqlBlock = strings.ReplaceAll(sqlBlock, "${RES_MYSQL_SHOP}", strconv.FormatUint(mysqlRes.ID, 10))
+	sqlBlock = strings.ReplaceAll(sqlBlock, "${RES_PG_ANALYTICS}", strconv.FormatUint(pgRes.ID, 10))
+	sqlBlock = strings.ReplaceAll(sqlBlock, "${MYSQL_INCIDENT_ID}", strconv.FormatUint(incID, 10))
+	sqlBlock = strings.ReplaceAll(sqlBlock, `\$`, `$`)
+
+	// Execute with a multiStatements-enabled handle against the isolated test DB.
+	multiCfg, err := mysqldriver.ParseDSN(globalEnv.dsn)
+	if err != nil {
+		t.Fatalf("parse dsn: %v", err)
+	}
+	multiCfg.DBName = "ch_v1210_seed_it"
+	multiCfg.MultiStatements = true
+	multiDB, err := sql.Open("mysql", multiCfg.FormatDSN())
+	if err != nil {
+		t.Fatalf("open multiStatements db: %v", err)
+	}
+	defer multiDB.Close()
+	if _, err := multiDB.ExecContext(ctx, sqlBlock); err != nil {
+		t.Fatalf("deploy/demo/seed.sh v1.21.0 SQL failed on MySQL 8.0: %v", err)
+	}
+
+	// Verify exact seeded op_breakdown_json delta values are read by DBDiagnosticsService!
+	diagRepo := mysql.NewDBDiagnosticsRepository(db)
+	diagSvc := service.NewDBDiagnosticsService(diagRepo, nil, nil, config.DBDiagnosticsConfig{}, nil).WithTableWorkloadRepo(diagRepo)
+	admin := service.AuthenticatedUser{ID: adminID, Role: "admin", AccessMode: model.AccessModeGlobal, AccessScope: model.UnrestrictedAccessScope()}
+	wlResp, err := diagSvc.GetWorkloadAttribution(ctx, &admin, mysqlRes.ID, model.DBWorkloadQuery{Window: "1h", Op: "update"})
+	if err != nil {
+		t.Fatalf("GetWorkloadAttribution on seeded MySQL rows: %v", err)
+	}
+	var ordersTbl *model.DBWorkloadTableSummary
+	for i := range wlResp.Tables {
+		if wlResp.Tables[i].TableKey == "shop_demo.orders" {
+			ordersTbl = &wlResp.Tables[i]
+			break
+		}
+	}
+	if ordersTbl == nil {
+		t.Fatalf("missing shop_demo.orders in seeded response: %+v", wlResp.Tables)
+	}
+	// Seeded update statements = 1100 + 7200 + 11900 = 20200 over 2700s => 7.48 QPS (exact op_breakdown delta, NOT fallback!).
+	if ordersTbl.RowsAffected != 67800 || ordersTbl.QPS != 7.48 || len(ordersTbl.TopDigests) != 1 || ordersTbl.TopDigests[0].StmtCount != 20200 {
+		t.Fatalf("seeded op_breakdown/topDigests not read accurately: %+v", ordersTbl)
+	}
+
+	// Verify maintenance governance window marker emits href="/changes?tab=windows" (FE P1 #10)!
+	if _, err := db.Exec(`
+		INSERT INTO governance_windows (
+			window_kind, name, reason, resource_id, scope_environment_id,
+			starts_at, ends_at, created_by_user_id, created_at, updated_at
+		) VALUES ('maintenance_window', 'DB Maintenance', 'Routine patch', ?, ?, ?, ?, ?, ?, ?)
+	`, mysqlRes.ID, envID, now.Add(-15*time.Minute), now.Add(15*time.Minute), adminID, now, now); err != nil {
+		t.Fatalf("seed governance_window: %v", err)
+	}
+	markers, err := diagRepo.ListScopedWorkloadTimelineMarkers(ctx, mysqlRes.ID, now.Add(-time.Hour), now, 50)
+	if err != nil {
+		t.Fatalf("ListScopedWorkloadTimelineMarkers: %v", err)
+	}
+	var foundMaint bool
+	for _, m := range markers {
+		if m.Kind == model.DBWorkloadMarkerMaintenance {
+			foundMaint = true
+			if m.Href != "/changes?tab=windows" {
+				t.Fatalf("maintenance marker href = %q, want /changes?tab=windows", m.Href)
+			}
+		}
+	}
+	if !foundMaint {
+		t.Fatalf("expected maintenance timeline marker in %+v", markers)
+	}
+
+	// P1 #13: Insert 5,200 rows across 24h for pgRes with a huge spike in the FINAL capture,
+	// proving 24h reads NEVER drop the newest capture!
+	if _, err := db.Exec(`DELETE FROM db_table_workload_snapshots WHERE resource_id = ?`, pgRes.ID); err != nil {
+		t.Fatalf("clear pgRes snapshots: %v", err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin bulk insert tx: %v", err)
+	}
+	stmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO db_table_workload_snapshots (
+			resource_id, target_generation, engine, captured_at, interval_sec,
+			database_name, table_name, attribution_source,
+			cum_update_rows, delta_update_rows, dominant_op, counter_reset_detected
+		) VALUES (?, 1, 'postgresql', ?, 300, 'public', ?, 'table_io', ?, ?, 'update', 0)
+	`)
+	if err != nil {
+		t.Fatalf("prepare bulk insert: %v", err)
+	}
+	base24h := now.Add(-23 * time.Hour)
+	for capIdx := range 260 { // 260 captures x 20 tables = 5,200 rows (> old 5,000 cap!)
+		ts := base24h.Add(time.Duration(capIdx) * 5 * time.Minute)
+		for tblIdx := range 20 {
+			tblName := fmt.Sprintf("tbl_%02d", tblIdx)
+			delta := uint64(10)
+			if capIdx == 259 && tblIdx == 0 {
+				delta = 999999 // Massive spike in the VERY LAST capture!
+			}
+			if _, err := stmt.ExecContext(ctx, pgRes.ID, ts, tblName, uint64(capIdx+1)*delta, delta); err != nil {
+				t.Fatalf("exec bulk insert (%d,%d): %v", capIdx, tblIdx, err)
+			}
+		}
+	}
+	_ = stmt.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit bulk insert: %v", err)
+	}
+
+	denseResp, err := diagSvc.GetWorkloadAttribution(ctx, &admin, pgRes.ID, model.DBWorkloadQuery{Window: "24h", Op: "write", Metric: "rows_affected"})
+	if err != nil {
+		t.Fatalf("GetWorkloadAttribution 24h dense window: %v", err)
+	}
+	if denseResp.Truncated || denseResp.SampleCount != 260 {
+		t.Fatalf("expected all 260 captures retained without truncation, got sampleCount=%d truncated=%v", denseResp.SampleCount, denseResp.Truncated)
+	}
+	if len(denseResp.Tables) == 0 || denseResp.Tables[0].TableKey != "public.tbl_00" || denseResp.Tables[0].RowsAffected < 999999 {
+		t.Fatalf("final-capture spike in 5,200-row 24h window was dropped! top tables=%+v", denseResp.Tables)
 	}
 }

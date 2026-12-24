@@ -31,12 +31,13 @@ func (r WorkloadTableRef) Key() string {
 // WorkloadASTAttribution holds deterministic AST write-target vs read-only
 // table attribution for one SQL statement digest.
 type WorkloadASTAttribution struct {
-	OpType               string
-	WriteTargets         []WorkloadTableRef
-	ReadOnlyJoinedTables []WorkloadTableRef
-	ReadTables           []WorkloadTableRef
-	WriteTargetConfirmed bool
-	Parsed               bool
+	OpType                   string
+	WriteTargets             []WorkloadTableRef
+	ModifyingCTEWriteTargets []WorkloadTableRef
+	ReadOnlyJoinedTables     []WorkloadTableRef
+	ReadTables               []WorkloadTableRef
+	WriteTargetConfirmed     bool
+	Parsed                   bool
 }
 
 var (
@@ -48,10 +49,35 @@ var (
 	reLeadingCommentStrip        = regexp.MustCompile(`(?s)/\*.*?\*/`)
 )
 
+// IsWorkloadSystemSchemaForEngine reports whether schemaName is an
+// engine-internal system schema for engine that must be excluded from business
+// workload attribution. Evaluated strictly against AST-resolved schema
+// qualifiers (not table aliases such as `SELECT sys.id FROM systems AS sys`).
+func IsWorkloadSystemSchemaForEngine(engine, schemaName string) bool {
+	s := strings.ToLower(strings.TrimSpace(schemaName))
+	if s == "" {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(engine)) {
+	case model.DBDiagEnginePostgreSQL:
+		if s == "pg_catalog" || s == "information_schema" || s == "pg_toast" {
+			return true
+		}
+		return strings.HasPrefix(s, "pg_toast") || strings.HasPrefix(s, "pg_temp")
+	case model.DBDiagEngineMySQL, model.DBDiagEngineTiDB:
+		switch s {
+		case "mysql", "information_schema", "performance_schema", "sys", "metrics_schema":
+			return true
+		}
+		return false
+	default:
+		return IsWorkloadSystemSchema(schemaName)
+	}
+}
+
 // IsWorkloadSystemSchema reports whether schemaName is an engine-internal
-// system schema that must be excluded from business workload attribution.
-// This check is evaluated strictly against AST-resolved schema qualifiers (not
-// table aliases such as `SELECT sys.id FROM systems AS sys`).
+// system schema in any supported engine family. Prefer
+// IsWorkloadSystemSchemaForEngine whenever the engine is known.
 func IsWorkloadSystemSchema(schemaName string) bool {
 	s := strings.ToLower(strings.TrimSpace(schemaName))
 	if s == "" {
@@ -362,7 +388,7 @@ func normalizeDigestForAST(engine, raw string) string {
 func AnalyzeSQLWorkloadAST(engine, digestSQL, defaultSchema string) WorkloadASTAttribution {
 	eng := strings.ToLower(strings.TrimSpace(engine))
 	defSchema := strings.TrimSpace(defaultSchema)
-	if IsWorkloadSystemSchema(defSchema) {
+	if IsWorkloadSystemSchemaForEngine(eng, defSchema) {
 		defSchema = ""
 	}
 	normalized := normalizeDigestForAST(eng, digestSQL)
@@ -373,7 +399,7 @@ func AnalyzeSQLWorkloadAST(engine, digestSQL, defaultSchema string) WorkloadASTA
 	case model.DBDiagEnginePostgreSQL:
 		return analyzePGWorkloadAST(normalized, defSchema)
 	case model.DBDiagEngineMySQL, model.DBDiagEngineTiDB:
-		return analyzeMySQLWorkloadAST(normalized, defSchema)
+		return analyzeMySQLWorkloadAST(eng, normalized, defSchema)
 	default:
 		return WorkloadASTAttribution{}
 	}
@@ -392,7 +418,7 @@ func getWorkloadMySQLParser() (*sqlparser.Parser, error) {
 	return workloadMySQLParser, workloadMySQLParserErr
 }
 
-func analyzeMySQLWorkloadAST(normalizedSQL, defaultSchema string) WorkloadASTAttribution {
+func analyzeMySQLWorkloadAST(engine, normalizedSQL, defaultSchema string) WorkloadASTAttribution {
 	parser, err := getWorkloadMySQLParser()
 	if err != nil || parser == nil {
 		return WorkloadASTAttribution{}
@@ -408,14 +434,14 @@ func analyzeMySQLWorkloadAST(normalizedSQL, defaultSchema string) WorkloadASTAtt
 	switch s := stmt.(type) {
 	case *sqlparser.Update:
 		out.OpType = model.DBWorkloadOpUpdate
-		w, r, confirmed := extractMySQLUpdateTargets(s, defaultSchema)
+		w, r, confirmed := extractMySQLUpdateTargets(engine, s, defaultSchema)
 		writeRaw = w
 		readRaw = r
 		out.WriteTargetConfirmed = confirmed && len(w) > 0
 
 	case *sqlparser.Delete:
 		out.OpType = model.DBWorkloadOpDelete
-		w, r, confirmed := extractMySQLDeleteTargets(s, defaultSchema)
+		w, r, confirmed := extractMySQLDeleteTargets(engine, s, defaultSchema)
 		writeRaw = w
 		readRaw = r
 		out.WriteTargetConfirmed = confirmed && len(w) > 0
@@ -425,27 +451,27 @@ func analyzeMySQLWorkloadAST(normalizedSQL, defaultSchema string) WorkloadASTAtt
 		out.OpType = model.DBWorkloadOpInsert
 		if s.Table != nil {
 			if tn, ok := s.Table.Expr.(sqlparser.TableName); ok {
-				if ref, ok := resolveMySQLTableRef(tn, defaultSchema, nil); ok {
+				if ref, ok := resolveMySQLTableRef(engine, tn, defaultSchema, nil); ok {
 					writeRaw = append(writeRaw, ref)
 				}
 			}
 		}
 		if ts, ok := s.Rows.(sqlparser.TableStatement); ok {
-			readRaw = append(readRaw, extractMySQLTableStatementReads(ts, defaultSchema, nil)...)
+			readRaw = append(readRaw, extractMySQLTableStatementReads(engine, ts, defaultSchema, nil)...)
 		} else {
-			readRaw = append(readRaw, extractMySQLSubqueryReads(s.Rows, defaultSchema, nil)...)
+			readRaw = append(readRaw, extractMySQLSubqueryReads(engine, s.Rows, defaultSchema, nil)...)
 		}
-		readRaw = append(readRaw, extractMySQLSubqueryReads(s.OnDup, defaultSchema, nil)...)
+		readRaw = append(readRaw, extractMySQLSubqueryReads(engine, s.OnDup, defaultSchema, nil)...)
 		out.WriteTargetConfirmed = len(writeRaw) > 0
 
 	case *sqlparser.Select:
 		out.OpType = model.DBWorkloadOpSelect
-		out.ReadTables = dedupWorkloadTableRefs(extractMySQLTableStatementReads(s, defaultSchema, nil))
+		out.ReadTables = dedupWorkloadTableRefs(extractMySQLTableStatementReads(engine, s, defaultSchema, nil))
 		return out
 
 	case *sqlparser.Union:
 		out.OpType = model.DBWorkloadOpSelect
-		out.ReadTables = dedupWorkloadTableRefs(extractMySQLTableStatementReads(s, defaultSchema, nil))
+		out.ReadTables = dedupWorkloadTableRefs(extractMySQLTableStatementReads(engine, s, defaultSchema, nil))
 		return out
 
 	default:
@@ -456,11 +482,11 @@ func analyzeMySQLWorkloadAST(normalizedSQL, defaultSchema string) WorkloadASTAtt
 	out.WriteTargets = dedupWorkloadTableRefs(writeRaw)
 	writeSet := make(map[string]struct{}, len(out.WriteTargets))
 	for _, w := range out.WriteTargets {
-		writeSet[strings.ToLower(w.Key())] = struct{}{}
+		writeSet[w.Key()] = struct{}{}
 	}
 	filteredReadOnly := make([]WorkloadTableRef, 0, len(readRaw))
 	for _, r := range dedupWorkloadTableRefs(readRaw) {
-		if _, isWrite := writeSet[strings.ToLower(r.Key())]; isWrite {
+		if _, isWrite := writeSet[r.Key()]; isWrite {
 			continue
 		}
 		filteredReadOnly = append(filteredReadOnly, r)
@@ -475,7 +501,7 @@ type mysqlTableEntry struct {
 	ref WorkloadTableRef
 }
 
-func extractMySQLUpdateTargets(u *sqlparser.Update, defaultSchema string) ([]WorkloadTableRef, []WorkloadTableRef, bool) {
+func extractMySQLUpdateTargets(engine string, u *sqlparser.Update, defaultSchema string) ([]WorkloadTableRef, []WorkloadTableRef, bool) {
 	if u == nil {
 		return nil, nil, false
 	}
@@ -490,7 +516,7 @@ func extractMySQLUpdateTargets(u *sqlparser.Update, defaultSchema string) ([]Wor
 				continue
 			}
 			if cte.Subquery != nil {
-				reads = append(reads, extractMySQLTableStatementReads(cte.Subquery, defaultSchema, ctes)...)
+				reads = append(reads, extractMySQLTableStatementReads(engine, cte.Subquery, defaultSchema, ctes)...)
 			}
 			if name := strings.ToLower(strings.TrimSpace(cte.ID.String())); name != "" {
 				ctes[name] = true
@@ -498,11 +524,11 @@ func extractMySQLUpdateTargets(u *sqlparser.Update, defaultSchema string) ([]Wor
 		}
 	}
 
-	entries, extraReads := collectMySQLTableExprEntries(u.TableExprs, defaultSchema, ctes)
+	entries, extraReads := collectMySQLTableExprEntries(engine, u.TableExprs, defaultSchema, ctes)
 	reads = append(reads, extraReads...)
-	reads = append(reads, extractMySQLSubqueryReads(u.Exprs, defaultSchema, ctes)...)
-	reads = append(reads, extractMySQLSubqueryReads(u.Where, defaultSchema, ctes)...)
-	reads = append(reads, extractMySQLSubqueryReads(u.OrderBy, defaultSchema, ctes)...)
+	reads = append(reads, extractMySQLSubqueryReads(engine, u.Exprs, defaultSchema, ctes)...)
+	reads = append(reads, extractMySQLSubqueryReads(engine, u.Where, defaultSchema, ctes)...)
+	reads = append(reads, extractMySQLSubqueryReads(engine, u.OrderBy, defaultSchema, ctes)...)
 
 	if len(entries) == 0 {
 		return nil, reads, false
@@ -528,26 +554,29 @@ func extractMySQLUpdateTargets(u *sqlparser.Update, defaultSchema string) ([]Wor
 	}
 
 	var writes []WorkloadTableRef
+	var unmatched []WorkloadTableRef
 	for _, e := range entries {
 		if workloadMySQLAliasedMatches(e.ate, e.tn, mutatedKeys) {
 			writes = append(writes, e.ref)
 		} else {
-			reads = append(reads, e.ref)
+			unmatched = append(unmatched, e.ref)
 		}
 	}
-	if len(writes) > 0 {
-		return writes, reads, !hasUnqualified
+	// When a joined UPDATE contains unqualified SET assignments, column
+	// ownership cannot be uniquely resolved without schema metadata. Never
+	// guess the leftmost table and never label unresolved joined tables as
+	// read-only.
+	if hasUnqualified {
+		if len(writes) == 0 {
+			return nil, reads, false
+		}
+		return writes, reads, false
 	}
-	// Fallback when multi-table UPDATE uses exclusively unqualified SET columns:
-	// conservatively treat the leftmost table as unconfirmed write target.
-	writes = append(writes, entries[0].ref)
-	for _, e := range entries[1:] {
-		reads = append(reads, e.ref)
-	}
-	return writes, reads, false
+	reads = append(reads, unmatched...)
+	return writes, reads, len(writes) > 0
 }
 
-func extractMySQLDeleteTargets(d *sqlparser.Delete, defaultSchema string) ([]WorkloadTableRef, []WorkloadTableRef, bool) {
+func extractMySQLDeleteTargets(engine string, d *sqlparser.Delete, defaultSchema string) ([]WorkloadTableRef, []WorkloadTableRef, bool) {
 	if d == nil {
 		return nil, nil, false
 	}
@@ -562,7 +591,7 @@ func extractMySQLDeleteTargets(d *sqlparser.Delete, defaultSchema string) ([]Wor
 				continue
 			}
 			if cte.Subquery != nil {
-				reads = append(reads, extractMySQLTableStatementReads(cte.Subquery, defaultSchema, ctes)...)
+				reads = append(reads, extractMySQLTableStatementReads(engine, cte.Subquery, defaultSchema, ctes)...)
 			}
 			if name := strings.ToLower(strings.TrimSpace(cte.ID.String())); name != "" {
 				ctes[name] = true
@@ -570,10 +599,10 @@ func extractMySQLDeleteTargets(d *sqlparser.Delete, defaultSchema string) ([]Wor
 		}
 	}
 
-	entries, extraReads := collectMySQLTableExprEntries(d.TableExprs, defaultSchema, ctes)
+	entries, extraReads := collectMySQLTableExprEntries(engine, d.TableExprs, defaultSchema, ctes)
 	reads = append(reads, extraReads...)
-	reads = append(reads, extractMySQLSubqueryReads(d.Where, defaultSchema, ctes)...)
-	reads = append(reads, extractMySQLSubqueryReads(d.OrderBy, defaultSchema, ctes)...)
+	reads = append(reads, extractMySQLSubqueryReads(engine, d.Where, defaultSchema, ctes)...)
+	reads = append(reads, extractMySQLSubqueryReads(engine, d.OrderBy, defaultSchema, ctes)...)
 
 	if len(entries) == 0 {
 		return nil, reads, false
@@ -606,18 +635,18 @@ func extractMySQLDeleteTargets(d *sqlparser.Delete, defaultSchema string) ([]Wor
 	return writes, reads, len(writes) > 0
 }
 
-func collectMySQLTableExprEntries(exprs sqlparser.TableExprs, defaultSchema string, ctes map[string]bool) ([]mysqlTableEntry, []WorkloadTableRef) {
+func collectMySQLTableExprEntries(engine string, exprs sqlparser.TableExprs, defaultSchema string, ctes map[string]bool) ([]mysqlTableEntry, []WorkloadTableRef) {
 	var entries []mysqlTableEntry
 	var extraReads []WorkloadTableRef
 	for _, te := range exprs {
-		e, r := collectMySQLTableExprEntry(te, defaultSchema, ctes)
+		e, r := collectMySQLTableExprEntry(engine, te, defaultSchema, ctes)
 		entries = append(entries, e...)
 		extraReads = append(extraReads, r...)
 	}
 	return entries, extraReads
 }
 
-func collectMySQLTableExprEntry(te sqlparser.TableExpr, defaultSchema string, ctes map[string]bool) ([]mysqlTableEntry, []WorkloadTableRef) {
+func collectMySQLTableExprEntry(engine string, te sqlparser.TableExpr, defaultSchema string, ctes map[string]bool) ([]mysqlTableEntry, []WorkloadTableRef) {
 	if te == nil {
 		return nil, nil
 	}
@@ -625,29 +654,29 @@ func collectMySQLTableExprEntry(te sqlparser.TableExpr, defaultSchema string, ct
 	case *sqlparser.AliasedTableExpr:
 		switch inner := n.Expr.(type) {
 		case sqlparser.TableName:
-			if ref, ok := resolveMySQLTableRef(inner, defaultSchema, ctes); ok {
+			if ref, ok := resolveMySQLTableRef(engine, inner, defaultSchema, ctes); ok {
 				return []mysqlTableEntry{{ate: n, tn: inner, ref: ref}}, nil
 			}
 			return nil, nil
 		case *sqlparser.DerivedTable:
-			return nil, extractMySQLTableStatementReads(inner.Select, defaultSchema, ctes)
+			return nil, extractMySQLTableStatementReads(engine, inner.Select, defaultSchema, ctes)
 		}
 	case *sqlparser.JoinTableExpr:
-		le, lr := collectMySQLTableExprEntry(n.LeftExpr, defaultSchema, ctes)
-		re, rr := collectMySQLTableExprEntry(n.RightExpr, defaultSchema, ctes)
+		le, lr := collectMySQLTableExprEntry(engine, n.LeftExpr, defaultSchema, ctes)
+		re, rr := collectMySQLTableExprEntry(engine, n.RightExpr, defaultSchema, ctes)
 		entries := append(le, re...)
 		reads := append(lr, rr...)
 		if n.Condition != nil {
-			reads = append(reads, extractMySQLSubqueryReads(n.Condition.On, defaultSchema, ctes)...)
+			reads = append(reads, extractMySQLSubqueryReads(engine, n.Condition.On, defaultSchema, ctes)...)
 		}
 		return entries, reads
 	case *sqlparser.ParenTableExpr:
-		return collectMySQLTableExprEntries(n.Exprs, defaultSchema, ctes)
+		return collectMySQLTableExprEntries(engine, n.Exprs, defaultSchema, ctes)
 	}
 	return nil, nil
 }
 
-func extractMySQLTableStatementReads(ts sqlparser.TableStatement, defaultSchema string, parentCTEs map[string]bool) []WorkloadTableRef {
+func extractMySQLTableStatementReads(engine string, ts sqlparser.TableStatement, defaultSchema string, parentCTEs map[string]bool) []WorkloadTableRef {
 	if ts == nil {
 		return nil
 	}
@@ -664,22 +693,22 @@ func extractMySQLTableStatementReads(ts sqlparser.TableStatement, defaultSchema 
 					continue
 				}
 				if cte.Subquery != nil {
-					reads = append(reads, extractMySQLTableStatementReads(cte.Subquery, defaultSchema, ctes)...)
+					reads = append(reads, extractMySQLTableStatementReads(engine, cte.Subquery, defaultSchema, ctes)...)
 				}
 				if name := strings.ToLower(strings.TrimSpace(cte.ID.String())); name != "" {
 					ctes[name] = true
 				}
 			}
 		}
-		entries, extra := collectMySQLTableExprEntries(s.From, defaultSchema, ctes)
+		entries, extra := collectMySQLTableExprEntries(engine, s.From, defaultSchema, ctes)
 		for _, e := range entries {
 			reads = append(reads, e.ref)
 		}
 		reads = append(reads, extra...)
-		reads = append(reads, extractMySQLSubqueryReads(s.SelectExprs, defaultSchema, ctes)...)
-		reads = append(reads, extractMySQLSubqueryReads(s.Where, defaultSchema, ctes)...)
-		reads = append(reads, extractMySQLSubqueryReads(s.Having, defaultSchema, ctes)...)
-		reads = append(reads, extractMySQLSubqueryReads(s.OrderBy, defaultSchema, ctes)...)
+		reads = append(reads, extractMySQLSubqueryReads(engine, s.SelectExprs, defaultSchema, ctes)...)
+		reads = append(reads, extractMySQLSubqueryReads(engine, s.Where, defaultSchema, ctes)...)
+		reads = append(reads, extractMySQLSubqueryReads(engine, s.Having, defaultSchema, ctes)...)
+		reads = append(reads, extractMySQLSubqueryReads(engine, s.OrderBy, defaultSchema, ctes)...)
 		return reads
 	case *sqlparser.Union:
 		var reads []WorkloadTableRef
@@ -693,22 +722,22 @@ func extractMySQLTableStatementReads(ts sqlparser.TableStatement, defaultSchema 
 					continue
 				}
 				if cte.Subquery != nil {
-					reads = append(reads, extractMySQLTableStatementReads(cte.Subquery, defaultSchema, ctes)...)
+					reads = append(reads, extractMySQLTableStatementReads(engine, cte.Subquery, defaultSchema, ctes)...)
 				}
 				if name := strings.ToLower(strings.TrimSpace(cte.ID.String())); name != "" {
 					ctes[name] = true
 				}
 			}
 		}
-		reads = append(reads, extractMySQLTableStatementReads(s.Left, defaultSchema, ctes)...)
-		reads = append(reads, extractMySQLTableStatementReads(s.Right, defaultSchema, ctes)...)
-		reads = append(reads, extractMySQLSubqueryReads(s.OrderBy, defaultSchema, ctes)...)
+		reads = append(reads, extractMySQLTableStatementReads(engine, s.Left, defaultSchema, ctes)...)
+		reads = append(reads, extractMySQLTableStatementReads(engine, s.Right, defaultSchema, ctes)...)
+		reads = append(reads, extractMySQLSubqueryReads(engine, s.OrderBy, defaultSchema, ctes)...)
 		return reads
 	}
 	return nil
 }
 
-func extractMySQLSubqueryReads(node sqlparser.SQLNode, defaultSchema string, ctes map[string]bool) []WorkloadTableRef {
+func extractMySQLSubqueryReads(engine string, node sqlparser.SQLNode, defaultSchema string, ctes map[string]bool) []WorkloadTableRef {
 	if node == nil {
 		return nil
 	}
@@ -717,12 +746,12 @@ func extractMySQLSubqueryReads(node sqlparser.SQLNode, defaultSchema string, cte
 		switch sub := n.(type) {
 		case *sqlparser.Subquery:
 			if sub.Select != nil {
-				reads = append(reads, extractMySQLTableStatementReads(sub.Select, defaultSchema, ctes)...)
+				reads = append(reads, extractMySQLTableStatementReads(engine, sub.Select, defaultSchema, ctes)...)
 			}
 			return false, nil
 		case *sqlparser.DerivedTable:
 			if sub.Select != nil {
-				reads = append(reads, extractMySQLTableStatementReads(sub.Select, defaultSchema, ctes)...)
+				reads = append(reads, extractMySQLTableStatementReads(engine, sub.Select, defaultSchema, ctes)...)
 			}
 			return false, nil
 		}
@@ -753,7 +782,7 @@ func cloneWorkloadCTESet(parent map[string]bool) map[string]bool {
 	return next
 }
 
-func resolveMySQLTableRef(tn sqlparser.TableName, defaultSchema string, ctes map[string]bool) (WorkloadTableRef, bool) {
+func resolveMySQLTableRef(engine string, tn sqlparser.TableName, defaultSchema string, ctes map[string]bool) (WorkloadTableRef, bool) {
 	name := strings.TrimSpace(tn.Name.String())
 	if name == "" || strings.EqualFold(name, "dual") {
 		return WorkloadTableRef{}, false
@@ -763,12 +792,12 @@ func resolveMySQLTableRef(tn sqlparser.TableName, defaultSchema string, ctes map
 		return WorkloadTableRef{}, false
 	}
 	if qual != "" {
-		if IsWorkloadSystemSchema(qual) {
+		if IsWorkloadSystemSchemaForEngine(engine, qual) {
 			return WorkloadTableRef{}, false
 		}
 		return WorkloadTableRef{DatabaseName: qual, TableName: name}, true
 	}
-	if IsWorkloadSystemSchema(defaultSchema) {
+	if IsWorkloadSystemSchemaForEngine(engine, defaultSchema) {
 		return WorkloadTableRef{}, false
 	}
 	return WorkloadTableRef{DatabaseName: defaultSchema, TableName: name}, true
@@ -821,66 +850,99 @@ func analyzePGWorkloadAST(normalizedSQL, defaultSchema string) WorkloadASTAttrib
 	}
 
 	out := WorkloadASTAttribution{Parsed: true}
-	var writeRaw, readRaw []WorkloadTableRef
+	var writeRaw, modWriteRaw, readRaw []WorkloadTableRef
 
 	switch n := raw.Node.(type) {
 	case *pg.Node_UpdateStmt:
 		out.OpType = model.DBWorkloadOpUpdate
 		u := n.UpdateStmt
-		withReads, ctes := collectPGWorkloadWith(u.GetWithClause(), defaultSchema, nil)
+		withReads, withModWrites, ctes := collectPGWorkloadWith(u.GetWithClause(), defaultSchema, nil)
 		readRaw = append(readRaw, withReads...)
+		modWriteRaw = append(modWriteRaw, withModWrites...)
 		if ref, ok := resolvePGRangeVar(u.GetRelation(), defaultSchema, ctes); ok {
 			writeRaw = append(writeRaw, ref)
 		}
 		for _, f := range u.GetFromClause() {
-			readRaw = append(readRaw, collectPGWorkloadFromItem(f, defaultSchema, ctes)...)
+			r, mw := collectPGWorkloadFromItem(f, defaultSchema, ctes)
+			readRaw = append(readRaw, r...)
+			modWriteRaw = append(modWriteRaw, mw...)
 		}
-		readRaw = append(readRaw, collectPGWorkloadSublinks(u.GetWhereClause(), defaultSchema, ctes)...)
+		r, mw := collectPGWorkloadSublinks(u.GetWhereClause(), defaultSchema, ctes)
+		readRaw = append(readRaw, r...)
+		modWriteRaw = append(modWriteRaw, mw...)
 		for _, target := range u.GetTargetList() {
-			readRaw = append(readRaw, collectPGWorkloadSublinks(target, defaultSchema, ctes)...)
+			tr, tmw := collectPGWorkloadSublinks(target, defaultSchema, ctes)
+			readRaw = append(readRaw, tr...)
+			modWriteRaw = append(modWriteRaw, tmw...)
 		}
 		out.WriteTargetConfirmed = len(writeRaw) > 0
 
 	case *pg.Node_DeleteStmt:
 		out.OpType = model.DBWorkloadOpDelete
 		d := n.DeleteStmt
-		withReads, ctes := collectPGWorkloadWith(d.GetWithClause(), defaultSchema, nil)
+		withReads, withModWrites, ctes := collectPGWorkloadWith(d.GetWithClause(), defaultSchema, nil)
 		readRaw = append(readRaw, withReads...)
+		modWriteRaw = append(modWriteRaw, withModWrites...)
 		if ref, ok := resolvePGRangeVar(d.GetRelation(), defaultSchema, ctes); ok {
 			writeRaw = append(writeRaw, ref)
 		}
 		for _, f := range d.GetUsingClause() {
-			readRaw = append(readRaw, collectPGWorkloadFromItem(f, defaultSchema, ctes)...)
+			r, mw := collectPGWorkloadFromItem(f, defaultSchema, ctes)
+			readRaw = append(readRaw, r...)
+			modWriteRaw = append(modWriteRaw, mw...)
 		}
-		readRaw = append(readRaw, collectPGWorkloadSublinks(d.GetWhereClause(), defaultSchema, ctes)...)
+		r, mw := collectPGWorkloadSublinks(d.GetWhereClause(), defaultSchema, ctes)
+		readRaw = append(readRaw, r...)
+		modWriteRaw = append(modWriteRaw, mw...)
 		out.WriteTargetConfirmed = len(writeRaw) > 0
 
 	case *pg.Node_InsertStmt:
 		out.OpType = model.DBWorkloadOpInsert
 		ins := n.InsertStmt
-		withReads, ctes := collectPGWorkloadWith(ins.GetWithClause(), defaultSchema, nil)
+		withReads, withModWrites, ctes := collectPGWorkloadWith(ins.GetWithClause(), defaultSchema, nil)
 		readRaw = append(readRaw, withReads...)
+		modWriteRaw = append(modWriteRaw, withModWrites...)
 		if ref, ok := resolvePGRangeVar(ins.GetRelation(), defaultSchema, ctes); ok {
 			writeRaw = append(writeRaw, ref)
 		}
-		readRaw = append(readRaw, collectPGWorkloadNodeReads(ins.GetSelectStmt(), defaultSchema, ctes)...)
+		r, mw := collectPGWorkloadNodeRefs(ins.GetSelectStmt(), defaultSchema, ctes)
+		readRaw = append(readRaw, r...)
+		modWriteRaw = append(modWriteRaw, mw...)
 		out.WriteTargetConfirmed = len(writeRaw) > 0
 
 	case *pg.Node_MergeStmt:
 		out.OpType = model.DBWorkloadOpUpdate
 		m := n.MergeStmt
-		withReads, ctes := collectPGWorkloadWith(m.GetWithClause(), defaultSchema, nil)
+		withReads, withModWrites, ctes := collectPGWorkloadWith(m.GetWithClause(), defaultSchema, nil)
 		readRaw = append(readRaw, withReads...)
+		modWriteRaw = append(modWriteRaw, withModWrites...)
 		if ref, ok := resolvePGRangeVar(m.GetRelation(), defaultSchema, ctes); ok {
 			writeRaw = append(writeRaw, ref)
 		}
-		readRaw = append(readRaw, collectPGWorkloadFromItem(m.GetSourceRelation(), defaultSchema, ctes)...)
-		readRaw = append(readRaw, collectPGWorkloadSublinks(m.GetJoinCondition(), defaultSchema, ctes)...)
+		r, mw := collectPGWorkloadFromItem(m.GetSourceRelation(), defaultSchema, ctes)
+		readRaw = append(readRaw, r...)
+		modWriteRaw = append(modWriteRaw, mw...)
+		jr, jmw := collectPGWorkloadSublinks(m.GetJoinCondition(), defaultSchema, ctes)
+		readRaw = append(readRaw, jr...)
+		modWriteRaw = append(modWriteRaw, jmw...)
 		out.WriteTargetConfirmed = len(writeRaw) > 0
 
 	case *pg.Node_SelectStmt:
 		out.OpType = model.DBWorkloadOpSelect
-		out.ReadTables = dedupWorkloadTableRefs(collectPGWorkloadNodeReads(raw, defaultSchema, nil))
+		r, mw := collectPGWorkloadNodeRefs(raw, defaultSchema, nil)
+		out.ModifyingCTEWriteTargets = dedupWorkloadTableRefs(mw)
+		modSet := make(map[string]struct{}, len(out.ModifyingCTEWriteTargets))
+		for _, w := range out.ModifyingCTEWriteTargets {
+			modSet[w.Key()] = struct{}{}
+		}
+		filteredReads := make([]WorkloadTableRef, 0, len(r))
+		for _, ref := range dedupWorkloadTableRefs(r) {
+			if _, isModWrite := modSet[ref.Key()]; isModWrite {
+				continue
+			}
+			filteredReads = append(filteredReads, ref)
+		}
+		out.ReadTables = filteredReads
 		return out
 
 	default:
@@ -888,13 +950,17 @@ func analyzePGWorkloadAST(normalizedSQL, defaultSchema string) WorkloadASTAttrib
 	}
 
 	out.WriteTargets = dedupWorkloadTableRefs(writeRaw)
-	writeSet := make(map[string]struct{}, len(out.WriteTargets))
+	out.ModifyingCTEWriteTargets = dedupWorkloadTableRefs(modWriteRaw)
+	writeSet := make(map[string]struct{}, len(out.WriteTargets)+len(out.ModifyingCTEWriteTargets))
 	for _, w := range out.WriteTargets {
-		writeSet[strings.ToLower(w.Key())] = struct{}{}
+		writeSet[w.Key()] = struct{}{}
+	}
+	for _, w := range out.ModifyingCTEWriteTargets {
+		writeSet[w.Key()] = struct{}{}
 	}
 	filtered := make([]WorkloadTableRef, 0, len(readRaw))
 	for _, r := range dedupWorkloadTableRefs(readRaw) {
-		if _, isWrite := writeSet[strings.ToLower(r.Key())]; isWrite {
+		if _, isWrite := writeSet[r.Key()]; isWrite {
 			continue
 		}
 		filtered = append(filtered, r)
@@ -903,34 +969,36 @@ func analyzePGWorkloadAST(normalizedSQL, defaultSchema string) WorkloadASTAttrib
 	return out
 }
 
-func collectPGWorkloadWith(wc *pg.WithClause, defaultSchema string, parentCTEs map[string]bool) ([]WorkloadTableRef, map[string]bool) {
+func collectPGWorkloadWith(wc *pg.WithClause, defaultSchema string, parentCTEs map[string]bool) ([]WorkloadTableRef, []WorkloadTableRef, map[string]bool) {
 	if wc == nil {
-		return nil, parentCTEs
+		return nil, nil, parentCTEs
 	}
 	ctes := cloneWorkloadCTESet(parentCTEs)
 	if wc.GetRecursive() {
 		for _, n := range wc.GetCtes() {
 			if cte := n.GetCommonTableExpr(); cte != nil {
-				if name := strings.ToLower(strings.TrimSpace(cte.GetCtename())); name != "" {
+				if name := strings.TrimSpace(cte.GetCtename()); name != "" {
 					ctes[name] = true
 				}
 			}
 		}
 	}
-	var reads []WorkloadTableRef
+	var reads, modWrites []WorkloadTableRef
 	for _, n := range wc.GetCtes() {
 		cte := n.GetCommonTableExpr()
 		if cte == nil {
 			continue
 		}
 		if cte.GetCtequery() != nil {
-			reads = append(reads, collectPGWorkloadNodeReads(cte.GetCtequery(), defaultSchema, ctes)...)
+			r, mw := collectPGWorkloadNodeRefs(cte.GetCtequery(), defaultSchema, ctes)
+			reads = append(reads, r...)
+			modWrites = append(modWrites, mw...)
 		}
-		if name := strings.ToLower(strings.TrimSpace(cte.GetCtename())); name != "" {
+		if name := strings.TrimSpace(cte.GetCtename()); name != "" {
 			ctes[name] = true
 		}
 	}
-	return reads, ctes
+	return reads, modWrites, ctes
 }
 
 func resolvePGRangeVar(rv *pg.RangeVar, defaultSchema string, ctes map[string]bool) (WorkloadTableRef, bool) {
@@ -942,116 +1010,160 @@ func resolvePGRangeVar(rv *pg.RangeVar, defaultSchema string, ctes map[string]bo
 		return WorkloadTableRef{}, false
 	}
 	schema := strings.TrimSpace(rv.GetSchemaname())
-	if schema == "" && ctes != nil && ctes[strings.ToLower(name)] {
+	if schema == "" && ctes != nil && ctes[name] {
 		return WorkloadTableRef{}, false
 	}
 	if schema != "" {
-		if IsWorkloadSystemSchema(schema) {
+		if IsWorkloadSystemSchemaForEngine(model.DBDiagEnginePostgreSQL, schema) {
 			return WorkloadTableRef{}, false
 		}
 		return WorkloadTableRef{DatabaseName: schema, TableName: name}, true
 	}
-	if IsWorkloadSystemSchema(defaultSchema) {
+	if IsWorkloadSystemSchemaForEngine(model.DBDiagEnginePostgreSQL, defaultSchema) {
 		return WorkloadTableRef{}, false
 	}
 	return WorkloadTableRef{DatabaseName: defaultSchema, TableName: name}, true
 }
 
-func collectPGWorkloadNodeReads(node *pg.Node, defaultSchema string, parentCTEs map[string]bool) []WorkloadTableRef {
+func collectPGWorkloadNodeRefs(node *pg.Node, defaultSchema string, parentCTEs map[string]bool) ([]WorkloadTableRef, []WorkloadTableRef) {
 	if node == nil {
-		return nil
+		return nil, nil
 	}
 	switch n := node.Node.(type) {
 	case *pg.Node_SelectStmt:
 		s := n.SelectStmt
-		reads, ctes := collectPGWorkloadWith(s.GetWithClause(), defaultSchema, parentCTEs)
+		reads, modWrites, ctes := collectPGWorkloadWith(s.GetWithClause(), defaultSchema, parentCTEs)
 		for _, f := range s.GetFromClause() {
-			reads = append(reads, collectPGWorkloadFromItem(f, defaultSchema, ctes)...)
+			r, mw := collectPGWorkloadFromItem(f, defaultSchema, ctes)
+			reads = append(reads, r...)
+			modWrites = append(modWrites, mw...)
 		}
 		for _, t := range s.GetTargetList() {
-			reads = append(reads, collectPGWorkloadSublinks(t, defaultSchema, ctes)...)
+			r, mw := collectPGWorkloadSublinks(t, defaultSchema, ctes)
+			reads = append(reads, r...)
+			modWrites = append(modWrites, mw...)
 		}
-		reads = append(reads, collectPGWorkloadSublinks(s.GetWhereClause(), defaultSchema, ctes)...)
-		reads = append(reads, collectPGWorkloadSublinks(s.GetHavingClause(), defaultSchema, ctes)...)
+		r, mw := collectPGWorkloadSublinks(s.GetWhereClause(), defaultSchema, ctes)
+		reads = append(reads, r...)
+		modWrites = append(modWrites, mw...)
+		hr, hmw := collectPGWorkloadSublinks(s.GetHavingClause(), defaultSchema, ctes)
+		reads = append(reads, hr...)
+		modWrites = append(modWrites, hmw...)
 		if s.GetLarg() != nil {
-			reads = append(reads, collectPGWorkloadNodeReads(&pg.Node{Node: &pg.Node_SelectStmt{SelectStmt: s.GetLarg()}}, defaultSchema, ctes)...)
+			lr, lmw := collectPGWorkloadNodeRefs(&pg.Node{Node: &pg.Node_SelectStmt{SelectStmt: s.GetLarg()}}, defaultSchema, ctes)
+			reads = append(reads, lr...)
+			modWrites = append(modWrites, lmw...)
 		}
 		if s.GetRarg() != nil {
-			reads = append(reads, collectPGWorkloadNodeReads(&pg.Node{Node: &pg.Node_SelectStmt{SelectStmt: s.GetRarg()}}, defaultSchema, ctes)...)
+			rr, rmw := collectPGWorkloadNodeRefs(&pg.Node{Node: &pg.Node_SelectStmt{SelectStmt: s.GetRarg()}}, defaultSchema, ctes)
+			reads = append(reads, rr...)
+			modWrites = append(modWrites, rmw...)
 		}
-		return reads
+		return reads, modWrites
 	case *pg.Node_UpdateStmt:
 		u := n.UpdateStmt
-		reads, ctes := collectPGWorkloadWith(u.GetWithClause(), defaultSchema, parentCTEs)
+		reads, modWrites, ctes := collectPGWorkloadWith(u.GetWithClause(), defaultSchema, parentCTEs)
 		if ref, ok := resolvePGRangeVar(u.GetRelation(), defaultSchema, ctes); ok {
-			reads = append(reads, ref)
+			modWrites = append(modWrites, ref)
 		}
 		for _, f := range u.GetFromClause() {
-			reads = append(reads, collectPGWorkloadFromItem(f, defaultSchema, ctes)...)
+			r, mw := collectPGWorkloadFromItem(f, defaultSchema, ctes)
+			reads = append(reads, r...)
+			modWrites = append(modWrites, mw...)
 		}
-		reads = append(reads, collectPGWorkloadSublinks(u.GetWhereClause(), defaultSchema, ctes)...)
-		return reads
+		r, mw := collectPGWorkloadSublinks(u.GetWhereClause(), defaultSchema, ctes)
+		reads = append(reads, r...)
+		modWrites = append(modWrites, mw...)
+		for _, target := range u.GetTargetList() {
+			tr, tmw := collectPGWorkloadSublinks(target, defaultSchema, ctes)
+			reads = append(reads, tr...)
+			modWrites = append(modWrites, tmw...)
+		}
+		return reads, modWrites
 	case *pg.Node_DeleteStmt:
 		d := n.DeleteStmt
-		reads, ctes := collectPGWorkloadWith(d.GetWithClause(), defaultSchema, parentCTEs)
+		reads, modWrites, ctes := collectPGWorkloadWith(d.GetWithClause(), defaultSchema, parentCTEs)
 		if ref, ok := resolvePGRangeVar(d.GetRelation(), defaultSchema, ctes); ok {
-			reads = append(reads, ref)
+			modWrites = append(modWrites, ref)
 		}
 		for _, f := range d.GetUsingClause() {
-			reads = append(reads, collectPGWorkloadFromItem(f, defaultSchema, ctes)...)
+			r, mw := collectPGWorkloadFromItem(f, defaultSchema, ctes)
+			reads = append(reads, r...)
+			modWrites = append(modWrites, mw...)
 		}
-		reads = append(reads, collectPGWorkloadSublinks(d.GetWhereClause(), defaultSchema, ctes)...)
-		return reads
+		r, mw := collectPGWorkloadSublinks(d.GetWhereClause(), defaultSchema, ctes)
+		reads = append(reads, r...)
+		modWrites = append(modWrites, mw...)
+		return reads, modWrites
 	case *pg.Node_InsertStmt:
 		ins := n.InsertStmt
-		reads, ctes := collectPGWorkloadWith(ins.GetWithClause(), defaultSchema, parentCTEs)
+		reads, modWrites, ctes := collectPGWorkloadWith(ins.GetWithClause(), defaultSchema, parentCTEs)
 		if ref, ok := resolvePGRangeVar(ins.GetRelation(), defaultSchema, ctes); ok {
-			reads = append(reads, ref)
+			modWrites = append(modWrites, ref)
 		}
-		reads = append(reads, collectPGWorkloadNodeReads(ins.GetSelectStmt(), defaultSchema, ctes)...)
-		return reads
+		r, mw := collectPGWorkloadNodeRefs(ins.GetSelectStmt(), defaultSchema, ctes)
+		reads = append(reads, r...)
+		modWrites = append(modWrites, mw...)
+		return reads, modWrites
+	case *pg.Node_MergeStmt:
+		m := n.MergeStmt
+		reads, modWrites, ctes := collectPGWorkloadWith(m.GetWithClause(), defaultSchema, parentCTEs)
+		if ref, ok := resolvePGRangeVar(m.GetRelation(), defaultSchema, ctes); ok {
+			modWrites = append(modWrites, ref)
+		}
+		r, mw := collectPGWorkloadFromItem(m.GetSourceRelation(), defaultSchema, ctes)
+		reads = append(reads, r...)
+		modWrites = append(modWrites, mw...)
+		jr, jmw := collectPGWorkloadSublinks(m.GetJoinCondition(), defaultSchema, ctes)
+		reads = append(reads, jr...)
+		modWrites = append(modWrites, jmw...)
+		return reads, modWrites
 	}
-	return nil
+	return nil, nil
 }
 
-func collectPGWorkloadFromItem(node *pg.Node, defaultSchema string, ctes map[string]bool) []WorkloadTableRef {
+func collectPGWorkloadFromItem(node *pg.Node, defaultSchema string, ctes map[string]bool) ([]WorkloadTableRef, []WorkloadTableRef) {
 	if node == nil {
-		return nil
+		return nil, nil
 	}
 	switch n := node.Node.(type) {
 	case *pg.Node_RangeVar:
 		if ref, ok := resolvePGRangeVar(n.RangeVar, defaultSchema, ctes); ok {
-			return []WorkloadTableRef{ref}
+			return []WorkloadTableRef{ref}, nil
 		}
 	case *pg.Node_JoinExpr:
-		reads := collectPGWorkloadFromItem(n.JoinExpr.GetLarg(), defaultSchema, ctes)
-		reads = append(reads, collectPGWorkloadFromItem(n.JoinExpr.GetRarg(), defaultSchema, ctes)...)
-		reads = append(reads, collectPGWorkloadSublinks(n.JoinExpr.GetQuals(), defaultSchema, ctes)...)
-		return reads
+		lr, lmw := collectPGWorkloadFromItem(n.JoinExpr.GetLarg(), defaultSchema, ctes)
+		rr, rmw := collectPGWorkloadFromItem(n.JoinExpr.GetRarg(), defaultSchema, ctes)
+		qr, qmw := collectPGWorkloadSublinks(n.JoinExpr.GetQuals(), defaultSchema, ctes)
+		return append(append(lr, rr...), qr...), append(append(lmw, rmw...), qmw...)
 	case *pg.Node_RangeSubselect:
-		return collectPGWorkloadNodeReads(n.RangeSubselect.GetSubquery(), defaultSchema, ctes)
+		return collectPGWorkloadNodeRefs(n.RangeSubselect.GetSubquery(), defaultSchema, ctes)
 	}
-	return nil
+	return nil, nil
 }
 
-func collectPGWorkloadSublinks(node *pg.Node, defaultSchema string, ctes map[string]bool) []WorkloadTableRef {
+func collectPGWorkloadSublinks(node *pg.Node, defaultSchema string, ctes map[string]bool) ([]WorkloadTableRef, []WorkloadTableRef) {
 	if node == nil {
-		return nil
+		return nil, nil
 	}
-	var reads []WorkloadTableRef
+	var reads, modWrites []WorkloadTableRef
 	walkWorkloadProtoStop(node.ProtoReflect(), func(m protoreflect.Message) bool {
 		if sl, ok := m.Interface().(*pg.SubLink); ok {
 			if sl.GetTestexpr() != nil {
-				reads = append(reads, collectPGWorkloadSublinks(sl.GetTestexpr(), defaultSchema, ctes)...)
+				r, mw := collectPGWorkloadSublinks(sl.GetTestexpr(), defaultSchema, ctes)
+				reads = append(reads, r...)
+				modWrites = append(modWrites, mw...)
 			}
 			if sl.GetSubselect() != nil {
-				reads = append(reads, collectPGWorkloadNodeReads(sl.GetSubselect(), defaultSchema, ctes)...)
+				r, mw := collectPGWorkloadNodeRefs(sl.GetSubselect(), defaultSchema, ctes)
+				reads = append(reads, r...)
+				modWrites = append(modWrites, mw...)
 			}
 			return false
 		}
 		return true
 	})
-	return reads
+	return reads, modWrites
 }
 
 func walkWorkloadProtoStop(m protoreflect.Message, fn func(protoreflect.Message) bool) {
@@ -1088,7 +1200,7 @@ func dedupWorkloadTableRefs(in []WorkloadTableRef) []WorkloadTableRef {
 		if strings.TrimSpace(ref.TableName) == "" {
 			continue
 		}
-		k := strings.ToLower(ref.Key())
+		k := ref.Key()
 		if _, dup := seen[k]; dup {
 			continue
 		}
@@ -1096,7 +1208,7 @@ func dedupWorkloadTableRefs(in []WorkloadTableRef) []WorkloadTableRef {
 		out = append(out, ref)
 	}
 	sort.Slice(out, func(i, j int) bool {
-		return strings.ToLower(out[i].Key()) < strings.ToLower(out[j].Key())
+		return out[i].Key() < out[j].Key()
 	})
 	return out
 }

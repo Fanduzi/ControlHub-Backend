@@ -40042,6 +40042,9 @@ components:
     DBWorkloadMarkerKind:
       type: string
       enum: [alert, incident, change, rollout, maintenance]
+    DBWorkloadObservedOp:
+      type: string
+      enum: [insert, update, delete, select]
     DBWorkloadBinlogIntegration:
       type: object
       additionalProperties: false
@@ -40097,9 +40100,13 @@ components:
         tableKey: {type: string}
         databaseName: {type: string}
         tableName: {type: string}
-        dominantOp: {type: string, enum: [insert, update, delete, select, write]}
+        dominantOp:
+          $ref: "#/components/schemas/DBWorkloadObservedOp"
         totalValue: {type: number}
-        surgeRatio: {type: number}
+        surgeRatio:
+          oneOf:
+            - type: number
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
         points:
           type: array
           items:
@@ -40155,7 +40162,8 @@ components:
       properties:
         digest: {type: string}
         digestText: {type: string, maxLength: 512}
-        opType: {type: string, enum: [insert, update, delete, select, write]}
+        opType:
+          $ref: "#/components/schemas/DBWorkloadObservedOp"
         stmtCount: {type: integer, format: int64, minimum: 0}
         rowsAffected: {type: integer, format: int64, minimum: 0}
         totalLatencyMs: {type: number}
@@ -40184,13 +40192,17 @@ components:
         tableKey: {type: string}
         databaseName: {type: string}
         tableName: {type: string}
-        dominantOp: {type: string, enum: [insert, update, delete, select, write]}
+        dominantOp:
+          $ref: "#/components/schemas/DBWorkloadObservedOp"
         rowsAffected: {type: integer, format: int64, minimum: 0}
         qps: {type: number}
         totalLatencyMs: {type: number}
         rowsExamined: {type: integer, format: int64, minimum: 0}
         writeSharePct: {type: number}
-        surgeRatio: {type: number}
+        surgeRatio:
+          oneOf:
+            - type: number
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
         attributionSource:
           $ref: "#/components/schemas/DBWorkloadAttributionSource"
         topDigests:
@@ -40213,10 +40225,14 @@ components:
         tableKey: {type: string}
         databaseName: {type: string}
         tableName: {type: string}
-        dominantOp: {type: string, enum: [insert, update, delete, select, write]}
+        dominantOp:
+          $ref: "#/components/schemas/DBWorkloadObservedOp"
         rowsAffected: {type: integer, format: int64, minimum: 0}
         writeSharePct: {type: number}
-        surgeRatio: {type: number}
+        surgeRatio:
+          oneOf:
+            - type: number
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
         reason: {type: string}
     DBWorkloadAttributionResponse:
       type: object
@@ -40261,6 +40277,7 @@ components:
             - $ref: "#/components/schemas/QueryAccessNullableValue"
         wholeInstanceRedacted: {type: boolean}
         counterResetDetected: {type: boolean}
+        truncated: {type: boolean}
         sampleCount: {type: integer, minimum: 0}
         latestCapturedAt:
           oneOf:
@@ -40407,10 +40424,14 @@ components:
         tableKey: {type: string}
         databaseName: {type: string}
         tableName: {type: string}
-        dominantOp: {type: string}
+        dominantOp:
+          $ref: "#/components/schemas/DBWorkloadObservedOp"
         rowsAffected: {type: integer, format: int64, minimum: 0}
         writeSharePct: {type: number}
-        surgeRatio: {type: number}
+        surgeRatio:
+          oneOf:
+            - type: number
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
     ForensicsCorrelatedChange:
       type: object
       additionalProperties: false

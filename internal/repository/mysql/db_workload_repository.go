@@ -17,10 +17,16 @@ import (
 
 const (
 	maxWorkloadBatchRows        = 50
-	maxWorkloadSnapshotsPerRead = 5000
-	maxWorkloadLagPoints        = 500
+	maxWorkloadSnapshotsPerRead = 25000
+	maxWorkloadLagPoints        = 5000
 	maxWorkloadMarkersPerKind   = 25
+	maxStoredCumDigests         = 20
 )
+
+type persistedTopDigestsEnvelope struct {
+	Cum   []model.DBWorkloadDigestItem `json:"cum,omitempty"`
+	Delta []model.DBWorkloadDigestItem `json:"delta,omitempty"`
+}
 
 // GetLiveResourceInfoWithScope returns live CMDB database resource info ONLY
 // when the caller's live AccessScope allows access to resources.id = resourceID.
@@ -72,37 +78,108 @@ func (r *DBDiagnosticsRepository) GetLiveResourceInfoWithScope(ctx context.Conte
 }
 
 type workloadPrevState struct {
-	capturedAt  time.Time
-	ins, upd    uint64
-	del, sel    uint64
-	stmts, exam uint64
-	latencyMs   float64
-	breakdown   *model.DBWorkloadOpBreakdown
+	capturedAt          time.Time
+	attributionSource   string
+	sourceIntervalEpoch string
+	ins, upd            uint64
+	del, sel            uint64
+	stmts, exam         uint64
+	latencyMs           float64
+	breakdown           *model.DBWorkloadOpBreakdown
+	topDigests          []model.DBWorkloadDigestItem
 }
 
-func computeWorkloadDelta(prev *workloadPrevState, cur model.DBTableWorkloadSample, capturedAt time.Time) (
+func computeWorkloadDelta(
+	engine string,
+	prev *workloadPrevState,
+	cur model.DBTableWorkloadSample,
+	capturedAt time.Time,
+) (
 	intervalSec *uint32,
 	dIns, dUpd, dDel, dSel, dStmt, dExam *uint64,
 	dLat *float64,
 	deltaBreakdown *model.DBWorkloadOpBreakdown,
+	deltaDigests []model.DBWorkloadDigestItem,
 	dominantOp string,
 	reset bool,
 ) {
 	if prev == nil {
 		dominantOp = deriveDominantWorkloadOp(cur.CumInsertRows, cur.CumUpdateRows, cur.CumDeleteRows, cur.CumSelectRows)
-		return nil, nil, nil, nil, nil, nil, nil, nil, nil, dominantOp, false
+		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, dominantOp, false
 	}
 
-	// Detect counter reset if any cumulative monotonic counter decreased.
-	if cur.CumInsertRows < prev.ins ||
-		cur.CumUpdateRows < prev.upd ||
-		cur.CumDeleteRows < prev.del ||
-		cur.CumSelectRows < prev.sel ||
-		cur.CumStmtCount < prev.stmts ||
-		cur.CumRowsExamined < prev.exam ||
-		cur.CumLatencyMs+0.01 < prev.latencyMs {
+	// Reject incomparable source interval epochs (e.g. TiDB SUMMARY_BEGIN_TIME
+	// rollovers or mixed cluster epochs) even when all counters increased.
+	curEpoch := strings.TrimSpace(cur.SourceIntervalEpoch)
+	prevEpoch := strings.TrimSpace(prev.sourceIntervalEpoch)
+	if curEpoch != "" || prevEpoch != "" {
+		if strings.HasPrefix(curEpoch, "mixed") || strings.HasPrefix(prevEpoch, "mixed") || curEpoch != prevEpoch {
+			dominantOp = deriveDominantWorkloadOp(cur.CumInsertRows, cur.CumUpdateRows, cur.CumDeleteRows, cur.CumSelectRows)
+			return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, dominantOp, true
+		}
+	}
+
+	prevHasIO := prev.attributionSource == model.DBWorkloadSourceTableIO || prev.attributionSource == model.DBWorkloadSourceHybrid
+	curHasIO := cur.AttributionSource == model.DBWorkloadSourceTableIO || cur.AttributionSource == model.DBWorkloadSourceHybrid
+	prevHasDigest := prev.attributionSource == model.DBWorkloadSourceDigestAST || prev.attributionSource == model.DBWorkloadSourceHybrid
+	curHasDigest := cur.AttributionSource == model.DBWorkloadSourceDigestAST || cur.AttributionSource == model.DBWorkloadSourceHybrid
+
+	// Compare each metric family strictly across compatible telemetry sources.
+	rowsCompatible := (prevHasIO && curHasIO) || (!prevHasIO && !curHasIO)
+	digestCompatible := prevHasDigest && curHasDigest
+
+	eng := strings.ToLower(strings.TrimSpace(engine))
+	latCompatible := digestCompatible
+	if eng == model.DBDiagEngineMySQL {
+		latCompatible = rowsCompatible
+	}
+	examCompatible := digestCompatible
+	if eng == model.DBDiagEnginePostgreSQL {
+		examCompatible = rowsCompatible
+	}
+
+	if !rowsCompatible && !digestCompatible {
 		dominantOp = deriveDominantWorkloadOp(cur.CumInsertRows, cur.CumUpdateRows, cur.CumDeleteRows, cur.CumSelectRows)
-		return nil, nil, nil, nil, nil, nil, nil, nil, nil, dominantOp, true
+		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, dominantOp, false
+	}
+
+	// Check counter resets strictly within compatible metric groups so a
+	// table_io <-> hybrid transition establishes a clean baseline for digest
+	// counters while keeping valid Table I/O row deltas intact.
+	if rowsCompatible {
+		if cur.CumInsertRows < prev.ins ||
+			cur.CumUpdateRows < prev.upd ||
+			cur.CumDeleteRows < prev.del ||
+			cur.CumSelectRows < prev.sel {
+			dominantOp = deriveDominantWorkloadOp(cur.CumInsertRows, cur.CumUpdateRows, cur.CumDeleteRows, cur.CumSelectRows)
+			return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, dominantOp, true
+		}
+	}
+	if latCompatible && eng == model.DBDiagEngineMySQL && prevHasIO && curHasIO && cur.CumLatencyMs+0.01 < prev.latencyMs {
+		dominantOp = deriveDominantWorkloadOp(cur.CumInsertRows, cur.CumUpdateRows, cur.CumDeleteRows, cur.CumSelectRows)
+		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, dominantOp, true
+	}
+	if examCompatible && eng == model.DBDiagEnginePostgreSQL && prevHasIO && curHasIO && cur.CumRowsExamined < prev.exam {
+		dominantOp = deriveDominantWorkloadOp(cur.CumInsertRows, cur.CumUpdateRows, cur.CumDeleteRows, cur.CumSelectRows)
+		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, dominantOp, true
+	}
+
+	digestReset := false
+	if digestCompatible {
+		if cur.CumStmtCount < prev.stmts {
+			digestReset = true
+		}
+		if latCompatible && eng != model.DBDiagEngineMySQL && cur.CumLatencyMs+0.01 < prev.latencyMs {
+			digestReset = true
+		}
+		if examCompatible && eng != model.DBDiagEnginePostgreSQL && cur.CumRowsExamined < prev.exam {
+			digestReset = true
+		}
+	}
+	if digestReset && !prevHasIO {
+		// Digest-only source (e.g. TiDB or MySQL digest_ast): counter decrease is a full reset.
+		dominantOp = deriveDominantWorkloadOp(cur.CumInsertRows, cur.CumUpdateRows, cur.CumDeleteRows, cur.CumSelectRows)
+		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, dominantOp, true
 	}
 
 	elapsed := capturedAt.Sub(prev.capturedAt)
@@ -112,26 +189,89 @@ func computeWorkloadDelta(prev *workloadPrevState, cur model.DBTableWorkloadSamp
 	}
 	intervalSec = &sec
 
-	vi := cur.CumInsertRows - prev.ins
-	vu := cur.CumUpdateRows - prev.upd
-	vd := cur.CumDeleteRows - prev.del
-	vs := cur.CumSelectRows - prev.sel
-	vst := cur.CumStmtCount - prev.stmts
-	vex := cur.CumRowsExamined - prev.exam
-	vl := model.RoundTwoDecimals(math.Max(0, cur.CumLatencyMs-prev.latencyMs))
-
-	dIns, dUpd, dDel, dSel, dStmt, dExam, dLat = &vi, &vu, &vd, &vs, &vst, &vex, &vl
-	if cur.OpBreakdown != nil {
-		var bd model.DBWorkloadOpBreakdown
-		if prev.breakdown != nil {
-			bd = diffOpBreakdown(*prev.breakdown, *cur.OpBreakdown)
-		} else {
-			bd = *cur.OpBreakdown
-		}
-		deltaBreakdown = &bd
+	if rowsCompatible {
+		vi := cur.CumInsertRows - prev.ins
+		vu := cur.CumUpdateRows - prev.upd
+		vd := cur.CumDeleteRows - prev.del
+		vs := cur.CumSelectRows - prev.sel
+		dIns, dUpd, dDel, dSel = &vi, &vu, &vd, &vs
+		dominantOp = deriveDominantWorkloadOp(vi, vu, vd, vs)
+	} else {
+		dominantOp = deriveDominantWorkloadOp(cur.CumInsertRows, cur.CumUpdateRows, cur.CumDeleteRows, cur.CumSelectRows)
 	}
-	dominantOp = deriveDominantWorkloadOp(vi, vu, vd, vs)
-	return intervalSec, dIns, dUpd, dDel, dSel, dStmt, dExam, dLat, deltaBreakdown, dominantOp, false
+
+	if latCompatible && (!digestReset || (eng == model.DBDiagEngineMySQL && prevHasIO && curHasIO)) {
+		vl := model.RoundTwoDecimals(math.Max(0, cur.CumLatencyMs-prev.latencyMs))
+		dLat = &vl
+	}
+	if examCompatible && (!digestReset || (eng == model.DBDiagEnginePostgreSQL && prevHasIO && curHasIO)) {
+		vex := cur.CumRowsExamined - prev.exam
+		dExam = &vex
+	}
+
+	if digestCompatible && !digestReset {
+		vst := cur.CumStmtCount - prev.stmts
+		dStmt = &vst
+		if cur.OpBreakdown != nil && prev.breakdown != nil {
+			bd := diffOpBreakdown(*prev.breakdown, *cur.OpBreakdown)
+			deltaBreakdown = &bd
+		}
+		deltaDigests = diffTopDigests(prev.topDigests, cur.TopDigests)
+	}
+
+	return intervalSec, dIns, dUpd, dDel, dSel, dStmt, dExam, dLat, deltaBreakdown, deltaDigests, dominantOp, false
+}
+
+func diffTopDigests(prev, cur []model.DBWorkloadDigestItem) []model.DBWorkloadDigestItem {
+	if len(cur) == 0 {
+		return nil
+	}
+	prevByKey := make(map[string]model.DBWorkloadDigestItem, len(prev))
+	for _, pd := range prev {
+		prevByKey[pd.Digest+":"+pd.OpType] = pd
+	}
+	out := make([]model.DBWorkloadDigestItem, 0, len(cur))
+	for _, cd := range cur {
+		ro := cd.ReadOnlyJoinedTables
+		if ro == nil {
+			ro = []string{}
+		}
+		item := model.DBWorkloadDigestItem{
+			Digest:               cd.Digest,
+			DigestText:           cd.DigestText,
+			OpType:               cd.OpType,
+			WriteTargetConfirmed: cd.WriteTargetConfirmed,
+			ReadOnlyJoinedTables: ro,
+		}
+		pd, ok := prevByKey[cd.Digest+":"+cd.OpType]
+		if ok &&
+			cd.StmtCount >= pd.StmtCount &&
+			cd.RowsAffected >= pd.RowsAffected &&
+			cd.TotalLatencyMs+0.01 >= pd.TotalLatencyMs &&
+			cd.RowsExamined >= pd.RowsExamined {
+			item.StmtCount = cd.StmtCount - pd.StmtCount
+			item.RowsAffected = cd.RowsAffected - pd.RowsAffected
+			item.TotalLatencyMs = model.RoundTwoDecimals(math.Max(0, cd.TotalLatencyMs-pd.TotalLatencyMs))
+			item.RowsExamined = cd.RowsExamined - pd.RowsExamined
+		}
+		out = append(out, item)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].RowsAffected != out[j].RowsAffected {
+			return out[i].RowsAffected > out[j].RowsAffected
+		}
+		if out[i].TotalLatencyMs != out[j].TotalLatencyMs {
+			return out[i].TotalLatencyMs > out[j].TotalLatencyMs
+		}
+		if out[i].StmtCount != out[j].StmtCount {
+			return out[i].StmtCount > out[j].StmtCount
+		}
+		return out[i].Digest < out[j].Digest
+	})
+	if len(out) > maxStoredCumDigests {
+		out = out[:maxStoredCumDigests]
+	}
+	return out
 }
 
 func diffOpBreakdown(prev, cur model.DBWorkloadOpBreakdown) model.DBWorkloadOpBreakdown {
@@ -240,13 +380,17 @@ func (r *DBDiagnosticsRepository) RecordTableWorkloadSnapshotBatch(
 		var prev *workloadPrevState
 		var (
 			pCap                             time.Time
+			pSrc                             string
+			pEpoch                           sql.NullString
 			pIns, pUpd, pDel, pSel, pSt, pEx uint64
 			pLat                             float64
-			pBreakdownRaw                    sql.NullString
+			pBreakdownRaw, pDigestsRaw       sql.NullString
 		)
 		prevErr := tx.QueryRowContext(ctx, `
-			select captured_at, cum_insert_rows, cum_update_rows, cum_delete_rows, cum_select_rows,
-			       cum_stmt_count, cum_latency_ms, cum_rows_examined, op_breakdown_json
+			select captured_at, attribution_source, source_interval_epoch,
+			       cum_insert_rows, cum_update_rows, cum_delete_rows, cum_select_rows,
+			       cum_stmt_count, cum_latency_ms, cum_rows_examined,
+			       op_breakdown_json, top_digests_json
 			from db_table_workload_snapshots
 			where resource_id = ?
 			  and target_generation = ?
@@ -255,18 +399,20 @@ func (r *DBDiagnosticsRepository) RecordTableWorkloadSnapshotBatch(
 			order by captured_at desc, id desc
 			limit 1
 		`, resourceID, expectedGeneration, dbName, tblName).Scan(
-			&pCap, &pIns, &pUpd, &pDel, &pSel, &pSt, &pLat, &pEx, &pBreakdownRaw,
+			&pCap, &pSrc, &pEpoch, &pIns, &pUpd, &pDel, &pSel, &pSt, &pLat, &pEx, &pBreakdownRaw, &pDigestsRaw,
 		)
 		if prevErr == nil {
 			prev = &workloadPrevState{
-				capturedAt: pCap.UTC(),
-				ins:        pIns,
-				upd:        pUpd,
-				del:        pDel,
-				sel:        pSel,
-				stmts:      pSt,
-				latencyMs:  pLat,
-				exam:       pEx,
+				capturedAt:          pCap.UTC(),
+				attributionSource:   pSrc,
+				sourceIntervalEpoch: pEpoch.String,
+				ins:                 pIns,
+				upd:                 pUpd,
+				del:                 pDel,
+				sel:                 pSel,
+				stmts:               pSt,
+				latencyMs:           pLat,
+				exam:                pEx,
 			}
 			if pBreakdownRaw.Valid && strings.TrimSpace(pBreakdownRaw.String) != "" {
 				var wrapped struct {
@@ -276,11 +422,20 @@ func (r *DBDiagnosticsRepository) RecordTableWorkloadSnapshotBatch(
 					prev.breakdown = wrapped.Cum
 				}
 			}
+			if pDigestsRaw.Valid && strings.TrimSpace(pDigestsRaw.String) != "" {
+				raw := strings.TrimSpace(pDigestsRaw.String)
+				if strings.HasPrefix(raw, "{") {
+					var env persistedTopDigestsEnvelope
+					if json.Unmarshal([]byte(raw), &env) == nil && len(env.Cum) > 0 {
+						prev.topDigests = env.Cum
+					}
+				}
+			}
 		} else if !errors.Is(prevErr, sql.ErrNoRows) {
 			return false, fmt.Errorf("load previous table workload snapshot: %w", prevErr)
 		}
 
-		intervalSec, dIns, dUpd, dDel, dSel, dStmt, dExam, dLat, deltaBD, domOp, reset := computeWorkloadDelta(prev, s, capturedUTC)
+		intervalSec, dIns, dUpd, dDel, dSel, dStmt, dExam, dLat, deltaBD, deltaDigests, domOp, reset := computeWorkloadDelta(engine, prev, s, capturedUTC)
 
 		var bdArg any
 		if s.OpBreakdown != nil || deltaBD != nil {
@@ -296,18 +451,25 @@ func (r *DBDiagnosticsRepository) RecordTableWorkloadSnapshotBatch(
 			}
 		}
 		var digestsArg any
-		if len(s.TopDigests) > 0 {
-			capDigests := s.TopDigests
-			if len(capDigests) > model.MaxDBWorkloadDigestsTable {
-				capDigests = capDigests[:model.MaxDBWorkloadDigestsTable]
+		if len(s.TopDigests) > 0 || len(deltaDigests) > 0 {
+			cumDigests := s.TopDigests
+			if len(cumDigests) > maxStoredCumDigests {
+				cumDigests = cumDigests[:maxStoredCumDigests]
 			}
-			if raw, mErr := json.Marshal(capDigests); mErr == nil {
+			if raw, mErr := json.Marshal(persistedTopDigestsEnvelope{
+				Cum:   cumDigests,
+				Delta: deltaDigests,
+			}); mErr == nil {
 				digestsArg = string(raw)
 			}
 		}
 		var intervalArg any
 		if intervalSec != nil {
 			intervalArg = *intervalSec
+		}
+		var epochArg any
+		if ep := strings.TrimSpace(s.SourceIntervalEpoch); ep != "" {
+			epochArg = model.CleanAlertText(ep, 64, false)
 		}
 		resetFlag := 0
 		if reset {
@@ -321,7 +483,7 @@ func (r *DBDiagnosticsRepository) RecordTableWorkloadSnapshotBatch(
 		if _, err := tx.ExecContext(ctx, `
 			insert into db_table_workload_snapshots (
 				resource_id, target_generation, engine, captured_at, interval_sec,
-				database_name, table_name, attribution_source,
+				database_name, table_name, attribution_source, source_interval_epoch,
 				cum_insert_rows, cum_update_rows, cum_delete_rows, cum_select_rows,
 				cum_stmt_count, cum_latency_ms, cum_rows_examined,
 				delta_insert_rows, delta_update_rows, delta_delete_rows, delta_select_rows,
@@ -329,7 +491,7 @@ func (r *DBDiagnosticsRepository) RecordTableWorkloadSnapshotBatch(
 				op_breakdown_json, top_digests_json, dominant_op, counter_reset_detected
 			) values (
 				?, ?, ?, ?, ?,
-				?, ?, ?,
+				?, ?, ?, ?,
 				?, ?, ?, ?,
 				?, ?, ?,
 				?, ?, ?, ?,
@@ -338,7 +500,7 @@ func (r *DBDiagnosticsRepository) RecordTableWorkloadSnapshotBatch(
 			)
 		`,
 			resourceID, expectedGeneration, engine, capturedUTC, intervalArg,
-			dbName, tblName, src,
+			dbName, tblName, src, epochArg,
 			s.CumInsertRows, s.CumUpdateRows, s.CumDeleteRows, s.CumSelectRows,
 			s.CumStmtCount, model.RoundTwoDecimals(s.CumLatencyMs), s.CumRowsExamined,
 			nullableUint64MetricPtr(dIns), nullableUint64MetricPtr(dUpd), nullableUint64MetricPtr(dDel), nullableUint64MetricPtr(dSel),
@@ -355,17 +517,109 @@ func (r *DBDiagnosticsRepository) RecordTableWorkloadSnapshotBatch(
 	return true, nil
 }
 
+// UpsertTableWorkloadStatus persists the latest collection outcome and any
+// write error for (resource_id, target_generation) so subsequent persisted
+// reads reflect permission_denied, unavailable, partial, or write failures
+// instead of falsely defaulting to available.
+func (r *DBDiagnosticsRepository) UpsertTableWorkloadStatus(
+	ctx context.Context,
+	st model.DBTableWorkloadStatus,
+) error {
+	if st.ResourceID == 0 || st.TargetGeneration == 0 {
+		return nil
+	}
+	eng := strings.ToLower(strings.TrimSpace(st.Engine))
+	if eng != model.DBDiagEngineMySQL && eng != model.DBDiagEngineTiDB && eng != model.DBDiagEnginePostgreSQL {
+		return nil
+	}
+	capSt := strings.ToLower(strings.TrimSpace(st.CapabilityStatus))
+	switch capSt {
+	case model.DBWorkloadCapAvailable, model.DBWorkloadCapPartial, model.DBWorkloadCapUnavailable,
+		model.DBWorkloadCapPermissionDenied, model.DBWorkloadCapUnsupported:
+	default:
+		capSt = model.DBWorkloadCapUnavailable
+	}
+	collectedUTC := st.LastCollectedAt.UTC().Truncate(time.Microsecond)
+	if collectedUTC.IsZero() {
+		collectedUTC = time.Now().UTC().Truncate(time.Microsecond)
+	}
+	var reasonArg, writeErrArg any
+	if s := strings.TrimSpace(st.CapabilityReason); s != "" {
+		reasonArg = model.CleanAlertText(s, 256, false)
+	}
+	if s := strings.TrimSpace(st.LastWriteError); s != "" {
+		writeErrArg = model.CleanAlertText(s, 256, false)
+	}
+
+	if _, err := r.db.ExecContext(ctx, `
+		insert into db_table_workload_status (
+			resource_id, target_generation, engine, capability_status,
+			capability_reason, last_collected_at, last_write_error, updated_at
+		) values (?, ?, ?, ?, ?, ?, ?, ?)
+		on duplicate key update
+			engine = values(engine),
+			capability_status = values(capability_status),
+			capability_reason = values(capability_reason),
+			last_collected_at = values(last_collected_at),
+			last_write_error = values(last_write_error),
+			updated_at = values(updated_at)
+	`, st.ResourceID, st.TargetGeneration, eng, capSt, reasonArg, collectedUTC, writeErrArg, collectedUTC); err != nil {
+		return fmt.Errorf("upsert db_table_workload_status: %w", err)
+	}
+	return nil
+}
+
+// GetTableWorkloadStatus returns the latest persisted workload collection
+// outcome for (resourceID, targetGeneration), or nil when none has been stored.
+func (r *DBDiagnosticsRepository) GetTableWorkloadStatus(
+	ctx context.Context,
+	resourceID, targetGeneration uint64,
+) (*model.DBTableWorkloadStatus, error) {
+	if resourceID == 0 || targetGeneration == 0 {
+		return nil, nil
+	}
+	var (
+		st          model.DBTableWorkloadStatus
+		reason, wEr sql.NullString
+	)
+	err := r.db.QueryRowContext(ctx, `
+		select resource_id, target_generation, engine, capability_status,
+		       capability_reason, last_collected_at, last_write_error
+		from db_table_workload_status
+		where resource_id = ? and target_generation = ?
+	`, resourceID, targetGeneration).Scan(
+		&st.ResourceID, &st.TargetGeneration, &st.Engine, &st.CapabilityStatus,
+		&reason, &st.LastCollectedAt, &wEr,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("get db_table_workload_status: %w", err)
+	}
+	st.LastCollectedAt = st.LastCollectedAt.UTC()
+	if reason.Valid {
+		st.CapabilityReason = reason.String
+	}
+	if wEr.Valid {
+		st.LastWriteError = wEr.String
+	}
+	return &st, nil
+}
+
 // ListTableWorkloadSnapshots reads persisted table workload snapshots strictly
 // scoped to (resourceID, targetGeneration) within [from, to], optionally
-// filtered by exact database.table or table name.
+// filtered by exact database.table or table name. It queries newest-first up to
+// maxWorkloadSnapshotsPerRead+1 and reverses back to chronological order so the
+// newest captures (including a recent refresh) are never silently dropped.
 func (r *DBDiagnosticsRepository) ListTableWorkloadSnapshots(
 	ctx context.Context,
 	resourceID, targetGeneration uint64,
 	from, to time.Time,
 	tableFilter string,
-) ([]model.DBTableWorkloadSnapshotRow, error) {
+) ([]model.DBTableWorkloadSnapshotRow, bool, error) {
 	if resourceID == 0 || targetGeneration == 0 {
-		return []model.DBTableWorkloadSnapshotRow{}, nil
+		return []model.DBTableWorkloadSnapshotRow{}, false, nil
 	}
 	where := []string{
 		"resource_id = ?",
@@ -388,11 +642,11 @@ func (r *DBDiagnosticsRepository) ListTableWorkloadSnapshots(
 			args = append(args, tf)
 		}
 	}
-	args = append(args, maxWorkloadSnapshotsPerRead)
+	args = append(args, maxWorkloadSnapshotsPerRead+1)
 
 	query := fmt.Sprintf(`
 		select id, resource_id, target_generation, engine, captured_at, interval_sec,
-		       database_name, table_name, attribution_source,
+		       database_name, table_name, attribution_source, source_interval_epoch,
 		       cum_insert_rows, cum_update_rows, cum_delete_rows, cum_select_rows,
 		       cum_stmt_count, cum_latency_ms, cum_rows_examined,
 		       delta_insert_rows, delta_update_rows, delta_delete_rows, delta_select_rows,
@@ -400,13 +654,13 @@ func (r *DBDiagnosticsRepository) ListTableWorkloadSnapshots(
 		       op_breakdown_json, top_digests_json, dominant_op, counter_reset_detected
 		from db_table_workload_snapshots
 		where %s
-		order by captured_at asc, id asc
+		order by captured_at desc, id desc
 		limit ?
 	`, strings.Join(where, " and "))
 
 	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, fmt.Errorf("list table workload snapshots: %w", err)
+		return nil, false, fmt.Errorf("list table workload snapshots: %w", err)
 	}
 	defer rows.Close()
 
@@ -415,6 +669,7 @@ func (r *DBDiagnosticsRepository) ListTableWorkloadSnapshots(
 		var (
 			rec                                  model.DBTableWorkloadSnapshotRow
 			intervalNull                         sql.Null[uint32]
+			epochNull                            sql.NullString
 			dIns, dUpd, dDel, dSel, dStmt, dExam sql.Null[uint64]
 			dLat                                 sql.NullFloat64
 			bdRaw, digestsRaw                    sql.NullString
@@ -422,18 +677,21 @@ func (r *DBDiagnosticsRepository) ListTableWorkloadSnapshots(
 		)
 		if scanErr := rows.Scan(
 			&rec.ID, &rec.ResourceID, &rec.TargetGeneration, &rec.Engine, &rec.CapturedAt, &intervalNull,
-			&rec.DatabaseName, &rec.TableName, &rec.AttributionSource,
+			&rec.DatabaseName, &rec.TableName, &rec.AttributionSource, &epochNull,
 			&rec.CumInsertRows, &rec.CumUpdateRows, &rec.CumDeleteRows, &rec.CumSelectRows,
 			&rec.CumStmtCount, &rec.CumLatencyMs, &rec.CumRowsExamined,
 			&dIns, &dUpd, &dDel, &dSel, &dStmt, &dLat, &dExam,
 			&bdRaw, &digestsRaw, &rec.DominantOp, &resetInt,
 		); scanErr != nil {
-			return nil, fmt.Errorf("scan table workload snapshot: %w", scanErr)
+			return nil, false, fmt.Errorf("scan table workload snapshot: %w", scanErr)
 		}
 		rec.CapturedAt = rec.CapturedAt.UTC()
 		if intervalNull.Valid {
 			v := intervalNull.V
 			rec.IntervalSec = &v
+		}
+		if epochNull.Valid {
+			rec.SourceIntervalEpoch = epochNull.String
 		}
 		rec.DeltaInsertRows = nullUint64ToPtr(dIns)
 		rec.DeltaUpdateRows = nullUint64ToPtr(dUpd)
@@ -445,6 +703,7 @@ func (r *DBDiagnosticsRepository) ListTableWorkloadSnapshots(
 			v := dLat.Float64
 			rec.DeltaLatencyMs = &v
 		}
+		rec.CounterResetDetected = resetInt != 0
 		if bdRaw.Valid && strings.TrimSpace(bdRaw.String) != "" {
 			var wrapped struct {
 				Delta *model.DBWorkloadOpBreakdown `json:"delta,omitempty"`
@@ -454,34 +713,90 @@ func (r *DBDiagnosticsRepository) ListTableWorkloadSnapshots(
 			}
 		}
 		if digestsRaw.Valid && strings.TrimSpace(digestsRaw.String) != "" {
-			var digests []model.DBWorkloadDigestItem
-			if json.Unmarshal([]byte(digestsRaw.String), &digests) == nil {
-				for i := range digests {
-					if digests[i].ReadOnlyJoinedTables == nil {
-						digests[i].ReadOnlyJoinedTables = []string{}
+			raw := strings.TrimSpace(digestsRaw.String)
+			if strings.HasPrefix(raw, "{") {
+				var env persistedTopDigestsEnvelope
+				if json.Unmarshal([]byte(raw), &env) == nil {
+					if env.Delta != nil && !rec.CounterResetDetected {
+						for i := range env.Delta {
+							if env.Delta[i].ReadOnlyJoinedTables == nil {
+								env.Delta[i].ReadOnlyJoinedTables = []string{}
+							}
+						}
+						rec.TopDigests = env.Delta
+						rec.TopDigestsHasDelta = true
+					} else if len(env.Cum) > 0 {
+						// Baseline/reset/coverage-transition row: preserve sanitized
+						// digest identity with zeroed in-window counts so lifetime
+						// cumulative numbers can never fabricate window activity.
+						metaOnly := make([]model.DBWorkloadDigestItem, 0, len(env.Cum))
+						for _, d := range env.Cum {
+							ro := d.ReadOnlyJoinedTables
+							if ro == nil {
+								ro = []string{}
+							}
+							metaOnly = append(metaOnly, model.DBWorkloadDigestItem{
+								Digest:               d.Digest,
+								DigestText:           d.DigestText,
+								OpType:               d.OpType,
+								WriteTargetConfirmed: d.WriteTargetConfirmed,
+								ReadOnlyJoinedTables: ro,
+							})
+						}
+						rec.TopDigests = metaOnly
 					}
 				}
-				rec.TopDigests = digests
+			} else if strings.HasPrefix(raw, "[") {
+				var digests []model.DBWorkloadDigestItem
+				if json.Unmarshal([]byte(raw), &digests) == nil {
+					hasDelta := !rec.CounterResetDetected && rec.IntervalSec != nil
+					for i := range digests {
+						if digests[i].ReadOnlyJoinedTables == nil {
+							digests[i].ReadOnlyJoinedTables = []string{}
+						}
+						if !hasDelta {
+							digests[i].StmtCount = 0
+							digests[i].RowsAffected = 0
+							digests[i].TotalLatencyMs = 0
+							digests[i].RowsExamined = 0
+						}
+					}
+					rec.TopDigests = digests
+					rec.TopDigestsHasDelta = hasDelta
+				}
 			}
 		}
 		if rec.TopDigests == nil {
 			rec.TopDigests = []model.DBWorkloadDigestItem{}
 		}
-		rec.CounterResetDetected = resetInt != 0
 		out = append(out, rec)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	truncated := false
+	if len(out) > maxWorkloadSnapshotsPerRead {
+		truncated = true
+		out = out[:maxWorkloadSnapshotsPerRead]
+	}
+	// Reverse newest-first rows back into chronological ASC order.
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, truncated, nil
 }
 
 // ListDiagnosticLagPoints returns time-aligned replication lag readings from
-// db_diagnostic_snapshots strictly scoped to (resourceID, targetGeneration).
+// db_diagnostic_snapshots strictly scoped to (resourceID, targetGeneration),
+// reading newest-first up to maxWorkloadLagPoints+1 and reversing to
+// chronological order so recent lag points are never silently dropped.
 func (r *DBDiagnosticsRepository) ListDiagnosticLagPoints(
 	ctx context.Context,
 	resourceID, targetGeneration uint64,
 	from, to time.Time,
-) ([]model.DBWorkloadReplicationLagPoint, error) {
+) ([]model.DBWorkloadReplicationLagPoint, bool, error) {
 	if resourceID == 0 || targetGeneration == 0 {
-		return []model.DBWorkloadReplicationLagPoint{}, nil
+		return []model.DBWorkloadReplicationLagPoint{}, false, nil
 	}
 	rows, err := r.db.QueryContext(ctx, `
 		select captured_at, replication_lag_ms, status
@@ -490,11 +805,11 @@ func (r *DBDiagnosticsRepository) ListDiagnosticLagPoints(
 		  and target_generation = ?
 		  and captured_at >= ?
 		  and captured_at <= ?
-		order by captured_at asc, id asc
+		order by captured_at desc, id desc
 		limit ?
-	`, resourceID, targetGeneration, from.UTC().Truncate(time.Microsecond), to.UTC().Truncate(time.Microsecond), maxWorkloadLagPoints)
+	`, resourceID, targetGeneration, from.UTC().Truncate(time.Microsecond), to.UTC().Truncate(time.Microsecond), maxWorkloadLagPoints+1)
 	if err != nil {
-		return nil, fmt.Errorf("list diagnostic replication lag points: %w", err)
+		return nil, false, fmt.Errorf("list diagnostic replication lag points: %w", err)
 	}
 	defer rows.Close()
 
@@ -506,7 +821,7 @@ func (r *DBDiagnosticsRepository) ListDiagnosticLagPoints(
 			status string
 		)
 		if scanErr := rows.Scan(&ts, &lagMs, &status); scanErr != nil {
-			return nil, fmt.Errorf("scan diagnostic lag point: %w", scanErr)
+			return nil, false, fmt.Errorf("scan diagnostic lag point: %w", scanErr)
 		}
 		pt := model.DBWorkloadReplicationLagPoint{
 			CapturedAt: ts.UTC(),
@@ -518,7 +833,18 @@ func (r *DBDiagnosticsRepository) ListDiagnosticLagPoints(
 		}
 		out = append(out, pt)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	truncated := false
+	if len(out) > maxWorkloadLagPoints {
+		truncated = true
+		out = out[:maxWorkloadLagPoints]
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, truncated, nil
 }
 
 // ListScopedWorkloadTimelineMarkers overlays live-AccessScope-filtered alerts,
@@ -741,7 +1067,7 @@ func (r *DBDiagnosticsRepository) ListScopedWorkloadTimelineMarkers(
 						Title:      model.CleanAlertText(name, 120, false),
 						Severity:   "info",
 						Status:     status,
-						Href:       "/governance-windows",
+						Href:       "/changes?tab=windows",
 					})
 				}
 			}

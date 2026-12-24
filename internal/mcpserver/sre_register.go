@@ -37,8 +37,8 @@ func registerSRETools(s *mcp.Server, c *client, allowed map[string]struct{}) {
 		Description: "Read captured database auto-forensics black-box snapshots and deterministic root-cause analysis conclusions for one scoped incident. Respects live AccessScope and whole-instance redaction. Requires ops:read scope.",
 		Annotations: readOnly,
 		InputSchema: objectSchema(map[string]any{
-			"incidentId": uint64Prop("Positive incident ID to inspect"),
-			"snapshotId": uint64Prop("Optional specific forensics snapshot ID belonging to the incident"),
+			"incidentId": positiveUint64Prop("Positive incident ID to inspect"),
+			"snapshotId": positiveUint64Prop("Optional specific forensics snapshot ID belonging to the incident (minimum 1)"),
 		}, "incidentId"),
 	}, c.getIncidentForensics)
 
@@ -47,12 +47,12 @@ func registerSRETools(s *mcp.Server, c *client, allowed map[string]struct{}) {
 		Description: "Read persisted cross-engine table workload time-series, write-storm surge ratios, AST-attributed write-target digests, and replication lag culprits for one scoped database instance (never triggers live database probes). Requires ops:read scope.",
 		Annotations: readOnly,
 		InputSchema: objectSchema(map[string]any{
-			"resourceId": uint64Prop("Positive database_instance resource ID to inspect"),
-			"window":     stringProp("Time window: 15m, 1h (default), 6h, or 24h"),
-			"op":         stringProp("DML operation filter: all (default), write, delete, update, insert, or select"),
-			"metric":     stringProp("Primary metric: rows_affected (default), qps, latency_ms, or rows_examined"),
-			"table":      stringProp("Optional exact database.table or table focus filter (max 256 chars)"),
-			"limit":      intProp("Maximum ranked tables to return (1-50); defaults to 10"),
+			"resourceId": positiveUint64Prop("Positive database_instance resource ID to inspect"),
+			"window":     enumStringProp("Time window: 15m, 1h (default), 6h, or 24h", "15m", "1h", "6h", "24h"),
+			"op":         enumStringProp("DML operation filter: all (default), write, delete, update, insert, or select", "all", "write", "delete", "update", "insert", "select"),
+			"metric":     enumStringProp("Primary metric: rows_affected (default), qps, latency_ms, or rows_examined", "rows_affected", "qps", "latency_ms", "rows_examined"),
+			"table":      maxLenStringProp("Optional exact database.table or table focus filter (max 256 chars)", 256),
+			"limit":      boundedIntProp("Maximum ranked tables to return (1-50); defaults to 10", 1, 50),
 		}, "resourceId"),
 	}, c.getDBWorkloadAttribution)
 

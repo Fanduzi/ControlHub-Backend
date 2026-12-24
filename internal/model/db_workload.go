@@ -253,7 +253,7 @@ type DBWorkloadTableSeries struct {
 	TableName    string                  `json:"tableName"`
 	DominantOp   string                  `json:"dominantOp"`
 	TotalValue   float64                 `json:"totalValue"`
-	SurgeRatio   float64                 `json:"surgeRatio"`
+	SurgeRatio   *float64                `json:"surgeRatio"`
 	Points       []DBWorkloadSeriesPoint `json:"points"`
 }
 
@@ -299,21 +299,21 @@ type DBWorkloadTableSummary struct {
 	TotalLatencyMs    float64                `json:"totalLatencyMs"`
 	RowsExamined      uint64                 `json:"rowsExamined"`
 	WriteSharePct     float64                `json:"writeSharePct"`
-	SurgeRatio        float64                `json:"surgeRatio"`
+	SurgeRatio        *float64               `json:"surgeRatio"`
 	AttributionSource string                 `json:"attributionSource"`
 	TopDigests        []DBWorkloadDigestItem `json:"topDigests"`
 }
 
 // DBWorkloadLagCulprit highlights a table whose write surge coincides with replication lag.
 type DBWorkloadLagCulprit struct {
-	TableKey      string  `json:"tableKey"`
-	DatabaseName  string  `json:"databaseName"`
-	TableName     string  `json:"tableName"`
-	DominantOp    string  `json:"dominantOp"`
-	RowsAffected  uint64  `json:"rowsAffected"`
-	WriteSharePct float64 `json:"writeSharePct"`
-	SurgeRatio    float64 `json:"surgeRatio"`
-	Reason        string  `json:"reason"`
+	TableKey      string   `json:"tableKey"`
+	DatabaseName  string   `json:"databaseName"`
+	TableName     string   `json:"tableName"`
+	DominantOp    string   `json:"dominantOp"`
+	RowsAffected  uint64   `json:"rowsAffected"`
+	WriteSharePct float64  `json:"writeSharePct"`
+	SurgeRatio    *float64 `json:"surgeRatio"`
+	Reason        string   `json:"reason"`
 }
 
 // DBWorkloadAttributionResponse is returned by GET /databases/{id}/workload.
@@ -331,6 +331,7 @@ type DBWorkloadAttributionResponse struct {
 	CapabilityReason       *string                         `json:"capabilityReason"`
 	WholeInstanceRedacted  bool                            `json:"wholeInstanceRedacted"`
 	CounterResetDetected   bool                            `json:"counterResetDetected"`
+	Truncated              bool                            `json:"truncated,omitempty"`
 	SampleCount            int                             `json:"sampleCount"`
 	LatestCapturedAt       *time.Time                      `json:"latestCapturedAt"`
 	BinlogIntegration      DBWorkloadBinlogIntegration     `json:"binlogIntegration"`
@@ -341,21 +342,33 @@ type DBWorkloadAttributionResponse struct {
 	ReplicationLagCulprits []DBWorkloadLagCulprit          `json:"replicationLagCulprits"`
 }
 
+// DBTableWorkloadStatus records the latest collection outcome per target generation.
+type DBTableWorkloadStatus struct {
+	ResourceID       uint64
+	TargetGeneration uint64
+	Engine           string
+	CapabilityStatus string
+	CapabilityReason string
+	LastCollectedAt  time.Time
+	LastWriteError   string
+}
+
 // DBTableWorkloadSample is one collected cumulative table workload observation
 // produced by dbdiag collectors prior to reset-safe delta persistence.
 type DBTableWorkloadSample struct {
-	DatabaseName      string
-	TableName         string
-	AttributionSource string
-	CumInsertRows     uint64
-	CumUpdateRows     uint64
-	CumDeleteRows     uint64
-	CumSelectRows     uint64
-	CumStmtCount      uint64
-	CumLatencyMs      float64
-	CumRowsExamined   uint64
-	OpBreakdown       *DBWorkloadOpBreakdown
-	TopDigests        []DBWorkloadDigestItem
+	DatabaseName        string
+	TableName           string
+	AttributionSource   string
+	SourceIntervalEpoch string
+	CumInsertRows       uint64
+	CumUpdateRows       uint64
+	CumDeleteRows       uint64
+	CumSelectRows       uint64
+	CumStmtCount        uint64
+	CumLatencyMs        float64
+	CumRowsExamined     uint64
+	OpBreakdown         *DBWorkloadOpBreakdown
+	TopDigests          []DBWorkloadDigestItem
 }
 
 // DBTableWorkloadSnapshotRow is one persisted row from db_table_workload_snapshots.
@@ -369,6 +382,7 @@ type DBTableWorkloadSnapshotRow struct {
 	DatabaseName         string
 	TableName            string
 	AttributionSource    string
+	SourceIntervalEpoch  string
 	CumInsertRows        uint64
 	CumUpdateRows        uint64
 	CumDeleteRows        uint64
@@ -385,6 +399,7 @@ type DBTableWorkloadSnapshotRow struct {
 	DeltaRowsExamined    *uint64
 	OpBreakdown          *DBWorkloadOpBreakdown
 	TopDigests           []DBWorkloadDigestItem
+	TopDigestsHasDelta   bool
 	DominantOp           string
 	CounterResetDetected bool
 }

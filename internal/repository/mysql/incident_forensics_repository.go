@@ -34,7 +34,7 @@ func NewIncidentForensicsRepository(db *sql.DB) *IncidentForensicsRepository {
 
 const forensicsSnapshotSelectCols = `
 	id, incident_id, alert_id, resource_id, target_generation, engine,
-	trigger_source, capture_status, captured_at, capture_duration_ms,
+	trigger_source, capture_status, captured_at, is_clone, source_captured_at, capture_duration_ms,
 	summary_headline, primary_root_cause_code, primary_confidence,
 	rca_conclusions_json, snapshot_json, error_code, error_summary, created_by_user_id
 `
@@ -53,26 +53,29 @@ func (r *IncidentForensicsRepository) GetIncidentResourceSummary(ctx context.Con
 	return incRepo.GetIncidentResourceSummary(ctx, resourceID)
 }
 
-// FindRecentReusableSnapshot returns the most recent succeeded or partial
-// forensics snapshot for resourceID captured at or after since for cross-replica
-// 90s storm cooldown deduplication.
+// FindRecentReusableSnapshot returns the most recent non-clone succeeded or
+// partial forensics snapshot for (resourceID, targetGeneration) whose original
+// measurement timestamp (source_captured_at, fallback captured_at) is >= since.
+// Clones (is_clone = 1) are strictly excluded so cooldown windows never renew.
 func (r *IncidentForensicsRepository) FindRecentReusableSnapshot(
 	ctx context.Context,
-	resourceID uint64,
+	resourceID, targetGeneration uint64,
 	since time.Time,
 ) (*model.IncidentForensicsSnapshot, error) {
-	if resourceID == 0 {
+	if resourceID == 0 || targetGeneration == 0 {
 		return nil, nil
 	}
 	row := r.db.QueryRowContext(ctx, `
 		select `+forensicsSnapshotSelectCols+`
 		from incident_forensics_snapshots
 		where resource_id = ?
+		  and target_generation = ?
+		  and is_clone = 0
 		  and capture_status in ('succeeded', 'partial')
-		  and captured_at >= ?
-		order by captured_at desc, id desc
+		  and coalesce(source_captured_at, captured_at) >= ?
+		order by coalesce(source_captured_at, captured_at) desc, id desc
 		limit 1
-	`, resourceID, since.UTC().Truncate(time.Microsecond))
+	`, resourceID, targetGeneration, since.UTC().Truncate(time.Microsecond))
 	snap, err := scanForensicsSnapshot(row)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -81,6 +84,178 @@ func (r *IncidentForensicsRepository) FindRecentReusableSnapshot(
 		return nil, fmt.Errorf("find recent reusable forensics snapshot: %w", err)
 	}
 	return &snap, nil
+}
+
+// AcquireForensicsCaptureClaim atomically acquires a short-lived cross-replica
+// mutual-exclusion lease for (resourceID, targetGeneration) before any target
+// database network I/O begins. Expired leases or stale-generation leases are
+// atomically taken over inside the short transaction, which commits immediately.
+func (r *IncidentForensicsRepository) AcquireForensicsCaptureClaim(
+	ctx context.Context,
+	resourceID, targetGeneration uint64,
+	claimToken string,
+	now time.Time,
+	ttl time.Duration,
+) (bool, error) {
+	if resourceID == 0 || targetGeneration == 0 || strings.TrimSpace(claimToken) == "" {
+		return false, nil
+	}
+	if ttl <= 0 {
+		ttl = 8 * time.Second
+	}
+	nowUTC := now.UTC().Truncate(time.Microsecond)
+	expiresUTC := nowUTC.Add(ttl).Truncate(time.Microsecond)
+
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return false, fmt.Errorf("begin forensics claim tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, `
+		insert ignore into incident_forensics_capture_claims (
+			resource_id, target_generation, claim_token, claimed_at, expires_at
+		) values (?, ?, ?, ?, ?)
+	`, resourceID, targetGeneration, claimToken, nowUTC, expiresUTC)
+	if err != nil {
+		return false, fmt.Errorf("insert forensics capture claim: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 1 {
+		if err := tx.Commit(); err != nil {
+			return false, fmt.Errorf("commit forensics capture claim: %w", err)
+		}
+		return true, nil
+	}
+
+	var (
+		existingGen uint64
+		expiresAt   time.Time
+	)
+	selErr := tx.QueryRowContext(ctx, `
+		select target_generation, expires_at
+		from incident_forensics_capture_claims
+		where resource_id = ?
+		for update
+	`, resourceID).Scan(&existingGen, &expiresAt)
+	if selErr != nil {
+		if errors.Is(selErr, sql.ErrNoRows) {
+			retryRes, retryErr := tx.ExecContext(ctx, `
+				insert ignore into incident_forensics_capture_claims (
+					resource_id, target_generation, claim_token, claimed_at, expires_at
+				) values (?, ?, ?, ?, ?)
+			`, resourceID, targetGeneration, claimToken, nowUTC, expiresUTC)
+			if retryErr != nil {
+				return false, fmt.Errorf("retry insert forensics capture claim: %w", retryErr)
+			}
+			if n, _ := retryRes.RowsAffected(); n == 1 {
+				if err := tx.Commit(); err != nil {
+					return false, fmt.Errorf("commit retried forensics capture claim: %w", err)
+				}
+				return true, nil
+			}
+			return false, nil
+		}
+		return false, fmt.Errorf("lock forensics capture claim: %w", selErr)
+	}
+
+	if !expiresAt.UTC().After(nowUTC) || existingGen != targetGeneration {
+		if _, err := tx.ExecContext(ctx, `
+			update incident_forensics_capture_claims
+			set target_generation = ?, claim_token = ?, claimed_at = ?, expires_at = ?
+			where resource_id = ?
+		`, targetGeneration, claimToken, nowUTC, expiresUTC, resourceID); err != nil {
+			return false, fmt.Errorf("takeover expired forensics capture claim: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return false, fmt.Errorf("commit forensics capture claim takeover: %w", err)
+		}
+		return true, nil
+	}
+
+	return false, nil
+}
+
+// ReleaseForensicsCaptureClaim releases a previously acquired capture lease
+// strictly matching claimToken so a worker never deletes another worker's lease.
+func (r *IncidentForensicsRepository) ReleaseForensicsCaptureClaim(
+	ctx context.Context,
+	resourceID uint64,
+	claimToken string,
+) error {
+	if resourceID == 0 || strings.TrimSpace(claimToken) == "" {
+		return nil
+	}
+	if _, err := r.db.ExecContext(ctx, `
+		delete from incident_forensics_capture_claims
+		where resource_id = ? and claim_token = ?
+	`, resourceID, claimToken); err != nil {
+		return fmt.Errorf("release forensics capture claim: %w", err)
+	}
+	return nil
+}
+
+// GetPriorDeadlockBaseline resolves the latest measurable deadlock counter
+// baseline for (resourceID, targetGeneration) at or before measuredAt from
+// db_diagnostic_snapshots using the exact same measurement-time ordering and
+// reset-safety rules as DBDiagnosticsRepository.RecordOverviewSnapshot.
+func (r *IncidentForensicsRepository) GetPriorDeadlockBaseline(
+	ctx context.Context,
+	resourceID, targetGeneration uint64,
+	measuredAt time.Time,
+) (service.ForensicsDeadlockBaseline, error) {
+	if resourceID == 0 || targetGeneration == 0 {
+		return service.ForensicsDeadlockBaseline{}, nil
+	}
+	measuredAtStr := service.FormatDBDiagMeasuredAt(measuredAt)
+
+	const measurableDeadlockFilter = `
+		and json_type(json_extract(summary_json, '$.deadlockTotal')) in ('INTEGER', 'UNSIGNED INTEGER')
+		and json_type(json_extract(summary_json, '$.deadlockMeasuredAt')) = 'STRING'
+	`
+	const measuredAtExpr = `json_unquote(json_extract(summary_json, '$.deadlockMeasuredAt')) collate utf8mb4_0900_bin`
+
+	var hasNewer bool
+	if err := r.db.QueryRowContext(ctx, `
+		select exists(
+			select 1
+			from db_diagnostic_snapshots
+			where resource_id = ? and target_generation = ?
+			`+measurableDeadlockFilter+`
+			  and `+measuredAtExpr+` > ?
+			limit 1
+		)
+	`, resourceID, targetGeneration, measuredAtStr).Scan(&hasNewer); err != nil {
+		return service.ForensicsDeadlockBaseline{}, fmt.Errorf("check newer measurable deadlock snapshots: %w", err)
+	}
+	if hasNewer {
+		return service.ForensicsDeadlockBaseline{HasNewer: true}, nil
+	}
+
+	var prevSummaryRaw []byte
+	prevErr := r.db.QueryRowContext(ctx, `
+		select summary_json
+		from db_diagnostic_snapshots
+		where resource_id = ? and target_generation = ?
+		`+measurableDeadlockFilter+`
+		  and `+measuredAtExpr+` <= ?
+		order by `+measuredAtExpr+` desc, id desc
+		limit 1
+	`, resourceID, targetGeneration, measuredAtStr).Scan(&prevSummaryRaw)
+	if prevErr != nil {
+		if errors.Is(prevErr, sql.ErrNoRows) {
+			return service.ForensicsDeadlockBaseline{}, nil
+		}
+		return service.ForensicsDeadlockBaseline{}, fmt.Errorf("read prior deadlock baseline snapshot: %w", prevErr)
+	}
+	prevTotal, _, ok := service.ExtractDeadlockMeasurementFromSummary(prevSummaryRaw)
+	if !ok {
+		return service.ForensicsDeadlockBaseline{}, nil
+	}
+	return service.ForensicsDeadlockBaseline{
+		Found:        true,
+		TotalCount:   prevTotal,
+		StatsResetAt: service.ExtractDeadlockStatsResetAtFromSummary(prevSummaryRaw),
+	}, nil
 }
 
 // GetForensicsSnapshotByID loads one specific forensics snapshot belonging
@@ -168,6 +343,40 @@ func (r *IncidentForensicsRepository) ListForensicsHistory(
 	return items, rows.Err()
 }
 
+// ListForensicsSnapshots returns up to limit complete reverse-chronological
+// forensics snapshots for incidentID so scoped callers can project both latest
+// and history headlines consistently without leaking redacted evidence.
+func (r *IncidentForensicsRepository) ListForensicsSnapshots(
+	ctx context.Context,
+	incidentID uint64,
+	limit int,
+) ([]model.IncidentForensicsSnapshot, error) {
+	if limit <= 0 || limit > maxForensicsHistoryRows {
+		limit = maxForensicsHistoryRows
+	}
+	rows, err := r.db.QueryContext(ctx, `
+		select `+forensicsSnapshotSelectCols+`
+		from incident_forensics_snapshots
+		where incident_id = ?
+		order by captured_at desc, id desc
+		limit ?
+	`, incidentID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list forensics snapshots: %w", err)
+	}
+	defer rows.Close()
+
+	items := make([]model.IncidentForensicsSnapshot, 0, 8)
+	for rows.Next() {
+		snap, scanErr := scanForensicsSnapshot(rows)
+		if scanErr != nil {
+			return nil, fmt.Errorf("scan forensics snapshot: %w", scanErr)
+		}
+		items = append(items, snap)
+	}
+	return items, rows.Err()
+}
+
 // PersistForensicsSnapshotAndTimeline atomically inserts one forensics snapshot
 // and appends a sanitized `forensics_captured` timeline event to the incident.
 func (r *IncidentForensicsRepository) PersistForensicsSnapshotAndTimeline(
@@ -195,6 +404,14 @@ func (r *IncidentForensicsRepository) PersistForensicsSnapshotAndTimeline(
 	defer func() { _ = tx.Rollback() }()
 
 	capturedUTC := write.CapturedAt.UTC().Truncate(time.Microsecond)
+	sourceCapturedUTC := capturedUTC
+	if write.SourceCapturedAt != nil && !write.SourceCapturedAt.IsZero() {
+		sourceCapturedUTC = write.SourceCapturedAt.UTC().Truncate(time.Microsecond)
+	}
+	isCloneFlag := 0
+	if write.IsClone {
+		isCloneFlag = 1
+	}
 	engine := write.Engine
 	if engine != model.DBDiagEngineMySQL && engine != model.DBDiagEngineTiDB && engine != model.DBDiagEnginePostgreSQL {
 		engine = "unknown"
@@ -219,10 +436,10 @@ func (r *IncidentForensicsRepository) PersistForensicsSnapshotAndTimeline(
 	res, err := tx.ExecContext(ctx, `
 		insert into incident_forensics_snapshots (
 			incident_id, alert_id, resource_id, target_generation, engine,
-			trigger_source, capture_status, captured_at, capture_duration_ms,
+			trigger_source, capture_status, captured_at, is_clone, source_captured_at, capture_duration_ms,
 			cooldown_bucket_key, summary_headline, primary_root_cause_code, primary_confidence,
 			rca_conclusions_json, snapshot_json, error_code, error_summary, created_by_user_id, created_at
-		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		write.IncidentID,
 		nullableUint64Ptr(write.AlertID),
@@ -232,6 +449,8 @@ func (r *IncidentForensicsRepository) PersistForensicsSnapshotAndTimeline(
 		write.TriggerSource,
 		write.CaptureStatus,
 		capturedUTC,
+		isCloneFlag,
+		sourceCapturedUTC,
 		write.CaptureDurationMs,
 		bucketArg,
 		headline,
@@ -253,20 +472,13 @@ func (r *IncidentForensicsRepository) PersistForensicsSnapshotAndTimeline(
 	}
 	snapID := uint64(id64)
 
-	timelineMsg := headline
-	if timelineMsg == "" {
-		timelineMsg = fmt.Sprintf("Database forensics capture finished (%s)", write.CaptureStatus)
-	}
+	// Store strictly neutral, zero-telemetry text and metadata on the shared
+	// incident timeline so moving a database out of scope never leaks physical
+	// table names, lag, blocker counts, engine, or RCA prose via GET /incidents/{id}.
+	const neutralTimelineMsg = "Database forensics snapshot captured"
 	meta := map[string]any{
 		"forensicsSnapshotId": snapID,
-		"triggerSource":       write.TriggerSource,
 		"captureStatus":       write.CaptureStatus,
-		"engine":              engine,
-		"cooldownReused":      write.Snapshot.CooldownReused,
-	}
-	if write.PrimaryRootCauseCode != nil {
-		meta["primaryRootCauseCode"] = *write.PrimaryRootCauseCode
-		meta["primaryConfidence"] = conf
 	}
 	metaRaw, _ := json.Marshal(meta)
 	if err := insertIncidentTimelineTx(
@@ -275,7 +487,7 @@ func (r *IncidentForensicsRepository) PersistForensicsSnapshotAndTimeline(
 		write.IncidentID,
 		model.IncidentTimelineForensicsCaptured,
 		write.CreatedByUserID,
-		model.CleanAlertText(timelineMsg, model.MaxIncidentNoteRunes, false),
+		neutralTimelineMsg,
 		string(metaRaw),
 		capturedUTC,
 	); err != nil {
@@ -495,12 +707,14 @@ func scanForensicsSnapshot(s alertRowScanner) (model.IncidentForensicsSnapshot, 
 	var (
 		snap                           model.IncidentForensicsSnapshot
 		alertID, resID, gen, createdBy sql.Null[uint64]
+		isCloneInt                     int
+		sourceCapNull                  sql.NullTime
 		primaryCode, errCode, errSum   sql.NullString
 		rcaRaw, payloadRaw             []byte
 	)
 	if err := s.Scan(
 		&snap.ID, &snap.IncidentID, &alertID, &resID, &gen, &snap.Engine,
-		&snap.TriggerSource, &snap.CaptureStatus, &snap.CapturedAt, &snap.CaptureDurationMs,
+		&snap.TriggerSource, &snap.CaptureStatus, &snap.CapturedAt, &isCloneInt, &sourceCapNull, &snap.CaptureDurationMs,
 		&snap.SummaryHeadline, &primaryCode, &snap.PrimaryConfidence,
 		&rcaRaw, &payloadRaw, &errCode, &errSum, &createdBy,
 	); err != nil {
@@ -510,6 +724,11 @@ func scanForensicsSnapshot(s alertRowScanner) (model.IncidentForensicsSnapshot, 
 	snap.ResourceID = nullUint64ToPtr(resID)
 	snap.TargetGeneration = nullUint64ToPtr(gen)
 	snap.CapturedAt = snap.CapturedAt.UTC()
+	snap.IsClone = isCloneInt != 0
+	if sourceCapNull.Valid {
+		ts := sourceCapNull.Time.UTC()
+		snap.SourceCapturedAt = &ts
+	}
 	snap.PrimaryRootCauseCode = nullStringToPtr(primaryCode)
 	snap.ErrorCode = nullStringToPtr(errCode)
 	snap.ErrorSummary = nullStringToPtr(errSum)
