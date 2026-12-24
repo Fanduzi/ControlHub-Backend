@@ -214,6 +214,13 @@ func (r *DBDiagnosticsRepository) PruneOldSnapshots(ctx context.Context, cutoff 
 			totalDeleted += sqDeleted
 		}
 	}
+	if ctx.Err() == nil {
+		if twDeleted, twErr := r.PruneOldTableWorkloadSnapshots(ctx, cutoff, batchLimit); twErr != nil {
+			return totalDeleted, twErr
+		} else {
+			totalDeleted += twDeleted
+		}
+	}
 	return totalDeleted, nil
 }
 

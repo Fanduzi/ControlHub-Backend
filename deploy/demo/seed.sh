@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# ControlHub v1.20.2 — 6-Engine Local Playground Bootstrap & Seeder
+# ControlHub v1.21.0 — 6-Engine Local Playground Bootstrap & Seeder
 #
 # WARNING: LOCAL PLAYGROUND / DEMO ONLY — NOT FOR PRODUCTION.
 # Generates ephemeral local TLS certificates and local demo secrets under
@@ -231,7 +231,7 @@ fi
 # 2. Boot all containers and wait for readiness
 # ------------------------------------------------------------------------------
 prepare_state
-log "Starting ControlHub v1.20.2 + all 6 database engines via Docker Compose..."
+log "Starting ControlHub v1.21.0 + all 6 database engines via Docker Compose..."
 compose up -d --wait
 
 wait_http() {
@@ -1081,7 +1081,7 @@ import json, sys
 items = json.load(sys.stdin).get("items", [])
 rb = next((r for r in items if r.get("slug") == "pg-bloat-triage-sop"), None)
 if rb:
-    print(f"{rb[\"id\"]}:{rb.get(\"status\", \"\")}")
+    print("{}:{}".format(rb["id"], rb.get("status", "")))
 ')"
 RUNBOOK_ID="${EXISTING_RUNBOOK_INFO%%:*}"
 RUNBOOK_STATUS="${EXISTING_RUNBOOK_INFO#*:}"
@@ -1114,7 +1114,7 @@ import json, sys
 d = json.load(sys.stdin)
 rb = d.get("runbook") or d
 if rb.get("status") != "published":
-    sys.exit(f"expected runbook status=published after publish, got {rb.get(\"status\")}")
+    sys.exit("expected runbook status=published after publish, got {}".format(rb.get("status")))
 '
 fi
 
@@ -1129,7 +1129,506 @@ if [ -z "${EXISTING_INCIDENT}" ]; then
     "${RES_PG_ANALYTICS}" \
     "${STAGING_ENV_ID}")"
   api_expect "200,201" POST /incidents "${INCIDENT_PAYLOAD}"
+  PG_INCIDENT_ID="$(printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+else
+  PG_INCIDENT_ID="${EXISTING_INCIDENT}"
 fi
+
+# Capture live forensics snapshot on the PostgreSQL bloat incident (idempotent via 90s cooldown)
+api_expect "200,201" POST "/incidents/${PG_INCIDENT_ID}/forensics/capture" '{}'
+
+# Demo incident for MySQL write storm & lock contention + rich v1.21.0 Forensics & Table Workload seed
+MYSQL_INCIDENT_TITLE="Shop Demo MySQL orders write storm & lock contention"
+api_expect "200" GET "/incidents?resourceId=${RES_MYSQL_SHOP}"
+EXISTING_MYSQL_INCIDENT="$(printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; items=json.load(sys.stdin).get("items",[]); print(next((str(i["id"]) for i in items if i.get("title")==sys.argv[1]), ""))' "${MYSQL_INCIDENT_TITLE}")"
+if [ -z "${EXISTING_MYSQL_INCIDENT}" ]; then
+  MYSQL_INCIDENT_PAYLOAD="$(python3 -c 'import json,sys; print(json.dumps({"title":sys.argv[1],"summary":sys.argv[2],"severity":"p1","resourceId":int(sys.argv[3]),"environmentId":int(sys.argv[4])}))' \
+    "${MYSQL_INCIDENT_TITLE}" \
+    "Sudden UPDATE ... JOIN write surge on shop_demo.orders with InnoDB row lock wait chain and replication lag spike; open the Forensics Black Box & Table Workload Attribution tabs to inspect deterministic RCA." \
+    "${RES_MYSQL_SHOP}" \
+    "${STAGING_ENV_ID}")"
+  api_expect "200,201" POST /incidents "${MYSQL_INCIDENT_PAYLOAD}"
+  MYSQL_INCIDENT_ID="$(printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+else
+  MYSQL_INCIDENT_ID="${EXISTING_MYSQL_INCIDENT}"
+fi
+
+log "Seeding v1.21.0 Table Workload time-series (MySQL + PostgreSQL) & MySQL Forensics Black Box..."
+# Generate a small live DML burst on demo-mysql so live performance_schema counters are non-zero too.
+compose exec -T demo-mysql mysql --default-character-set=utf8mb4 -uroot "-p${MYSQL_ROOT_PASS}" shop_demo <<'SQL' >/dev/null
+UPDATE orders o JOIN customers c ON o.customer_id = c.id
+   SET o.discount_cents = o.discount_cents
+ WHERE c.tier IN ('enterprise', 'pro');
+SQL
+
+# Seed realistic multi-point historical db_table_workload_snapshots + rich forensics black box into controlhub-mysql (idempotent).
+META_MYSQL_PASS="$(grep -E '^DEMO_META_MYSQL_PASSWORD=' "${ENV_FILE}" | head -n1 | cut -d= -f2- || true)"
+META_MYSQL_PASS="${META_MYSQL_PASS:-demo_meta_mysql_pass_only}"
+MYSQL_WL_PREEXISTING="$(compose exec -T controlhub-mysql mysql --default-character-set=utf8mb4 -N -B -ucontrolhub "-p${META_MYSQL_PASS}" controlhub -e "
+  SELECT COUNT(*) FROM db_table_workload_snapshots s
+  WHERE s.resource_id = ${RES_MYSQL_SHOP}
+    AND s.target_generation = COALESCE((SELECT target_generation FROM db_diagnostic_targets WHERE resource_id = ${RES_MYSQL_SHOP} LIMIT 1), 1)
+  LIMIT 1;
+" 2>/dev/null | tr -d '[:space:]' || echo "0")"
+PG_WL_PREEXISTING="$(compose exec -T controlhub-mysql mysql --default-character-set=utf8mb4 -N -B -ucontrolhub "-p${META_MYSQL_PASS}" controlhub -e "
+  SELECT COUNT(*) FROM db_table_workload_snapshots s
+  WHERE s.resource_id = ${RES_PG_ANALYTICS}
+    AND s.target_generation = COALESCE((SELECT target_generation FROM db_diagnostic_targets WHERE resource_id = ${RES_PG_ANALYTICS} LIMIT 1), 1)
+  LIMIT 1;
+" 2>/dev/null | tr -d '[:space:]' || echo "0")"
+WORKLOAD_SEEDED_THIS_RUN=0
+if [ "${MYSQL_WL_PREEXISTING:-0}" = "0" ]; then
+  WORKLOAD_SEEDED_THIS_RUN=1
+fi
+PG_WORKLOAD_SEEDED_THIS_RUN=0
+if [ "${PG_WL_PREEXISTING:-0}" = "0" ]; then
+  PG_WORKLOAD_SEEDED_THIS_RUN=1
+fi
+compose exec -T controlhub-mysql mysql --default-character-set=utf8mb4 -ucontrolhub "-p${META_MYSQL_PASS}" controlhub <<SQL
+SET @mysql_gen := COALESCE((SELECT target_generation FROM db_diagnostic_targets WHERE resource_id = ${RES_MYSQL_SHOP} LIMIT 1), 1);
+SET @pg_gen := COALESCE((SELECT target_generation FROM db_diagnostic_targets WHERE resource_id = ${RES_PG_ANALYTICS} LIMIT 1), 1);
+
+-- 1. MySQL shop_demo.orders & shop_demo.customers multi-point write-surge time-series (idempotent)
+INSERT INTO db_table_workload_snapshots (
+  resource_id, target_generation, engine, captured_at, interval_sec,
+  database_name, table_name, attribution_source,
+  cum_insert_rows, cum_update_rows, cum_delete_rows, cum_select_rows,
+  cum_stmt_count, cum_latency_ms, cum_rows_examined,
+  delta_insert_rows, delta_update_rows, delta_delete_rows, delta_select_rows,
+  delta_stmt_count, delta_latency_ms, delta_rows_examined,
+  op_breakdown_json, top_digests_json, dominant_op, counter_reset_detected
+)
+SELECT * FROM (
+  SELECT
+    ${RES_MYSQL_SHOP} AS resource_id, @mysql_gen AS target_generation, 'mysql' AS engine,
+    UTC_TIMESTAMP(6) - INTERVAL 80 MINUTE AS captured_at, CAST(900 AS UNSIGNED) AS interval_sec,
+    'shop_demo' AS database_name, 'orders' AS table_name, 'hybrid' AS attribution_source,
+    1000 AS cum_insert_rows, 4200 AS cum_update_rows, 100 AS cum_delete_rows, 5000 AS cum_select_rows,
+    1800 AS cum_stmt_count, 1180.00 AS cum_latency_ms, 19500 AS cum_rows_examined,
+    CAST(200 AS UNSIGNED) AS delta_insert_rows, CAST(3600 AS UNSIGNED) AS delta_update_rows,
+    CAST(20 AS UNSIGNED) AS delta_delete_rows, CAST(1500 AS UNSIGNED) AS delta_select_rows,
+    CAST(620 AS UNSIGNED) AS delta_stmt_count, CAST(340.00 AS DECIMAL(18,2)) AS delta_latency_ms,
+    CAST(5400 AS UNSIGNED) AS delta_rows_examined,
+    JSON_OBJECT(
+      'cum', JSON_OBJECT(
+        'insert', JSON_OBJECT('stmtCount', 500, 'rowsAffected', 1000, 'latencyMs', 240.0, 'rowsExamined', 1000),
+        'update', JSON_OBJECT('stmtCount', 1000, 'rowsAffected', 4200, 'latencyMs', 820.0, 'rowsExamined', 14800),
+        'delete', JSON_OBJECT('stmtCount', 50, 'rowsAffected', 100, 'latencyMs', 30.0, 'rowsExamined', 400),
+        'select', JSON_OBJECT('stmtCount', 200, 'rowsAffected', 5000, 'latencyMs', 90.0, 'rowsExamined', 3300)
+      ),
+      'delta', JSON_OBJECT(
+        'insert', JSON_OBJECT('stmtCount', 100, 'rowsAffected', 200, 'latencyMs', 50.0, 'rowsExamined', 200),
+        'update', JSON_OBJECT('stmtCount', 460, 'rowsAffected', 3600, 'latencyMs', 250.0, 'rowsExamined', 4400),
+        'delete', JSON_OBJECT('stmtCount', 10, 'rowsAffected', 20, 'latencyMs', 10.0, 'rowsExamined', 100),
+        'select', JSON_OBJECT('stmtCount', 50, 'rowsAffected', 1500, 'latencyMs', 30.0, 'rowsExamined', 700)
+      )
+    ) AS op_breakdown_json,
+    JSON_OBJECT(
+      'cum', JSON_ARRAY(
+        JSON_OBJECT('digest','demo_ord_upd_join_01','digestText','UPDATE orders o JOIN customers c ON o.customer_id = c.id SET o.status = ?, o.discount_cents = ? WHERE c.tier IN (?)','opType','update','stmtCount',1000,'rowsAffected',4200,'totalLatencyMs',820.0,'rowsExamined',14800,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY('shop_demo.customers'))
+      ),
+      'delta', JSON_ARRAY(
+        JSON_OBJECT('digest','demo_ord_upd_join_01','digestText','UPDATE orders o JOIN customers c ON o.customer_id = c.id SET o.status = ?, o.discount_cents = ? WHERE c.tier IN (?)','opType','update','stmtCount',460,'rowsAffected',3600,'totalLatencyMs',250.0,'rowsExamined',4400,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY('shop_demo.customers'))
+      )
+    ) AS top_digests_json,
+    'update' AS dominant_op, 0 AS counter_reset_detected
+  UNION ALL
+  SELECT
+    ${RES_MYSQL_SHOP}, @mysql_gen, 'mysql',
+    UTC_TIMESTAMP(6) - INTERVAL 50 MINUTE, NULL,
+    'shop_demo', 'orders', 'hybrid',
+    1200, 4800, 120, 6500,
+    2100, 1420.50, 24000,
+    NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+    JSON_OBJECT('cum', JSON_OBJECT(
+      'insert', JSON_OBJECT('stmtCount', 600, 'rowsAffected', 1200, 'latencyMs', 300.0, 'rowsExamined', 1200),
+      'update', JSON_OBJECT('stmtCount', 1200, 'rowsAffected', 4800, 'latencyMs', 980.25, 'rowsExamined', 18000),
+      'delete', JSON_OBJECT('stmtCount', 60, 'rowsAffected', 120, 'latencyMs', 40.25, 'rowsExamined', 480),
+      'select', JSON_OBJECT('stmtCount', 240, 'rowsAffected', 6500, 'latencyMs', 100.0, 'rowsExamined', 4320)
+    )),
+    JSON_OBJECT('cum', JSON_ARRAY(
+      JSON_OBJECT('digest','demo_ord_upd_join_01','digestText','UPDATE orders o JOIN customers c ON o.customer_id = c.id SET o.status = ?, o.discount_cents = ? WHERE c.tier IN (?)','opType','update','stmtCount',1200,'rowsAffected',4800,'totalLatencyMs',980.25,'rowsExamined',18000,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY('shop_demo.customers'))
+    )),
+    'update', 0
+  UNION ALL
+  SELECT
+    ${RES_MYSQL_SHOP}, @mysql_gen, 'mysql',
+    UTC_TIMESTAMP(6) - INTERVAL 35 MINUTE, 900,
+    'shop_demo', 'orders', 'hybrid',
+    1850, 9600, 180, 11800, 3950, 2940.00, 49500,
+    650, 4800, 60, 5300, 1850, 1519.50, 25500,
+    JSON_OBJECT(
+      'cum', JSON_OBJECT(
+        'insert', JSON_OBJECT('stmtCount', 920, 'rowsAffected', 1850, 'latencyMs', 480.5, 'rowsExamined', 1850),
+        'update', JSON_OBJECT('stmtCount', 2300, 'rowsAffected', 9600, 'latencyMs', 2100.25, 'rowsExamined', 37200),
+        'delete', JSON_OBJECT('stmtCount', 90, 'rowsAffected', 180, 'latencyMs', 79.25, 'rowsExamined', 720),
+        'select', JSON_OBJECT('stmtCount', 640, 'rowsAffected', 11800, 'latencyMs', 280.0, 'rowsExamined', 9730)
+      ),
+      'delta', JSON_OBJECT(
+        'insert', JSON_OBJECT('stmtCount', 320, 'rowsAffected', 650, 'latencyMs', 180.5, 'rowsExamined', 650),
+        'update', JSON_OBJECT('stmtCount', 1100, 'rowsAffected', 4800, 'latencyMs', 1120.0, 'rowsExamined', 19200),
+        'delete', JSON_OBJECT('stmtCount', 30, 'rowsAffected', 60, 'latencyMs', 39.0, 'rowsExamined', 240),
+        'select', JSON_OBJECT('stmtCount', 400, 'rowsAffected', 5300, 'latencyMs', 180.0, 'rowsExamined', 5410)
+      )
+    ),
+    JSON_OBJECT(
+      'cum', JSON_ARRAY(
+        JSON_OBJECT('digest','demo_ord_upd_join_01','digestText','UPDATE orders o JOIN customers c ON o.customer_id = c.id SET o.status = ?, o.discount_cents = ? WHERE c.tier IN (?)','opType','update','stmtCount',2300,'rowsAffected',9600,'totalLatencyMs',2100.25,'rowsExamined',37200,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY('shop_demo.customers'))
+      ),
+      'delta', JSON_ARRAY(
+        JSON_OBJECT('digest','demo_ord_upd_join_01','digestText','UPDATE orders o JOIN customers c ON o.customer_id = c.id SET o.status = ?, o.discount_cents = ? WHERE c.tier IN (?)','opType','update','stmtCount',1100,'rowsAffected',4800,'totalLatencyMs',1120.00,'rowsExamined',19200,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY('shop_demo.customers'))
+      )
+    ),
+    'update', 0
+  UNION ALL
+  SELECT
+    ${RES_MYSQL_SHOP}, @mysql_gen, 'mysql',
+    UTC_TIMESTAMP(6) - INTERVAL 20 MINUTE, 900,
+    'shop_demo', 'orders', 'hybrid',
+    2900, 34600, 480, 18400, 12450, 14680.50, 198500,
+    1050, 25000, 300, 6600, 8500, 11740.50, 149000,
+    JSON_OBJECT(
+      'cum', JSON_OBJECT(
+        'insert', JSON_OBJECT('stmtCount', 1440, 'rowsAffected', 2900, 'latencyMs', 891.0, 'rowsExamined', 2900),
+        'update', JSON_OBJECT('stmtCount', 9500, 'rowsAffected', 34600, 'latencyMs', 12720.25, 'rowsExamined', 176200),
+        'delete', JSON_OBJECT('stmtCount', 270, 'rowsAffected', 480, 'latencyMs', 289.25, 'rowsExamined', 2670),
+        'select', JSON_OBJECT('stmtCount', 1240, 'rowsAffected', 18400, 'latencyMs', 780.0, 'rowsExamined', 16730)
+      ),
+      'delta', JSON_OBJECT(
+        'insert', JSON_OBJECT('stmtCount', 520, 'rowsAffected', 1050, 'latencyMs', 410.5, 'rowsExamined', 1050),
+        'update', JSON_OBJECT('stmtCount', 7200, 'rowsAffected', 25000, 'latencyMs', 10620.0, 'rowsExamined', 139000),
+        'delete', JSON_OBJECT('stmtCount', 180, 'rowsAffected', 300, 'latencyMs', 210.0, 'rowsExamined', 1950),
+        'select', JSON_OBJECT('stmtCount', 600, 'rowsAffected', 6600, 'latencyMs', 500.0, 'rowsExamined', 7000)
+      )
+    ),
+    JSON_OBJECT(
+      'cum', JSON_ARRAY(
+        JSON_OBJECT('digest','demo_ord_upd_join_01','digestText','UPDATE orders o JOIN customers c ON o.customer_id = c.id SET o.status = ?, o.discount_cents = ? WHERE c.tier IN (?)','opType','update','stmtCount',9500,'rowsAffected',34600,'totalLatencyMs',12720.25,'rowsExamined',176200,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY('shop_demo.customers')),
+        JSON_OBJECT('digest','demo_ord_ins_02','digestText','INSERT INTO orders (order_no, customer_id, status, total_cents) VALUES (?, ?, ?, ?)','opType','insert','stmtCount',1440,'rowsAffected',2900,'totalLatencyMs',891.00,'rowsExamined',2900,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY())
+      ),
+      'delta', JSON_ARRAY(
+        JSON_OBJECT('digest','demo_ord_upd_join_01','digestText','UPDATE orders o JOIN customers c ON o.customer_id = c.id SET o.status = ?, o.discount_cents = ? WHERE c.tier IN (?)','opType','update','stmtCount',7200,'rowsAffected',25000,'totalLatencyMs',10620.00,'rowsExamined',139000,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY('shop_demo.customers')),
+        JSON_OBJECT('digest','demo_ord_ins_02','digestText','INSERT INTO orders (order_no, customer_id, status, total_cents) VALUES (?, ?, ?, ?)','opType','insert','stmtCount',520,'rowsAffected',1050,'totalLatencyMs',410.50,'rowsExamined',1050,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY())
+      )
+    ),
+    'update', 0
+  UNION ALL
+  SELECT
+    ${RES_MYSQL_SHOP}, @mysql_gen, 'mysql',
+    UTC_TIMESTAMP(6) - INTERVAL 5 MINUTE, 900,
+    'shop_demo', 'orders', 'hybrid',
+    4200, 72600, 980, 26100, 25950, 32910.75, 412500,
+    1300, 38000, 500, 7700, 13500, 18230.25, 214000,
+    JSON_OBJECT(
+      'cum', JSON_OBJECT(
+        'insert', JSON_OBJECT('stmtCount', 2090, 'rowsAffected', 4200, 'latencyMs', 1411.25, 'rowsExamined', 4200),
+        'update', JSON_OBJECT('stmtCount', 21400, 'rowsAffected', 72600, 'latencyMs', 29610.25, 'rowsExamined', 377200),
+        'delete', JSON_OBJECT('stmtCount', 520, 'rowsAffected', 980, 'latencyMs', 599.25, 'rowsExamined', 6370),
+        'select', JSON_OBJECT('stmtCount', 1940, 'rowsAffected', 26100, 'latencyMs', 1290.0, 'rowsExamined', 24730)
+      ),
+      'delta', JSON_OBJECT(
+        'insert', JSON_OBJECT('stmtCount', 650, 'rowsAffected', 1300, 'latencyMs', 520.25, 'rowsExamined', 1300),
+        'update', JSON_OBJECT('stmtCount', 11900, 'rowsAffected', 38000, 'latencyMs', 16890.0, 'rowsExamined', 201000),
+        'delete', JSON_OBJECT('stmtCount', 250, 'rowsAffected', 500, 'latencyMs', 310.0, 'rowsExamined', 3700),
+        'select', JSON_OBJECT('stmtCount', 700, 'rowsAffected', 7700, 'latencyMs', 510.0, 'rowsExamined', 8000)
+      )
+    ),
+    JSON_OBJECT(
+      'cum', JSON_ARRAY(
+        JSON_OBJECT('digest','demo_ord_upd_join_01','digestText','UPDATE orders o JOIN customers c ON o.customer_id = c.id SET o.status = ?, o.discount_cents = ? WHERE c.tier IN (?)','opType','update','stmtCount',21400,'rowsAffected',72600,'totalLatencyMs',29610.25,'rowsExamined',377200,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY('shop_demo.customers')),
+        JSON_OBJECT('digest','demo_ord_ins_02','digestText','INSERT INTO orders (order_no, customer_id, status, total_cents) VALUES (?, ?, ?, ?)','opType','insert','stmtCount',2090,'rowsAffected',4200,'totalLatencyMs',1411.25,'rowsExamined',4200,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY())
+      ),
+      'delta', JSON_ARRAY(
+        JSON_OBJECT('digest','demo_ord_upd_join_01','digestText','UPDATE orders o JOIN customers c ON o.customer_id = c.id SET o.status = ?, o.discount_cents = ? WHERE c.tier IN (?)','opType','update','stmtCount',11900,'rowsAffected',38000,'totalLatencyMs',16890.00,'rowsExamined',201000,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY('shop_demo.customers')),
+        JSON_OBJECT('digest','demo_ord_ins_02','digestText','INSERT INTO orders (order_no, customer_id, status, total_cents) VALUES (?, ?, ?, ?)','opType','insert','stmtCount',650,'rowsAffected',1300,'totalLatencyMs',520.25,'rowsExamined',1300,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY())
+      )
+    ),
+    'update', 0
+  UNION ALL
+  SELECT
+    ${RES_MYSQL_SHOP}, @mysql_gen, 'mysql',
+    UTC_TIMESTAMP(6) - INTERVAL 35 MINUTE, 900,
+    'shop_demo', 'customers', 'table_io',
+    120, 45, 0, 28500, 0, 310.00, 0,
+    40, 15, 0, 14200, NULL, 160.00, NULL,
+    NULL, NULL, 'select', 0
+  UNION ALL
+  SELECT
+    ${RES_MYSQL_SHOP}, @mysql_gen, 'mysql',
+    UTC_TIMESTAMP(6) - INTERVAL 5 MINUTE, 1800,
+    'shop_demo', 'customers', 'table_io',
+    180, 70, 0, 61200, 0, 690.00, 0,
+    60, 25, 0, 32700, NULL, 380.00, NULL,
+    NULL, NULL, 'select', 0
+) AS seed_mysql
+WHERE NOT EXISTS (
+  SELECT 1 FROM db_table_workload_snapshots
+   WHERE resource_id = ${RES_MYSQL_SHOP} AND target_generation = @mysql_gen
+   LIMIT 1
+);
+
+-- 2. PostgreSQL analytics_demo public.orders multi-point workload time-series (idempotent)
+INSERT INTO db_table_workload_snapshots (
+  resource_id, target_generation, engine, captured_at, interval_sec,
+  database_name, table_name, attribution_source,
+  cum_insert_rows, cum_update_rows, cum_delete_rows, cum_select_rows,
+  cum_stmt_count, cum_latency_ms, cum_rows_examined,
+  delta_insert_rows, delta_update_rows, delta_delete_rows, delta_select_rows,
+  delta_stmt_count, delta_latency_ms, delta_rows_examined,
+  op_breakdown_json, top_digests_json, dominant_op, counter_reset_detected
+)
+SELECT * FROM (
+  SELECT
+    ${RES_PG_ANALYTICS} AS resource_id, @pg_gen AS target_generation, 'postgresql' AS engine,
+    UTC_TIMESTAMP(6) - INTERVAL 40 MINUTE AS captured_at, CAST(NULL AS UNSIGNED) AS interval_sec,
+    'public' AS database_name, 'orders' AS table_name, 'hybrid' AS attribution_source,
+    120000 AS cum_insert_rows, 60000 AS cum_update_rows, 0 AS cum_delete_rows, 240000 AS cum_select_rows,
+    420 AS cum_stmt_count, 4800.00 AS cum_latency_ms, 240000 AS cum_rows_examined,
+    CAST(NULL AS UNSIGNED) AS delta_insert_rows, CAST(NULL AS UNSIGNED) AS delta_update_rows,
+    CAST(NULL AS UNSIGNED) AS delta_delete_rows, CAST(NULL AS UNSIGNED) AS delta_select_rows,
+    CAST(NULL AS UNSIGNED) AS delta_stmt_count, CAST(NULL AS DECIMAL(18,2)) AS delta_latency_ms,
+    CAST(NULL AS UNSIGNED) AS delta_rows_examined,
+    JSON_OBJECT('cum', JSON_OBJECT(
+      'insert', JSON_OBJECT('stmtCount', 0, 'rowsAffected', 0, 'latencyMs', 0, 'rowsExamined', 0),
+      'update', JSON_OBJECT('stmtCount', 120, 'rowsAffected', 60000, 'latencyMs', 3620.0, 'rowsExamined', 60000),
+      'delete', JSON_OBJECT('stmtCount', 0, 'rowsAffected', 0, 'latencyMs', 0, 'rowsExamined', 0),
+      'select', JSON_OBJECT('stmtCount', 300, 'rowsAffected', 240000, 'latencyMs', 1180.0, 'rowsExamined', 240000)
+    )) AS op_breakdown_json,
+    JSON_OBJECT('cum', JSON_ARRAY(
+      JSON_OBJECT('digest','demo_pg_ord_upd_01','digestText','UPDATE public.orders SET status = \$1, amount_cents = amount_cents + \$2 WHERE id <= \$3','opType','update','stmtCount',120,'rowsAffected',60000,'totalLatencyMs',3620.00,'rowsExamined',60000,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY())
+    )) AS top_digests_json,
+    'update' AS dominant_op, 0 AS counter_reset_detected
+  UNION ALL
+  SELECT
+    ${RES_PG_ANALYTICS}, @pg_gen, 'postgresql',
+    UTC_TIMESTAMP(6) - INTERVAL 10 MINUTE, 1800,
+    'public', 'orders', 'hybrid',
+    120000, 110000, 0, 410000, 880, 9850.50, 410000,
+    0, 50000, 0, 170000, 460, 5050.50, 170000,
+    JSON_OBJECT(
+      'cum', JSON_OBJECT(
+        'insert', JSON_OBJECT('stmtCount', 0, 'rowsAffected', 0, 'latencyMs', 0, 'rowsExamined', 0),
+        'update', JSON_OBJECT('stmtCount', 330, 'rowsAffected', 110000, 'latencyMs', 7740.5, 'rowsExamined', 110000),
+        'delete', JSON_OBJECT('stmtCount', 0, 'rowsAffected', 0, 'latencyMs', 0, 'rowsExamined', 0),
+        'select', JSON_OBJECT('stmtCount', 550, 'rowsAffected', 410000, 'latencyMs', 2110.0, 'rowsExamined', 410000)
+      ),
+      'delta', JSON_OBJECT(
+        'insert', JSON_OBJECT('stmtCount', 0, 'rowsAffected', 0, 'latencyMs', 0, 'rowsExamined', 0),
+        'update', JSON_OBJECT('stmtCount', 210, 'rowsAffected', 50000, 'latencyMs', 4120.5, 'rowsExamined', 50000),
+        'delete', JSON_OBJECT('stmtCount', 0, 'rowsAffected', 0, 'latencyMs', 0, 'rowsExamined', 0),
+        'select', JSON_OBJECT('stmtCount', 250, 'rowsAffected', 170000, 'latencyMs', 930.0, 'rowsExamined', 170000)
+      )
+    ),
+    JSON_OBJECT(
+      'cum', JSON_ARRAY(
+        JSON_OBJECT('digest','demo_pg_ord_upd_01','digestText','UPDATE public.orders SET status = \$1, amount_cents = amount_cents + \$2 WHERE id <= \$3','opType','update','stmtCount',330,'rowsAffected',110000,'totalLatencyMs',7740.50,'rowsExamined',110000,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY())
+      ),
+      'delta', JSON_ARRAY(
+        JSON_OBJECT('digest','demo_pg_ord_upd_01','digestText','UPDATE public.orders SET status = \$1, amount_cents = amount_cents + \$2 WHERE id <= \$3','opType','update','stmtCount',210,'rowsAffected',50000,'totalLatencyMs',4120.50,'rowsExamined',50000,'writeTargetConfirmed',TRUE,'readOnlyJoinedTables',JSON_ARRAY())
+      )
+    ),
+    'update', 0
+) AS seed_pg
+WHERE NOT EXISTS (
+  SELECT 1 FROM db_table_workload_snapshots
+   WHERE resource_id = ${RES_PG_ANALYTICS} AND target_generation = @pg_gen
+   LIMIT 1
+);
+
+-- 2b. Historical MySQL diagnostic snapshots with coincident replication lag (idempotent)
+INSERT INTO db_diagnostic_snapshots (
+  resource_id, target_generation, engine, server_flavor, captured_at, status,
+  active_sessions, blocked_sessions, max_lock_wait_ms, max_trx_age_sec,
+  replication_lag_ms, deadlock_delta, summary_json
+)
+SELECT * FROM (
+  SELECT
+    ${RES_MYSQL_SHOP} AS resource_id, @mysql_gen AS target_generation, 'mysql' AS engine, 'mysql_80' AS server_flavor,
+    UTC_TIMESTAMP(6) - INTERVAL 35 MINUTE AS captured_at, 'healthy' AS status,
+    18 AS active_sessions, 0 AS blocked_sessions, 0 AS max_lock_wait_ms, 2 AS max_trx_age_sec,
+    320 AS replication_lag_ms, 0 AS deadlock_delta,
+    JSON_OBJECT('status', 'healthy', 'replicationLagMs', 320) AS summary_json
+  UNION ALL
+  SELECT
+    ${RES_MYSQL_SHOP}, @mysql_gen, 'mysql', 'mysql_80',
+    UTC_TIMESTAMP(6) - INTERVAL 20 MINUTE, 'warning',
+    31, 4, 4200, 19,
+    4100, 1,
+    JSON_OBJECT('status', 'warning', 'replicationLagMs', 4100)
+  UNION ALL
+  SELECT
+    ${RES_MYSQL_SHOP}, @mysql_gen, 'mysql', 'mysql_80',
+    UTC_TIMESTAMP(6) - INTERVAL 5 MINUTE, 'critical',
+    42, 14, 18400, 48,
+    12400, 2,
+    JSON_OBJECT('status', 'critical', 'replicationLagMs', 12400)
+) AS seed_lag
+WHERE NOT EXISTS (
+  SELECT 1 FROM db_diagnostic_snapshots
+   WHERE resource_id = ${RES_MYSQL_SHOP} AND target_generation = @mysql_gen AND replication_lag_ms >= 1000
+   LIMIT 1
+);
+
+-- 3. Rich MySQL incident forensics black-box snapshot + neutral forensics_captured timeline event (idempotent)
+INSERT INTO incident_forensics_snapshots (
+  incident_id, alert_id, resource_id, target_generation, engine,
+  trigger_source, capture_status, captured_at, is_clone, source_captured_at, capture_duration_ms,
+  cooldown_bucket_key, summary_headline, primary_root_cause_code, primary_confidence,
+  rca_conclusions_json, snapshot_json, error_code, error_summary,
+  created_by_user_id, created_at
+)
+SELECT
+  ${MYSQL_INCIDENT_ID}, NULL, ${RES_MYSQL_SHOP}, @mysql_gen, 'mysql',
+  'alert_created', 'succeeded', UTC_TIMESTAMP(6) - INTERVAL 3 MINUTE, 0, UTC_TIMESTAMP(6) - INTERVAL 3 MINUTE, 412,
+  CONCAT('res:', ${RES_MYSQL_SHOP}, ':gen:', @mysql_gen),
+  'InnoDB lock blocking chain led by session 4821 (14 blocked) alongside 4.9x UPDATE write storm on shop_demo.orders',
+  'lock_blocking_chain', 92,
+  JSON_ARRAY(
+    JSON_OBJECT(
+      'code', 'lock_blocking_chain',
+      'severity', 'critical',
+      'confidence', 92,
+      'title', 'InnoDB lock blocking chain detected (14 blocked sessions)',
+      'summary', 'Root blocker session 4821 running UPDATE orders JOIN customers has held row locks for 48s, blocking 14 downstream checkout sessions with max lock wait 18400ms.',
+      'evidence', JSON_ARRAY(
+        JSON_OBJECT('label', 'Blocked sessions', 'value', '14'),
+        JSON_OBJECT('label', 'Root blocker', 'value', 'session=4821 (48s)'),
+        JSON_OBJECT('label', 'Max lock wait', 'value', '18400ms')
+      ),
+      'recommendedAction', 'Inspect root blocker session 4821 in Live Diagnostics -> Locks & Sessions and terminate the runaway batch update if safe.',
+      'diagnosticsPath', CONCAT('/databases/', ${RES_MYSQL_SHOP}, '/diagnostics')
+    ),
+    JSON_OBJECT(
+      'code', 'table_write_storm',
+      'severity', 'warning',
+      'confidence', 84,
+      'title', 'Write storm concentrated on shop_demo.orders (4.9x baseline)',
+      'summary', 'shop_demo.orders absorbed 94.2% of recent write volume (39,800 affected rows, 4.9x surge over prior window) via UPDATE ... JOIN statements while shop_demo.customers was read-only joined.',
+      'evidence', JSON_ARRAY(
+        JSON_OBJECT('label', 'Top table', 'value', 'shop_demo.orders'),
+        JSON_OBJECT('label', 'Write share', 'value', '94.2%'),
+        JSON_OBJECT('label', 'Surge ratio', 'value', '4.9x')
+      ),
+      'recommendedAction', 'Open Table Workload Attribution to throttle the batch UPDATE job and verify index selectivity on orders.customer_id.',
+      'diagnosticsPath', CONCAT('/databases/', ${RES_MYSQL_SHOP}, '/diagnostics?tab=workload')
+    )
+  ),
+  JSON_OBJECT(
+    'overviewStatus', 'critical',
+    'activeSessions', 42,
+    'blockedSessions', 14,
+    'maxLockWaitMs', 18400,
+    'maxTrxAgeSec', 48,
+    'replicationLagMs', 12400,
+    'deadlockDelta', 2,
+    'sessionStates', JSON_ARRAY(
+      JSON_OBJECT('state', 'Updating', 'count', 14),
+      JSON_OBJECT('state', 'Waiting for table metadata lock', 'count', 6),
+      JSON_OBJECT('state', 'Sending data', 'count', 12),
+      JSON_OBJECT('state', 'Sleep', 'count', 10)
+    ),
+    'rootBlockers', JSON_ARRAY(
+      JSON_OBJECT(
+        'sessionId', '4821',
+        'command', 'Query',
+        'state', 'Updating',
+        'durationSec', 48,
+        'blockedCount', 14,
+        'sqlDigestText', 'UPDATE orders o JOIN customers c ON o.customer_id = c.id SET o.status = ?, o.discount_cents = ? WHERE c.tier IN (?)'
+      )
+    ),
+    'longTransactions', JSON_ARRAY(
+      JSON_OBJECT(
+        'trxId', '98412031',
+        'sessionId', '4821',
+        'ageSec', 48,
+        'state', 'RUNNING',
+        'sqlDigestText', 'UPDATE orders o JOIN customers c ON o.customer_id = c.id SET o.status = ?, o.discount_cents = ? WHERE c.tier IN (?)'
+      )
+    ),
+    'replication', JSON_OBJECT(
+      'role', 'primary',
+      'status', 'degraded',
+      'maxLagMs', 12400,
+      'pgInactiveSlotCount', NULL,
+      'pgMaxXidFreezeRatioPct', NULL
+    ),
+    'writeStormTables', JSON_ARRAY(
+      JSON_OBJECT(
+        'tableKey', 'shop_demo.orders',
+        'databaseName', 'shop_demo',
+        'tableName', 'orders',
+        'dominantOp', 'update',
+        'rowsAffected', 39800,
+        'writeSharePct', 94.2,
+        'surgeRatio', 4.9
+      )
+    ),
+    'correlatedChanges', JSON_ARRAY(),
+    'cooldownReused', FALSE
+  ),
+  NULL, NULL, NULL, UTC_TIMESTAMP(6) - INTERVAL 3 MINUTE
+FROM DUAL
+WHERE NOT EXISTS (
+  SELECT 1 FROM incident_forensics_snapshots
+   WHERE incident_id = ${MYSQL_INCIDENT_ID}
+   LIMIT 1
+);
+
+INSERT INTO incident_timeline_events (
+  incident_id, event_type, actor_user_id, message, metadata_json, created_at
+)
+SELECT
+  ${MYSQL_INCIDENT_ID}, 'forensics_captured', NULL,
+  'Database forensics snapshot captured',
+  JSON_OBJECT(
+    'forensicsSnapshotId', (SELECT id FROM incident_forensics_snapshots WHERE incident_id = ${MYSQL_INCIDENT_ID} ORDER BY id DESC LIMIT 1),
+    'captureStatus', 'succeeded'
+  ),
+  UTC_TIMESTAMP(6) - INTERVAL 3 MINUTE
+FROM DUAL
+WHERE NOT EXISTS (
+  SELECT 1 FROM incident_timeline_events
+   WHERE incident_id = ${MYSQL_INCIDENT_ID} AND event_type = 'forensics_captured'
+   LIMIT 1
+);
+SQL
+
+# Verify live v1.21.0 Forensics & Table Workload API responses & seeded metrics.
+# Assert exact seeded totals only when fixtures were newly inserted in this run;
+# on repeat runs against existing aged fixtures (e.g. >25m later), verify valid
+# HTTP 200 JSON payload, capabilityStatus, and non-error structure.
+api_expect "200" GET "/databases/${RES_MYSQL_SHOP}/workload?window=1h&op=update"
+printf '%s' "${API_RESP_BODY}" | WORKLOAD_SEEDED_THIS_RUN="${WORKLOAD_SEEDED_THIS_RUN}" python3 -c '
+import json, os, sys
+d = json.load(sys.stdin)
+assert "error" not in d, f"unexpected error payload: {d}"
+assert d.get("capabilityStatus") in ("available", "partial"), f"unexpected capabilityStatus in {d}"
+assert isinstance(d.get("tables"), list) and isinstance(d.get("series"), list), f"malformed workload payload: {d}"
+if os.environ.get("WORKLOAD_SEEDED_THIS_RUN") == "1":
+    tbl = next((t for t in d.get("tables", []) if t.get("tableKey") == "shop_demo.orders"), None)
+    assert tbl is not None, f"missing shop_demo.orders in {d}"
+    assert tbl["rowsAffected"] >= 67800, f"unexpected update rowsAffected: {tbl}"
+    assert tbl["qps"] >= 7.0, f"expected op_breakdown delta QPS >= 7.0, got {tbl}"
+    assert len(tbl.get("topDigests", [])) >= 1, f"expected topDigests: {tbl}"
+'
+api_expect "200" GET "/databases/${RES_PG_ANALYTICS}/workload?window=1h"
+printf '%s' "${API_RESP_BODY}" | PG_WORKLOAD_SEEDED_THIS_RUN="${PG_WORKLOAD_SEEDED_THIS_RUN}" python3 -c '
+import json, os, sys
+d = json.load(sys.stdin)
+assert "error" not in d, f"unexpected PG error payload: {d}"
+assert d.get("capabilityStatus") in ("available", "partial"), f"unexpected PG capabilityStatus in {d}"
+assert isinstance(d.get("tables"), list) and isinstance(d.get("series"), list), f"malformed PG workload payload: {d}"
+if os.environ.get("PG_WORKLOAD_SEEDED_THIS_RUN") == "1":
+    assert d.get("sampleCount", 0) >= 2, f"expected PG workload samples: {d}"
+'
+api_expect "200" GET "/incidents/${MYSQL_INCIDENT_ID}/forensics"
+printf '%s' "${API_RESP_BODY}" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d.get("latest") is not None and d["latest"].get("captureStatus") == "succeeded", f"expected forensics snapshot: {d}"
+'
+api_expect "200" GET "/incidents/${PG_INCIDENT_ID}/forensics"
 
 # Built-in HA schedules
 api_expect "200,201,409" POST /ops/schedules '{"name":"Demo DB Diagnostics Sweep","description":"Periodic snapshot collection across demo MySQL & PostgreSQL targets","jobKind":"db_diagnostics_sweep","cronExpr":"*/15 * * * *","timezone":"UTC","enabled":true,"isGlobal":true,"configJson":{}}'
@@ -1207,7 +1706,7 @@ if not any(s.get("name") == "Platform Primary On-Call" for s in items):
 cat <<SUMMARY
 
 ================================================================================
- ControlHub v1.20.2 — 6-Engine Local Playground Ready! (DEMO ONLY)
+ ControlHub v1.21.0 — 6-Engine Local Playground Ready! (DEMO ONLY)
 ================================================================================
  Console URL:   http://localhost:${CONTROLHUB_PORT}
  Admin login:   ${ADMIN_EMAIL}  /  ${ADMIN_PASSWORD}

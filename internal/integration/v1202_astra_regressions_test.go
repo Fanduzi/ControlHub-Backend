@@ -28,7 +28,7 @@ func setupV1202AstraTestServer(t *testing.T, dbPrefix string) (*sql.DB, http.Han
 	db := setupIsolatedV160DB(t, dbPrefix)
 	cfg := config.Config{
 		JWTSecret:      "v1202-astra-regression-jwt-secret-0123456789abcdef",
-		BuildVersion:   "1.20.2",
+		BuildVersion:   "1.21.0",
 		MetricsEnabled: false,
 		Scheduler:      config.SchedulerConfig{Enabled: false},
 	}

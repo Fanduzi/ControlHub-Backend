@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ControlHub API
-  version: 1.20.2
+  version: 1.21.0
   description: >
     The Operator Access Boundary requires a Backend Bearer Credential for all
     operational APIs. Authenticated editors can read Inventory and use governed
@@ -10368,6 +10368,148 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /incidents/{id}/forensics:
+    get:
+      summary: Read incident auto-forensics black-box snapshots and deterministic RCA
+      description: >
+        Returns captured database auto-forensics evidence snapshots, deterministic
+        9-rule root-cause analysis conclusions, and capture history for one scoped
+        incident. Accepts a fresh Operator Session or a personally owned ops:read
+        Machine Credential under PersonalQueryBudget. Enforces live AccessScope
+        404 isolation, fail-closed production MFA, full redaction when the
+        correlated database CI is outside the caller's scope (resourceRestricted=true),
+        and whole-instance session/blocker redaction for scoped non-admin readers.
+      operationId: getIncidentForensics
+      tags: [Incidents]
+      security:
+        - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: ops:read
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: snapshotId
+          required: false
+          description: Optional specific forensics snapshot ID belonging to this incident
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Incident auto-forensics snapshot and deterministic RCA conclusions
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IncidentForensicsResponse"
+        "400":
+          description: Invalid incident ID or query parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Production MFA enrollment required (mfa_enrollment_required) or machine scope denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Incident or requested snapshotId not found within caller live AccessScope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Personal query window exhausted (query_rate_limited)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Personal budget storage unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /incidents/{id}/forensics/capture:
+    post:
+      summary: Trigger a bounded manual read-only forensics capture for an incident
+      description: >
+        Fresh non-viewer Operator Session only (machine credentials rejected with
+        403 machine_scope_denied; viewer role rejected with 403 forbidden).
+        Executes a bounded <= 5s read-only database forensics capture or reuses
+        an existing snapshot within the 90s per-target storm cooldown (200 OK
+        when reused, 201 Created when freshly captured), persists
+        incident_forensics_snapshots, and appends a forensics_captured timeline event.
+      operationId: captureIncidentForensics
+      tags: [Incidents]
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        "200":
+          description: Existing snapshot reused within 90s per-target storm cooldown
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IncidentForensicsCaptureResponse"
+        "201":
+          description: Newly captured incident forensics black-box snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IncidentForensicsCaptureResponse"
+        "400":
+          description: Invalid incident ID, non-database incident resource, or unknown body fields
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Viewer role forbidden, machine credential denied, or production MFA required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Incident or correlated resource not found within caller live AccessScope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /incidents/{id}/acknowledge:
     post:
       summary: Acknowledge a triggered incident
@@ -17752,6 +17894,140 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: Target unbound or outside caller live AccessScope (db_diag_target_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /databases/{id}/workload:
+    get:
+      operationId: getDatabaseWorkloadAttribution
+      summary: Read cross-engine per-table workload attribution and write-storm / lag culprits
+      description: >
+        Returns multi-table DML workload time-series, previous-equal-window surge
+        ratios, AST-attributed write-target statement digests (strictly separating
+        write targets from read-only joined tables with zero raw SQL literals),
+        time-aligned replication lag series and culprits, scoped timeline markers,
+        and non-secret BinlogServer integration hints. Accepts a fresh Operator
+        Session or a personally owned ops:read Machine Credential under
+        PersonalQueryBudget (personal tokens always read persisted snapshots only
+        and never trigger live DB probes). Enforces live AccessScope 404 isolation,
+        fail-closed production MFA, and whole-instance digest redaction for scoped
+        non-admin readers.
+      tags: [Database Diagnostics]
+      security:
+        - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: ops:read
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - name: window
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [15m, 1h, 6h, 24h, custom]
+            default: 1h
+        - name: from
+          in: query
+          required: false
+          description: RFC3339 start timestamp (required iff window=custom; max span 7 days)
+          schema:
+            type: string
+            format: date-time
+        - name: to
+          in: query
+          required: false
+          description: RFC3339 end timestamp (required iff window=custom; max span 7 days)
+          schema:
+            type: string
+            format: date-time
+        - name: op
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [all, write, delete, update, insert, select]
+            default: all
+        - name: metric
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [rows_affected, qps, latency_ms, rows_examined]
+            default: rows_affected
+        - name: table
+          in: query
+          required: false
+          description: Optional exact database.table or table focus filter
+          schema:
+            type: string
+            maxLength: 256
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 10
+        - name: refresh
+          in: query
+          required: false
+          description: When true on a fresh Operator Session, runs a bounded throttled live workload probe first (ignored on personal machine tokens)
+          schema:
+            type: boolean
+            default: false
+      responses:
+        "200":
+          description: Cross-engine table workload time-series, AST digests, lag overlay, and culprits
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBWorkloadAttributionResponse"
+        "400":
+          description: Invalid database ID or query parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Production MFA enrollment required (mfa_enrollment_required) or machine scope denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Database resource not found or outside caller live AccessScope (db_diag_target_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Target endpoint drifted from pinned CMDB profile during live refresh (db_diag_target_drift)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Per-target refresh throttle or personal query budget exhausted (query_rate_limited)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Target database unreachable during live refresh or budget backend unavailable
           content:
             application/json:
               schema:
@@ -39757,3 +40033,648 @@ components:
           $ref: "#/components/schemas/OnboardingAssetSummary"
         integrations:
           $ref: "#/components/schemas/OnboardingIntegrationSummary"
+    DBWorkloadCapabilityStatus:
+      type: string
+      enum: [available, partial, unavailable, permission_denied, unconfigured, drift, unsupported]
+    DBWorkloadAttributionSource:
+      type: string
+      enum: [table_io, digest_ast, hybrid]
+    DBWorkloadMarkerKind:
+      type: string
+      enum: [alert, incident, change, rollout, maintenance]
+    DBWorkloadObservedOp:
+      type: string
+      enum: [insert, update, delete, select]
+    DBWorkloadBinlogIntegration:
+      type: object
+      additionalProperties: false
+      required:
+        - configured
+        - provider
+        - recommendedFrom
+        - recommendedTo
+        - focusTable
+      properties:
+        configured: {type: boolean}
+        provider:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        recommendedFrom: {type: string, format: date-time}
+        recommendedTo: {type: string, format: date-time}
+        focusTable:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    DBWorkloadSeriesPoint:
+      type: object
+      additionalProperties: false
+      required:
+        - capturedAt
+        - value
+        - rowsAffected
+        - qps
+        - latencyMs
+        - rowsExamined
+        - counterReset
+      properties:
+        capturedAt: {type: string, format: date-time}
+        value: {type: number}
+        rowsAffected: {type: integer, format: int64, minimum: 0}
+        qps: {type: number}
+        latencyMs: {type: number}
+        rowsExamined: {type: integer, format: int64, minimum: 0}
+        counterReset: {type: boolean}
+    DBWorkloadTableSeries:
+      type: object
+      additionalProperties: false
+      required:
+        - tableKey
+        - databaseName
+        - tableName
+        - dominantOp
+        - totalValue
+        - surgeRatio
+        - points
+      properties:
+        tableKey: {type: string}
+        databaseName: {type: string}
+        tableName: {type: string}
+        dominantOp:
+          $ref: "#/components/schemas/DBWorkloadObservedOp"
+        totalValue: {type: number}
+        surgeRatio:
+          oneOf:
+            - type: number
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        points:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBWorkloadSeriesPoint"
+    DBWorkloadReplicationLagPoint:
+      type: object
+      additionalProperties: false
+      required:
+        - capturedAt
+        - maxLagMs
+        - status
+      properties:
+        capturedAt: {type: string, format: date-time}
+        maxLagMs:
+          oneOf:
+            - type: integer
+              format: int64
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        status: {type: string}
+    DBWorkloadTimelineMarker:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - kind
+        - occurredAt
+        - title
+        - severity
+        - status
+        - href
+      properties:
+        id: {type: string}
+        kind:
+          $ref: "#/components/schemas/DBWorkloadMarkerKind"
+        occurredAt: {type: string, format: date-time}
+        title: {type: string}
+        severity: {type: string}
+        status: {type: string}
+        href: {type: string}
+    DBWorkloadDigestItem:
+      type: object
+      additionalProperties: false
+      required:
+        - digest
+        - digestText
+        - opType
+        - stmtCount
+        - rowsAffected
+        - totalLatencyMs
+        - rowsExamined
+        - writeTargetConfirmed
+        - readOnlyJoinedTables
+      properties:
+        digest: {type: string}
+        digestText: {type: string, maxLength: 512}
+        opType:
+          $ref: "#/components/schemas/DBWorkloadObservedOp"
+        stmtCount: {type: integer, format: int64, minimum: 0}
+        rowsAffected: {type: integer, format: int64, minimum: 0}
+        totalLatencyMs: {type: number}
+        rowsExamined: {type: integer, format: int64, minimum: 0}
+        writeTargetConfirmed: {type: boolean}
+        readOnlyJoinedTables:
+          type: array
+          items: {type: string}
+    DBWorkloadTableSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - tableKey
+        - databaseName
+        - tableName
+        - dominantOp
+        - rowsAffected
+        - qps
+        - totalLatencyMs
+        - rowsExamined
+        - writeSharePct
+        - surgeRatio
+        - attributionSource
+        - topDigests
+      properties:
+        tableKey: {type: string}
+        databaseName: {type: string}
+        tableName: {type: string}
+        dominantOp:
+          $ref: "#/components/schemas/DBWorkloadObservedOp"
+        rowsAffected: {type: integer, format: int64, minimum: 0}
+        qps: {type: number}
+        totalLatencyMs: {type: number}
+        rowsExamined: {type: integer, format: int64, minimum: 0}
+        writeSharePct: {type: number}
+        surgeRatio:
+          oneOf:
+            - type: number
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        attributionSource:
+          $ref: "#/components/schemas/DBWorkloadAttributionSource"
+        topDigests:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBWorkloadDigestItem"
+    DBWorkloadLagCulprit:
+      type: object
+      additionalProperties: false
+      required:
+        - tableKey
+        - databaseName
+        - tableName
+        - dominantOp
+        - rowsAffected
+        - writeSharePct
+        - surgeRatio
+        - reason
+      properties:
+        tableKey: {type: string}
+        databaseName: {type: string}
+        tableName: {type: string}
+        dominantOp:
+          $ref: "#/components/schemas/DBWorkloadObservedOp"
+        rowsAffected: {type: integer, format: int64, minimum: 0}
+        writeSharePct: {type: number}
+        surgeRatio:
+          oneOf:
+            - type: number
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        reason: {type: string}
+    DBWorkloadAttributionResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - resourceId
+        - resourceName
+        - engine
+        - targetGeneration
+        - window
+        - from
+        - to
+        - op
+        - metric
+        - capabilityStatus
+        - capabilityReason
+        - wholeInstanceRedacted
+        - counterResetDetected
+        - sampleCount
+        - latestCapturedAt
+        - binlogIntegration
+        - series
+        - replicationLagSeries
+        - timelineMarkers
+        - tables
+        - replicationLagCulprits
+      properties:
+        resourceId: {type: integer, format: int64, minimum: 1}
+        resourceName: {type: string}
+        engine: {type: string}
+        targetGeneration: {type: integer, format: int64, minimum: 0}
+        window: {type: string, enum: [15m, 1h, 6h, 24h, custom]}
+        from: {type: string, format: date-time}
+        to: {type: string, format: date-time}
+        op: {type: string, enum: [all, write, delete, update, insert, select]}
+        metric: {type: string, enum: [rows_affected, qps, latency_ms, rows_examined]}
+        capabilityStatus:
+          $ref: "#/components/schemas/DBWorkloadCapabilityStatus"
+        capabilityReason:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        wholeInstanceRedacted: {type: boolean}
+        counterResetDetected: {type: boolean}
+        truncated: {type: boolean}
+        sampleCount: {type: integer, minimum: 0}
+        latestCapturedAt:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        binlogIntegration:
+          $ref: "#/components/schemas/DBWorkloadBinlogIntegration"
+        series:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBWorkloadTableSeries"
+        replicationLagSeries:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBWorkloadReplicationLagPoint"
+        timelineMarkers:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBWorkloadTimelineMarker"
+        tables:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBWorkloadTableSummary"
+        replicationLagCulprits:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBWorkloadLagCulprit"
+    ForensicsTriggerSource:
+      type: string
+      enum: [alert_created, alert_escalated, db_diag_auto_incident, manual]
+    ForensicsCaptureStatus:
+      type: string
+      enum: [succeeded, partial, timeout, unconfigured, permission_denied, unreachable, unsupported, drift]
+    ForensicsRCASeverity:
+      type: string
+      enum: [critical, warning, info]
+    ForensicsRCACode:
+      type: string
+      enum:
+        - lock_blocking_chain
+        - write_storm_replication_lag
+        - table_write_storm
+        - long_running_transaction
+        - deadlock_burst
+        - pg_xid_or_slot_pressure
+        - correlated_recent_change
+        - connection_saturation
+        - telemetry_incomplete
+    ForensicsRCAEvidence:
+      type: object
+      additionalProperties: false
+      required: [label, value]
+      properties:
+        label: {type: string}
+        value: {type: string}
+    ForensicsRCAConclusion:
+      type: object
+      additionalProperties: false
+      required:
+        - code
+        - severity
+        - confidence
+        - title
+        - summary
+        - evidence
+        - recommendedAction
+        - diagnosticsPath
+      properties:
+        code:
+          $ref: "#/components/schemas/ForensicsRCACode"
+        severity:
+          $ref: "#/components/schemas/ForensicsRCASeverity"
+        confidence: {type: integer, minimum: 0, maximum: 100}
+        title: {type: string}
+        summary: {type: string}
+        evidence:
+          type: array
+          items:
+            $ref: "#/components/schemas/ForensicsRCAEvidence"
+        recommendedAction: {type: string}
+        diagnosticsPath: {type: string}
+    ForensicsSessionStateItem:
+      type: object
+      additionalProperties: false
+      required: [state, count]
+      properties:
+        state: {type: string}
+        count: {type: integer, minimum: 0}
+    ForensicsRootBlocker:
+      type: object
+      additionalProperties: false
+      required: [sessionId, command, state, durationSec, blockedCount, sqlDigestText]
+      properties:
+        sessionId: {type: string}
+        command: {type: string}
+        state: {type: string}
+        durationSec: {type: integer, format: int64, minimum: 0}
+        blockedCount: {type: integer, minimum: 0}
+        sqlDigestText:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    ForensicsLongTransaction:
+      type: object
+      additionalProperties: false
+      required: [trxId, sessionId, ageSec, state, sqlDigestText]
+      properties:
+        trxId: {type: string}
+        sessionId: {type: string}
+        ageSec: {type: integer, format: int64, minimum: 0}
+        state: {type: string}
+        sqlDigestText:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    ForensicsReplicationSummary:
+      type: object
+      additionalProperties: false
+      required: [role, status, maxLagMs, pgInactiveSlotCount, pgMaxXidFreezeRatioPct]
+      properties:
+        role: {type: string}
+        status: {type: string}
+        maxLagMs:
+          oneOf:
+            - type: integer
+              format: int64
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        pgInactiveSlotCount:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        pgMaxXidFreezeRatioPct:
+          oneOf:
+            - type: number
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    ForensicsWriteStormTable:
+      type: object
+      additionalProperties: false
+      required: [tableKey, databaseName, tableName, dominantOp, rowsAffected, writeSharePct, surgeRatio]
+      properties:
+        tableKey: {type: string}
+        databaseName: {type: string}
+        tableName: {type: string}
+        dominantOp:
+          $ref: "#/components/schemas/DBWorkloadObservedOp"
+        rowsAffected: {type: integer, format: int64, minimum: 0}
+        writeSharePct: {type: number}
+        surgeRatio:
+          oneOf:
+            - type: number
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    ForensicsCorrelatedChange:
+      type: object
+      additionalProperties: false
+      required: [kind, id, key, title, status, occurredAt, href]
+      properties:
+        kind: {type: string}
+        id: {type: integer, format: int64, minimum: 1}
+        key: {type: string}
+        title: {type: string}
+        status: {type: string}
+        occurredAt: {type: string, format: date-time}
+        href: {type: string}
+    ForensicsSnapshotPayload:
+      type: object
+      additionalProperties: false
+      required:
+        - overviewStatus
+        - activeSessions
+        - blockedSessions
+        - maxLockWaitMs
+        - maxTrxAgeSec
+        - replicationLagMs
+        - deadlockDelta
+        - sessionStates
+        - rootBlockers
+        - longTransactions
+        - replication
+        - writeStormTables
+        - correlatedChanges
+        - cooldownReused
+      properties:
+        overviewStatus: {type: string}
+        activeSessions:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        blockedSessions:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        maxLockWaitMs:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        maxTrxAgeSec:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        replicationLagMs:
+          oneOf:
+            - type: integer
+              format: int64
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        deadlockDelta:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        sessionStates:
+          type: array
+          items:
+            $ref: "#/components/schemas/ForensicsSessionStateItem"
+        rootBlockers:
+          type: array
+          items:
+            $ref: "#/components/schemas/ForensicsRootBlocker"
+        longTransactions:
+          type: array
+          items:
+            $ref: "#/components/schemas/ForensicsLongTransaction"
+        replication:
+          $ref: "#/components/schemas/ForensicsReplicationSummary"
+        writeStormTables:
+          type: array
+          items:
+            $ref: "#/components/schemas/ForensicsWriteStormTable"
+        correlatedChanges:
+          type: array
+          items:
+            $ref: "#/components/schemas/ForensicsCorrelatedChange"
+        cooldownReused: {type: boolean}
+    IncidentForensicsSnapshot:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - incidentId
+        - alertId
+        - resourceId
+        - targetGeneration
+        - engine
+        - triggerSource
+        - captureStatus
+        - capturedAt
+        - captureDurationMs
+        - summaryHeadline
+        - primaryRootCauseCode
+        - primaryConfidence
+        - errorCode
+        - errorSummary
+        - createdByUserId
+        - rcaConclusions
+        - snapshot
+      properties:
+        id: {type: integer, format: int64, minimum: 1}
+        incidentId: {type: integer, format: int64, minimum: 1}
+        alertId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        resourceId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        targetGeneration:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        engine: {type: string, enum: [mysql, tidb, postgresql, unknown]}
+        triggerSource:
+          $ref: "#/components/schemas/ForensicsTriggerSource"
+        captureStatus:
+          $ref: "#/components/schemas/ForensicsCaptureStatus"
+        capturedAt: {type: string, format: date-time}
+        captureDurationMs: {type: integer, format: int64, minimum: 0}
+        summaryHeadline: {type: string}
+        primaryRootCauseCode:
+          oneOf:
+            - $ref: "#/components/schemas/ForensicsRCACode"
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        primaryConfidence: {type: integer, minimum: 0, maximum: 100}
+        errorCode:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        errorSummary:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        createdByUserId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        rcaConclusions:
+          type: array
+          items:
+            $ref: "#/components/schemas/ForensicsRCAConclusion"
+        snapshot:
+          $ref: "#/components/schemas/ForensicsSnapshotPayload"
+    IncidentForensicsHistoryItem:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - triggerSource
+        - captureStatus
+        - capturedAt
+        - captureDurationMs
+        - summaryHeadline
+        - primaryRootCauseCode
+        - primaryConfidence
+      properties:
+        id: {type: integer, format: int64, minimum: 1}
+        triggerSource:
+          $ref: "#/components/schemas/ForensicsTriggerSource"
+        captureStatus:
+          $ref: "#/components/schemas/ForensicsCaptureStatus"
+        capturedAt: {type: string, format: date-time}
+        captureDurationMs: {type: integer, format: int64, minimum: 0}
+        summaryHeadline: {type: string}
+        primaryRootCauseCode:
+          oneOf:
+            - $ref: "#/components/schemas/ForensicsRCACode"
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        primaryConfidence: {type: integer, minimum: 0, maximum: 100}
+    IncidentForensicsResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - incidentId
+        - resourceId
+        - resourceName
+        - resourceType
+        - resourceRestricted
+        - wholeInstanceRedacted
+        - canManualCapture
+        - cooldownRemainingSec
+        - latest
+        - history
+      properties:
+        incidentId: {type: integer, format: int64, minimum: 1}
+        resourceId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        resourceName:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        resourceType:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        resourceRestricted: {type: boolean}
+        wholeInstanceRedacted: {type: boolean}
+        canManualCapture: {type: boolean}
+        cooldownRemainingSec: {type: integer, minimum: 0}
+        latest:
+          oneOf:
+            - $ref: "#/components/schemas/IncidentForensicsSnapshot"
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        history:
+          type: array
+          items:
+            $ref: "#/components/schemas/IncidentForensicsHistoryItem"
+    IncidentForensicsCaptureResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - snapshot
+        - reusedExisting
+        - cooldownRemainingSec
+      properties:
+        snapshot:
+          $ref: "#/components/schemas/IncidentForensicsSnapshot"
+        reusedExisting: {type: boolean}
+        cooldownRemainingSec: {type: integer, minimum: 0}

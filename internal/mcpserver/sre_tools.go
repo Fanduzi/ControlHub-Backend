@@ -125,6 +125,129 @@ func (c *client) getIncident(ctx context.Context, in getIncidentInput) (any, err
 	}, nil
 }
 
+type getIncidentForensicsInput struct {
+	IncidentID uint64  `json:"incidentId"`
+	SnapshotID *uint64 `json:"snapshotId,omitempty"`
+}
+
+type incidentForensicsOutput struct {
+	model.IncidentForensicsResponse
+	ReviewPath string `json:"reviewPath"`
+}
+
+func (c *client) getIncidentForensics(ctx context.Context, in getIncidentForensicsInput) (any, error) {
+	if in.IncidentID == 0 {
+		return nil, errors.New("incidentId must be a positive integer")
+	}
+	path := fmt.Sprintf("/incidents/%d/forensics", in.IncidentID)
+	if in.SnapshotID != nil {
+		if *in.SnapshotID == 0 {
+			return nil, errors.New("snapshotId must be a positive integer")
+		}
+		path += "?snapshotId=" + strconv.FormatUint(*in.SnapshotID, 10)
+	}
+	var out model.IncidentForensicsResponse
+	if err := c.getJSON(ctx, path, model.MachineScopeOpsRead, &out); err != nil {
+		return nil, err
+	}
+	if out.IncidentID != in.IncidentID {
+		return nil, errors.New("unexpected incident forensics response")
+	}
+	if out.History == nil {
+		out.History = []model.IncidentForensicsHistoryItem{}
+	}
+	return incidentForensicsOutput{
+		IncidentForensicsResponse: out,
+		ReviewPath:                fmt.Sprintf("/incidents/%d", in.IncidentID),
+	}, nil
+}
+
+type getDBWorkloadAttributionInput struct {
+	ResourceID uint64  `json:"resourceId"`
+	Window     *string `json:"window,omitempty"`
+	Op         *string `json:"op,omitempty"`
+	Metric     *string `json:"metric,omitempty"`
+	Table      *string `json:"table,omitempty"`
+	Limit      *int    `json:"limit,omitempty"`
+}
+
+type dbWorkloadAttributionOutput struct {
+	model.DBWorkloadAttributionResponse
+	ReviewPath string `json:"reviewPath"`
+}
+
+func (c *client) getDBWorkloadAttribution(ctx context.Context, in getDBWorkloadAttributionInput) (any, error) {
+	if in.ResourceID == 0 {
+		return nil, errors.New("resourceId must be a positive integer")
+	}
+	q := url.Values{}
+	if in.Window != nil {
+		win := strings.ToLower(strings.TrimSpace(*in.Window))
+		switch win {
+		case model.DBWorkloadWindow15m, model.DBWorkloadWindow1h, model.DBWorkloadWindow6h, model.DBWorkloadWindow24h:
+			q.Set("window", win)
+		default:
+			return nil, errors.New("window must be one of 15m, 1h, 6h, or 24h")
+		}
+	}
+	if in.Op != nil {
+		op := strings.TrimSpace(*in.Op)
+		if op == "" {
+			return nil, errors.New("op must be one of all, write, delete, update, insert, or select")
+		}
+		v, err := model.ValidateDBWorkloadOp(op)
+		if err != nil {
+			return nil, err
+		}
+		q.Set("op", v)
+	}
+	if in.Metric != nil {
+		metric := strings.TrimSpace(*in.Metric)
+		if metric == "" {
+			return nil, errors.New("metric must be one of rows_affected, qps, latency_ms, or rows_examined")
+		}
+		v, err := model.ValidateDBWorkloadMetric(metric)
+		if err != nil {
+			return nil, err
+		}
+		q.Set("metric", v)
+	}
+	if in.Table != nil {
+		tbl := strings.TrimSpace(*in.Table)
+		if tbl == "" || utf8.RuneCountInString(tbl) > model.MaxDBWorkloadTableFilter || !utf8.ValidString(tbl) {
+			return nil, errors.New("invalid table filter")
+		}
+		for _, r := range tbl {
+			if r < 0x20 || r == 0x7f {
+				return nil, errors.New("invalid table filter")
+			}
+		}
+		q.Set("table", tbl)
+	}
+	if in.Limit != nil {
+		if *in.Limit < 1 || *in.Limit > model.MaxDBWorkloadLimit {
+			return nil, errors.New("limit must be between 1 and 50")
+		}
+		q.Set("limit", strconv.Itoa(*in.Limit))
+	}
+
+	path := fmt.Sprintf("/databases/%d/workload", in.ResourceID)
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	var out model.DBWorkloadAttributionResponse
+	if err := c.getJSON(ctx, path, model.MachineScopeOpsRead, &out); err != nil {
+		return nil, err
+	}
+	if out.ResourceID != in.ResourceID {
+		return nil, errors.New("unexpected database workload attribution response")
+	}
+	return dbWorkloadAttributionOutput{
+		DBWorkloadAttributionResponse: out,
+		ReviewPath:                    fmt.Sprintf("/databases/%d/diagnostics?tab=workload", in.ResourceID),
+	}, nil
+}
+
 type getBlastRadiusInput struct {
 	ResourceID uint64 `json:"resourceId"`
 	Depth      int    `json:"depth,omitempty"`

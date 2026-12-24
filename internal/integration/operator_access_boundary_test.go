@@ -86,6 +86,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		DataDictionaryService:        &boundaryDataDictionaryStub{},
 		TeamSQLSnippetService:        &boundaryTeamSnippetStub{},
 		DBDiagnosticsService:         &boundaryDBDiagnosticsStub{},
+		IncidentForensicsService:     &boundaryIncidentForensicsStub{},
 		DBExecCredentialService:      &boundaryDBExecCredentialStub{},
 		DBDDLRunnerService:           &boundaryDBDDLRunnerStub{},
 		SQLExecPlanService:           &boundarySQLExecPlanStub{},
@@ -1061,7 +1062,7 @@ type boundaryOnboardingSummaryStub struct{}
 
 func (*boundaryOnboardingSummaryStub) GetSummary(context.Context) (model.OnboardingSummaryResponse, error) {
 	return model.OnboardingSummaryResponse{
-		ServerVersion:   "v1.20.2",
+		ServerVersion:   "v1.21.0",
 		EnvironmentMode: model.EnvironmentModeProduction,
 	}, nil
 }
@@ -1821,6 +1822,58 @@ func (*boundaryDBDiagnosticsStub) CreateSlowQueryIndexDraft(_ context.Context, a
 		},
 		ReviewPath:             "/changes/1",
 		SuggestedExecutionMode: model.SQLExecModeMySQLInplace,
+	}, nil
+}
+func (*boundaryDBDiagnosticsStub) GetWorkloadAttribution(_ context.Context, _ *service.AuthenticatedUser, resourceID uint64, q model.DBWorkloadQuery) (model.DBWorkloadAttributionResponse, error) {
+	now := time.Now().UTC()
+	return model.DBWorkloadAttributionResponse{
+		ResourceID:             resourceID,
+		ResourceName:           "orders-mysql",
+		Engine:                 model.DBDiagEngineMySQL,
+		TargetGeneration:       1,
+		Window:                 q.Window,
+		From:                   now.Add(-time.Hour),
+		To:                     now,
+		Op:                     model.DBWorkloadOpAll,
+		Metric:                 model.DBWorkloadMetricRowsAffected,
+		CapabilityStatus:       model.DBWorkloadCapAvailable,
+		Series:                 []model.DBWorkloadTableSeries{},
+		ReplicationLagSeries:   []model.DBWorkloadReplicationLagPoint{},
+		TimelineMarkers:        []model.DBWorkloadTimelineMarker{},
+		Tables:                 []model.DBWorkloadTableSummary{},
+		ReplicationLagCulprits: []model.DBWorkloadLagCulprit{},
+	}, nil
+}
+
+type boundaryIncidentForensicsStub struct{}
+
+func (*boundaryIncidentForensicsStub) GetIncidentForensics(_ context.Context, _ *service.AuthenticatedUser, incidentID uint64, _ *uint64) (model.IncidentForensicsResponse, error) {
+	return model.IncidentForensicsResponse{
+		IncidentID:       incidentID,
+		CanManualCapture: true,
+		History:          []model.IncidentForensicsHistoryItem{},
+	}, nil
+}
+func (*boundaryIncidentForensicsStub) CaptureManual(_ context.Context, _ service.AuthenticatedUser, incidentID uint64) (model.IncidentForensicsCaptureResponse, error) {
+	now := time.Now().UTC()
+	return model.IncidentForensicsCaptureResponse{
+		Snapshot: model.IncidentForensicsSnapshot{
+			ID:             1,
+			IncidentID:     incidentID,
+			Engine:         model.DBDiagEngineMySQL,
+			TriggerSource:  model.ForensicsTriggerManual,
+			CaptureStatus:  model.ForensicsStatusSucceeded,
+			CapturedAt:     now,
+			RCAConclusions: []model.ForensicsRCAConclusion{},
+			Snapshot: model.ForensicsSnapshotPayload{
+				OverviewStatus:    "healthy",
+				SessionStates:     []model.ForensicsSessionStateItem{},
+				RootBlockers:      []model.ForensicsRootBlocker{},
+				LongTransactions:  []model.ForensicsLongTransaction{},
+				WriteStormTables:  []model.ForensicsWriteStormTable{},
+				CorrelatedChanges: []model.ForensicsCorrelatedChange{},
+			},
+		},
 	}, nil
 }
 

@@ -205,6 +205,7 @@ func ingestFiringAlertTx(ctx context.Context, tx *sql.Tx, in service.IngestAlert
 		outcome.IncidentUpdated = true
 	}
 	outcome.IncidentKey = incidentKey
+	outcome.IncidentID = incidentID
 
 	// 2. Upsert active firing alert atomically via partial-unique (integration_id, active_key).
 	var existingAlertID uint64
@@ -257,6 +258,7 @@ func ingestFiringAlertTx(ctx context.Context, tx *sql.Tx, in service.IngestAlert
 	} else {
 		return outcome, fmt.Errorf("lock active alert: %w", alertLookupErr)
 	}
+	outcome.AlertID = alertID
 
 	metaJSON, _ := json.Marshal(map[string]any{
 		"alertId":  alertID,
@@ -309,6 +311,7 @@ func ingestFiringAlertTx(ctx context.Context, tx *sql.Tx, in service.IngestAlert
 		}
 		// Escalate existing open incident priority when a newly attached or updated alert has higher priority (P1 > P2 > P3 > P4).
 		if model.IncidentSeverityRank(in.IncidentSeverity) < model.IncidentSeverityRank(existingSeverity) {
+			outcome.IncidentEscalated = true
 			nextVersion := existingVersion + 1
 			if _, updErr := tx.ExecContext(ctx, `
 				update incidents

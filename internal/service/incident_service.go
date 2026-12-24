@@ -200,6 +200,7 @@ func (s *IncidentService) GetDetail(ctx context.Context, viewerUserID uint64, id
 					ID:         *inc.ResourceID,
 					Restricted: true,
 				}
+				sanitizeRestrictedForensicsTimeline(detail.Timeline)
 			} else {
 				// Re-check live CI tier in case the CI was reassigned to production
 				// after this incident's immutable scope snapshot was captured ([P1-1]).
@@ -300,6 +301,28 @@ func (s *IncidentService) GetDetail(ctx context.Context, viewerUserID uint64, id
 	}
 
 	return detail, nil
+}
+
+// sanitizeRestrictedForensicsTimeline scrubs any forensics_captured timeline
+// event when the incident's correlated resource is outside the reader's live
+// AccessScope so database telemetry never leaks through GET /incidents/{id}.
+func sanitizeRestrictedForensicsTimeline(events []model.IncidentTimelineEvent) {
+	for i := range events {
+		if events[i].EventType != model.IncidentTimelineForensicsCaptured {
+			continue
+		}
+		events[i].Message = "Database forensics snapshot captured"
+		if len(events[i].Metadata) > 0 {
+			safe := make(map[string]any, 2)
+			if v, ok := events[i].Metadata["forensicsSnapshotId"]; ok {
+				safe["forensicsSnapshotId"] = v
+			}
+			if v, ok := events[i].Metadata["captureStatus"]; ok {
+				safe["captureStatus"] = v
+			}
+			events[i].Metadata = safe
+		}
+	}
 }
 
 // CreateManual creates an operator-initiated incident and enqueues incident.triggered

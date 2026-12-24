@@ -82,11 +82,23 @@ func objectSchema(properties map[string]any, required ...string) map[string]any 
 func stringProp(desc string) map[string]any {
 	return map[string]any{"type": "string", "description": desc}
 }
+func enumStringProp(desc string, values ...string) map[string]any {
+	return map[string]any{"type": "string", "enum": values, "description": desc}
+}
+func maxLenStringProp(desc string, maxLen int) map[string]any {
+	return map[string]any{"type": "string", "maxLength": maxLen, "description": desc}
+}
 func uint64Prop(desc string) map[string]any {
 	return map[string]any{"type": "integer", "minimum": 0, "description": desc}
 }
+func positiveUint64Prop(desc string) map[string]any {
+	return map[string]any{"type": "integer", "minimum": 1, "description": desc}
+}
 func intProp(desc string) map[string]any {
 	return map[string]any{"type": "integer", "description": desc}
+}
+func boundedIntProp(desc string, minVal, maxVal int) map[string]any {
+	return map[string]any{"type": "integer", "minimum": minVal, "maximum": maxVal, "description": desc}
 }
 func boolProp(desc string) map[string]any {
 	return map[string]any{"type": "boolean", "description": desc}

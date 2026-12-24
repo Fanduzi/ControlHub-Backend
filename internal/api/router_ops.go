@@ -60,6 +60,12 @@ func registerOpsRoutes(
 			r.Post("/incidents/{id}/link-investigation", handleLinkIncidentInvestigation(deps.IncidentService))
 		})
 	}
+	if deps.IncidentForensicsService != nil {
+		fresh := requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter)
+		forensicsRead := requireUserOrPersonalCredential(deps.MachineCredentialService, model.MachineScopeOpsRead, fresh)
+		router.With(forensicsRead).Get("/incidents/{id}/forensics", handleGetIncidentForensics(deps.IncidentForensicsService, deps.PersonalQueryBudget))
+		router.With(fresh, requireNonViewerActor(emitter)).Post("/incidents/{id}/forensics/capture", handleCaptureIncidentForensics(deps.IncidentForensicsService))
+	}
 	if deps.PostmortemDraftService != nil {
 		router.With(postmortemRead).Get("/incidents/{id}/postmortem-draft", handleGetPostmortemDraft(deps.PostmortemDraftService, deps.PersonalQueryBudget))
 		router.With(postmortemDraft, requireNonViewerActor(emitter)).Put("/incidents/{id}/postmortem-draft", handleUpsertPostmortemDraft(deps.PostmortemDraftService, deps.PersonalQueryBudget))

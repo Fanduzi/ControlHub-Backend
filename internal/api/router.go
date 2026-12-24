@@ -29,6 +29,7 @@ type Dependencies struct {
 	AlertIntegrationService    alertIntegrationAPI
 	AlertIntakeService         alertIntakeAPI
 	IncidentService            incidentAPI
+	IncidentForensicsService   incidentForensicsAPI
 	PostmortemDraftService     postmortemDraftAPI
 	OncallService              oncallAPI
 	EscalationPolicyService    escalationPolicyAPI

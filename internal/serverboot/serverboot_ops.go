@@ -14,31 +14,32 @@ import (
 )
 
 type opsSubsystems struct {
-	alertIntegrationSvc *service.AlertIntegrationService
-	alertIntakeSvc      *service.AlertIntakeService
-	incidentSvc         *service.IncidentService
-	postmortemDraftSvc  *service.PostmortemDraftService
-	oncallSvc           *service.OncallService
-	escalationPolicySvc *service.EscalationPolicyService
-	blastRadiusSvc      *service.BlastRadiusService
-	probeConfigSvc      *service.ProbeConfigService
-	govWindowSvc        *service.GovernanceWindowService
-	changeReqSvc        *service.ChangeRequestService
-	runbookTargetSvc    *service.RunbookTargetService
-	runbookSvc          *service.RunbookService
-	runbookExecSvc      *service.RunbookExecutionService
-	discoveryRunSvc     *service.DiscoveryRunService
-	sreMetricsSvc       *service.SREMetricsService
-	serviceSLOSvc       *service.ServiceSLOService
-	imCallbackSvc       *service.IMCallbackService
-	ciIntegrationSvc    *service.CIIntegrationService
-	scheduledJobSvc     *service.ScheduledJobService
-	expiryRadarSvc      *service.ExpiryRadarService
-	dbHealthDigestSvc   *service.DBHealthDigestService
-	statusPageSvc       *service.StatusPageService
-	builtinScheduler    *service.BuiltinScheduler
-	escalationTicker    *service.EscalationTicker
-	outboxWorker        *outbox.Worker
+	alertIntegrationSvc  *service.AlertIntegrationService
+	alertIntakeSvc       *service.AlertIntakeService
+	incidentSvc          *service.IncidentService
+	incidentForensicsSvc *service.IncidentForensicsService
+	postmortemDraftSvc   *service.PostmortemDraftService
+	oncallSvc            *service.OncallService
+	escalationPolicySvc  *service.EscalationPolicyService
+	blastRadiusSvc       *service.BlastRadiusService
+	probeConfigSvc       *service.ProbeConfigService
+	govWindowSvc         *service.GovernanceWindowService
+	changeReqSvc         *service.ChangeRequestService
+	runbookTargetSvc     *service.RunbookTargetService
+	runbookSvc           *service.RunbookService
+	runbookExecSvc       *service.RunbookExecutionService
+	discoveryRunSvc      *service.DiscoveryRunService
+	sreMetricsSvc        *service.SREMetricsService
+	serviceSLOSvc        *service.ServiceSLOService
+	imCallbackSvc        *service.IMCallbackService
+	ciIntegrationSvc     *service.CIIntegrationService
+	scheduledJobSvc      *service.ScheduledJobService
+	expiryRadarSvc       *service.ExpiryRadarService
+	dbHealthDigestSvc    *service.DBHealthDigestService
+	statusPageSvc        *service.StatusPageService
+	builtinScheduler     *service.BuiltinScheduler
+	escalationTicker     *service.EscalationTicker
+	outboxWorker         *outbox.Worker
 }
 
 func buildOpsSubsystems(
@@ -54,6 +55,7 @@ func buildOpsSubsystems(
 	credKeyring *credvault.Keyring,
 	webhookRepo *mysql.WebhookRepository,
 	webhookDispatcher *webhook.Dispatcher,
+	dbDiagRepo *mysql.DBDiagnosticsRepository,
 	dbDiagnosticsSvc *service.DBDiagnosticsService,
 	metricsRegistry *metrics.Registry,
 ) opsSubsystems {
@@ -65,10 +67,31 @@ func buildOpsSubsystems(
 		alertRateLimitStore = alertRateLimitRepo
 	}
 	incidentRepo := mysql.NewIncidentRepository(db)
+	incidentForensicsRepo := mysql.NewIncidentForensicsRepository(db)
 	postmortemDraftRepo := mysql.NewPostmortemDraftRepository(db)
 	alertIntegrationSvc := service.NewAlertIntegrationService(alertIntegrationRepo, credKeyring, RealClock{})
 	alertIntakeSvc := service.NewAlertIntakeService(alertIntegrationSvc, alertIntegrationRepo, alertRateLimitStore, RealClock{})
 	incidentSvc := service.NewIncidentService(incidentRepo, topology, deploymentRepo, RealClock{})
+	incidentForensicsSvc := service.NewIncidentForensicsService(
+		incidentForensicsRepo,
+		dbDiagRepo,
+		dbDiagRepo,
+		credKeyring,
+		nil,
+		cfg.DBDiagnostics,
+		RealClock{},
+	)
+	if db != nil {
+		incidentForensicsSvc.Start()
+		alertIntakeSvc.WithForensicsTrigger(func(job service.ForensicsCaptureJob) {
+			incidentForensicsSvc.EnqueueAutoCapture(job)
+		})
+		if dbDiagnosticsSvc != nil {
+			dbDiagnosticsSvc.WithForensicsTrigger(func(job service.ForensicsCaptureJob) {
+				incidentForensicsSvc.EnqueueAutoCapture(job)
+			})
+		}
+	}
 	postmortemDraftSvc := service.NewPostmortemDraftService(postmortemDraftRepo, RealClock{})
 
 	oncallRepo := mysql.NewOncallRepository(db)
@@ -138,30 +161,31 @@ func buildOpsSubsystems(
 	}
 
 	return opsSubsystems{
-		alertIntegrationSvc: alertIntegrationSvc,
-		alertIntakeSvc:      alertIntakeSvc,
-		incidentSvc:         incidentSvc,
-		postmortemDraftSvc:  postmortemDraftSvc,
-		oncallSvc:           oncallSvc,
-		escalationPolicySvc: escalationPolicySvc,
-		blastRadiusSvc:      blastRadiusSvc,
-		probeConfigSvc:      probeConfigSvc,
-		govWindowSvc:        govWindowSvc,
-		changeReqSvc:        changeReqSvc,
-		runbookTargetSvc:    runbookTargetSvc,
-		runbookSvc:          runbookSvc,
-		runbookExecSvc:      runbookExecSvc,
-		discoveryRunSvc:     discoveryRunSvc,
-		sreMetricsSvc:       sreMetricsSvc,
-		serviceSLOSvc:       serviceSLOSvc,
-		imCallbackSvc:       imCallbackSvc,
-		ciIntegrationSvc:    ciIntegrationSvc,
-		scheduledJobSvc:     sched.scheduledJobSvc,
-		expiryRadarSvc:      sched.expiryRadarSvc,
-		dbHealthDigestSvc:   sched.dbHealthDigestSvc,
-		statusPageSvc:       sched.statusPageSvc,
-		builtinScheduler:    sched.builtinScheduler,
-		escalationTicker:    escalationTicker,
-		outboxWorker:        outboxWorker,
+		alertIntegrationSvc:  alertIntegrationSvc,
+		alertIntakeSvc:       alertIntakeSvc,
+		incidentSvc:          incidentSvc,
+		incidentForensicsSvc: incidentForensicsSvc,
+		postmortemDraftSvc:   postmortemDraftSvc,
+		oncallSvc:            oncallSvc,
+		escalationPolicySvc:  escalationPolicySvc,
+		blastRadiusSvc:       blastRadiusSvc,
+		probeConfigSvc:       probeConfigSvc,
+		govWindowSvc:         govWindowSvc,
+		changeReqSvc:         changeReqSvc,
+		runbookTargetSvc:     runbookTargetSvc,
+		runbookSvc:           runbookSvc,
+		runbookExecSvc:       runbookExecSvc,
+		discoveryRunSvc:      discoveryRunSvc,
+		sreMetricsSvc:        sreMetricsSvc,
+		serviceSLOSvc:        serviceSLOSvc,
+		imCallbackSvc:        imCallbackSvc,
+		ciIntegrationSvc:     ciIntegrationSvc,
+		scheduledJobSvc:      sched.scheduledJobSvc,
+		expiryRadarSvc:       sched.expiryRadarSvc,
+		dbHealthDigestSvc:    sched.dbHealthDigestSvc,
+		statusPageSvc:        sched.statusPageSvc,
+		builtinScheduler:     sched.builtinScheduler,
+		escalationTicker:     escalationTicker,
+		outboxWorker:         outboxWorker,
 	}
 }
