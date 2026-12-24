@@ -52,6 +52,11 @@ type fakeForensicsRepo struct {
 	useScopedChanges    bool
 	persistedWrites     []ForensicsSnapshotWrite
 	claims              map[uint64]fakeForensicsClaim
+	activeGenFn         func(resourceID uint64) uint64
+	onAcquireClaim      func(resourceID, targetGeneration uint64, acquired bool)
+	persistDelay        time.Duration
+	releaseDelay        time.Duration
+	correlatedDelay     time.Duration
 	deadlockBaseline    ForensicsDeadlockBaseline
 	deadlockBaselineErr error
 	nextID              uint64
@@ -115,20 +120,48 @@ func (f *fakeForensicsRepo) FindRecentReusableSnapshot(_ context.Context, resour
 
 func (f *fakeForensicsRepo) AcquireForensicsCaptureClaim(_ context.Context, resourceID, targetGeneration uint64, claimToken string, now time.Time, ttl time.Duration) (bool, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	activeGenFn := f.activeGenFn
+	onAcquire := f.onAcquireClaim
+	f.mu.Unlock()
+
+	if activeGenFn != nil {
+		if activeGen := activeGenFn(resourceID); activeGen != targetGeneration {
+			if onAcquire != nil {
+				onAcquire(resourceID, targetGeneration, false)
+			}
+			return false, nil
+		}
+	}
+
+	f.mu.Lock()
 	cur, exists := f.claims[resourceID]
+	acquired := false
 	if !exists || !cur.expiresAt.After(now) || cur.gen != targetGeneration {
 		f.claims[resourceID] = fakeForensicsClaim{
 			gen:       targetGeneration,
 			token:     claimToken,
 			expiresAt: now.Add(ttl),
 		}
-		return true, nil
+		acquired = true
 	}
-	return false, nil
+	f.mu.Unlock()
+	if onAcquire != nil {
+		onAcquire(resourceID, targetGeneration, acquired)
+	}
+	return acquired, nil
 }
 
-func (f *fakeForensicsRepo) ReleaseForensicsCaptureClaim(_ context.Context, resourceID uint64, claimToken string) error {
+func (f *fakeForensicsRepo) ReleaseForensicsCaptureClaim(ctx context.Context, resourceID uint64, claimToken string) error {
+	f.mu.Lock()
+	delay := f.releaseDelay
+	f.mu.Unlock()
+	if delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if cur, ok := f.claims[resourceID]; ok && cur.token == claimToken {
@@ -193,7 +226,17 @@ func (f *fakeForensicsRepo) ListForensicsSnapshots(_ context.Context, incidentID
 	return out, nil
 }
 
-func (f *fakeForensicsRepo) PersistForensicsSnapshotAndTimeline(_ context.Context, w ForensicsSnapshotWrite) (model.IncidentForensicsSnapshot, error) {
+func (f *fakeForensicsRepo) PersistForensicsSnapshotAndTimeline(ctx context.Context, w ForensicsSnapshotWrite) (model.IncidentForensicsSnapshot, error) {
+	f.mu.Lock()
+	delay := f.persistDelay
+	f.mu.Unlock()
+	if delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return model.IncidentForensicsSnapshot{}, ctx.Err()
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.persistedWrites = append(f.persistedWrites, w)
@@ -232,6 +275,16 @@ func (f *fakeForensicsRepo) PersistForensicsSnapshotAndTimeline(_ context.Contex
 }
 
 func (f *fakeForensicsRepo) ListCorrelatedChangesForResource(ctx context.Context, _ uint64, _, _ time.Time) ([]model.ForensicsCorrelatedChange, error) {
+	f.mu.Lock()
+	delay := f.correlatedDelay
+	f.mu.Unlock()
+	if delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.useScopedChanges {
@@ -931,5 +984,459 @@ func TestIncidentService_SanitizesForensicsTimelineWhenResourceRestricted(t *tes
 	}
 	if events[0].Message != "Database forensics snapshot captured" || events[0].Metadata["captureStatus"] != "succeeded" {
 		t.Fatalf("unexpected sanitized timeline event: %+v", events[0])
+	}
+}
+
+func TestIncidentForensicsService_RebindThreeRequestInterleavingNoLeaseTakeover(t *testing.T) {
+	// P1 #3 exact 3-request interleaving:
+	// 1. Request A reads gen 1 and pauses before AcquireForensicsCaptureClaim.
+	// 2. Target rebinds to gen 2.
+	// 3. Request B acquires gen 2 lease and enters probe.
+	// 4. Request A resumes and attempts claim for gen 1 -> REJECTED, B's lease UNTOUCHED!
+	// 5. Request C enters for gen 2 -> sees B's active lease (rejected), waits for B!
+	// 6. B completes and releases lease with its own token -> strictly 1 probe total, C reuses B!
+	now := time.Date(2026, 12, 24, 1, 0, 0, 0, time.UTC)
+	clk := &fixedForensicsClock{now: now}
+	keyring, diagRepo := makeTestForensicsKeyringAndState(t, 42, 1)
+
+	repo := newFakeForensicsRepo()
+	repo.activeGenFn = func(resourceID uint64) uint64 {
+		diagRepo.mu.Lock()
+		defer diagRepo.mu.Unlock()
+		return diagRepo.state.Target.TargetGeneration
+	}
+
+	bProbeEntered := make(chan struct{}, 1)
+	releaseBProbe := make(chan struct{})
+	aSawGen1Reject := make(chan struct{}, 1)
+	cSawGen2Busy := make(chan struct{}, 1)
+	var gen1Rejected atomic.Int32
+	var gen2Busy atomic.Int32
+
+	repo.onAcquireClaim = func(_ uint64, gen uint64, acquired bool) {
+		if gen == 1 && !acquired {
+			if gen1Rejected.Add(1) == 1 {
+				select {
+				case aSawGen1Reject <- struct{}{}:
+				default:
+				}
+			}
+		}
+		if gen == 2 && !acquired {
+			if gen2Busy.Add(1) == 1 {
+				select {
+				case cSawGen2Busy <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}
+
+	collector := &fakeForensicsCollector{
+		fn: func(ctx context.Context) (dbdiag.OverviewResult, error) {
+			select {
+			case bProbeEntered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseBProbe:
+			case <-ctx.Done():
+				return dbdiag.OverviewResult{}, ctx.Err()
+			}
+			return dbdiag.OverviewResult{
+				Status:       model.DBDiagStatusHealthy,
+				CapturedAt:   now,
+				Capabilities: model.DBDiagCapabilities{Sessions: model.DBDiagCapAvailable, Locks: model.DBDiagCapAvailable},
+			}, nil
+		},
+	}
+
+	// Pause A right after it reads gen-1 state by injecting a one-shot hook via a wrapper diagRepo.
+	aReadGen1 := make(chan struct{})
+	resumeA := make(chan struct{})
+	aDiagRepo := &pausingDiagRepo{
+		inner:     diagRepo,
+		pauseOnce: true,
+		onRead:    aReadGen1,
+		resume:    resumeA,
+	}
+
+	svcA := NewIncidentForensicsService(repo, aDiagRepo, nil, keyring, collector, config.DBDiagnosticsConfig{}, clk)
+	svcB := NewIncidentForensicsService(repo, diagRepo, nil, keyring, collector, config.DBDiagnosticsConfig{}, clk)
+	svcC := NewIncidentForensicsService(repo, diagRepo, nil, keyring, collector, config.DBDiagnosticsConfig{}, clk)
+	svcA.claimWaitInterval = 10 * time.Millisecond
+	svcB.claimWaitInterval = 10 * time.Millisecond
+	svcC.claimWaitInterval = 10 * time.Millisecond
+
+	var wg sync.WaitGroup
+	var errA, errB, errC error
+	var snapA, snapB, snapC model.IncidentForensicsSnapshot
+	var reusedA, reusedB, reusedC bool
+
+	// Step 1: Start A (reads gen 1 and pauses before claim).
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		snapA, reusedA, errA = svcA.captureForIncident(context.Background(), ForensicsCaptureJob{
+			IncidentID: 301, ResourceID: 42, TriggerSource: model.ForensicsTriggerAlertCreated,
+		}, nil, false)
+	}()
+	<-aReadGen1
+
+	// Step 2: Rebind target to generation 2.
+	diagRepo.mu.Lock()
+	diagRepo.state.Target.TargetGeneration = 2
+	diagRepo.mu.Unlock()
+
+	// Step 3: Start B -> acquires gen 2 lease and enters probe.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		snapB, reusedB, errB = svcB.captureForIncident(context.Background(), ForensicsCaptureJob{
+			IncidentID: 302, ResourceID: 42, TriggerSource: model.ForensicsTriggerAlertCreated,
+		}, nil, false)
+	}()
+	<-bProbeEntered
+
+	// Capture B's exact lease token before resuming A.
+	repo.mu.Lock()
+	leaseBeforeA := repo.claims[42]
+	repo.mu.Unlock()
+	if leaseBeforeA.gen != 2 || leaseBeforeA.token == "" {
+		t.Fatalf("expected B to hold active gen-2 lease, got %+v", leaseBeforeA)
+	}
+
+	// Step 4: Resume A -> attempts gen-1 claim -> MUST be rejected, B's lease untouched!
+	close(resumeA)
+	select {
+	case <-aSawGen1Reject:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for A's stale gen-1 claim rejection")
+	}
+
+	repo.mu.Lock()
+	leaseAfterA := repo.claims[42]
+	repo.mu.Unlock()
+	if leaseAfterA.gen != 2 || leaseAfterA.token != leaseBeforeA.token {
+		t.Fatalf("stale request A displaced B's gen-2 lease! before=%+v after=%+v", leaseBeforeA, leaseAfterA)
+	}
+
+	// Token-checked release with wrong token must also leave B's lease untouched!
+	if err := repo.ReleaseForensicsCaptureClaim(context.Background(), 42, "wrong-token"); err != nil {
+		t.Fatalf("wrong-token release: %v", err)
+	}
+	repo.mu.Lock()
+	leaseAfterWrongRelease := repo.claims[42]
+	repo.mu.Unlock()
+	if leaseAfterWrongRelease.token != leaseBeforeA.token {
+		t.Fatalf("wrong token deleted B's active lease!")
+	}
+
+	// Step 5: Start C for gen 2 -> sees B's active lease (cannot double-probe).
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		snapC, reusedC, errC = svcC.captureForIncident(context.Background(), ForensicsCaptureJob{
+			IncidentID: 303, ResourceID: 42, TriggerSource: model.ForensicsTriggerAlertCreated,
+		}, nil, false)
+	}()
+	select {
+	case <-cSawGen2Busy:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for C to observe B's active gen-2 lease")
+	}
+
+	// Step 6: Release B -> strictly 1 probe total; both C and A reuse B's gen-2 snapshot!
+	close(releaseBProbe)
+	wg.Wait()
+
+	if errA != nil || errB != nil || errC != nil {
+		t.Fatalf("interleaving errors: errA=%v errB=%v errC=%v", errA, errB, errC)
+	}
+	if collector.calls.Load() != 1 {
+		t.Fatalf("expected strictly 1 target probe across A/B/C, got %d", collector.calls.Load())
+	}
+	if reusedB || !reusedC || !reusedA {
+		t.Fatalf("expected B original and A/C reused, got reused=(A:%v B:%v C:%v)", reusedA, reusedB, reusedC)
+	}
+	if snapB.TargetGeneration == nil || *snapB.TargetGeneration != 2 ||
+		snapC.TargetGeneration == nil || *snapC.TargetGeneration != 2 ||
+		snapA.TargetGeneration == nil || *snapA.TargetGeneration != 2 {
+		t.Fatalf("expected all snapshots on gen 2, got A=%v B=%v C=%v", snapA.TargetGeneration, snapB.TargetGeneration, snapC.TargetGeneration)
+	}
+}
+
+type pausingDiagRepo struct {
+	DBDiagnosticsRepository
+	inner     *fakeForensicsDiagRepo
+	mu        sync.Mutex
+	pauseOnce bool
+	paused    bool
+	onRead    chan struct{}
+	resume    chan struct{}
+}
+
+func (p *pausingDiagRepo) GetLiveResourceInfo(ctx context.Context, resourceID uint64) (*DBDiagLiveResourceInfo, error) {
+	return p.inner.GetLiveResourceInfo(ctx, resourceID)
+}
+
+func (p *pausingDiagRepo) GetTargetWithLiveStateByResourceID(ctx context.Context, resourceID uint64) (*DBDiagTargetWithLiveState, error) {
+	st, err := p.inner.GetTargetWithLiveStateByResourceID(ctx, resourceID)
+	p.mu.Lock()
+	shouldPause := p.pauseOnce && !p.paused
+	if shouldPause {
+		p.paused = true
+	}
+	p.mu.Unlock()
+	if shouldPause {
+		close(p.onRead)
+		<-p.resume
+	}
+	return st, err
+}
+
+func TestIncidentForensicsService_DelayedSweepPreservesOriginalMeasurementTime(t *testing.T) {
+	// P1 #4: Sweep measures at t=0, worker dequeues job at t=20s.
+	// SourceCapturedAt MUST be t=0 (not t=20s), so cooldown expires at t=90s (not t=110s)!
+	t0 := time.Date(2026, 12, 24, 1, 0, 0, 0, time.UTC)
+	clk := &fixedForensicsClock{now: t0.Add(20 * time.Second)} // 20s queue delay!
+	keyring, diagRepo := makeTestForensicsKeyringAndState(t, 42, 1)
+	repo := newFakeForensicsRepo()
+	collector := &fakeForensicsCollector{
+		ov: dbdiag.OverviewResult{
+			Status:       model.DBDiagStatusHealthy,
+			CapturedAt:   t0.Add(100 * time.Second),
+			Capabilities: model.DBDiagCapabilities{Sessions: model.DBDiagCapAvailable, Locks: model.DBDiagCapAvailable},
+		},
+	}
+
+	svc := NewIncidentForensicsService(repo, diagRepo, nil, keyring, collector, config.DBDiagnosticsConfig{}, clk)
+
+	preOv := dbdiag.OverviewResult{
+		Status:       model.DBDiagStatusCritical,
+		CapturedAt:   t0, // Measured at t=0!
+		Capabilities: model.DBDiagCapabilities{Sessions: model.DBDiagCapAvailable, Locks: model.DBDiagCapAvailable},
+	}
+	stateCopy := *diagRepo.state
+	sweepSnap, reused, err := svc.captureForIncident(context.Background(), ForensicsCaptureJob{
+		IncidentID:           401,
+		ResourceID:           42,
+		TriggerSource:        model.ForensicsTriggerDBDiagAutoIncident,
+		PreCollectedOverview: &preOv,
+		PreCollectedTarget:   &stateCopy,
+	}, nil, false)
+	if err != nil || reused {
+		t.Fatalf("sweep capture failed: reused=%v err=%v", reused, err)
+	}
+	if sweepSnap.SourceCapturedAt == nil || !sweepSnap.SourceCapturedAt.Equal(t0) {
+		t.Fatalf("SourceCapturedAt = %v, want original measurement time %v (not worker time %v)", sweepSnap.SourceCapturedAt, t0, t0.Add(20*time.Second))
+	}
+
+	// At t=85s (85s after t=0, within 90s): MUST reuse!
+	clk.Set(t0.Add(85 * time.Second))
+	_, reusedAt85, err := svc.captureForIncident(context.Background(), ForensicsCaptureJob{
+		IncidentID: 402, ResourceID: 42, TriggerSource: model.ForensicsTriggerAlertCreated,
+	}, nil, false)
+	if err != nil || !reusedAt85 || collector.calls.Load() != 0 {
+		t.Fatalf("expected reuse at t=85s, got reused=%v calls=%d err=%v", reusedAt85, collector.calls.Load(), err)
+	}
+
+	// At t=100s (100s after t=0, past 90s even though only 80s after worker dequeue at t=20s): MUST NOT reuse!
+	clk.Set(t0.Add(100 * time.Second))
+	freshAt100, reusedAt100, err := svc.captureForIncident(context.Background(), ForensicsCaptureJob{
+		IncidentID: 403, ResourceID: 42, TriggerSource: model.ForensicsTriggerAlertCreated,
+	}, nil, false)
+	if err != nil || reusedAt100 || freshAt100.IsClone || collector.calls.Load() != 1 {
+		t.Fatalf("delayed sweep measurement must expire at t=90s (not t=110s); at t=100s got reused=%v isClone=%v calls=%d err=%v", reusedAt100, freshAt100.IsClone, collector.calls.Load(), err)
+	}
+}
+
+type blockingWorkloadRepo struct {
+	fakeWorkloadRepo
+	delay time.Duration
+}
+
+func (b *blockingWorkloadRepo) ListTableWorkloadSnapshots(ctx context.Context, _ uint64, _ uint64, _, _ time.Time, _ string) ([]model.DBTableWorkloadSnapshotRow, bool, error) {
+	select {
+	case <-time.After(b.delay):
+		return nil, false, nil
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
+	}
+}
+
+func TestIncidentForensicsService_EnrichmentTimeoutDowngradesToPartialAndHardDeadlineBoundsCleanup(t *testing.T) {
+	// P1 #5:
+	// 1. Overview succeeds quickly, but workload enrichment times out -> MUST downgrade
+	//    captureStatus to partial (NOT succeeded) with reason & honest captureDurationMs!
+	// 2. Blocking persistence & release stay inside the single hard capture budget!
+	now := time.Date(2026, 12, 24, 1, 0, 0, 0, time.UTC)
+	clk := &fixedForensicsClock{now: now}
+	keyring, diagRepo := makeTestForensicsKeyringAndState(t, 42, 1)
+
+	t.Run("enrichment timeout downgrades succeeded to partial", func(t *testing.T) {
+		repo := newFakeForensicsRepo()
+		wlRepo := &blockingWorkloadRepo{delay: 500 * time.Millisecond}
+		collector := &fakeForensicsCollector{
+			ov: dbdiag.OverviewResult{
+				Status:       model.DBDiagStatusHealthy,
+				CapturedAt:   now,
+				Capabilities: model.DBDiagCapabilities{Sessions: model.DBDiagCapAvailable, Locks: model.DBDiagCapAvailable},
+			},
+		}
+		svc := NewIncidentForensicsService(repo, diagRepo, wlRepo, keyring, collector, config.DBDiagnosticsConfig{}, clk)
+		svc.captureBudget = 180 * time.Millisecond
+
+		snap, _, err := svc.captureForIncident(context.Background(), ForensicsCaptureJob{
+			IncidentID: 501, ResourceID: 42, TriggerSource: model.ForensicsTriggerManual,
+		}, nil, true)
+		if err != nil {
+			t.Fatalf("enrichment timeout capture: %v", err)
+		}
+		if snap.CaptureStatus != model.ForensicsStatusPartial {
+			t.Fatalf("enrichment timeout must downgrade captureStatus to partial, got %q", snap.CaptureStatus)
+		}
+		if snap.ErrorSummary == nil || !strings.Contains(*snap.ErrorSummary, "timed out") {
+			t.Fatalf("expected enrichment timeout reason in ErrorSummary, got %v", snap.ErrorSummary)
+		}
+		if snap.CaptureDurationMs < 100 {
+			t.Fatalf("expected CaptureDurationMs to include enrichment wait, got %dms", snap.CaptureDurationMs)
+		}
+	})
+
+	t.Run("blocking persistence and release remain bounded by single hard budget", func(t *testing.T) {
+		repo := newFakeForensicsRepo()
+		repo.persistDelay = 800 * time.Millisecond
+		repo.releaseDelay = 400 * time.Millisecond
+		collector := &fakeForensicsCollector{
+			fn: func(ctx context.Context) (dbdiag.OverviewResult, error) {
+				<-ctx.Done()
+				return dbdiag.OverviewResult{}, ctx.Err()
+			},
+		}
+		svc := NewIncidentForensicsService(repo, diagRepo, nil, keyring, collector, config.DBDiagnosticsConfig{}, clk)
+		svc.captureBudget = 250 * time.Millisecond
+
+		start := time.Now()
+		_, _, _ = svc.captureForIncident(context.Background(), ForensicsCaptureJob{
+			IncidentID: 502, ResourceID: 42, TriggerSource: model.ForensicsTriggerManual,
+		}, nil, true)
+		elapsed := time.Since(start)
+		if elapsed > 450*time.Millisecond {
+			t.Fatalf("probe timeout + blocking persist/release escaped hard 250ms budget: took %v", elapsed)
+		}
+	})
+}
+
+func TestIncidentForensicsService_RootlessLockCycleNeverFabricatesRootBlocker(t *testing.T) {
+	// P1 #6: Mutual wait cycle 201 <-> 202 where BlockedSessions=2 and NO session has
+	// IsRootBlocker=true. RootBlockers MUST remain empty [] and lock_blocking_chain RCA
+	// MUST emit a truthful cycle/contention summary without fabricating rootBlockerSessionId!
+	blocked := uint64(2)
+	rootCnt := uint64(0)
+	waitMs := uint64(7500)
+	ov := dbdiag.OverviewResult{
+		Status: model.DBDiagStatusCritical,
+		Locks: model.DBDiagLockSummary{
+			BlockedSessions:  &blocked,
+			RootBlockerCount: &rootCnt,
+			MaxLockWaitMs:    &waitMs,
+			PartialTree:      true,
+			Sessions: []model.DBDiagSessionItem{
+				{SessionID: "201", Command: "Query", State: "Updating", TimeSec: 15, IsRootBlocker: false, BlockedCount: 1},
+				{SessionID: "202", Command: "Query", State: "Updating", TimeSec: 15, IsRootBlocker: false, BlockedCount: 1},
+			},
+		},
+	}
+
+	var payload model.ForensicsSnapshotPayload
+	populateForensicsPayloadFromOverview(&payload, ov)
+	if len(payload.RootBlockers) != 0 {
+		t.Fatalf("rootless lock cycle 201<->202 must leave RootBlockers empty, got %+v", payload.RootBlockers)
+	}
+	if payload.BlockedSessions == nil || *payload.BlockedSessions != 2 {
+		t.Fatalf("expected aggregate BlockedSessions=2 preserved, got %v", payload.BlockedSessions)
+	}
+
+	resID := uint64(42)
+	rca := EvaluateDeterministicForensicsRCA(ForensicsRCAInput{
+		ResourceID:    &resID,
+		Engine:        model.DBDiagEngineMySQL,
+		CaptureStatus: model.ForensicsStatusSucceeded,
+		CapturedAt:    time.Now().UTC(),
+		Payload:       payload,
+	})
+	if len(rca.Conclusions) == 0 || rca.Conclusions[0].Code != model.ForensicsRCALockBlockingChain {
+		t.Fatalf("expected lock_blocking_chain conclusion, got %+v", rca.Conclusions)
+	}
+	c := rca.Conclusions[0]
+	for _, ev := range c.Evidence {
+		if ev.Label == "rootBlockerSessionId" {
+			t.Fatalf("rootless lock cycle must NOT fabricate rootBlockerSessionId evidence: %+v", c.Evidence)
+		}
+	}
+	if strings.Contains(c.Summary, "201") || strings.Contains(c.Summary, "202") || !strings.Contains(strings.ToLower(c.Summary), "cycle") {
+		t.Fatalf("expected truthful cycle/contention summary without fabricated session ID, got %q", c.Summary)
+	}
+}
+
+func TestIncidentForensicsService_ForcedShutdownAccountsQueuedJobsAndUnblocksWorkers(t *testing.T) {
+	// P2 #22: All 4 workers occupied + 2 queued jobs under a short cancel context.
+	// Stop(ctx) MUST cancel workers, unblock cleanup, and account all still-queued
+	// jobs into DroppedJobs before returning.
+	now := time.Date(2026, 12, 24, 1, 0, 0, 0, time.UTC)
+	clk := &fixedForensicsClock{now: now}
+	keyring, diagRepo := makeTestForensicsKeyringAndState(t, 42, 1)
+	repo := newFakeForensicsRepo()
+	repo.persistDelay = 2 * time.Second // slow detached persistence if entered
+
+	workerStarted := make(chan struct{}, forensicsWorkerCount)
+	collector := &fakeForensicsCollector{
+		fn: func(ctx context.Context) (dbdiag.OverviewResult, error) {
+			workerStarted <- struct{}{}
+			<-ctx.Done()
+			return dbdiag.OverviewResult{}, ctx.Err()
+		},
+	}
+
+	svc := NewIncidentForensicsService(repo, diagRepo, nil, keyring, collector, config.DBDiagnosticsConfig{}, clk)
+	svc.claimWaitInterval = 5 * time.Millisecond
+	svc.Start()
+
+	// Occupy all 4 workers with distinct resource IDs so they all enter CollectOverview immediately.
+	// Use a multi-resource diagRepo wrapper returning valid state for resource IDs 101..106.
+	for i := uint64(1); i <= uint64(forensicsWorkerCount); i++ {
+		if !svc.EnqueueAutoCapture(ForensicsCaptureJob{IncidentID: 600 + i, ResourceID: 42, TriggerSource: model.ForensicsTriggerAlertCreated}) {
+			t.Fatalf("failed to enqueue worker job %d", i)
+		}
+	}
+	// Wait until worker 1 is actively probing (workers 2..4 are waiting on claim or probing).
+	<-workerStarted
+	// Give workers 2..4 a moment to pull jobs 2..4 from s.jobs channel into active wait/probe.
+	time.Sleep(30 * time.Millisecond)
+
+	// Enqueue 2 extra jobs that will definitely sit queued in s.jobs while all 4 workers are occupied.
+	if !svc.EnqueueAutoCapture(ForensicsCaptureJob{IncidentID: 610, ResourceID: 42, TriggerSource: model.ForensicsTriggerAlertCreated}) ||
+		!svc.EnqueueAutoCapture(ForensicsCaptureJob{IncidentID: 611, ResourceID: 42, TriggerSource: model.ForensicsTriggerAlertCreated}) {
+		t.Fatal("failed to enqueue additional queued jobs")
+	}
+
+	stopCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := svc.Stop(stopCtx)
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded on forced stop, got %v", err)
+	}
+	if elapsed > 1*time.Second {
+		t.Fatalf("forced Stop took too long: %v", elapsed)
+	}
+	stats := svc.Stats()
+	if stats.DroppedJobs < 2 {
+		t.Fatalf("expected at least 2 queued jobs accounted into DroppedJobs before Stop returned, got %+v", stats)
+	}
+	if total := stats.CompletedJobs + stats.FailedJobs + stats.DroppedJobs; total != 6 {
+		t.Fatalf("expected all 6 submitted jobs accounted (completed+failed+dropped=6), got %+v", stats)
 	}
 }

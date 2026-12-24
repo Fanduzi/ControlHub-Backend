@@ -410,16 +410,163 @@ func TestBuildTableWorkloadSamples_PGHybridLatencyCasePreservationAndSysSchema(t
 		t.Fatalf("unexpected public.Orders sample: %+v", quotedOrd)
 	}
 
-	// 3. Unqualified PG digest stays unresolved ("orders", DatabaseName="") instead of fabricating "public.orders"!
-	unqual, ok := byKey["orders"]
-	if !ok || unqual.DatabaseName != "" || unqual.CumUpdateRows != 25 {
-		t.Fatalf("expected unqualified PG table under DatabaseName='', got %+v", byKey["orders"])
+	// 3. Ambiguous unqualified PG digest when 2+ physical schemas share relname
+	// ("public.orders" and "sys.orders") MUST NOT emit a duplicate additive ""."orders"
+	// table row that would double-count physical writes.
+	if _, dup := byKey["orders"]; dup {
+		t.Fatalf("ambiguous unqualified PG digest must not emit duplicate standalone 'orders' row: %+v", byKey["orders"])
 	}
 
 	// 4. PostgreSQL sys.orders is NOT dropped (sys is MySQL-only system schema)!
 	sysOrd, ok := byKey["sys.orders"]
 	if !ok || sysOrd.AttributionSource != model.DBWorkloadSourceHybrid || sysOrd.CumInsertRows != 80 || sysOrd.CumLatencyMs != 40.0 {
 		t.Fatalf("expected PG sys.orders preserved, got %+v", sysOrd)
+	}
+}
+
+func TestBuildTableWorkloadSamples_MixedJoinedUpdateDoesNotChargePartialSubset(t *testing.T) {
+	// P1 #8: UPDATE customers c JOIN orders o ON o.customer_id=c.id SET c.flag=c.flag, shipped_at=?
+	// has WriteTargetConfirmed=false because shipped_at is unqualified (owned by orders).
+	// Digest-only attribution MUST NOT charge 100 affected rows onto customers!
+	digestRows := []rawWorkloadDigestRow{
+		{
+			SchemaName:   "shop_demo",
+			Digest:       "mixed_upd_join",
+			DigestText:   "UPDATE customers c JOIN orders o ON o.customer_id = c.id SET c.flag = c.flag, shipped_at = ?",
+			StmtCount:    10,
+			LatencyMs:    120.0,
+			RowsAffected: 100,
+			RowsExamined: 500,
+		},
+	}
+
+	samples := buildTableWorkloadSamples(model.DBDiagEngineMySQL, nil, digestRows, "")
+	for _, s := range samples {
+		if s.TableName == "customers" {
+			if s.CumUpdateRows != 0 || s.CumInsertRows != 0 || s.CumDeleteRows != 0 {
+				t.Fatalf("unconfirmed mixed joined UPDATE charged %d update rows onto customers: %+v", s.CumUpdateRows, s)
+			}
+			if s.OpBreakdown != nil && s.OpBreakdown.Update.RowsAffected != 0 {
+				t.Fatalf("unconfirmed mixed joined UPDATE charged opBreakdown rowsAffected=%d onto customers", s.OpBreakdown.Update.RowsAffected)
+			}
+			for _, d := range s.TopDigests {
+				if d.RowsAffected != 0 || d.WriteTargetConfirmed {
+					t.Fatalf("expected WriteTargetConfirmed=false and RowsAffected=0 on unconfirmed digest, got %+v", d)
+				}
+			}
+		}
+	}
+}
+
+func TestBuildTableWorkloadSamples_PGUnqualifiedDigestSingleMatchAvoidsDoubleCount(t *testing.T) {
+	// P1 #10: For both default `public` and tenant `tenant_a` search_path:
+	// - When pg_stat_user_tables sees exactly ONE physical schema.orders (100 writes)
+	//   and pg_stat_statements has unqualified `UPDATE orders ...` (100 writes),
+	//   attach digest latency/statements/metadata to that physical table so total
+	//   writes = 100 (NOT 200) and write share = 100% (NOT 50%)!
+	// - When 0 physical tables match relname while pg_stat_user_tables is available,
+	//   do NOT emit a duplicate standalone ""."<table>" row.
+	for _, schema := range []string{"public", "tenant_a"} {
+		t.Run("search_path_"+schema, func(t *testing.T) {
+			ioRows := []rawTableIORow{
+				{
+					DatabaseName:    schema,
+					TableName:       "orders",
+					UpdateRows:      100,
+					SelectRows:      50,
+					RowsExamined:    50,
+					HasLatency:      false,
+					HasRowsExamined: true,
+				},
+			}
+			digestRows := []rawWorkloadDigestRow{
+				{
+					SchemaName:   "",
+					Digest:       "pg_unqual_ord",
+					DigestText:   "UPDATE orders SET status = $1 WHERE id = $2",
+					StmtCount:    25,
+					LatencyMs:    88.5,
+					RowsAffected: 100,
+					RowsExamined: 100,
+				},
+				{
+					SchemaName:   "",
+					Digest:       "pg_unqual_missing",
+					DigestText:   "UPDATE ghost_table SET status = $1 WHERE id = $2",
+					StmtCount:    5,
+					LatencyMs:    12.0,
+					RowsAffected: 40,
+					RowsExamined: 40,
+				},
+			}
+
+			samples := buildTableWorkloadSamples(model.DBDiagEnginePostgreSQL, ioRows, digestRows, "")
+			if len(samples) != 1 {
+				t.Fatalf("expected strictly 1 physical sample for %s.orders (no duplicate or unmatched unqualified row), got %d: %+v", schema, len(samples), samples)
+			}
+			got := samples[0]
+			if got.DatabaseName != schema || got.TableName != "orders" || got.AttributionSource != model.DBWorkloadSourceHybrid {
+				t.Fatalf("expected hybrid %s.orders, got %+v", schema, got)
+			}
+			totalWrites := got.CumInsertRows + got.CumUpdateRows + got.CumDeleteRows
+			if totalWrites != 100 {
+				t.Fatalf("total writes = %d, want 100 (must not double-count to 200)", totalWrites)
+			}
+			if got.CumStmtCount != 25 || got.CumLatencyMs != 88.5 || len(got.TopDigests) != 1 {
+				t.Fatalf("expected digest latency/stmts/metadata attached to %s.orders, got %+v", schema, got)
+			}
+			// Share is 100 / 100 = 100% (not 50%!).
+			var sumWrites uint64
+			for _, s := range samples {
+				sumWrites += s.CumInsertRows + s.CumUpdateRows + s.CumDeleteRows
+			}
+			writeSharePct := (float64(totalWrites) / float64(sumWrites)) * 100.0
+			if writeSharePct != 100.0 {
+				t.Fatalf("writeSharePct = %.1f%%, want 100.0%%", writeSharePct)
+			}
+		})
+	}
+}
+
+func TestBuildTableWorkloadSamples_RecentLastSeenBeatsIdleHistoricalDigests(t *testing.T) {
+	// P1 #17: 55 idle historical digests (each 1,000,000 lifetime rows, old LastSeenMs)
+	// plus 1 recently active digest (6,000 rows, fresh LastSeenMs) MUST retain the
+	// active digest at rank #1 instead of dropping it before differencing.
+	ioRows := []rawTableIORow{
+		{DatabaseName: "shop_demo", TableName: "orders", UpdateRows: 55006000, LatencyMs: 5000, HasLatency: true},
+	}
+	oldSeen := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC).UnixMilli()
+	freshSeen := time.Date(2026, 12, 24, 1, 0, 0, 0, time.UTC).UnixMilli()
+	digestRows := make([]rawWorkloadDigestRow, 0, 56)
+	for i := range 55 {
+		digestRows = append(digestRows, rawWorkloadDigestRow{
+			SchemaName:   "shop_demo",
+			Digest:       "idle_" + string(rune('a'+(i%26))) + "_" + string(rune('0'+(i/26))),
+			DigestText:   "UPDATE orders SET status = ? WHERE id = ?",
+			StmtCount:    100000,
+			LatencyMs:    10000.0,
+			RowsAffected: 1000000,
+			RowsExamined: 1000000,
+			LastSeenMs:   oldSeen,
+		})
+	}
+	digestRows = append(digestRows, rawWorkloadDigestRow{
+		SchemaName:   "shop_demo",
+		Digest:       "active_recent",
+		DigestText:   "UPDATE orders SET amount_cents = ? WHERE customer_id = ?",
+		StmtCount:    600,
+		LatencyMs:    450.0,
+		RowsAffected: 6000,
+		RowsExamined: 12000,
+		LastSeenMs:   freshSeen,
+	})
+
+	samples := buildTableWorkloadSamples(model.DBDiagEngineMySQL, ioRows, digestRows, "")
+	if len(samples) != 1 || len(samples[0].TopDigests) == 0 {
+		t.Fatalf("expected 1 orders sample with digests, got %+v", samples)
+	}
+	if samples[0].TopDigests[0].Digest != "active_recent" {
+		t.Fatalf("expected active_recent digest ranked #1 by LastSeenMs, got %+v", samples[0].TopDigests[0])
 	}
 }
 

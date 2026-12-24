@@ -3,6 +3,7 @@
 package serverboot
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
@@ -124,7 +125,11 @@ func (p Parts) Close() {
 		p.EscalationTicker.Close()
 	}
 	if p.IncidentForensicsService != nil {
-		p.IncidentForensicsService.Close()
+		// Provide an explicit shutdown timeout exceeding the 5s capture budget
+		// so in-flight forensics workers drain cleanly before DB pools close.
+		stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_ = p.IncidentForensicsService.Stop(stopCtx)
+		cancel()
 	}
 	if p.OutboxWorker != nil {
 		p.OutboxWorker.Close()

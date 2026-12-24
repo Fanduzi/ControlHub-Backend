@@ -30,7 +30,8 @@ const (
 	forensicsCooldownDuration  = 90 * time.Second
 	forensicsChangeLookback    = 24 * time.Hour
 	forensicsWorkloadLookback  = 15 * time.Minute
-	forensicsDefaultStopWait   = 6 * time.Second
+	forensicsDefaultStopWait   = 10 * time.Second
+	forensicsForceCleanupGrace = 100 * time.Millisecond
 	forensicsMaxHistoryRows    = 20
 )
 
@@ -126,14 +127,16 @@ type IncidentForensicsService struct {
 	captureBudget     time.Duration
 	claimWaitInterval time.Duration
 
-	jobs         chan ForensicsCaptureJob
-	lifeMu       sync.Mutex
-	closed       bool
-	workerCtx    context.Context
-	workerCancel context.CancelFunc
-	startOnce    sync.Once
-	stopOnce     sync.Once
-	wg           sync.WaitGroup
+	jobs          chan ForensicsCaptureJob
+	lifeMu        sync.Mutex
+	closed        bool
+	workerCtx     context.Context
+	workerCancel  context.CancelFunc
+	cleanupCtx    context.Context
+	cleanupCancel context.CancelFunc
+	startOnce     sync.Once
+	stopOnce      sync.Once
+	wg            sync.WaitGroup
 
 	droppedJobs   atomic.Uint64
 	failedJobs    atomic.Uint64
@@ -162,6 +165,7 @@ func NewIncidentForensicsService(
 		clock = realSystemClock{}
 	}
 	workerCtx, workerCancel := context.WithCancel(context.Background())
+	cleanupCtx, cleanupCancel := context.WithCancel(context.Background())
 	return &IncidentForensicsService{
 		repo:              repo,
 		diagRepo:          diagRepo,
@@ -175,6 +179,8 @@ func NewIncidentForensicsService(
 		jobs:              make(chan ForensicsCaptureJob, forensicsQueueCapacity),
 		workerCtx:         workerCtx,
 		workerCancel:      workerCancel,
+		cleanupCtx:        cleanupCtx,
+		cleanupCancel:     cleanupCancel,
 		cooldownCache:     make(map[forensicsCooldownKey]model.IncidentForensicsSnapshot),
 	}
 }
@@ -219,8 +225,9 @@ func (s *IncidentForensicsService) Start() {
 }
 
 // Stop atomically stops accepting new background auto-forensics jobs, drains
-// accepted queued jobs within ctx, and cancels in-flight captures if ctx
-// expires so workers do not outlive closed server dependencies.
+// accepted queued jobs within ctx, cancels in-flight captures if ctx expires,
+// counts any remaining queued/abandoned jobs into DroppedJobs, and cancels
+// cleanup contexts if needed so workers exit before dependency teardown proceeds.
 func (s *IncidentForensicsService) Stop(ctx context.Context) error {
 	if s == nil {
 		return nil
@@ -239,14 +246,37 @@ func (s *IncidentForensicsService) Stop(ctx context.Context) error {
 	select {
 	case <-done:
 		s.workerCancel()
+		if s.cleanupCancel != nil {
+			s.cleanupCancel()
+		}
 		return nil
 	case <-ctx.Done():
 		s.workerCancel()
-		drainWait := time.NewTimer(500 * time.Millisecond)
-		defer drainWait.Stop()
+		// Atomically drain any unstarted jobs still queued in the closed channel
+		// and account them in DroppedJobs before returning.
+		for range s.jobs {
+			s.droppedJobs.Add(1)
+		}
+		// Give active workers a brief grace period to finish fast persistence or
+		// claim release, then cancel cleanupCtx so workers cannot outlive closed
+		// DB pools.
+		graceTimer := time.NewTimer(forensicsForceCleanupGrace)
 		select {
 		case <-done:
-		case <-drainWait.C:
+			graceTimer.Stop()
+		case <-graceTimer.C:
+			if s.cleanupCancel != nil {
+				s.cleanupCancel()
+			}
+			abortTimer := time.NewTimer(500 * time.Millisecond)
+			select {
+			case <-done:
+			case <-abortTimer.C:
+			}
+			abortTimer.Stop()
+		}
+		if s.cleanupCancel != nil {
+			s.cleanupCancel()
 		}
 		return ctx.Err()
 	}
@@ -439,25 +469,28 @@ func (s *IncidentForensicsService) CaptureManual(
 		return model.IncidentForensicsCaptureResponse{}, fmt.Errorf("%w: incident id must be positive", ErrValidationFailed)
 	}
 
-	inc, err := s.repo.GetIncidentForForensics(ctx, incidentID)
+	manualCtx, manualCancel := context.WithTimeout(ctx, s.effectiveCaptureBudget())
+	defer manualCancel()
+
+	inc, err := s.repo.GetIncidentForForensics(manualCtx, incidentID)
 	if err != nil {
 		return model.IncidentForensicsCaptureResponse{}, err
 	}
-	if err := RequireMFAForProductionTier(ctx, inc.EnvironmentTier); err != nil {
+	if err := RequireMFAForProductionTier(manualCtx, inc.EnvironmentTier); err != nil {
 		return model.IncidentForensicsCaptureResponse{}, err
 	}
 	if inc.ResourceID == nil || *inc.ResourceID == 0 {
 		return model.IncidentForensicsCaptureResponse{}, fmt.Errorf("%w: incident has no correlated database_instance resource", ErrValidationFailed)
 	}
 
-	resSummary, err := s.repo.GetIncidentResourceSummary(ctx, *inc.ResourceID)
+	resSummary, err := s.repo.GetIncidentResourceSummary(manualCtx, *inc.ResourceID)
 	if err != nil {
 		return model.IncidentForensicsCaptureResponse{}, err
 	}
 	if resSummary == nil {
 		return model.IncidentForensicsCaptureResponse{}, ErrIncidentNotFound
 	}
-	if err := RequireMFAForProductionTier(ctx, &resSummary.EnvironmentTier); err != nil {
+	if err := RequireMFAForProductionTier(manualCtx, &resSummary.EnvironmentTier); err != nil {
 		return model.IncidentForensicsCaptureResponse{}, err
 	}
 	if resSummary.ResourceType != string(model.ResourceTypeDatabaseInstance) {
@@ -465,7 +498,7 @@ func (s *IncidentForensicsService) CaptureManual(
 	}
 
 	actorID := actor.ID
-	snap, reused, err := s.captureForIncident(ctx, ForensicsCaptureJob{
+	snap, reused, err := s.captureForIncident(manualCtx, ForensicsCaptureJob{
 		IncidentID:    inc.ID,
 		ResourceID:    *inc.ResourceID,
 		TriggerSource: model.ForensicsTriggerManual,
@@ -475,13 +508,13 @@ func (s *IncidentForensicsService) CaptureManual(
 	}
 
 	wholeInstanceRedacted := !canViewWholeInstanceSessionDetail(actor)
-	projected := s.projectForensicsSnapshotForCaller(ctx, snap, inc.ResourceID, wholeInstanceRedacted)
+	projected := s.projectForensicsSnapshotForCaller(manualCtx, snap, inc.ResourceID, wholeInstanceRedacted)
 
 	var gen uint64
 	if snap.TargetGeneration != nil {
 		gen = *snap.TargetGeneration
 	}
-	rem := s.computeCooldownRemainingSec(ctx, *inc.ResourceID, gen, s.clock.Now().UTC())
+	rem := s.computeCooldownRemainingSec(manualCtx, *inc.ResourceID, gen, s.clock.Now().UTC())
 	if !reused && (snap.CaptureStatus == model.ForensicsStatusSucceeded || snap.CaptureStatus == model.ForensicsStatusPartial) && rem == 0 {
 		rem = int(forensicsCooldownDuration.Seconds())
 	}
@@ -828,14 +861,17 @@ func isForensicsBudgetTimeout(err error, budgetCtx, parentCtx context.Context) b
 }
 
 // captureForIncident runs the bounded forensics capture pipeline under ONE
-// single 5s total capture budget (plus a bounded 1s persist reserve):
+// single hard 5s total budget (reserving persistence and claim-release time
+// inside the hard deadline so wall-clock latency stays strictly bounded):
 //  1. Resolves live database_instance CI and live target binding + generation FIRST.
 //  2. Checks generation-scoped non-clone 90s cooldown reuse & acquires an atomic
 //     cross-replica capture claim before probing so sibling replicas never stampede.
-//  3. Reuses pre-collected overview from sweepOneTarget if provided, or executes
-//     a bounded read-only probe sharing the remaining capture budget.
+//  3. Reuses pre-collected overview from sweepOneTarget if provided (preserving
+//     its original measurement timestamp), or executes a bounded read-only probe
+//     sharing the remaining capture budget.
 //  4. Computes generation-aware reset-safe live deadlock delta on direct captures.
-//  5. Loads recent 15m write-storm tables + 24h correlated changes.
+//  5. Loads recent 15m write-storm tables + 24h correlated changes and downgrades
+//     to partial if enrichment times out or fails within the capture budget.
 //  6. Runs the 9-rule deterministic RCA engine and persists snapshot + neutral timeline.
 func (s *IncidentForensicsService) captureForIncident(
 	ctx context.Context,
@@ -847,11 +883,46 @@ func (s *IncidentForensicsService) captureForIncident(
 	now := s.clock.Now().UTC().Truncate(time.Microsecond)
 	resID := job.ResourceID
 
-	budgetCtx, budgetCancel := context.WithTimeout(ctx, s.effectiveCaptureBudget())
+	totalBudget := s.effectiveCaptureBudget()
+	hardDeadline := startWall.Add(totalBudget)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(hardDeadline) {
+		hardDeadline = dl
+	}
+	remainingTotal := time.Until(hardDeadline)
+	if remainingTotal < 0 {
+		remainingTotal = 0
+	}
+	// Reserve persistence + claim-release cleanup INSIDE the hard deadline so
+	// timeout + persist + release cannot stretch past the single capture budget.
+	persistReserve := forensicsPersistTimeout
+	if maxReserve := remainingTotal / 5; persistReserve > maxReserve {
+		persistReserve = maxReserve
+	}
+	releaseReserve := persistReserve / 4
+	probeDeadline := hardDeadline.Add(-persistReserve)
+
+	budgetCtx, budgetCancel := context.WithDeadline(ctx, probeDeadline)
 	defer budgetCancel()
 
+	cleanupBase := s.cleanupCtx
+	if cleanupBase == nil {
+		cleanupBase = context.Background()
+	}
 	newPersistCtx := func() (context.Context, context.CancelFunc) {
-		return context.WithTimeout(context.WithoutCancel(ctx), forensicsPersistTimeout)
+		dl := hardDeadline.Add(-releaseReserve)
+		maxDL := time.Now().Add(forensicsPersistTimeout)
+		if maxDL.Before(dl) {
+			dl = maxDL
+		}
+		return context.WithDeadline(cleanupBase, dl)
+	}
+	newReleaseCtx := func() (context.Context, context.CancelFunc) {
+		dl := hardDeadline
+		maxDL := time.Now().Add(forensicsPersistTimeout)
+		if maxDL.Before(dl) {
+			dl = maxDL
+		}
+		return context.WithDeadline(cleanupBase, dl)
 	}
 
 	payload := model.ForensicsSnapshotPayload{
@@ -890,6 +961,9 @@ func (s *IncidentForensicsService) captureForIncident(
 			genVal = *targetGen
 		}
 		sourceAt := now
+		if job.PreCollectedOverview != nil && !job.PreCollectedOverview.CapturedAt.IsZero() {
+			sourceAt = job.PreCollectedOverview.CapturedAt.UTC().Truncate(time.Microsecond)
+		}
 		pCtx, pCancel := newPersistCtx()
 		defer pCancel()
 		persisted, err := s.repo.PersistForensicsSnapshotAndTimeline(pCtx, ForensicsSnapshotWrite{
@@ -904,7 +978,7 @@ func (s *IncidentForensicsService) captureForIncident(
 			IsClone:              false,
 			SourceCapturedAt:     &sourceAt,
 			CaptureDurationMs:    durMs,
-			CooldownBucketKey:    forensicsCooldownBucketKey(resID, genVal, now),
+			CooldownBucketKey:    forensicsCooldownBucketKey(resID, genVal, sourceAt),
 			SummaryHeadline:      rca.SummaryHeadline,
 			PrimaryRootCauseCode: rca.PrimaryRootCauseCode,
 			PrimaryConfidence:    rca.PrimaryConfidence,
@@ -965,17 +1039,36 @@ func (s *IncidentForensicsService) captureForIncident(
 		}
 	}
 
+	var enrichmentDegradedReasons []string
 	loadCorrelatedChanges := func() {
 		if budgetCtx.Err() != nil {
+			enrichmentDegradedReasons = append(enrichmentDegradedReasons, "Correlated change enrichment skipped because capture budget expired.")
 			return
 		}
 		// Store full correlated changes on the immutable snapshot; read/POST
 		// projection intersects with each caller's live AccessScope.
 		unrestrictedCtx := model.WithAccessScope(budgetCtx, model.UnrestrictedAccessScope())
 		changes, cErr := s.repo.ListCorrelatedChangesForResource(unrestrictedCtx, resID, now.Add(-forensicsChangeLookback), now)
-		if cErr == nil && changes != nil {
+		if cErr != nil {
+			if isForensicsBudgetTimeout(cErr, budgetCtx, ctx) {
+				enrichmentDegradedReasons = append(enrichmentDegradedReasons, "Correlated change enrichment timed out within capture budget.")
+			} else {
+				enrichmentDegradedReasons = append(enrichmentDegradedReasons, "Correlated change enrichment was unavailable.")
+			}
+			return
+		}
+		if changes != nil {
 			payload.CorrelatedChanges = changes
 		}
+	}
+
+	isStateDrifted := func(st *DBDiagTargetWithLiveState) bool {
+		return st.Live.Archived ||
+			st.Live.ResourceType != string(model.ResourceTypeDatabaseInstance) ||
+			strings.TrimSpace(st.Live.ProfileHost) == "" ||
+			st.Live.ProfilePort < 1 || st.Live.ProfilePort > 65535 ||
+			!strings.EqualFold(strings.TrimSpace(st.Live.ProfileHost), strings.TrimSpace(st.Target.BoundHost)) ||
+			st.Live.ProfilePort != st.Target.BoundPort
 	}
 
 	if state == nil || state.OutOfScope || !state.Target.Enabled {
@@ -1002,13 +1095,7 @@ func (s *IncidentForensicsService) captureForIncident(
 	genCopy := state.Target.TargetGeneration
 	targetGen = &genCopy
 
-	drifted := state.Live.Archived ||
-		state.Live.ResourceType != string(model.ResourceTypeDatabaseInstance) ||
-		strings.TrimSpace(state.Live.ProfileHost) == "" ||
-		state.Live.ProfilePort < 1 || state.Live.ProfilePort > 65535 ||
-		!strings.EqualFold(strings.TrimSpace(state.Live.ProfileHost), strings.TrimSpace(state.Target.BoundHost)) ||
-		state.Live.ProfilePort != state.Target.BoundPort
-	if drifted {
+	if isStateDrifted(state) {
 		loadCorrelatedChanges()
 		captureStatus = model.ForensicsStatusDrift
 		ec := "db_diag_target_drift"
@@ -1059,7 +1146,7 @@ func (s *IncidentForensicsService) captureForIncident(
 				IsClone:              true,
 				SourceCapturedAt:     &origSourceAt,
 				CaptureDurationMs:    uint64(time.Since(startWall).Milliseconds()),
-				CooldownBucketKey:    forensicsCooldownBucketKey(resID, genCopy, checkNow),
+				CooldownBucketKey:    forensicsCooldownBucketKey(resID, genCopy, origSourceAt),
 				SummaryHeadline:      reusable.SummaryHeadline,
 				PrimaryRootCauseCode: reusable.PrimaryRootCauseCode,
 				PrimaryConfidence:    reusable.PrimaryConfidence,
@@ -1098,7 +1185,7 @@ func (s *IncidentForensicsService) captureForIncident(
 			}
 			if acquired {
 				releaseClaim = func() {
-					rCtx, rCancel := context.WithTimeout(context.Background(), forensicsPersistTimeout)
+					rCtx, rCancel := newReleaseCtx()
 					defer rCancel()
 					_ = s.repo.ReleaseForensicsCaptureClaim(rCtx, resID, claimToken)
 				}
@@ -1117,8 +1204,10 @@ func (s *IncidentForensicsService) captureForIncident(
 				break
 			}
 
-			// Another replica is actively probing this exact (resource, generation).
-			// Wait briefly and reuse its persisted result instead of double-probing.
+			// Another replica is actively probing or the target rebound to a newer
+			// generation. Re-check reusable snapshots and refresh live binding if
+			// target_generation advanced so a stale request joins the new generation
+			// cleanly without displacing the active lease or spinning until timeout.
 			if reusedSnap, ok, err := tryReuse(); err != nil {
 				if isForensicsBudgetTimeout(err, budgetCtx, ctx) {
 					return finalizeTimeout()
@@ -1126,6 +1215,33 @@ func (s *IncidentForensicsService) captureForIncident(
 				return model.IncidentForensicsSnapshot{}, false, err
 			} else if ok {
 				return *reusedSnap, true, nil
+			}
+
+			if s.diagRepo != nil && job.PreCollectedTarget == nil {
+				freshState, freshErr := s.diagRepo.GetTargetWithLiveStateByResourceID(budgetCtx, resID)
+				if freshErr == nil {
+					if freshState == nil || freshState.OutOfScope || !freshState.Target.Enabled {
+						captureStatus = model.ForensicsStatusUnconfigured
+						ec := "db_diag_target_not_found"
+						es := "No enabled diagnostic target is configured for this database instance."
+						errCode, errSummary = &ec, &es
+						return finalize()
+					}
+					if freshState.Target.TargetGeneration != genCopy {
+						state = freshState
+						engine = normalizeForensicsEngine(state.Target.Engine)
+						genCopy = state.Target.TargetGeneration
+						targetGen = &genCopy
+						if isStateDrifted(state) {
+							captureStatus = model.ForensicsStatusDrift
+							ec := "db_diag_target_drift"
+							es := "Diagnostic target host/port drifted from live CMDB profile."
+							errCode, errSummary = &ec, &es
+							return finalize()
+						}
+						continue
+					}
+				}
 			}
 
 			waitTimer := time.NewTimer(s.effectiveClaimWaitInterval())
@@ -1187,6 +1303,9 @@ func (s *IncidentForensicsService) captureForIncident(
 		ov, collectErr = s.collector.CollectOverview(budgetCtx, state.Target.Engine, dsn, s.dsnPolicy(), pin, state.Target.Thresholds, opts)
 		timedOut := isForensicsBudgetTimeout(collectErr, budgetCtx, ctx)
 		if collectErr != nil {
+			if ctx.Err() != nil && !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return model.IncidentForensicsSnapshot{}, false, ctx.Err()
+			}
 			switch {
 			case timedOut:
 				captureStatus = model.ForensicsStatusTimeout
@@ -1215,8 +1334,10 @@ func (s *IncidentForensicsService) captureForIncident(
 				errCode, errSummary = &ec, &es
 			}
 			// Enrich with recent write-storm tables only while capture budget remains.
-			if budgetCtx.Err() == nil {
-				payload.WriteStormTables = s.loadRecentWriteStormTables(budgetCtx, resID, genCopy, now)
+			if budgetCtx.Err() == nil && s.workloadRepo != nil {
+				if ws, wErr := s.loadRecentWriteStormTables(budgetCtx, resID, genCopy, now); wErr == nil {
+					payload.WriteStormTables = ws
+				}
 			}
 			return finalize()
 		}
@@ -1247,18 +1368,41 @@ func (s *IncidentForensicsService) captureForIncident(
 	capsCopy := ov.Capabilities
 	capsPtr = &capsCopy
 	populateForensicsPayloadFromOverview(&payload, ov)
-	if budgetCtx.Err() == nil {
-		payload.WriteStormTables = s.loadRecentWriteStormTables(budgetCtx, resID, genCopy, now)
+	if s.workloadRepo != nil {
+		if budgetCtx.Err() != nil {
+			enrichmentDegradedReasons = append(enrichmentDegradedReasons, "Workload write-storm enrichment skipped because capture budget expired.")
+		} else {
+			ws, wErr := s.loadRecentWriteStormTables(budgetCtx, resID, genCopy, now)
+			if wErr != nil {
+				if isForensicsBudgetTimeout(wErr, budgetCtx, ctx) {
+					enrichmentDegradedReasons = append(enrichmentDegradedReasons, "Workload write-storm enrichment timed out within capture budget.")
+				} else {
+					enrichmentDegradedReasons = append(enrichmentDegradedReasons, "Workload write-storm enrichment was unavailable.")
+				}
+			} else {
+				payload.WriteStormTables = ws
+			}
+		}
 	}
 
-	// Classify honest capture status from panel capabilities.
+	// Classify honest capture status from panel capabilities AND enrichment outcome.
 	if ov.Capabilities.Sessions == model.DBDiagCapDenied && ov.Capabilities.Locks == model.DBDiagCapDenied {
 		captureStatus = model.ForensicsStatusPermissionDenied
 		ec := "db_diag_unreachable"
 		es := "Diagnostic credential lacks permission to inspect sessions and locks."
 		errCode, errSummary = &ec, &es
-	} else if ov.Capabilities.Sessions != model.DBDiagCapAvailable || ov.Capabilities.Locks != model.DBDiagCapAvailable {
+	} else if ov.Capabilities.Sessions != model.DBDiagCapAvailable ||
+		ov.Capabilities.Locks != model.DBDiagCapAvailable ||
+		len(enrichmentDegradedReasons) > 0 ||
+		budgetCtx.Err() != nil {
 		captureStatus = model.ForensicsStatusPartial
+		if len(enrichmentDegradedReasons) > 0 {
+			es := strings.Join(enrichmentDegradedReasons, " ")
+			errSummary = &es
+		} else if budgetCtx.Err() != nil {
+			es := "Forensics enrichment exceeded the capture budget."
+			errSummary = &es
+		}
 	} else {
 		captureStatus = model.ForensicsStatusSucceeded
 	}
@@ -1270,17 +1414,23 @@ func (s *IncidentForensicsService) loadRecentWriteStormTables(
 	ctx context.Context,
 	resourceID, targetGeneration uint64,
 	now time.Time,
-) []model.ForensicsWriteStormTable {
+) ([]model.ForensicsWriteStormTable, error) {
 	if s.workloadRepo == nil || resourceID == 0 || targetGeneration == 0 {
-		return []model.ForensicsWriteStormTable{}
+		return []model.ForensicsWriteStormTable{}, nil
 	}
 	from := now.Add(-forensicsWorkloadLookback)
 	prevFrom := from.Add(-forensicsWorkloadLookback)
 	curRows, _, err := s.workloadRepo.ListTableWorkloadSnapshots(ctx, resourceID, targetGeneration, from, now, "")
-	if err != nil || len(curRows) == 0 {
-		return []model.ForensicsWriteStormTable{}
+	if err != nil {
+		return []model.ForensicsWriteStormTable{}, err
 	}
-	prevRows, _, _ := s.workloadRepo.ListTableWorkloadSnapshots(ctx, resourceID, targetGeneration, prevFrom, from.Add(-time.Microsecond), "")
+	if len(curRows) == 0 {
+		return []model.ForensicsWriteStormTable{}, ctx.Err()
+	}
+	prevRows, _, prevErr := s.workloadRepo.ListTableWorkloadSnapshots(ctx, resourceID, targetGeneration, prevFrom, from.Add(-time.Microsecond), "")
+	if prevErr != nil {
+		return []model.ForensicsWriteStormTable{}, prevErr
+	}
 
 	// Preserve exact physical identifier case matching utf8mb4_0900_bin storage.
 	prevWrites := make(map[string]uint64)
@@ -1356,7 +1506,7 @@ func (s *IncidentForensicsService) loadRecentWriteStormTables(
 			SurgeRatio:    surgePtr,
 		})
 	}
-	return out
+	return out, nil
 }
 
 func populateForensicsPayloadFromOverview(p *model.ForensicsSnapshotPayload, ov dbdiag.OverviewResult) {
@@ -1406,36 +1556,24 @@ func populateForensicsPayloadFromOverview(p *model.ForensicsSnapshotPayload, ov 
 	}
 	p.SessionStates = states
 
-	// Preserve IsRootBlocker so true root blockers strictly outrank blocked
-	// intermediaries even when an intermediary has a higher direct BlockedCount.
-	hasExplicitRoot := false
-	for _, sess := range ov.Locks.Sessions {
-		if sess.IsRootBlocker {
-			hasExplicitRoot = true
-			break
-		}
-	}
-	type rankedBlocker struct {
-		item   model.ForensicsRootBlocker
-		isRoot bool
-	}
-	blockerCandidates := make([]rankedBlocker, 0, 8)
+	// Only include confirmed root blockers (IsRootBlocker == true). When a lock
+	// graph has no confirmed root (e.g. a mutual wait cycle 201 <-> 202 or a
+	// truncated graph), leave RootBlockers empty instead of fabricating a root
+	// from blocked intermediaries.
+	blockers := make([]model.ForensicsRootBlocker, 0, 8)
 	longTrxs := make([]model.ForensicsLongTransaction, 0, 8)
 	for _, sess := range ov.Locks.Sessions {
-		if sess.IsRootBlocker || (!hasExplicitRoot && sess.BlockedCount > 0) {
+		if sess.IsRootBlocker {
 			dur := sess.TimeSec
 			if sess.TrxAgeSec != nil && *sess.TrxAgeSec > dur {
 				dur = *sess.TrxAgeSec
 			}
-			blockerCandidates = append(blockerCandidates, rankedBlocker{
-				isRoot: sess.IsRootBlocker,
-				item: model.ForensicsRootBlocker{
-					SessionID:    sess.SessionID,
-					Command:      sess.Command,
-					State:        sess.State,
-					DurationSec:  dur,
-					BlockedCount: sess.BlockedCount,
-				},
+			blockers = append(blockers, model.ForensicsRootBlocker{
+				SessionID:    sess.SessionID,
+				Command:      sess.Command,
+				State:        sess.State,
+				DurationSec:  dur,
+				BlockedCount: sess.BlockedCount,
 			})
 		}
 		if sess.TrxAgeSec != nil && *sess.TrxAgeSec >= 10 {
@@ -1455,24 +1593,17 @@ func populateForensicsPayloadFromOverview(p *model.ForensicsSnapshotPayload, ov 
 			})
 		}
 	}
-	sort.Slice(blockerCandidates, func(i, j int) bool {
-		if blockerCandidates[i].isRoot != blockerCandidates[j].isRoot {
-			return blockerCandidates[i].isRoot
+	sort.Slice(blockers, func(i, j int) bool {
+		if blockers[i].BlockedCount != blockers[j].BlockedCount {
+			return blockers[i].BlockedCount > blockers[j].BlockedCount
 		}
-		if blockerCandidates[i].item.BlockedCount != blockerCandidates[j].item.BlockedCount {
-			return blockerCandidates[i].item.BlockedCount > blockerCandidates[j].item.BlockedCount
+		if blockers[i].DurationSec != blockers[j].DurationSec {
+			return blockers[i].DurationSec > blockers[j].DurationSec
 		}
-		if blockerCandidates[i].item.DurationSec != blockerCandidates[j].item.DurationSec {
-			return blockerCandidates[i].item.DurationSec > blockerCandidates[j].item.DurationSec
-		}
-		return blockerCandidates[i].item.SessionID < blockerCandidates[j].item.SessionID
+		return blockers[i].SessionID < blockers[j].SessionID
 	})
-	if len(blockerCandidates) > 10 {
-		blockerCandidates = blockerCandidates[:10]
-	}
-	blockers := make([]model.ForensicsRootBlocker, 0, len(blockerCandidates))
-	for _, c := range blockerCandidates {
-		blockers = append(blockers, c.item)
+	if len(blockers) > 10 {
+		blockers = blockers[:10]
 	}
 	sort.Slice(longTrxs, func(i, j int) bool {
 		if longTrxs[i].AgeSec != longTrxs[j].AgeSec {

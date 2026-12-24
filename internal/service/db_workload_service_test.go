@@ -15,17 +15,21 @@ import (
 
 type fakeWorkloadRepo struct {
 	DBDiagnosticsRepository
-	live        *DBDiagLiveResourceInfo
-	state       *DBDiagTargetWithLiveState
-	curRows     []model.DBTableWorkloadSnapshotRow
-	prevRows    []model.DBTableWorkloadSnapshotRow
-	curTrunc    bool
-	lagPoints   []model.DBWorkloadReplicationLagPoint
-	lagTrunc    bool
-	markers     []model.DBWorkloadTimelineMarker
-	status      *model.DBTableWorkloadStatus
-	writeErr    error
-	recordedCnt int
+	live            *DBDiagLiveResourceInfo
+	state           *DBDiagTargetWithLiveState
+	curRows         []model.DBTableWorkloadSnapshotRow
+	prevRows        []model.DBTableWorkloadSnapshotRow
+	curTrunc        bool
+	lagPoints       []model.DBWorkloadReplicationLagPoint
+	lagTrunc        bool
+	markers         []model.DBWorkloadTimelineMarker
+	status          *model.DBTableWorkloadStatus
+	statusReadErr   error
+	writeErr        error
+	skipPersist     bool
+	rebindOnSkipTo  uint64
+	statusUpsertCnt int
+	recordedCnt     int
 }
 
 func (f *fakeWorkloadRepo) GetLiveResourceInfoWithScope(_ context.Context, resourceID uint64) (*DBDiagLiveResourceInfo, error) {
@@ -48,17 +52,34 @@ func (f *fakeWorkloadRepo) RecordTableWorkloadSnapshotBatch(_ context.Context, _
 	if f.writeErr != nil {
 		return false, f.writeErr
 	}
+	if f.skipPersist {
+		if f.rebindOnSkipTo > 0 && f.state != nil {
+			f.state.Target.TargetGeneration = f.rebindOnSkipTo
+		}
+		return false, nil
+	}
 	f.recordedCnt += len(samples)
 	return true, nil
 }
 
 func (f *fakeWorkloadRepo) UpsertTableWorkloadStatus(_ context.Context, status model.DBTableWorkloadStatus) error {
+	f.statusUpsertCnt++
+	// Mirror MySQL monotonic guard: VALUES(last_collected_at) >= last_collected_at.
+	if f.status != nil &&
+		f.status.ResourceID == status.ResourceID &&
+		f.status.TargetGeneration == status.TargetGeneration &&
+		status.LastCollectedAt.Before(f.status.LastCollectedAt) {
+		return nil
+	}
 	cp := status
 	f.status = &cp
 	return nil
 }
 
 func (f *fakeWorkloadRepo) GetTableWorkloadStatus(_ context.Context, resourceID, targetGeneration uint64) (*model.DBTableWorkloadStatus, error) {
+	if f.statusReadErr != nil {
+		return nil, f.statusReadErr
+	}
 	if f.status != nil && f.status.ResourceID == resourceID && f.status.TargetGeneration == targetGeneration {
 		cp := *f.status
 		return &cp, nil
@@ -320,6 +341,67 @@ func TestDBDiagnosticsService_WorkloadPersistedStatusAndWriteFailure(t *testing.
 	if afterErrResp.CapabilityStatus == model.DBWorkloadCapAvailable {
 		t.Fatalf("persisted read after write error must not report available, got %+v", afterErrResp)
 	}
+
+	// P1 #14 (monotonic status): an older slow collection finishing late MUST NOT
+	// overwrite a newer permission_denied status.
+	newerTime := now.Add(5 * time.Minute)
+	olderTime := now.Add(2 * time.Minute)
+	_ = repo.UpsertTableWorkloadStatus(context.Background(), model.DBTableWorkloadStatus{
+		ResourceID:       42,
+		TargetGeneration: 1,
+		Engine:           model.DBDiagEngineMySQL,
+		CapabilityStatus: model.DBWorkloadCapPermissionDenied,
+		CapabilityReason: "permission denied at t=5m",
+		LastCollectedAt:  newerTime,
+	})
+	_ = repo.UpsertTableWorkloadStatus(context.Background(), model.DBTableWorkloadStatus{
+		ResourceID:       42,
+		TargetGeneration: 1,
+		Engine:           model.DBDiagEngineMySQL,
+		CapabilityStatus: model.DBWorkloadCapAvailable,
+		CapabilityReason: "",
+		LastCollectedAt:  olderTime,
+	})
+	monotonicResp, err := svc.GetWorkloadAttribution(personalCtx, nil, 42, model.DBWorkloadQuery{Window: "1h"})
+	if err != nil {
+		t.Fatalf("persisted GET after monotonic status upsert: %v", err)
+	}
+	if monotonicResp.CapabilityStatus != model.DBWorkloadCapPermissionDenied {
+		t.Fatalf("older available status overwrote newer permission_denied: got %q", monotonicResp.CapabilityStatus)
+	}
+
+	// P1 #14 (GetTableWorkloadStatus error): read error MUST propagate instead of silently defaulting to available.
+	repo.statusReadErr = errors.New("status table unreachable")
+	if _, err := svc.GetWorkloadAttribution(personalCtx, nil, 42, model.DBWorkloadQuery{Window: "1h"}); err == nil {
+		t.Fatal("GetTableWorkloadStatus read error must propagate instead of defaulting to available")
+	}
+	repo.statusReadErr = nil
+
+	// P1 #14 (skipped stale batch): when target rebinds mid-refresh so RecordTableWorkloadSnapshotBatch
+	// returns (false, nil), refresh MUST fail (ErrDBDiagTargetDrift) and MUST NOT upsert status for gen 1!
+	clk.Set(now.Add(10 * time.Minute))
+	upsertsBeforeSkip := repo.statusUpsertCnt
+	repo.skipPersist = true
+	repo.rebindOnSkipTo = 2
+	wc.res = dbdiag.TableWorkloadCollectResult{
+		CapturedAt:       now.Add(10 * time.Minute),
+		CapabilityStatus: model.DBWorkloadCapAvailable,
+		Samples:          []model.DBTableWorkloadSample{{DatabaseName: "shop_demo", TableName: "orders", AttributionSource: model.DBWorkloadSourceHybrid, CumUpdateRows: 200}},
+	}
+	if _, err := svc.GetWorkloadAttribution(context.Background(), &admin, 42, model.DBWorkloadQuery{Window: "1h", Refresh: true}); !errors.Is(err, ErrDBDiagTargetDrift) {
+		t.Fatalf("expected ErrDBDiagTargetDrift on skipped stale-generation refresh, got %v", err)
+	}
+	if repo.statusUpsertCnt != upsertsBeforeSkip {
+		t.Fatalf("skipped stale-generation refresh must NOT upsert status (upserts=%d -> %d)", upsertsBeforeSkip, repo.statusUpsertCnt)
+	}
+	// Sweep path also skips status upsert when batch returns (false, nil).
+	stateGen1 := *repo.state
+	stateGen1.Target.TargetGeneration = 1
+	svc.collectSweepTableWorkload(context.Background(), &stateGen1, "ro:pass@tcp(10.0.0.20:3306)/shop_demo", dbdiag.TargetPin{Host: "10.0.0.20", Port: 3306}, time.Now().Add(time.Second))
+	if repo.statusUpsertCnt != upsertsBeforeSkip {
+		t.Fatalf("skipped stale-generation sweep must NOT upsert status (upserts=%d -> %d)", upsertsBeforeSkip, repo.statusUpsertCnt)
+	}
+	repo.skipPersist = false
 }
 
 func TestDBDiagnosticsService_LagCulpritsUnfilteredWriteOnlyAndTimeAligned(t *testing.T) {
@@ -390,6 +472,75 @@ func TestDBDiagnosticsService_LagCulpritsUnfilteredWriteOnlyAndTimeAligned(t *te
 	}
 	if len(respNoOverlap.ReplicationLagCulprits) != 0 {
 		t.Fatalf("lag 4h before writes must produce 0 culprits, got %+v", respNoOverlap.ReplicationLagCulprits)
+	}
+
+	// P1 #15 (exact off-peak surge case): 6h window where Table A had 999 writes 4h BEFORE lag
+	// and only 1 write during lag (prev=100 -> 10x whole-window surge, 0.1% coincident share),
+	// while Table B had 999 writes during lag -> MUST qualify ONLY B, NEVER A!
+	repo.curRows = []model.DBTableWorkloadSnapshotRow{
+		{
+			ID: 101, CapturedAt: now.Add(-4*time.Hour - 10*time.Minute), IntervalSec: wlU32Ptr(300),
+			DatabaseName: "shop_demo", TableName: "table_a", AttributionSource: model.DBWorkloadSourceHybrid,
+			DeltaUpdateRows: u64Ptr(999), DominantOp: model.DBWorkloadOpUpdate,
+		},
+		{
+			ID: 102, CapturedAt: now.Add(-10 * time.Minute), IntervalSec: wlU32Ptr(300),
+			DatabaseName: "shop_demo", TableName: "table_a", AttributionSource: model.DBWorkloadSourceHybrid,
+			DeltaUpdateRows: u64Ptr(1), DominantOp: model.DBWorkloadOpUpdate,
+		},
+		{
+			ID: 103, CapturedAt: now.Add(-10 * time.Minute), IntervalSec: wlU32Ptr(300),
+			DatabaseName: "shop_demo", TableName: "table_b", AttributionSource: model.DBWorkloadSourceHybrid,
+			DeltaUpdateRows: u64Ptr(999), DominantOp: model.DBWorkloadOpUpdate,
+		},
+	}
+	repo.prevRows = []model.DBTableWorkloadSnapshotRow{
+		{
+			ID: 100, CapturedAt: now.Add(-8 * time.Hour), IntervalSec: wlU32Ptr(300),
+			DatabaseName: "shop_demo", TableName: "table_a", AttributionSource: model.DBWorkloadSourceHybrid,
+			DeltaUpdateRows: u64Ptr(100), DominantOp: model.DBWorkloadOpUpdate,
+		},
+	}
+	repo.lagPoints = []model.DBWorkloadReplicationLagPoint{
+		{CapturedAt: now.Add(-10 * time.Minute), MaxLagMs: &lagMs, Status: model.DBDiagStatusWarning},
+	}
+	respOffPeak, err := svc.GetWorkloadAttribution(context.Background(), &admin, 42, model.DBWorkloadQuery{Window: "6h"})
+	if err != nil {
+		t.Fatalf("GetWorkloadAttribution off-peak surge: %v", err)
+	}
+	if len(respOffPeak.ReplicationLagCulprits) != 1 || respOffPeak.ReplicationLagCulprits[0].TableKey != "shop_demo.table_b" {
+		t.Fatalf("off-peak spike on table_a (0.1%% coincident writes) must NEVER qualify; want only table_b, got %+v", respOffPeak.ReplicationLagCulprits)
+	}
+
+	// Genuine coincident surge (>= 2.0x over non-lag baseline AND >= 10% coincident share) DOES qualify!
+	repo.curRows = []model.DBTableWorkloadSnapshotRow{
+		{
+			ID: 201, CapturedAt: now.Add(-3 * time.Hour), IntervalSec: wlU32Ptr(300),
+			DatabaseName: "shop_demo", TableName: "surger_c", AttributionSource: model.DBWorkloadSourceHybrid,
+			DeltaUpdateRows: u64Ptr(50), DominantOp: model.DBWorkloadOpUpdate,
+		},
+		{
+			ID: 202, CapturedAt: now.Add(-10 * time.Minute), IntervalSec: wlU32Ptr(300),
+			DatabaseName: "shop_demo", TableName: "surger_c", AttributionSource: model.DBWorkloadSourceHybrid,
+			DeltaUpdateRows: u64Ptr(150), DominantOp: model.DBWorkloadOpUpdate, // 3.0x non-lag rate, 15% coincident share
+		},
+		{
+			ID: 203, CapturedAt: now.Add(-10 * time.Minute), IntervalSec: wlU32Ptr(300),
+			DatabaseName: "shop_demo", TableName: "heavy_d", AttributionSource: model.DBWorkloadSourceHybrid,
+			DeltaUpdateRows: u64Ptr(850), DominantOp: model.DBWorkloadOpUpdate, // 85% coincident share
+		},
+	}
+	repo.prevRows = nil
+	respCoincidentSurge, err := svc.GetWorkloadAttribution(context.Background(), &admin, 42, model.DBWorkloadQuery{Window: "6h"})
+	if err != nil {
+		t.Fatalf("GetWorkloadAttribution coincident surge: %v", err)
+	}
+	if len(respCoincidentSurge.ReplicationLagCulprits) != 2 ||
+		respCoincidentSurge.ReplicationLagCulprits[0].TableKey != "shop_demo.heavy_d" ||
+		respCoincidentSurge.ReplicationLagCulprits[1].TableKey != "shop_demo.surger_c" ||
+		respCoincidentSurge.ReplicationLagCulprits[1].SurgeRatio == nil ||
+		*respCoincidentSurge.ReplicationLagCulprits[1].SurgeRatio != 3.0 {
+		t.Fatalf("expected heavy_d (85%%) + surger_c (15%%, 3.0x coincident surge), got %+v", respCoincidentSurge.ReplicationLagCulprits)
 	}
 }
 

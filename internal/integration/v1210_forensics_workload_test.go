@@ -273,7 +273,8 @@ func TestV1210_Migration00073_GuardUpDownUpAndRepoDeltas(t *testing.T) {
 	if tlMsg != "Database forensics snapshot captured" || strings.Contains(tlMeta, "billing.invoices") || strings.Contains(tlMeta, "mysql") || strings.Contains(tlMeta, "table_write_storm") {
 		t.Fatalf("forensics_captured timeline leaked telemetry: msg=%q meta=%s", tlMsg, tlMeta)
 	}
-	// Verify atomic claim acquisition, contention rejection, expired takeover, and release.
+	// Verify atomic claim acquisition, contention rejection, expired takeover,
+	// rebind stale-generation rejection (P1 #3), and token-checked release!
 	if acq, err := forensicsRepo.AcquireForensicsCaptureClaim(context.Background(), r2.ID, gen1, "tok-a", now, 5*time.Second); err != nil || !acq {
 		t.Fatalf("acquire claim tok-a: acq=%v err=%v", acq, err)
 	}
@@ -283,10 +284,31 @@ func TestV1210_Migration00073_GuardUpDownUpAndRepoDeltas(t *testing.T) {
 	if acqTakeover, err := forensicsRepo.AcquireForensicsCaptureClaim(context.Background(), r2.ID, gen1, "tok-b", now.Add(6*time.Second), 5*time.Second); err != nil || !acqTakeover {
 		t.Fatalf("expired claim takeover must succeed: acq=%v err=%v", acqTakeover, err)
 	}
-	if err := forensicsRepo.ReleaseForensicsCaptureClaim(context.Background(), r2.ID, "tok-b"); err != nil {
-		t.Fatalf("release claim tok-b: %v", err)
+	// Rebind r2 to generation 2: B acquires gen 2 -> stale A (gen 1) MUST be rejected without displacing B's lease -> C (gen 2) sees B's active lease!
+	if _, err := db.Exec(`UPDATE db_diagnostic_targets SET target_generation = 2 WHERE resource_id = ?`, r2.ID); err != nil {
+		t.Fatalf("rebind r2 target_generation to 2: %v", err)
 	}
-	// Verify db_table_workload_status persistence & Down guard!
+	if acqB, err := forensicsRepo.AcquireForensicsCaptureClaim(context.Background(), r2.ID, 2, "tok-b-gen2", now.Add(7*time.Second), 10*time.Second); err != nil || !acqB {
+		t.Fatalf("gen-2 caller B must acquire claim: acq=%v err=%v", acqB, err)
+	}
+	if acqStaleA, err := forensicsRepo.AcquireForensicsCaptureClaim(context.Background(), r2.ID, gen1, "tok-a-stale", now.Add(8*time.Second), 10*time.Second); err != nil || acqStaleA {
+		t.Fatalf("stale gen-1 caller A must be rejected after rebind to gen 2: acq=%v err=%v", acqStaleA, err)
+	}
+	// Wrong-token release by A must leave B's lease untouched!
+	if err := forensicsRepo.ReleaseForensicsCaptureClaim(context.Background(), r2.ID, "tok-a-stale"); err != nil {
+		t.Fatalf("wrong-token release: %v", err)
+	}
+	if acqC, err := forensicsRepo.AcquireForensicsCaptureClaim(context.Background(), r2.ID, 2, "tok-c-gen2", now.Add(9*time.Second), 10*time.Second); err != nil || acqC {
+		t.Fatalf("gen-2 caller C must see B's active lease untouched: acq=%v err=%v", acqC, err)
+	}
+	if err := forensicsRepo.ReleaseForensicsCaptureClaim(context.Background(), r2.ID, "tok-b-gen2"); err != nil {
+		t.Fatalf("release claim tok-b-gen2: %v", err)
+	}
+	if _, err := db.Exec(`UPDATE db_diagnostic_targets SET target_generation = 1 WHERE resource_id = ?`, r2.ID); err != nil {
+		t.Fatalf("restore r2 target_generation to 1: %v", err)
+	}
+
+	// Verify db_table_workload_status persistence, monotonic timestamp guard (P1 #14), & Down guard!
 	if err := wlRepo.UpsertTableWorkloadStatus(context.Background(), model.DBTableWorkloadStatus{
 		ResourceID:       r2.ID,
 		TargetGeneration: gen1,
@@ -297,9 +319,20 @@ func TestV1210_Migration00073_GuardUpDownUpAndRepoDeltas(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("UpsertTableWorkloadStatus: %v", err)
 	}
+	// Older collection finishing late MUST NOT overwrite newer permission_denied status!
+	if err := wlRepo.UpsertTableWorkloadStatus(context.Background(), model.DBTableWorkloadStatus{
+		ResourceID:       r2.ID,
+		TargetGeneration: gen1,
+		Engine:           model.DBDiagEngineMySQL,
+		CapabilityStatus: model.DBWorkloadCapAvailable,
+		CapabilityReason: "",
+		LastCollectedAt:  now.Add(-2 * time.Minute),
+	}); err != nil {
+		t.Fatalf("stale UpsertTableWorkloadStatus: %v", err)
+	}
 	gotSt, err := wlRepo.GetTableWorkloadStatus(context.Background(), r2.ID, gen1)
-	if err != nil || gotSt == nil || gotSt.CapabilityStatus != model.DBWorkloadCapPermissionDenied {
-		t.Fatalf("GetTableWorkloadStatus = %+v err=%v", gotSt, err)
+	if err != nil || gotSt == nil || gotSt.CapabilityStatus != model.DBWorkloadCapPermissionDenied || gotSt.CapabilityReason != "SELECT denied" {
+		t.Fatalf("monotonic guard failed: older status overwrote newer permission_denied: %+v err=%v", gotSt, err)
 	}
 
 	goose.SetBaseFS(migrations.FS)
@@ -566,6 +599,20 @@ func TestV1210_LiveMySQLAndPGWorkloadAndForensicsE2E(t *testing.T) {
 	}
 	bindTarget("v1210-mysql-ro", "mysql", mysqlRODSN, mysqlRes.ID)
 	bindTarget("v1210-pg-ro", "postgresql", pgRODSN, pgRes.ID)
+
+	// Reset both performance_schema summary tables right before the live workload
+	// burst so tables from earlier integration tests on the shared MySQL container
+	// never evict targetSchema.customers from the top-50 table I/O sample.
+	mustExec(t, adminDB, `TRUNCATE TABLE performance_schema.table_io_waits_summary_by_table`)
+	mustExec(t, adminDB, `TRUNCATE TABLE performance_schema.events_statements_summary_by_digest`)
+	for i := range 6 {
+		if _, err := workloadDB.Exec(fmt.Sprintf(
+			`UPDATE orders o JOIN customers c ON o.customer_id = c.id SET o.status = 'paid', o.amount_cents = o.amount_cents + %d WHERE c.email = '%s'`,
+			i+1, sentinelLiteral,
+		)); err != nil {
+			t.Fatalf("run mysql UPDATE JOIN workload before refresh: %v", err)
+		}
+	}
 
 	// 4. Live MySQL Table Workload collection via refresh=true (baseline), then verify AST write-target attribution,
 	// zero literal leakage, table filter, personal ops:read persisted-only read, and scoped redaction.

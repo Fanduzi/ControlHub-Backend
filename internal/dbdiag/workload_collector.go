@@ -18,7 +18,7 @@ const (
 	maxTableWorkloadRows        = 100
 	maxWorkloadDigestRows       = 200
 	maxPersistedTableSample     = 50
-	maxCollectedDigestsPerTable = 20
+	maxCollectedDigestsPerTable = 50
 )
 
 // TableWorkloadCollectResult holds one read-only cross-engine table workload
@@ -81,6 +81,12 @@ type rawWorkloadDigestRow struct {
 	RowsExamined  uint64
 	RowsSent      uint64
 	IntervalEpoch string
+	LastSeenMs    int64
+}
+
+type collectedWorkloadDigest struct {
+	item       model.DBWorkloadDigestItem
+	lastSeenMs int64
 }
 
 // buildTableWorkloadSamples merges table-level I/O counters (when available)
@@ -121,7 +127,7 @@ func buildTableWorkloadSamples(
 
 		intervalEpoch string
 		breakdown     model.DBWorkloadOpBreakdown
-		digests       []model.DBWorkloadDigestItem
+		digests       []collectedWorkloadDigest
 	}
 	byKey := make(map[string]*acc, len(ioRows)+len(digestRows))
 	getOrCreate := func(dbName, tblName string) *acc {
@@ -140,6 +146,10 @@ func buildTableWorkloadSamples(
 		return a
 	}
 
+	isPG := strings.EqualFold(strings.TrimSpace(engine), model.DBDiagEnginePostgreSQL)
+	pgPhysicalByRelname := make(map[string][]string)
+	seenPGRel := make(map[string]struct{}, len(ioRows))
+
 	for _, ioRow := range ioRows {
 		if strings.TrimSpace(ioRow.TableName) == "" || IsWorkloadSystemSchemaForEngine(engine, ioRow.DatabaseName) {
 			continue
@@ -157,6 +167,13 @@ func buildTableWorkloadSamples(
 		}
 		if ioRow.HasRowsExamined || ioRow.RowsExamined > 0 {
 			a.ioHasExamined = true
+		}
+		if isPG && a.dbName != "" && a.tblName != "" {
+			key := model.FormatTableKey(a.dbName, a.tblName)
+			if _, ok := seenPGRel[key]; !ok {
+				seenPGRel[key] = struct{}{}
+				pgPhysicalByRelname[a.tblName] = append(pgPhysicalByRelname[a.tblName], a.dbName)
+			}
 		}
 	}
 
@@ -198,16 +215,34 @@ func buildTableWorkloadSamples(
 		nTargets := uint64(len(targets))
 		splitStmt := d.StmtCount
 		splitAffected := d.RowsAffected / nTargets
+		if isWriteOp && !attr.WriteTargetConfirmed {
+			// Multi-table UPDATE with mixed qualified + unqualified SET targets:
+			// do not charge unresolved rows_affected onto the partial subset.
+			splitAffected = 0
+		}
 		splitExamined := d.RowsExamined / nTargets
 		splitSent := d.RowsSent / nTargets
 		splitLatency := model.RoundTwoDecimals(d.LatencyMs / float64(nTargets))
 		epoch := strings.TrimSpace(d.IntervalEpoch)
 
 		for _, tgt := range targets {
-			if IsWorkloadSystemSchemaForEngine(engine, tgt.DatabaseName) || strings.TrimSpace(tgt.TableName) == "" {
+			tgtDB := sanitizeBoundedText(strings.TrimSpace(tgt.DatabaseName), maxSanitizedFieldLength)
+			tgtTbl := sanitizeBoundedText(strings.TrimSpace(tgt.TableName), maxSanitizedFieldLength)
+			if tgtTbl == "" || IsWorkloadSystemSchemaForEngine(engine, tgtDB) {
 				continue
 			}
-			a := getOrCreate(tgt.DatabaseName, tgt.TableName)
+			// PostgreSQL hybrid collection: when pg_stat_user_tables observed
+			// physical tables, attach an unqualified digest ONLY when exactly
+			// one physical schema.table matches relname; otherwise skip emitting
+			// a duplicate additive ""."<table>" row that would double-count writes.
+			if isPG && len(ioRows) > 0 && tgtDB == "" {
+				matches := pgPhysicalByRelname[tgtTbl]
+				if len(matches) != 1 {
+					continue
+				}
+				tgtDB = matches[0]
+			}
+			a := getOrCreate(tgtDB, tgtTbl)
 			a.hasDigestAST = true
 			a.digStmtCount += splitStmt
 			a.digLatencyMs = model.RoundTwoDecimals(a.digLatencyMs + splitLatency)
@@ -246,16 +281,19 @@ func buildTableWorkloadSamples(
 			}
 			addOpBreakdown(&a.breakdown, attr.OpType, splitStmt, opRows, splitLatency, splitExamined)
 
-			a.digests = append(a.digests, model.DBWorkloadDigestItem{
-				Digest:               sanitizeBoundedText(d.Digest, 64),
-				DigestText:           safeText,
-				OpType:               attr.OpType,
-				StmtCount:            splitStmt,
-				RowsAffected:         opRows,
-				TotalLatencyMs:       splitLatency,
-				RowsExamined:         splitExamined,
-				WriteTargetConfirmed: isWriteOp && attr.WriteTargetConfirmed,
-				ReadOnlyJoinedTables: readOnlyKeys,
+			a.digests = append(a.digests, collectedWorkloadDigest{
+				lastSeenMs: d.LastSeenMs,
+				item: model.DBWorkloadDigestItem{
+					Digest:               sanitizeBoundedText(d.Digest, 64),
+					DigestText:           safeText,
+					OpType:               attr.OpType,
+					StmtCount:            splitStmt,
+					RowsAffected:         opRows,
+					TotalLatencyMs:       splitLatency,
+					RowsExamined:         splitExamined,
+					WriteTargetConfirmed: isWriteOp && attr.WriteTargetConfirmed,
+					ReadOnlyJoinedTables: readOnlyKeys,
+				},
 			})
 		}
 	}
@@ -354,22 +392,26 @@ func addOpBreakdown(bd *model.DBWorkloadOpBreakdown, op string, stmts, rows uint
 	slot.RowsExamined += examined
 }
 
-func topWorkloadDigests(items []model.DBWorkloadDigestItem, maxItems int) []model.DBWorkloadDigestItem {
+func topWorkloadDigests(items []collectedWorkloadDigest, maxItems int) []model.DBWorkloadDigestItem {
 	if len(items) == 0 {
 		return []model.DBWorkloadDigestItem{}
 	}
-	// Merge duplicate digests on the same table first.
-	byDigest := make(map[string]*model.DBWorkloadDigestItem, len(items))
+	// Merge duplicate digests on the same table first, keeping the most recent lastSeenMs.
+	byDigest := make(map[string]*collectedWorkloadDigest, len(items))
 	order := make([]string, 0, len(items))
-	for _, it := range items {
+	for _, entry := range items {
+		it := entry.item
 		k := it.Digest + ":" + it.OpType
 		if existing, ok := byDigest[k]; ok {
-			existing.StmtCount += it.StmtCount
-			existing.RowsAffected += it.RowsAffected
-			existing.TotalLatencyMs = model.RoundTwoDecimals(existing.TotalLatencyMs + it.TotalLatencyMs)
-			existing.RowsExamined += it.RowsExamined
+			existing.item.StmtCount += it.StmtCount
+			existing.item.RowsAffected += it.RowsAffected
+			existing.item.TotalLatencyMs = model.RoundTwoDecimals(existing.item.TotalLatencyMs + it.TotalLatencyMs)
+			existing.item.RowsExamined += it.RowsExamined
 			if it.WriteTargetConfirmed {
-				existing.WriteTargetConfirmed = true
+				existing.item.WriteTargetConfirmed = true
+			}
+			if entry.lastSeenMs > existing.lastSeenMs {
+				existing.lastSeenMs = entry.lastSeenMs
 			}
 			continue
 		}
@@ -377,29 +419,39 @@ func topWorkloadDigests(items []model.DBWorkloadDigestItem, maxItems int) []mode
 		if cp.ReadOnlyJoinedTables == nil {
 			cp.ReadOnlyJoinedTables = []string{}
 		}
-		byDigest[k] = &cp
+		byDigest[k] = &collectedWorkloadDigest{item: cp, lastSeenMs: entry.lastSeenMs}
 		order = append(order, k)
 	}
-	merged := make([]model.DBWorkloadDigestItem, 0, len(order))
+	merged := make([]collectedWorkloadDigest, 0, len(order))
 	for _, k := range order {
 		merged = append(merged, *byDigest[k])
 	}
 	sort.Slice(merged, func(i, j int) bool {
-		if merged[i].RowsAffected != merged[j].RowsAffected {
-			return merged[i].RowsAffected > merged[j].RowsAffected
+		// Prioritize recently seen statements when engine exposes LAST_SEEN so
+		// an active statement is never evicted before differencing by older idle
+		// historical digests with larger lifetime totals.
+		if merged[i].lastSeenMs != merged[j].lastSeenMs {
+			return merged[i].lastSeenMs > merged[j].lastSeenMs
 		}
-		if merged[i].TotalLatencyMs != merged[j].TotalLatencyMs {
-			return merged[i].TotalLatencyMs > merged[j].TotalLatencyMs
+		if merged[i].item.RowsAffected != merged[j].item.RowsAffected {
+			return merged[i].item.RowsAffected > merged[j].item.RowsAffected
 		}
-		if merged[i].StmtCount != merged[j].StmtCount {
-			return merged[i].StmtCount > merged[j].StmtCount
+		if merged[i].item.TotalLatencyMs != merged[j].item.TotalLatencyMs {
+			return merged[i].item.TotalLatencyMs > merged[j].item.TotalLatencyMs
 		}
-		return merged[i].Digest < merged[j].Digest
+		if merged[i].item.StmtCount != merged[j].item.StmtCount {
+			return merged[i].item.StmtCount > merged[j].item.StmtCount
+		}
+		return merged[i].item.Digest < merged[j].item.Digest
 	})
 	if len(merged) > maxItems {
 		merged = merged[:maxItems]
 	}
-	return merged
+	out := make([]model.DBWorkloadDigestItem, len(merged))
+	for i := range merged {
+		out[i] = merged[i].item
+	}
+	return out
 }
 
 // CollectTableWorkload opens a pinned read-only MySQL/Percona/MariaDB
@@ -563,12 +615,15 @@ func queryMySQLWorkloadDigests(ctx context.Context, db *sql.DB) ([]rawWorkloadDi
 		       COALESCE(SUM_TIMER_WAIT, 0),
 		       COALESCE(SUM_ROWS_AFFECTED, 0),
 		       COALESCE(SUM_ROWS_EXAMINED, 0),
-		       COALESCE(SUM_ROWS_SENT, 0)
+		       COALESCE(SUM_ROWS_SENT, 0),
+		       COALESCE(CAST(FLOOR(UNIX_TIMESTAMP(LAST_SEEN) * 1000) AS SIGNED), 0)
 		FROM performance_schema.events_statements_summary_by_digest
 		WHERE DIGEST IS NOT NULL AND DIGEST <> ''
 		  AND DIGEST_TEXT IS NOT NULL AND DIGEST_TEXT <> ''
 		  AND COALESCE(LOWER(SCHEMA_NAME), '') NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys')
-		ORDER BY (COALESCE(SUM_ROWS_AFFECTED, 0) + COALESCE(SUM_ROWS_EXAMINED, 0)) DESC,
+		ORDER BY LAST_SEEN DESC,
+		         COALESCE(SUM_ROWS_AFFECTED, 0) DESC,
+		         (COALESCE(SUM_ROWS_AFFECTED, 0) + COALESCE(SUM_ROWS_EXAMINED, 0)) DESC,
 		         SUM_TIMER_WAIT DESC
 		LIMIT ?
 	`, maxWorkloadDigestRows)
@@ -592,8 +647,9 @@ func queryMySQLWorkloadDigests(ctx context.Context, db *sql.DB) ([]rawWorkloadDi
 			schemaName, digest                           string
 			digestText                                   sql.NullString
 			countStar, sumPico, affected, examined, sent uint64
+			lastSeenMs                                   int64
 		)
-		if scanErr := rows.Scan(&schemaName, &digest, &digestText, &countStar, &sumPico, &affected, &examined, &sent); scanErr != nil {
+		if scanErr := rows.Scan(&schemaName, &digest, &digestText, &countStar, &sumPico, &affected, &examined, &sent, &lastSeenMs); scanErr != nil {
 			if ctx.Err() != nil || isMySQLTransportOrTimeoutError(scanErr) {
 				return nil, model.DBWorkloadCapUnavailable, scanErr
 			}
@@ -611,6 +667,7 @@ func queryMySQLWorkloadDigests(ctx context.Context, db *sql.DB) ([]rawWorkloadDi
 			RowsAffected: affected,
 			RowsExamined: examined,
 			RowsSent:     sent,
+			LastSeenMs:   lastSeenMs,
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -797,7 +854,7 @@ func queryPGWorkloadDigests(ctx context.Context, conn *pgx.Conn) ([]rawWorkloadD
 		  AND s.query <> ''
 		  AND s.query <> '<insufficient privilege>'
 		GROUP BY COALESCE(s.queryid::text, ''), COALESCE(s.query, '')
-		ORDER BY SUM(COALESCE(s.rows, 0)) DESC, SUM(COALESCE(s.total_exec_time, 0)) DESC
+		ORDER BY SUM(COALESCE(s.rows, 0)) DESC, SUM(COALESCE(s.calls, 0)) DESC, SUM(COALESCE(s.total_exec_time, 0)) DESC
 		LIMIT $1
 	`, ident), maxWorkloadDigestRows)
 	if qErr != nil {
@@ -947,7 +1004,7 @@ func queryTiDBWorkloadDigests(ctx context.Context, db *sql.DB, tableName string)
 		  AND DIGEST_TEXT IS NOT NULL AND DIGEST_TEXT <> ''
 		  AND COALESCE(LOWER(SCHEMA_NAME), '') NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys', 'metrics_schema')
 		GROUP BY COALESCE(SCHEMA_NAME, ''), COALESCE(DIGEST, '')
-		ORDER BY sum_affected DESC, sum_lat DESC
+		ORDER BY MAX(LAST_SEEN) DESC, sum_affected DESC, sum_lat DESC
 		LIMIT ?
 	`, tableName), maxWorkloadDigestRows)
 	if err != nil {

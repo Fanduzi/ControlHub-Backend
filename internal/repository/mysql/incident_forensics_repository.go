@@ -88,8 +88,10 @@ func (r *IncidentForensicsRepository) FindRecentReusableSnapshot(
 
 // AcquireForensicsCaptureClaim atomically acquires a short-lived cross-replica
 // mutual-exclusion lease for (resourceID, targetGeneration) before any target
-// database network I/O begins. Expired leases or stale-generation leases are
-// atomically taken over inside the short transaction, which commits immediately.
+// database network I/O begins. Inside the short transaction it locks the live
+// db_diagnostic_targets row FOR SHARE and strictly rejects any stale caller
+// whose targetGeneration does not match the active target_generation, ensuring
+// a delayed old-generation request can never displace a newer generation's lease.
 func (r *IncidentForensicsRepository) AcquireForensicsCaptureClaim(
 	ctx context.Context,
 	resourceID, targetGeneration uint64,
@@ -111,6 +113,25 @@ func (r *IncidentForensicsRepository) AcquireForensicsCaptureClaim(
 		return false, fmt.Errorf("begin forensics claim tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	// Lock the live target row FOR SHARE so a concurrent rebind cannot advance
+	// target_generation mid-claim, and reject any stale-generation caller before
+	// touching incident_forensics_capture_claims.
+	var activeGen uint64
+	if err := tx.QueryRowContext(ctx, `
+		select target_generation
+		from db_diagnostic_targets
+		where resource_id = ?
+		for share
+	`, resourceID).Scan(&activeGen); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, fmt.Errorf("lock diagnostic target for forensics capture claim: %w", err)
+	}
+	if activeGen != targetGeneration {
+		return false, nil
+	}
 
 	res, err := tx.ExecContext(ctx, `
 		insert ignore into incident_forensics_capture_claims (
@@ -158,7 +179,9 @@ func (r *IncidentForensicsRepository) AcquireForensicsCaptureClaim(
 		return false, fmt.Errorf("lock forensics capture claim: %w", selErr)
 	}
 
-	if !expiresAt.UTC().After(nowUTC) || existingGen != targetGeneration {
+	// Only the verified active generation (targetGeneration == activeGen) reaches
+	// here, so existingGen != targetGeneration strictly means an obsolete lease.
+	if !expiresAt.UTC().After(nowUTC) || existingGen != activeGen {
 		if _, err := tx.ExecContext(ctx, `
 			update incident_forensics_capture_claims
 			set target_generation = ?, claim_token = ?, claimed_at = ?, expires_at = ?

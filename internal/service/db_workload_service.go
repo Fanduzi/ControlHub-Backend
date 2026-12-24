@@ -292,8 +292,24 @@ func (s *DBDiagnosticsService) GetWorkloadAttribution(
 					return baseResp(state.Target.Engine, state.Target.TargetGeneration, model.DBWorkloadCapUnsupported, "Database engine is unsupported for table workload attribution."), nil
 				}
 				if errors.Is(collectErr, dbdiag.ErrCredentialOverprivileged) {
+					_ = s.workloadRepo.UpsertTableWorkloadStatus(ctx, model.DBTableWorkloadStatus{
+						ResourceID:       state.Target.ResourceID,
+						TargetGeneration: state.Target.TargetGeneration,
+						Engine:           state.Target.Engine,
+						CapabilityStatus: model.DBWorkloadCapPermissionDenied,
+						CapabilityReason: "Diagnostic credential rejected by least-privilege policy.",
+						LastCollectedAt:  now,
+					})
 					return model.DBWorkloadAttributionResponse{}, ErrDBDiagCredentialOverprivileged
 				}
+				_ = s.workloadRepo.UpsertTableWorkloadStatus(ctx, model.DBTableWorkloadStatus{
+					ResourceID:       state.Target.ResourceID,
+					TargetGeneration: state.Target.TargetGeneration,
+					Engine:           state.Target.Engine,
+					CapabilityStatus: model.DBWorkloadCapUnavailable,
+					CapabilityReason: "Target database was unreachable during table workload refresh.",
+					LastCollectedAt:  now,
+				})
 				return model.DBWorkloadAttributionResponse{}, ErrDBDiagUnreachable
 			}
 
@@ -305,7 +321,7 @@ func (s *DBDiagnosticsService) GetWorkloadAttribution(
 				collectedAt = now
 			}
 			if len(liveRes.Samples) > 0 {
-				_, writeErr := s.workloadRepo.RecordTableWorkloadSnapshotBatch(
+				persisted, writeErr := s.workloadRepo.RecordTableWorkloadSnapshotBatch(
 					ctx,
 					state.Target.ResourceID,
 					state.Target.TargetGeneration,
@@ -325,6 +341,22 @@ func (s *DBDiagnosticsService) GetWorkloadAttribution(
 					})
 					return model.DBWorkloadAttributionResponse{}, fmt.Errorf("persist refreshed table workload snapshots: %w", writeErr)
 				}
+				if !persisted {
+					// Batch was skipped because target_generation advanced (rebind) or
+					// a newer snapshot already committed. Never upsert status for a
+					// stale generation and never report a skipped refresh as success.
+					latestState, reErr := s.repo.GetTargetWithLiveStateByResourceID(ctx, resourceID)
+					if reErr != nil {
+						return model.DBWorkloadAttributionResponse{}, reErr
+					}
+					if latestState == nil || latestState.OutOfScope || !latestState.Target.Enabled {
+						return model.DBWorkloadAttributionResponse{}, ErrDBDiagTargetNotFound
+					}
+					if latestState.Target.TargetGeneration != state.Target.TargetGeneration {
+						return model.DBWorkloadAttributionResponse{}, ErrDBDiagTargetDrift
+					}
+					return model.DBWorkloadAttributionResponse{}, errors.New("table workload snapshot batch was superseded by a newer capture")
+				}
 				if collectedAt.After(toUTC) && norm.Window != model.DBWorkloadWindowCustom {
 					toUTC = collectedAt.UTC().Truncate(time.Microsecond)
 				}
@@ -343,7 +375,11 @@ func (s *DBDiagnosticsService) GetWorkloadAttribution(
 	}
 
 	if !didLiveRefresh {
-		if storedSt, stErr := s.workloadRepo.GetTableWorkloadStatus(ctx, state.Target.ResourceID, state.Target.TargetGeneration); stErr == nil && storedSt != nil {
+		storedSt, stErr := s.workloadRepo.GetTableWorkloadStatus(ctx, state.Target.ResourceID, state.Target.TargetGeneration)
+		if stErr != nil {
+			return model.DBWorkloadAttributionResponse{}, fmt.Errorf("read table workload capability status: %w", stErr)
+		}
+		if storedSt != nil {
 			capStatus = storedSt.CapabilityStatus
 			capReason = storedSt.CapabilityReason
 			if strings.TrimSpace(storedSt.LastWriteError) != "" {
@@ -458,15 +494,19 @@ func (s *DBDiagnosticsService) collectSweepTableWorkload(
 	}
 	writeErrSummary := ""
 	if len(res.Samples) > 0 {
-		if _, wErr := s.workloadRepo.RecordTableWorkloadSnapshotBatch(
+		persisted, wErr := s.workloadRepo.RecordTableWorkloadSnapshotBatch(
 			ctx,
 			state.Target.ResourceID,
 			state.Target.TargetGeneration,
 			state.Target.Engine,
 			collectedAt,
 			res.Samples,
-		); wErr != nil {
+		)
+		if wErr != nil {
 			writeErrSummary = "Failed to persist table workload snapshot batch."
+		} else if !persisted {
+			// Target rebound or newer snapshot already committed: skip status upsert.
+			return
 		}
 	}
 	_ = s.workloadRepo.UpsertTableWorkloadStatus(ctx, model.DBTableWorkloadStatus{
@@ -1142,18 +1182,37 @@ func deriveReplicationLagCulpritsFromRows(
 		return []model.DBWorkloadLagCulprit{}
 	}
 
-	prevWriteByTable := make(map[string]uint64)
+	type prevRateAgg struct {
+		writes uint64
+		sec    uint64
+	}
+	prevByTable := make(map[string]*prevRateAgg)
 	for _, row := range prevRows {
-		k := model.FormatTableKey(row.DatabaseName, row.TableName)
 		ext := extractRowOpMetrics(row, model.DBWorkloadOpWrite)
-		prevWriteByTable[k] += ext.writeRows
+		if ext.writeRows == 0 {
+			continue
+		}
+		k := model.FormatTableKey(row.DatabaseName, row.TableName)
+		p, ok := prevByTable[k]
+		if !ok {
+			p = &prevRateAgg{}
+			prevByTable[k] = p
+		}
+		p.writes += ext.writeRows
+		dur := ext.intervalSec
+		if dur == 0 {
+			dur = 300
+		}
+		p.sec += dur
 	}
 
 	type culpritAgg struct {
 		tableKey, dbName, tblName string
 		ins, upd, del             uint64
 		lagCoincidentWrites       uint64
-		totalWindowWrites         uint64
+		lagCoincidentSec          uint64
+		nonLagWrites              uint64
+		nonLagSec                 uint64
 	}
 	byTable := make(map[string]*culpritAgg)
 	var totalLagCoincidentWrites uint64
@@ -1173,9 +1232,13 @@ func deriveReplicationLagCulpritsFromRows(
 			}
 			byTable[tk] = a
 		}
-		a.totalWindowWrites += ext.writeRows
+		dur := ext.intervalSec
+		if dur == 0 {
+			dur = 300
+		}
 		if workloadRowCoincidesWithLag(row, elevatedLagTimes) {
 			a.lagCoincidentWrites += ext.writeRows
+			a.lagCoincidentSec += dur
 			totalLagCoincidentWrites += ext.writeRows
 			if row.DeltaInsertRows != nil {
 				a.ins += *row.DeltaInsertRows
@@ -1186,6 +1249,9 @@ func deriveReplicationLagCulpritsFromRows(
 			if row.DeltaDeleteRows != nil {
 				a.del += *row.DeltaDeleteRows
 			}
+		} else {
+			a.nonLagWrites += ext.writeRows
+			a.nonLagSec += dur
 		}
 	}
 
@@ -1210,17 +1276,30 @@ func deriveReplicationLagCulpritsFromRows(
 	for _, a := range candidates {
 		share := math.Round((float64(a.lagCoincidentWrites)/float64(totalLagCoincidentWrites))*1000) / 10
 		var surgePtr *float64
-		if prev := prevWriteByTable[a.tableKey]; prev > 0 {
-			v := math.Round((float64(a.totalWindowWrites)/float64(prev))*10) / 10
-			surgePtr = &v
+		if a.lagCoincidentSec > 0 {
+			lagRate := float64(a.lagCoincidentWrites) / float64(a.lagCoincidentSec)
+			var baseRate float64
+			if a.nonLagSec > 0 && a.nonLagWrites > 0 {
+				baseRate = float64(a.nonLagWrites) / float64(a.nonLagSec)
+			} else if prev, ok := prevByTable[a.tableKey]; ok && prev.sec > 0 && prev.writes > 0 {
+				baseRate = float64(prev.writes) / float64(prev.sec)
+			}
+			if baseRate > 0 {
+				v := math.Round((lagRate/baseRate)*10) / 10
+				surgePtr = &v
+			}
 		}
-		isSurge := surgePtr != nil && *surgePtr >= 2.0
-		if share < 15.0 && !isSurge {
+		// Qualify ONLY when coincident write activity during elevated-lag buckets
+		// is material (>= 20% share, OR coincident-window rate surged >= 2.0x
+		// over baseline while contributing >= 10% of lag-window writes). An
+		// off-peak spike hours before lag can never qualify a negligible writer.
+		isCoincidentSurge := surgePtr != nil && *surgePtr >= 2.0 && share >= 10.0
+		if share < 20.0 && !isCoincidentSurge {
 			continue
 		}
 		domWriteOp := deriveDominantOp(a.ins, a.upd, a.del, 0)
 		var reason string
-		if isSurge {
+		if isCoincidentSurge {
 			reason = fmt.Sprintf("Write surge (%.1fx baseline, %.1f%% of lag-window writes) coincides with replication lag (%dms peak).", *surgePtr, share, maxLagMs)
 		} else {
 			reason = fmt.Sprintf("Heavy sustained %s volume (%.1f%% of lag-window writes, %d rows) coincides with replication lag (%dms peak).", domWriteOp, share, a.lagCoincidentWrites, maxLagMs)

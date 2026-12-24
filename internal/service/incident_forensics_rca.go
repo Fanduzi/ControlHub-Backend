@@ -71,20 +71,24 @@ func EvaluateDeterministicForensicsRCA(in ForensicsRCAInput) ForensicsRCAResult 
 			{Label: "blockedSessions", Value: strconv.FormatUint(blocked, 10)},
 			{Label: "maxLockWaitMs", Value: strconv.FormatUint(maxWaitMs, 10)},
 		}
-		summary := fmt.Sprintf("%d blocked sessions observed with max lock wait %dms.", blocked, maxWaitMs)
+		title := "Lock Contention Detected"
+		summary := fmt.Sprintf("%d blocked sessions observed with max lock wait %dms; no single confirmed root blocker (possible mutual lock wait cycle or incomplete wait graph).", blocked, maxWaitMs)
+		action := "Inspect contending sessions and lock wait cycles in Database Diagnostics before issuing a governed kill/cancel."
 		if len(p.RootBlockers) > 0 {
 			rb := p.RootBlockers[0]
 			ev = append(ev, model.ForensicsRCAEvidence{Label: "rootBlockerSessionId", Value: rb.SessionID})
+			title = "Lock Blocking Chain Detected"
 			summary = fmt.Sprintf("%d sessions blocked up to %.1fs behind root blocker session #%s.", blocked, float64(maxWaitMs)/1000.0, rb.SessionID)
+			action = "Inspect root blocker sessions and open transactions in Database Diagnostics before issuing a governed kill/cancel."
 		}
 		conclusions = append(conclusions, model.ForensicsRCAConclusion{
 			Code:              model.ForensicsRCALockBlockingChain,
 			Severity:          sev,
 			Confidence:        conf,
-			Title:             "Lock Blocking Chain Detected",
+			Title:             title,
 			Summary:           summary,
 			Evidence:          ev,
-			RecommendedAction: "Inspect root blocker sessions and open transactions in Database Diagnostics before issuing a governed kill/cancel.",
+			RecommendedAction: action,
 			DiagnosticsPath:   diagBase,
 		})
 	}
@@ -379,7 +383,11 @@ func collectTelemetryGaps(captureStatus string, caps *model.DBDiagCapabilities, 
 	case model.ForensicsStatusSucceeded:
 		// Check if any core panel was degraded even when overall capture succeeded.
 	case model.ForensicsStatusPartial:
-		reasons = append(reasons, "Some database diagnostic panels were unavailable or denied during capture.")
+		if strings.TrimSpace(errSummary) != "" {
+			reasons = append(reasons, strings.TrimSpace(errSummary))
+		} else {
+			reasons = append(reasons, "Some database diagnostic panels were unavailable or denied during capture.")
+		}
 	case model.ForensicsStatusTimeout:
 		reasons = append(reasons, "Read-only forensics probe exceeded the 5s hard timeout.")
 	case model.ForensicsStatusUnconfigured:
@@ -424,6 +432,9 @@ func buildForensicsHeadline(top model.ForensicsRCAConclusion, p model.ForensicsS
 		waitMs := uint64(0)
 		if p.MaxLockWaitMs != nil {
 			waitMs = *p.MaxLockWaitMs
+		}
+		if len(p.RootBlockers) == 0 {
+			return fmt.Sprintf("Lock contention (%d blocked sessions, max wait %dms, no confirmed root blocker)", blocked, waitMs)
 		}
 		return fmt.Sprintf("Lock blocking chain (%d blocked sessions, max wait %dms)", blocked, waitMs)
 	case model.ForensicsRCAWriteStormReplicationLag:

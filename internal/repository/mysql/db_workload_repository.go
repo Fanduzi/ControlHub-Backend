@@ -20,7 +20,7 @@ const (
 	maxWorkloadSnapshotsPerRead = 25000
 	maxWorkloadLagPoints        = 5000
 	maxWorkloadMarkersPerKind   = 25
-	maxStoredCumDigests         = 20
+	maxStoredCumDigests         = 50
 )
 
 type persistedTopDigestsEnvelope struct {
@@ -143,10 +143,16 @@ func computeWorkloadDelta(
 		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, dominantOp, false
 	}
 
+	useMatchedDigests := digestCompatible && len(prev.topDigests) > 0 && len(cur.TopDigests) > 0
+	var matched matchedDigestDiff
+	if useMatchedDigests {
+		matched = diffMatchedDigests(prev.topDigests, cur.TopDigests)
+	}
+
 	// Check counter resets strictly within compatible metric groups so a
 	// table_io <-> hybrid transition establishes a clean baseline for digest
 	// counters while keeping valid Table I/O row deltas intact.
-	if rowsCompatible {
+	if rowsCompatible && (prevHasIO && curHasIO || !useMatchedDigests) {
 		if cur.CumInsertRows < prev.ins ||
 			cur.CumUpdateRows < prev.upd ||
 			cur.CumDeleteRows < prev.del ||
@@ -165,7 +171,14 @@ func computeWorkloadDelta(
 	}
 
 	digestReset := false
-	if digestCompatible {
+	if useMatchedDigests {
+		// Derive digest-backed reset detection per matched digest so membership
+		// churn in the bounded top-N digest query never looks like a reset OR
+		// injects lifetime counters from newly-entered digests.
+		if matched.resetCount > 0 {
+			digestReset = true
+		}
+	} else if digestCompatible {
 		if cur.CumStmtCount < prev.stmts {
 			digestReset = true
 		}
@@ -190,46 +203,109 @@ func computeWorkloadDelta(
 	intervalSec = &sec
 
 	if rowsCompatible {
-		vi := cur.CumInsertRows - prev.ins
-		vu := cur.CumUpdateRows - prev.upd
-		vd := cur.CumDeleteRows - prev.del
-		vs := cur.CumSelectRows - prev.sel
-		dIns, dUpd, dDel, dSel = &vi, &vu, &vd, &vs
-		dominantOp = deriveDominantWorkloadOp(vi, vu, vd, vs)
+		if prevHasIO && curHasIO {
+			vi := cur.CumInsertRows - prev.ins
+			vu := cur.CumUpdateRows - prev.upd
+			vd := cur.CumDeleteRows - prev.del
+			vs := cur.CumSelectRows - prev.sel
+			dIns, dUpd, dDel, dSel = &vi, &vu, &vd, &vs
+			dominantOp = deriveDominantWorkloadOp(vi, vu, vd, vs)
+		} else if useMatchedDigests {
+			if !digestReset && matched.matchedCount > 0 {
+				vi, vu, vd, vs := matched.ins, matched.upd, matched.del, matched.sel
+				dIns, dUpd, dDel, dSel = &vi, &vu, &vd, &vs
+				dominantOp = deriveDominantWorkloadOp(vi, vu, vd, vs)
+			} else {
+				dominantOp = deriveDominantWorkloadOp(cur.CumInsertRows, cur.CumUpdateRows, cur.CumDeleteRows, cur.CumSelectRows)
+			}
+		} else {
+			vi := cur.CumInsertRows - prev.ins
+			vu := cur.CumUpdateRows - prev.upd
+			vd := cur.CumDeleteRows - prev.del
+			vs := cur.CumSelectRows - prev.sel
+			dIns, dUpd, dDel, dSel = &vi, &vu, &vd, &vs
+			dominantOp = deriveDominantWorkloadOp(vi, vu, vd, vs)
+		}
 	} else {
 		dominantOp = deriveDominantWorkloadOp(cur.CumInsertRows, cur.CumUpdateRows, cur.CumDeleteRows, cur.CumSelectRows)
 	}
 
-	if latCompatible && (!digestReset || (eng == model.DBDiagEngineMySQL && prevHasIO && curHasIO)) {
-		vl := model.RoundTwoDecimals(math.Max(0, cur.CumLatencyMs-prev.latencyMs))
-		dLat = &vl
+	if latCompatible {
+		if eng == model.DBDiagEngineMySQL && prevHasIO && curHasIO {
+			vl := model.RoundTwoDecimals(math.Max(0, cur.CumLatencyMs-prev.latencyMs))
+			dLat = &vl
+		} else if useMatchedDigests {
+			if !digestReset && matched.matchedCount > 0 {
+				vl := matched.lat
+				dLat = &vl
+			}
+		} else if !digestReset {
+			vl := model.RoundTwoDecimals(math.Max(0, cur.CumLatencyMs-prev.latencyMs))
+			dLat = &vl
+		}
 	}
-	if examCompatible && (!digestReset || (eng == model.DBDiagEnginePostgreSQL && prevHasIO && curHasIO)) {
-		vex := cur.CumRowsExamined - prev.exam
-		dExam = &vex
+
+	if examCompatible {
+		if eng == model.DBDiagEnginePostgreSQL && prevHasIO && curHasIO {
+			vex := cur.CumRowsExamined - prev.exam
+			dExam = &vex
+		} else if useMatchedDigests {
+			if !digestReset && matched.matchedCount > 0 {
+				vex := matched.exam
+				dExam = &vex
+			}
+		} else if !digestReset {
+			vex := cur.CumRowsExamined - prev.exam
+			dExam = &vex
+		}
 	}
 
 	if digestCompatible && !digestReset {
-		vst := cur.CumStmtCount - prev.stmts
-		dStmt = &vst
-		if cur.OpBreakdown != nil && prev.breakdown != nil {
-			bd := diffOpBreakdown(*prev.breakdown, *cur.OpBreakdown)
-			deltaBreakdown = &bd
+		if useMatchedDigests {
+			if matched.matchedCount > 0 {
+				vst := matched.stmt
+				dStmt = &vst
+				bd := matched.breakdown
+				deltaBreakdown = &bd
+				deltaDigests = matched.digests
+			}
+		} else {
+			vst := cur.CumStmtCount - prev.stmts
+			dStmt = &vst
+			if cur.OpBreakdown != nil && prev.breakdown != nil {
+				bd := diffOpBreakdown(*prev.breakdown, *cur.OpBreakdown)
+				deltaBreakdown = &bd
+			}
+			deltaDigests = diffMatchedDigests(prev.topDigests, cur.TopDigests).digests
 		}
-		deltaDigests = diffTopDigests(prev.topDigests, cur.TopDigests)
 	}
 
 	return intervalSec, dIns, dUpd, dDel, dSel, dStmt, dExam, dLat, deltaBreakdown, deltaDigests, dominantOp, false
 }
 
-func diffTopDigests(prev, cur []model.DBWorkloadDigestItem) []model.DBWorkloadDigestItem {
+type matchedDigestDiff struct {
+	digests      []model.DBWorkloadDigestItem
+	breakdown    model.DBWorkloadOpBreakdown
+	matchedCount int
+	resetCount   int
+	ins          uint64
+	upd          uint64
+	del          uint64
+	sel          uint64
+	stmt         uint64
+	lat          float64
+	exam         uint64
+}
+
+func diffMatchedDigests(prev, cur []model.DBWorkloadDigestItem) matchedDigestDiff {
 	if len(cur) == 0 {
-		return nil
+		return matchedDigestDiff{}
 	}
 	prevByKey := make(map[string]model.DBWorkloadDigestItem, len(prev))
 	for _, pd := range prev {
 		prevByKey[pd.Digest+":"+pd.OpType] = pd
 	}
+	var res matchedDigestDiff
 	out := make([]model.DBWorkloadDigestItem, 0, len(cur))
 	for _, cd := range cur {
 		ro := cd.ReadOnlyJoinedTables
@@ -244,15 +320,53 @@ func diffTopDigests(prev, cur []model.DBWorkloadDigestItem) []model.DBWorkloadDi
 			ReadOnlyJoinedTables: ro,
 		}
 		pd, ok := prevByKey[cd.Digest+":"+cd.OpType]
-		if ok &&
-			cd.StmtCount >= pd.StmtCount &&
-			cd.RowsAffected >= pd.RowsAffected &&
-			cd.TotalLatencyMs+0.01 >= pd.TotalLatencyMs &&
-			cd.RowsExamined >= pd.RowsExamined {
-			item.StmtCount = cd.StmtCount - pd.StmtCount
-			item.RowsAffected = cd.RowsAffected - pd.RowsAffected
-			item.TotalLatencyMs = model.RoundTwoDecimals(math.Max(0, cd.TotalLatencyMs-pd.TotalLatencyMs))
-			item.RowsExamined = cd.RowsExamined - pd.RowsExamined
+		if ok {
+			if cd.StmtCount >= pd.StmtCount &&
+				cd.RowsAffected >= pd.RowsAffected &&
+				cd.TotalLatencyMs+0.01 >= pd.TotalLatencyMs &&
+				cd.RowsExamined >= pd.RowsExamined {
+				ds := cd.StmtCount - pd.StmtCount
+				dr := cd.RowsAffected - pd.RowsAffected
+				dl := model.RoundTwoDecimals(math.Max(0, cd.TotalLatencyMs-pd.TotalLatencyMs))
+				de := cd.RowsExamined - pd.RowsExamined
+				item.StmtCount = ds
+				item.RowsAffected = dr
+				item.TotalLatencyMs = dl
+				item.RowsExamined = de
+
+				res.matchedCount++
+				res.stmt += ds
+				res.lat = model.RoundTwoDecimals(res.lat + dl)
+				res.exam += de
+				switch cd.OpType {
+				case model.DBWorkloadOpInsert:
+					res.ins += dr
+					res.breakdown.Insert.StmtCount += ds
+					res.breakdown.Insert.RowsAffected += dr
+					res.breakdown.Insert.LatencyMs = model.RoundTwoDecimals(res.breakdown.Insert.LatencyMs + dl)
+					res.breakdown.Insert.RowsExamined += de
+				case model.DBWorkloadOpUpdate:
+					res.upd += dr
+					res.breakdown.Update.StmtCount += ds
+					res.breakdown.Update.RowsAffected += dr
+					res.breakdown.Update.LatencyMs = model.RoundTwoDecimals(res.breakdown.Update.LatencyMs + dl)
+					res.breakdown.Update.RowsExamined += de
+				case model.DBWorkloadOpDelete:
+					res.del += dr
+					res.breakdown.Delete.StmtCount += ds
+					res.breakdown.Delete.RowsAffected += dr
+					res.breakdown.Delete.LatencyMs = model.RoundTwoDecimals(res.breakdown.Delete.LatencyMs + dl)
+					res.breakdown.Delete.RowsExamined += de
+				default:
+					res.sel += dr
+					res.breakdown.Select.StmtCount += ds
+					res.breakdown.Select.RowsAffected += dr
+					res.breakdown.Select.LatencyMs = model.RoundTwoDecimals(res.breakdown.Select.LatencyMs + dl)
+					res.breakdown.Select.RowsExamined += de
+				}
+			} else {
+				res.resetCount++
+			}
 		}
 		out = append(out, item)
 	}
@@ -271,7 +385,8 @@ func diffTopDigests(prev, cur []model.DBWorkloadDigestItem) []model.DBWorkloadDi
 	if len(out) > maxStoredCumDigests {
 		out = out[:maxStoredCumDigests]
 	}
-	return out
+	res.digests = out
+	return res
 }
 
 func diffOpBreakdown(prev, cur model.DBWorkloadOpBreakdown) model.DBWorkloadOpBreakdown {
@@ -551,18 +666,21 @@ func (r *DBDiagnosticsRepository) UpsertTableWorkloadStatus(
 		writeErrArg = model.CleanAlertText(s, 256, false)
 	}
 
+	// Guard ON DUPLICATE KEY UPDATE monotonically on last_collected_at (kept LAST
+	// in the assignment list because MySQL evaluates UPDATE assignments left-to-right)
+	// so an older slow collection finishing late can never overwrite a newer outcome.
 	if _, err := r.db.ExecContext(ctx, `
 		insert into db_table_workload_status (
 			resource_id, target_generation, engine, capability_status,
 			capability_reason, last_collected_at, last_write_error, updated_at
 		) values (?, ?, ?, ?, ?, ?, ?, ?)
 		on duplicate key update
-			engine = values(engine),
-			capability_status = values(capability_status),
-			capability_reason = values(capability_reason),
-			last_collected_at = values(last_collected_at),
-			last_write_error = values(last_write_error),
-			updated_at = values(updated_at)
+			engine = if(values(last_collected_at) >= last_collected_at, values(engine), engine),
+			capability_status = if(values(last_collected_at) >= last_collected_at, values(capability_status), capability_status),
+			capability_reason = if(values(last_collected_at) >= last_collected_at, values(capability_reason), capability_reason),
+			last_write_error = if(values(last_collected_at) >= last_collected_at, values(last_write_error), last_write_error),
+			updated_at = if(values(last_collected_at) >= last_collected_at, values(updated_at), updated_at),
+			last_collected_at = if(values(last_collected_at) >= last_collected_at, values(last_collected_at), last_collected_at)
 	`, st.ResourceID, st.TargetGeneration, eng, capSt, reasonArg, collectedUTC, writeErrArg, collectedUTC); err != nil {
 		return fmt.Errorf("upsert db_table_workload_status: %w", err)
 	}
@@ -713,58 +831,7 @@ func (r *DBDiagnosticsRepository) ListTableWorkloadSnapshots(
 			}
 		}
 		if digestsRaw.Valid && strings.TrimSpace(digestsRaw.String) != "" {
-			raw := strings.TrimSpace(digestsRaw.String)
-			if strings.HasPrefix(raw, "{") {
-				var env persistedTopDigestsEnvelope
-				if json.Unmarshal([]byte(raw), &env) == nil {
-					if env.Delta != nil && !rec.CounterResetDetected {
-						for i := range env.Delta {
-							if env.Delta[i].ReadOnlyJoinedTables == nil {
-								env.Delta[i].ReadOnlyJoinedTables = []string{}
-							}
-						}
-						rec.TopDigests = env.Delta
-						rec.TopDigestsHasDelta = true
-					} else if len(env.Cum) > 0 {
-						// Baseline/reset/coverage-transition row: preserve sanitized
-						// digest identity with zeroed in-window counts so lifetime
-						// cumulative numbers can never fabricate window activity.
-						metaOnly := make([]model.DBWorkloadDigestItem, 0, len(env.Cum))
-						for _, d := range env.Cum {
-							ro := d.ReadOnlyJoinedTables
-							if ro == nil {
-								ro = []string{}
-							}
-							metaOnly = append(metaOnly, model.DBWorkloadDigestItem{
-								Digest:               d.Digest,
-								DigestText:           d.DigestText,
-								OpType:               d.OpType,
-								WriteTargetConfirmed: d.WriteTargetConfirmed,
-								ReadOnlyJoinedTables: ro,
-							})
-						}
-						rec.TopDigests = metaOnly
-					}
-				}
-			} else if strings.HasPrefix(raw, "[") {
-				var digests []model.DBWorkloadDigestItem
-				if json.Unmarshal([]byte(raw), &digests) == nil {
-					hasDelta := !rec.CounterResetDetected && rec.IntervalSec != nil
-					for i := range digests {
-						if digests[i].ReadOnlyJoinedTables == nil {
-							digests[i].ReadOnlyJoinedTables = []string{}
-						}
-						if !hasDelta {
-							digests[i].StmtCount = 0
-							digests[i].RowsAffected = 0
-							digests[i].TotalLatencyMs = 0
-							digests[i].RowsExamined = 0
-						}
-					}
-					rec.TopDigests = digests
-					rec.TopDigestsHasDelta = hasDelta
-				}
-			}
+			rec.TopDigests, rec.TopDigestsHasDelta = decodePersistedTopDigests(digestsRaw.String, rec.CounterResetDetected)
 		}
 		if rec.TopDigests == nil {
 			rec.TopDigests = []model.DBWorkloadDigestItem{}
@@ -784,6 +851,68 @@ func (r *DBDiagnosticsRepository) ListTableWorkloadSnapshots(
 		out[i], out[j] = out[j], out[i]
 	}
 	return out, truncated, nil
+}
+
+// decodePersistedTopDigests parses top_digests_json into in-window digest items.
+// Structured {cum, delta} envelopes expose delta counts when non-reset. Legacy
+// bare JSON arrays cannot prove their counts are interval deltas rather than
+// lifetime cumulatives, so unproven counts are strictly suppressed to zero.
+func decodePersistedTopDigests(rawJSON string, counterReset bool) ([]model.DBWorkloadDigestItem, bool) {
+	raw := strings.TrimSpace(rawJSON)
+	if raw == "" {
+		return []model.DBWorkloadDigestItem{}, false
+	}
+	if strings.HasPrefix(raw, "{") {
+		var env persistedTopDigestsEnvelope
+		if json.Unmarshal([]byte(raw), &env) != nil {
+			return []model.DBWorkloadDigestItem{}, false
+		}
+		if env.Delta != nil && !counterReset {
+			for i := range env.Delta {
+				if env.Delta[i].ReadOnlyJoinedTables == nil {
+					env.Delta[i].ReadOnlyJoinedTables = []string{}
+				}
+			}
+			return env.Delta, true
+		}
+		if len(env.Cum) > 0 {
+			metaOnly := make([]model.DBWorkloadDigestItem, 0, len(env.Cum))
+			for _, d := range env.Cum {
+				ro := d.ReadOnlyJoinedTables
+				if ro == nil {
+					ro = []string{}
+				}
+				metaOnly = append(metaOnly, model.DBWorkloadDigestItem{
+					Digest:               d.Digest,
+					DigestText:           d.DigestText,
+					OpType:               d.OpType,
+					WriteTargetConfirmed: d.WriteTargetConfirmed,
+					ReadOnlyJoinedTables: ro,
+				})
+			}
+			return metaOnly, false
+		}
+		return []model.DBWorkloadDigestItem{}, false
+	}
+	if strings.HasPrefix(raw, "[") {
+		// Legacy non-envelope array: suppress unproven cumulative counts so they
+		// can never be treated as interval deltas.
+		var digests []model.DBWorkloadDigestItem
+		if json.Unmarshal([]byte(raw), &digests) != nil {
+			return []model.DBWorkloadDigestItem{}, false
+		}
+		for i := range digests {
+			if digests[i].ReadOnlyJoinedTables == nil {
+				digests[i].ReadOnlyJoinedTables = []string{}
+			}
+			digests[i].StmtCount = 0
+			digests[i].RowsAffected = 0
+			digests[i].TotalLatencyMs = 0
+			digests[i].RowsExamined = 0
+		}
+		return digests, false
+	}
+	return []model.DBWorkloadDigestItem{}, false
 }
 
 // ListDiagnosticLagPoints returns time-aligned replication lag readings from

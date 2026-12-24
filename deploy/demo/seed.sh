@@ -1164,6 +1164,26 @@ SQL
 # Seed realistic multi-point historical db_table_workload_snapshots + rich forensics black box into controlhub-mysql (idempotent).
 META_MYSQL_PASS="$(grep -E '^DEMO_META_MYSQL_PASSWORD=' "${ENV_FILE}" | head -n1 | cut -d= -f2- || true)"
 META_MYSQL_PASS="${META_MYSQL_PASS:-demo_meta_mysql_pass_only}"
+MYSQL_WL_PREEXISTING="$(compose exec -T controlhub-mysql mysql --default-character-set=utf8mb4 -N -B -ucontrolhub "-p${META_MYSQL_PASS}" controlhub -e "
+  SELECT COUNT(*) FROM db_table_workload_snapshots s
+  WHERE s.resource_id = ${RES_MYSQL_SHOP}
+    AND s.target_generation = COALESCE((SELECT target_generation FROM db_diagnostic_targets WHERE resource_id = ${RES_MYSQL_SHOP} LIMIT 1), 1)
+  LIMIT 1;
+" 2>/dev/null | tr -d '[:space:]' || echo "0")"
+PG_WL_PREEXISTING="$(compose exec -T controlhub-mysql mysql --default-character-set=utf8mb4 -N -B -ucontrolhub "-p${META_MYSQL_PASS}" controlhub -e "
+  SELECT COUNT(*) FROM db_table_workload_snapshots s
+  WHERE s.resource_id = ${RES_PG_ANALYTICS}
+    AND s.target_generation = COALESCE((SELECT target_generation FROM db_diagnostic_targets WHERE resource_id = ${RES_PG_ANALYTICS} LIMIT 1), 1)
+  LIMIT 1;
+" 2>/dev/null | tr -d '[:space:]' || echo "0")"
+WORKLOAD_SEEDED_THIS_RUN=0
+if [ "${MYSQL_WL_PREEXISTING:-0}" = "0" ]; then
+  WORKLOAD_SEEDED_THIS_RUN=1
+fi
+PG_WORKLOAD_SEEDED_THIS_RUN=0
+if [ "${PG_WL_PREEXISTING:-0}" = "0" ]; then
+  PG_WORKLOAD_SEEDED_THIS_RUN=1
+fi
 compose exec -T controlhub-mysql mysql --default-character-set=utf8mb4 -ucontrolhub "-p${META_MYSQL_PASS}" controlhub <<SQL
 SET @mysql_gen := COALESCE((SELECT target_generation FROM db_diagnostic_targets WHERE resource_id = ${RES_MYSQL_SHOP} LIMIT 1), 1);
 SET @pg_gen := COALESCE((SELECT target_generation FROM db_diagnostic_targets WHERE resource_id = ${RES_PG_ANALYTICS} LIMIT 1), 1);
@@ -1509,22 +1529,33 @@ WHERE NOT EXISTS (
 );
 SQL
 
-# Verify live v1.21.0 Forensics & Table Workload API responses & seeded metrics
+# Verify live v1.21.0 Forensics & Table Workload API responses & seeded metrics.
+# Assert exact seeded totals only when fixtures were newly inserted in this run;
+# on repeat runs against existing aged fixtures (e.g. >25m later), verify valid
+# HTTP 200 JSON payload, capabilityStatus, and non-error structure.
 api_expect "200" GET "/databases/${RES_MYSQL_SHOP}/workload?window=1h&op=update"
-printf '%s' "${API_RESP_BODY}" | python3 -c '
-import json, sys
+printf '%s' "${API_RESP_BODY}" | WORKLOAD_SEEDED_THIS_RUN="${WORKLOAD_SEEDED_THIS_RUN}" python3 -c '
+import json, os, sys
 d = json.load(sys.stdin)
-tbl = next((t for t in d.get("tables", []) if t.get("tableKey") == "shop_demo.orders"), None)
-assert tbl is not None, f"missing shop_demo.orders in {d}"
-assert tbl["rowsAffected"] >= 67800, f"unexpected update rowsAffected: {tbl}"
-assert tbl["qps"] >= 7.0, f"expected op_breakdown delta QPS >= 7.0, got {tbl}"
-assert len(tbl.get("topDigests", [])) >= 1, f"expected topDigests: {tbl}"
+assert "error" not in d, f"unexpected error payload: {d}"
+assert d.get("capabilityStatus") in ("available", "partial"), f"unexpected capabilityStatus in {d}"
+assert isinstance(d.get("tables"), list) and isinstance(d.get("series"), list), f"malformed workload payload: {d}"
+if os.environ.get("WORKLOAD_SEEDED_THIS_RUN") == "1":
+    tbl = next((t for t in d.get("tables", []) if t.get("tableKey") == "shop_demo.orders"), None)
+    assert tbl is not None, f"missing shop_demo.orders in {d}"
+    assert tbl["rowsAffected"] >= 67800, f"unexpected update rowsAffected: {tbl}"
+    assert tbl["qps"] >= 7.0, f"expected op_breakdown delta QPS >= 7.0, got {tbl}"
+    assert len(tbl.get("topDigests", [])) >= 1, f"expected topDigests: {tbl}"
 '
 api_expect "200" GET "/databases/${RES_PG_ANALYTICS}/workload?window=1h"
-printf '%s' "${API_RESP_BODY}" | python3 -c '
-import json, sys
+printf '%s' "${API_RESP_BODY}" | PG_WORKLOAD_SEEDED_THIS_RUN="${PG_WORKLOAD_SEEDED_THIS_RUN}" python3 -c '
+import json, os, sys
 d = json.load(sys.stdin)
-assert d.get("sampleCount", 0) >= 2, f"expected PG workload samples: {d}"
+assert "error" not in d, f"unexpected PG error payload: {d}"
+assert d.get("capabilityStatus") in ("available", "partial"), f"unexpected PG capabilityStatus in {d}"
+assert isinstance(d.get("tables"), list) and isinstance(d.get("series"), list), f"malformed PG workload payload: {d}"
+if os.environ.get("PG_WORKLOAD_SEEDED_THIS_RUN") == "1":
+    assert d.get("sampleCount", 0) >= 2, f"expected PG workload samples: {d}"
 '
 api_expect "200" GET "/incidents/${MYSQL_INCIDENT_ID}/forensics"
 printf '%s' "${API_RESP_BODY}" | python3 -c '
