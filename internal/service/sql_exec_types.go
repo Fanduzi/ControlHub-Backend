@@ -183,14 +183,15 @@ type SQLExecClaimedRun struct {
 // SQLExecDispatchContext holds all live control-plane facts loaded by the
 // worker immediately prior to opening the isolated target write connection.
 type SQLExecDispatchContext struct {
-	Execution       model.ChangeSQLExecution
-	Change          model.ChangeRequest
-	ChangeSpecValid bool
-	Plan            model.ChangeSQLExecutionPlan
-	Credential      model.DBExecCredentialRecord
-	LiveResource    DBExecLiveResourceInfo
-	BlockingFreezes []model.GovernanceWindow
-	OpaqueCursor    string
+	Execution             model.ChangeSQLExecution
+	Change                model.ChangeRequest
+	ChangeSpecValid       bool
+	Plan                  model.ChangeSQLExecutionPlan
+	Credential            model.DBExecCredentialRecord
+	LiveResource          DBExecLiveResourceInfo
+	BlockingFreezes       []model.GovernanceWindow
+	OpaqueCursor          string
+	ActiveGhostExecutions []ActiveGhostExecutionRef
 }
 
 // SQLExecControlPollResult holds live operator control signal, freeze posture,
@@ -321,6 +322,7 @@ type SQLExecRepository interface {
 	PollExecutionControlAndFreeze(ctx context.Context, execID uint64, leaseToken string, attemptEpoch uint64) (SQLExecControlPollResult, error)
 	UpdateExecutionProgress(ctx context.Context, in SQLExecProgressInput) error
 	UpdateStepStatus(ctx context.Context, in SQLExecStepUpdateInput) error
+	ListActiveGhostExecutionsForTarget(ctx context.Context, targetResourceID uint64) ([]ActiveGhostExecutionRef, error)
 	FinalizeExecutionWithAudit(ctx context.Context, in SQLExecFinalizeInput) error
 	SweepExpiredRunningExecutions(ctx context.Context) (int, error)
 }

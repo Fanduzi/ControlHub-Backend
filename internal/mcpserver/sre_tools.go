@@ -437,6 +437,36 @@ func (c *client) getTableLifecycleTimeline(ctx context.Context, in getTableLifec
 	}, nil
 }
 
+type getDBMaintenanceStatusInput struct {
+	ResourceID uint64 `json:"resourceId"`
+}
+
+type dbMaintenanceStatusOutput struct {
+	model.DBClusterMaintenanceLockResponse
+	ReviewPath string `json:"reviewPath"`
+}
+
+func (c *client) getDBMaintenanceStatus(ctx context.Context, in getDBMaintenanceStatusInput) (any, error) {
+	if in.ResourceID == 0 {
+		return nil, errors.New("resourceId must be a positive integer")
+	}
+	path := fmt.Sprintf("/databases/%d/maintenance-lock", in.ResourceID)
+	var out model.DBClusterMaintenanceLockResponse
+	if err := c.getJSON(ctx, path, model.MachineScopeOpsRead, &out); err != nil {
+		return nil, err
+	}
+	if out.ResourceID != in.ResourceID {
+		return nil, errors.New("unexpected database maintenance status response")
+	}
+	if out.MemberResourceIDs == nil {
+		out.MemberResourceIDs = []uint64{}
+	}
+	return dbMaintenanceStatusOutput{
+		DBClusterMaintenanceLockResponse: out,
+		ReviewPath:                       fmt.Sprintf("/databases/%d/diagnostics?tab=maintenance", in.ResourceID),
+	}, nil
+}
+
 type getBlastRadiusInput struct {
 	ResourceID uint64 `json:"resourceId"`
 	Depth      int    `json:"depth,omitempty"`

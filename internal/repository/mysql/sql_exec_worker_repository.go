@@ -38,7 +38,7 @@ func (r *SQLExecRepository) ClaimNextQueuedExecution(
 		       exec_credential_id, exec_credential_policy_version, engine, execution_mode, attempt_epoch
 		from change_sql_executions
 		where status = 'queued'
-		  and execution_mode in ('dml_single_tx','dml_batched','mysql_instant','mysql_inplace','tidb_native_ddl','pg_safe_ddl')
+		  and execution_mode in ('dml_single_tx','dml_batched','mysql_instant','mysql_inplace','tidb_native_ddl','pg_safe_ddl','throttled_archive','ghost_orphan_cleanup')
 		  and json_extract(coalesce(control_params_json, json_object()), '$.runnerJob.jobKind') is null
 		order by created_at asc, id asc
 		limit 1
@@ -161,16 +161,45 @@ func (r *SQLExecRepository) LoadDispatchContext(ctx context.Context, execID uint
 		}
 	}
 
+	var activeGhostExecs []service.ActiveGhostExecutionRef
+	if plan.ExecutionMode == model.SQLExecModeGhostOrphanCleanup {
+		maintRepo := NewDBMaintenanceRepository(r.db)
+		_, memberIDs, scopeErr := maintRepo.ResolveClusterMaintenanceScope(ctx, targetResID)
+		if scopeErr != nil {
+			return nil, scopeErr
+		}
+		refs, gErr := maintRepo.ListActiveGhostExecutionsOnCluster(ctx, memberIDs)
+		if gErr != nil {
+			return nil, gErr
+		}
+		activeGhostExecs = refs
+	}
+
 	return &service.SQLExecDispatchContext{
-		Execution:       execItem,
-		Change:          changeItem,
-		ChangeSpecValid: verifyChangeSpecHash(changeItem, storedHash),
-		Plan:            plan,
-		Credential:      cred,
-		LiveResource:    *liveRes,
-		BlockingFreezes: blocking,
-		OpaqueCursor:    opaqueCursor,
+		Execution:             execItem,
+		Change:                changeItem,
+		ChangeSpecValid:       verifyChangeSpecHash(changeItem, storedHash),
+		Plan:                  plan,
+		Credential:            cred,
+		LiveResource:          *liveRes,
+		BlockingFreezes:       blocking,
+		OpaqueCursor:          opaqueCursor,
+		ActiveGhostExecutions: activeGhostExecs,
 	}, nil
+}
+
+// ListActiveGhostExecutionsForTarget re-resolves the live cluster component
+// and queries active/unknown ControlHub mysql_ghost executions fresh from MySQL.
+func (r *SQLExecRepository) ListActiveGhostExecutionsForTarget(
+	ctx context.Context,
+	targetResourceID uint64,
+) ([]service.ActiveGhostExecutionRef, error) {
+	maintRepo := NewDBMaintenanceRepository(r.db)
+	_, memberIDs, err := maintRepo.ResolveClusterMaintenanceScope(ctx, targetResourceID)
+	if err != nil {
+		return nil, err
+	}
+	return maintRepo.ListActiveGhostExecutionsOnCluster(ctx, memberIDs)
 }
 
 func (r *SQLExecRepository) RenewExecutionLease(
@@ -233,6 +262,7 @@ func (r *SQLExecRepository) FinalizeExecutionWithAudit(ctx context.Context, in s
 
 	var (
 		curStatus      string
+		curExecMode    string
 		curLease       sql.NullString
 		curEpoch       uint64
 		curLeaseExpRaw sql.NullString
@@ -241,13 +271,13 @@ func (r *SQLExecRepository) FinalizeExecutionWithAudit(ctx context.Context, in s
 		execKey        string
 	)
 	if err := tx.QueryRowContext(ctx, `
-		select status, lease_token, attempt_epoch,
+		select status, execution_mode, lease_token, attempt_epoch,
 		       date_format(lease_expires_at, '%Y-%m-%d %H:%i:%s.%f'),
 		       initiated_by_user_id, target_resource_id, execution_key
 		from change_sql_executions
 		where id = ? and change_request_id = ?
 		for update
-	`, in.ExecutionID, in.ChangeRequestID).Scan(&curStatus, &curLease, &curEpoch, &curLeaseExpRaw, &initiatedBy, &targetResID, &execKey); err != nil {
+	`, in.ExecutionID, in.ChangeRequestID).Scan(&curStatus, &curExecMode, &curLease, &curEpoch, &curLeaseExpRaw, &initiatedBy, &targetResID, &execKey); err != nil {
 		return err
 	}
 	if curStatus != model.SQLExecStatusRunning || !curLease.Valid || curLease.String != in.LeaseToken || curEpoch != in.AttemptEpoch || !curLeaseExpRaw.Valid {
@@ -397,6 +427,9 @@ func (r *SQLExecRepository) FinalizeExecutionWithAudit(ctx context.Context, in s
 	}
 
 	if in.Outcome == model.SQLExecStatusUnknown {
+		if err := markClusterMaintenanceLockUnknownTx(ctx, tx, in.ExecutionID, in.ChangeRequestID, targetResID, curExecMode, dbNowStr); err != nil {
+			return err
+		}
 		changes := []model.AuditChange{
 			{Field: "change.id", Operation: model.AuditChangeUpdate, After: curChange.ID},
 			{Field: "execution.id", Operation: model.AuditChangeUpdate, After: in.ExecutionID},
@@ -422,6 +455,9 @@ func (r *SQLExecRepository) FinalizeExecutionWithAudit(ctx context.Context, in s
 		return nil
 	}
 
+	if err := releaseClusterMaintenanceLockTx(ctx, tx, in.ExecutionID); err != nil {
+		return err
+	}
 	parentOutcome := model.ChangeStatusCompleted
 	outcomeSummary := fmt.Sprintf("Managed SQL execution %s succeeded (%d rows affected)", execKey, in.RowsAffected)
 	if in.Outcome == model.SQLExecStatusFailed {
@@ -566,6 +602,12 @@ func (r *SQLExecRepository) SweepExpiredRunningExecutions(ctx context.Context) (
 		return 0, r.reconcileStaleRolloutFailStops(ctx)
 	}
 
+	dbNow, err := queryDBUTCNowTx(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
+	dbNowStr := formatMySQLUTC(dbNow)
+
 	const msg = "worker lease expired after dispatch; manual reconciliation required"
 	for _, er := range expired {
 		coordsArg := buildSweptGhostOrphanCoordsTx(ctx, tx, er.planID, er.execMode, er.coordsRaw)
@@ -581,6 +623,9 @@ func (r *SQLExecRepository) SweepExpiredRunningExecutions(ctx context.Context) (
 			    updated_at = utc_timestamp(6)
 			where id = ? and (status in ('running', 'awaiting_cutover') or (status = 'paused' and runner_id is not null))
 		`, coordsArg, model.SQLExecErrLeaseExpired, msg, er.id); err != nil {
+			return 0, err
+		}
+		if err := markClusterMaintenanceLockUnknownTx(ctx, tx, er.id, er.changeID, er.targetResID, er.execMode, dbNowStr); err != nil {
 			return 0, err
 		}
 		if _, err := tx.ExecContext(ctx, `
@@ -930,7 +975,9 @@ func classifySQLExecInsertError(err error) error {
 	}
 	if me.Number == 1062 {
 		switch {
-		case strings.Contains(me.Message, "uk_cse_active_target_db"):
+		case strings.Contains(me.Message, "uk_cse_active_target_db"),
+			strings.Contains(me.Message, "uk_dcml_cluster_lock_key"),
+			strings.Contains(me.Message, "uk_dcml_holder_execution"):
 			return service.ErrSQLExecTargetBusy
 		case strings.Contains(me.Message, "uk_cse_change_request"):
 			return service.ErrSQLExecInvalidState

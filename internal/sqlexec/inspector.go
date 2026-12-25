@@ -199,9 +199,13 @@ func inspectMySQLTableSafetyOn(
 	meta.IsBaseTable = strings.EqualFold(tblType.String, "BASE TABLE")
 	meta.StorageEngine = storageEng.String
 
-	// 2. Columns, nullability & generated-column flags.
+	// 2. Columns, nullability, defaults, full type dimensions & true generated-column flags.
 	colRows, err := q.QueryContext(ctx, `
-		SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, EXTRA, COALESCE(GENERATION_EXPRESSION, ''), IS_NULLABLE
+		SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, EXTRA, COALESCE(GENERATION_EXPRESSION, ''),
+		       IS_NULLABLE, COLUMN_DEFAULT,
+		       CHARACTER_MAXIMUM_LENGTH, CHARACTER_OCTET_LENGTH,
+		       NUMERIC_PRECISION, NUMERIC_SCALE, DATETIME_PRECISION,
+		       COALESCE(CHARACTER_SET_NAME, '')
 		FROM information_schema.COLUMNS
 		WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
 		ORDER BY ORDINAL_POSITION ASC
@@ -213,18 +217,41 @@ func inspectMySQLTableSafetyOn(
 
 	colTypes := make(map[string]string)
 	for colRows.Next() {
-		var name, dataType, colType, extra, genExpr, isNullable string
-		if sErr := colRows.Scan(&name, &dataType, &colType, &extra, &genExpr, &isNullable); sErr != nil {
+		var (
+			name, dataType, colType, extra, genExpr, isNullable, charset string
+			colDefault                                                   sql.NullString
+			charMaxLen, octetMaxLen, numPrec, numScale, dtPrec           sql.NullInt64
+		)
+		if sErr := colRows.Scan(
+			&name, &dataType, &colType, &extra, &genExpr,
+			&isNullable, &colDefault,
+			&charMaxLen, &octetMaxLen,
+			&numPrec, &numScale, &dtPrec,
+			&charset,
+		); sErr != nil {
 			return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(sErr))
 		}
-		isGen := strings.Contains(strings.ToUpper(extra), "GENERATED") || strings.TrimSpace(genExpr) != ""
+		isGen := isMySQLTrueGeneratedColumn(extra, genExpr)
+		hasDef := colDefault.Valid || strings.Contains(strings.ToUpper(extra), "AUTO_INCREMENT") || strings.Contains(strings.ToUpper(extra), "DEFAULT_GENERATED")
+		lowerColType := strings.ToLower(strings.TrimSpace(colType))
 		meta.Columns[name] = ColumnMeta{
-			Name:      name,
-			DataType:  strings.ToLower(dataType),
-			Generated: isGen,
-			Nullable:  strings.EqualFold(strings.TrimSpace(isNullable), "YES"),
+			Name:              name,
+			DataType:          strings.ToLower(strings.TrimSpace(dataType)),
+			ColumnType:        lowerColType,
+			GenerationExpr:    strings.TrimSpace(genExpr),
+			Generated:         isGen,
+			Nullable:          strings.EqualFold(strings.TrimSpace(isNullable), "YES"),
+			HasDefault:        hasDef,
+			CharMaxLength:     nullInt64ToPtr(charMaxLen),
+			OctetMaxLength:    nullInt64ToPtr(octetMaxLen),
+			NumericPrecision:  nullInt64ToPtr(numPrec),
+			NumericScale:      nullInt64ToPtr(numScale),
+			DatetimePrecision: nullInt64ToPtr(dtPrec),
+			Unsigned:          strings.Contains(lowerColType, "unsigned"),
+			CharacterSetName:  strings.ToLower(strings.TrimSpace(charset)),
 		}
-		colTypes[strings.ToLower(name)] = strings.ToLower(colType)
+		meta.ColumnOrder = append(meta.ColumnOrder, name)
+		colTypes[strings.ToLower(name)] = lowerColType
 	}
 	if err := colRows.Err(); err != nil {
 		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
@@ -254,11 +281,14 @@ func inspectMySQLTableSafetyOn(
 	}
 	if len(meta.PrimaryKeyColumns) == 1 {
 		pkName := meta.PrimaryKeyColumns[0]
-		if cm, ok := meta.Columns[pkName]; ok && isMySQLIntegerType(cm.DataType) {
-			if strings.Contains(colTypes[strings.ToLower(pkName)], "unsigned") {
-				meta.PrimaryKeyDataType = "uint64"
-			} else {
-				meta.PrimaryKeyDataType = "int64"
+		if cm, ok := meta.Columns[pkName]; ok {
+			meta.PrimaryKeySQLType = cm.DataType
+			if isMySQLIntegerType(cm.DataType) {
+				if strings.Contains(colTypes[strings.ToLower(pkName)], "unsigned") {
+					meta.PrimaryKeyDataType = "uint64"
+				} else {
+					meta.PrimaryKeyDataType = "int64"
+				}
 			}
 		}
 	}
@@ -590,9 +620,11 @@ func inspectPGTableSafetyOn(
 		meta.StorageEngine = relPersist
 	}
 
-	// 2. Columns & generated flags.
+	// 2. Columns, nullability, defaults, full type dimensions & generated flags.
 	colRows, err := q.Query(ctx, `
-		SELECT a.attname, t.typname, a.attgenerated::text, a.atttypid
+		SELECT a.attname, t.typname, pg_catalog.format_type(a.atttypid, a.atttypmod),
+		       a.attgenerated::text, a.atttypid, a.atttypmod,
+		       NOT a.attnotnull, a.atthasdef OR a.attidentity <> ''
 		FROM pg_catalog.pg_attribute a
 		JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
 		WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
@@ -605,16 +637,24 @@ func inspectPGTableSafetyOn(
 
 	colOIDs := make(map[string]uint32)
 	for colRows.Next() {
-		var name, typName, attGen string
+		var name, typName, formattedType, attGen string
 		var typOID uint32
-		if sErr := colRows.Scan(&name, &typName, &attGen, &typOID); sErr != nil {
+		var typMod int32
+		var isNullable, hasDefault bool
+		if sErr := colRows.Scan(&name, &typName, &formattedType, &attGen, &typOID, &typMod, &isNullable, &hasDefault); sErr != nil {
 			return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(sErr))
 		}
-		meta.Columns[name] = ColumnMeta{
-			Name:      name,
-			DataType:  typName,
-			Generated: strings.TrimSpace(attGen) != "",
+		cm := ColumnMeta{
+			Name:       name,
+			DataType:   strings.ToLower(strings.TrimSpace(typName)),
+			ColumnType: strings.ToLower(strings.TrimSpace(formattedType)),
+			Generated:  strings.TrimSpace(attGen) != "",
+			Nullable:   isNullable,
+			HasDefault: hasDefault,
 		}
+		populatePGColumnDimensions(&cm, typMod)
+		meta.Columns[name] = cm
+		meta.ColumnOrder = append(meta.ColumnOrder, name)
 		colOIDs[name] = typOID
 	}
 	if err := colRows.Err(); err != nil {
@@ -646,6 +686,9 @@ func inspectPGTableSafetyOn(
 		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
 	}
 	if len(meta.PrimaryKeyColumns) == 1 {
+		if cm, ok := meta.Columns[meta.PrimaryKeyColumns[0]]; ok {
+			meta.PrimaryKeySQLType = cm.DataType
+		}
 		// PG integer OIDs: int2=21, int4=23, int8=20.
 		switch colOIDs[meta.PrimaryKeyColumns[0]] {
 		case 20, 21, 23:
@@ -662,14 +705,20 @@ func inspectPGTableSafetyOn(
 		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
 	}
 
-	// 5. Inbound FK children with mutating referential actions (CASCADE='c', SET NULL='n', SET DEFAULT='d').
+	// 5. Inbound FK children (total + mutating referential actions CASCADE='c', SET NULL='n', SET DEFAULT='d').
 	if err := q.QueryRow(ctx, `
-		SELECT COUNT(*)
+		SELECT COUNT(*),
+		       COUNT(*) FILTER (WHERE confdeltype IN ('c', 'n', 'd') OR confupdtype IN ('c', 'n', 'd'))
 		FROM pg_catalog.pg_constraint
 		WHERE confrelid = $1 AND contype = 'f'
-		  AND (confdeltype IN ('c', 'n', 'd') OR confupdtype IN ('c', 'n', 'd'))
-	`, relOID).Scan(&meta.CascadeChildFKCount); err != nil {
+	`, relOID).Scan(&meta.InboundFKCount, &meta.CascadeChildFKCount); err != nil {
 		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
+	}
+
+	// Best-effort replication presence probe on PostgreSQL primary.
+	var pgRepCount int
+	if err := q.QueryRow(ctx, `SELECT COUNT(*) FROM pg_catalog.pg_stat_replication`).Scan(&pgRepCount); err == nil && pgRepCount > 0 {
+		meta.HasReplica = true
 	}
 
 	// 6. Table inheritance / partitioning participation (parent or child).
@@ -776,6 +825,60 @@ func verifyPreMutationTableDrift(engine string, step model.SQLExecPlanStep, meta
 		}
 	}
 	return nil
+}
+
+func isMySQLTrueGeneratedColumn(extra, genExpr string) bool {
+	if strings.TrimSpace(genExpr) != "" {
+		return true
+	}
+	cleaned := strings.ReplaceAll(strings.ToUpper(strings.TrimSpace(extra)), "DEFAULT_GENERATED", " ")
+	for _, tok := range strings.Fields(cleaned) {
+		switch tok {
+		case "GENERATED", "VIRTUAL", "PERSISTENT":
+			return true
+		}
+	}
+	return false
+}
+
+func nullInt64ToPtr(v sql.NullInt64) *int64 {
+	if !v.Valid {
+		return nil
+	}
+	n := v.Int64
+	return &n
+}
+
+func populatePGColumnDimensions(cm *ColumnMeta, typMod int32) {
+	if cm == nil {
+		return
+	}
+	switch cm.DataType {
+	case "varchar", "bpchar", "character", "character varying":
+		if typMod >= 4 {
+			v := int64(typMod - 4)
+			cm.CharMaxLength = &v
+		}
+	case "bit", "varbit":
+		if typMod >= 0 {
+			v := int64(typMod)
+			cm.CharMaxLength = &v
+		}
+	case "numeric":
+		if typMod >= 4 {
+			tmp := typMod - 4
+			prec := int64((tmp >> 16) & 0xFFFF)
+			scale := int64(int16(tmp & 0xFFFF))
+			cm.NumericPrecision = &prec
+			cm.NumericScale = &scale
+		}
+	case "timestamp", "timestamptz", "time", "timetz":
+		prec := int64(6)
+		if typMod >= 0 {
+			prec = int64(typMod)
+		}
+		cm.DatetimePrecision = &prec
+	}
 }
 
 func lookupColumnMeta(cols map[string]ColumnMeta, name string, fold bool) (ColumnMeta, bool) {

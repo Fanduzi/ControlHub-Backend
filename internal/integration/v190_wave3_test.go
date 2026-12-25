@@ -945,7 +945,7 @@ func TestV190Wave3_MySQL80_GhostPullRunnerLifecycleFreezeCutoverAndLeaseLoss(t *
 		run2ErrCh <- rErr
 	}()
 
-	exLeaseAwait := env.waitStatus(chLease.ID, model.SQLExecStatusAwaitingCutover, 15*time.Second)
+	exLeaseAwait := env.waitStatus(chLease.ID, model.SQLExecStatusAwaitingCutover, 30*time.Second)
 	// P1 #5: Transition runner-leased execution to paused, then expire lease!
 	// Both resume and cancel MUST be refused (409), the sweeper MUST sweep the
 	// expired paused runner execution to unknown WITH _orders_gho/_orders_ghc

@@ -87,6 +87,14 @@ func TestSREToolsEndToEndAndLeastPrivilegeCeiling(t *testing.T) {
 			}
 			model.NormalizeDBTableLifecycleResponse(&resp)
 			_ = json.NewEncoder(w).Encode(resp)
+		case r.Method == http.MethodGet && r.URL.Path == "/databases/42/maintenance-lock":
+			_ = json.NewEncoder(w).Encode(model.DBClusterMaintenanceLockResponse{
+				ResourceID:        42,
+				ClusterLockKey:    "cluster:10",
+				ClusterKeySource:  model.ClusterKeySourceDatabaseCluster,
+				MemberResourceIDs: []uint64{42, 43},
+				Locked:            false,
+			})
 		case r.Method == http.MethodGet && r.URL.Path == "/changes":
 			_ = json.NewEncoder(w).Encode(model.ChangeRequestListResponse{
 				Items:    []model.ChangeRequest{{ID: 21, ChangeKey: "CHG-000021", Title: "Deploy payments", Status: "approved"}},
@@ -167,6 +175,7 @@ func TestSREToolsEndToEndAndLeastPrivilegeCeiling(t *testing.T) {
 		{"get_db_health_profile", map[string]any{"resourceId": 42}, `"/databases/42/diagnostics?tab=health"`},
 		{"get_table_lifecycle_timeline", map[string]any{"resourceId": 42, "database": "shop_demo", "table": "orders", "days": 14, "eventType": "schema_change"}, `panel=lifecycle`},
 		{"get_table_lifecycle_timeline", map[string]any{"resourceId": 42, "table": strings.Repeat("表", 43)}, strings.Repeat("表", 43)},
+		{"get_db_maintenance_status", map[string]any{"resourceId": 42}, `"/databases/42/diagnostics?tab=maintenance"`},
 		{"get_blast_radius", map[string]any{"resourceId": 42, "depth": 3}, `"rootResourceId":42`},
 		{"list_changes", map[string]any{"status": "approved"}, `"CHG-000021"`},
 		{"get_change", map[string]any{"changeId": 21}, `"/changes/21"`},
@@ -269,6 +278,8 @@ func TestSRETools_ForensicsAndWorkloadStrictValidationZeroHTTPRequests(t *testin
 		{"get_db_workload_attribution", map[string]any{"resourceId": 42, "table": ""}},
 		{"get_db_health_profile", map[string]any{"resourceId": 0}},
 		{"get_db_health_profile", map[string]any{"resourceId": nil}},
+		{"get_db_maintenance_status", map[string]any{"resourceId": 0}},
+		{"get_db_maintenance_status", map[string]any{"resourceId": nil}},
 		{"get_table_lifecycle_timeline", map[string]any{"resourceId": 0, "table": "orders"}},
 		{"get_table_lifecycle_timeline", map[string]any{"resourceId": nil, "table": "orders"}},
 		{"get_table_lifecycle_timeline", map[string]any{"resourceId": 42, "table": ""}},

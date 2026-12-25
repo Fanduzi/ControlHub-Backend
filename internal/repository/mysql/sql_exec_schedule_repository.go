@@ -563,14 +563,20 @@ func (r *SQLExecRepository) EvaluateScheduledPreDispatchSafety(
 		}
 	}
 
-	// 3. Active conflicting SQL execution on target or cluster peers.
-	// Fail-honest: never discard peer lookup or truncation errors.
-	peers, err := listClusterPeerResourceIDsQ(unscopedCtx, tx, targetResID)
+	// 3. Active cluster maintenance lock or conflicting SQL execution on target or cluster peers.
+	// Fail-honest: never discard cluster scope lookup or overflow errors.
+	clusterScope, err := ResolveClusterMaintenanceScopeTx(unscopedCtx, tx, targetResID)
 	if err != nil {
-		return service.ScheduledChangePreDispatchCheck{}, fmt.Errorf("read scheduled cluster peers: %w", err)
+		return service.ScheduledChangePreDispatchCheck{}, fmt.Errorf("resolve scheduled cluster scope: %w", err)
 	}
-	clusterIDs := deduplicateAndSortResourceIDs(targetResID, peers)
-	conflicts, err := listActiveExecutionConflictsForResourcesQ(unscopedCtx, tx, cur.ID, clusterIDs)
+	lockStatus, err := queryClusterMaintenanceLockStatusQ(unscopedCtx, tx, targetResID, cur.ID)
+	if err != nil {
+		return service.ScheduledChangePreDispatchCheck{}, fmt.Errorf("read scheduled cluster maintenance lock: %w", err)
+	}
+	if lockStatus.Locked {
+		return service.ScheduledChangePreDispatchCheck{BusyBlocked: true}, nil
+	}
+	conflicts, err := listActiveExecutionConflictsForResourcesQ(unscopedCtx, tx, cur.ID, clusterScope.MemberResourceIDs)
 	if err != nil {
 		return service.ScheduledChangePreDispatchCheck{}, err
 	}
@@ -699,6 +705,21 @@ func (r *SQLExecRepository) AdmitScheduledExecutionWithAudit(
 	cand service.ScheduledChangeCandidate,
 	now time.Time,
 ) (model.ChangeSQLExecution, error) {
+	for attempt := 0; attempt < maxClusterScopeLockRetries; attempt++ {
+		res, err := r.admitScheduledExecutionWithAuditOnce(ctx, cand, now)
+		if errors.Is(err, errClusterScopeChanged) {
+			continue
+		}
+		return res, err
+	}
+	return model.ChangeSQLExecution{}, service.ErrSQLExecTargetBusy
+}
+
+func (r *SQLExecRepository) admitScheduledExecutionWithAuditOnce(
+	ctx context.Context,
+	cand service.ScheduledChangeCandidate,
+	now time.Time,
+) (model.ChangeSQLExecution, error) {
 	unscopedCtx := model.WithAccessScope(ctx, model.UnrestrictedAccessScope())
 	tx, err := r.db.BeginTx(unscopedCtx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
@@ -773,18 +794,16 @@ func (r *SQLExecRepository) AdmitScheduledExecutionWithAudit(
 		return model.ChangeSQLExecution{}, service.ErrSQLExecPlanRejected
 	}
 
-	// Discover target + all cluster peers and lock all resource rows in
-	// deterministic ascending ID order BEFORE reading live target state or
-	// checking cluster conflicts (prevents S->X lock upgrade deadlocks and
-	// serializes concurrent scheduled workers across sibling cluster members
-	// and multiple databases on the same target).
-	peers, err := listClusterPeerResourceIDsQ(unscopedCtx, tx, plan.TargetResourceID)
+	// Discover target + full connected cluster component, lock all resource
+	// rows in deterministic ascending ID order, and re-verify component
+	// stability under those locks before reading live target state or checking
+	// cluster maintenance locks.
+	clusterScope, err := resolveAndLockClusterScopeTx(unscopedCtx, tx, plan.TargetResourceID)
 	if err != nil {
-		return model.ChangeSQLExecution{}, fmt.Errorf("list cluster peers in admission tx: %w", err)
-	}
-	clusterIDs := deduplicateAndSortResourceIDs(plan.TargetResourceID, peers)
-	if err := lockResourcesAscendingForUpdateTx(unscopedCtx, tx, clusterIDs); err != nil {
-		return model.ChangeSQLExecution{}, err
+		if errors.Is(err, errClusterScopeChanged) {
+			return model.ChangeSQLExecution{}, err
+		}
+		return model.ChangeSQLExecution{}, fmt.Errorf("resolve cluster maintenance scope in scheduled admission tx: %w", err)
 	}
 
 	// Sample fresh DB UTC clock AFTER acquiring FOR UPDATE locks on
@@ -839,24 +858,9 @@ func (r *SQLExecRepository) AdmitScheduledExecutionWithAudit(
 		return model.ChangeSQLExecution{}, service.ErrChangeFreezeActive
 	}
 
-	// Serialized cluster-wide active execution re-check under locked resource rows.
-	conflictArgs := make([]any, 0, len(clusterIDs)+1)
-	conflictArgs = append(conflictArgs, cur.ID)
-	for _, id := range clusterIDs {
-		conflictArgs = append(conflictArgs, id)
-	}
-	var activeClusterExecs int
-	if err := tx.QueryRowContext(unscopedCtx, `
-		SELECT COUNT(*)
-		FROM change_sql_executions
-		WHERE change_request_id <> ?
-		  AND target_resource_id IN (`+buildInClause(len(clusterIDs))+`)
-		  AND status IN ('queued','running','paused','awaiting_cutover','unknown')
-	`, conflictArgs...).Scan(&activeClusterExecs); err != nil {
-		return model.ChangeSQLExecution{}, fmt.Errorf("recheck cluster active executions in admission tx: %w", err)
-	}
-	if activeClusterExecs > 0 {
-		return model.ChangeSQLExecution{}, service.ErrSQLExecTargetBusy
+	// Serialized cluster-wide maintenance mutex + active execution re-check under locked resource rows.
+	if err := checkClusterMaintenanceLockConflictTx(unscopedCtx, tx, clusterScope, 0, cur.ID); err != nil {
+		return model.ChangeSQLExecution{}, err
 	}
 
 	nextVersion := cur.Version + 1
@@ -902,6 +906,9 @@ func (r *SQLExecRepository) AdmitScheduledExecutionWithAudit(
 	execID := uint64(execID64)
 	execKey := fmt.Sprintf("SQLEXEC-%06d", execID)
 	if _, err := tx.ExecContext(unscopedCtx, `update change_sql_executions set execution_key = ? where id = ?`, execKey, execID); err != nil {
+		return model.ChangeSQLExecution{}, err
+	}
+	if err := insertClusterMaintenanceLockTx(unscopedCtx, tx, clusterScope, execID, cur.ID, plan.TargetResourceID, plan.ExecutionMode, dbNowStr); err != nil {
 		return model.ChangeSQLExecution{}, err
 	}
 

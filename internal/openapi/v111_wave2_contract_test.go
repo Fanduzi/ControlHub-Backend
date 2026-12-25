@@ -18,8 +18,8 @@ func TestOpenAPIContractV111Wave2SlowQueries(t *testing.T) {
 	if err := doc.Validate(loader.Context); err != nil {
 		t.Fatalf("openapi validation failed: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.23.0" {
-		t.Fatalf("info.version = %v, want 1.23.0", doc.Info)
+	if doc.Info == nil || doc.Info.Version != "1.24.0" {
+		t.Fatalf("info.version = %v, want 1.24.0", doc.Info)
 	}
 
 	requiredOps := []struct {

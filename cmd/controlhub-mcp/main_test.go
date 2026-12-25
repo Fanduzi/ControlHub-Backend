@@ -50,6 +50,7 @@ func TestFullMCPServerIdentityAndToolSurface(t *testing.T) {
 		"get_blast_radius",
 		"get_change",
 		"get_db_health_profile",
+		"get_db_maintenance_status",
 		"get_db_workload_attribution",
 		"get_deployment_investigation",
 		"get_incident",

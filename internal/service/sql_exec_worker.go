@@ -353,6 +353,27 @@ func (w *SQLExecWorker) executeClaimedRun(parentCtx context.Context, claimed SQL
 			ExternalJobRef: extRef,
 			AckedSignalSeq: dctx.Execution.AckedSignalSeq,
 		}, cb)
+	case model.SQLExecModeThrottledArchive:
+		resume, rErr := w.buildBatchedResumeState(runCtx, dctx)
+		if rErr != nil {
+			result = sqlexec.ExecResult{
+				Outcome:      sqlexec.ExecOutcomeFailed,
+				ErrorCode:    model.SQLExecErrPlanMismatch,
+				ErrorSummary: "failed to decrypt persisted opaque archive cursor",
+			}
+		} else {
+			result = w.executor.ExecuteThrottledArchive(runCtx, dctx.Credential.Engine, rawDSN, policy, pin, dctx.Plan.RenderedSteps[0], dctx.Plan.Bounds, resume, cb)
+		}
+	case model.SQLExecModeGhostOrphanCleanup:
+		activeGhost := make([]sqlexec.ActiveGhostExecution, 0, len(dctx.ActiveGhostExecutions))
+		for _, a := range dctx.ActiveGhostExecutions {
+			activeGhost = append(activeGhost, sqlexec.ActiveGhostExecution{
+				ExecutionKey: a.ExecutionKey,
+				DatabaseName: a.DatabaseName,
+				TableName:    a.TableName,
+			})
+		}
+		result = w.executor.ExecuteGhostOrphanCleanup(runCtx, rawDSN, policy, pin, dctx.Plan.RenderedSteps, dctx.Plan.Bounds, activeGhost, w.clock.Now().UTC(), cb)
 	default:
 		result = sqlexec.ExecResult{
 			Outcome:      sqlexec.ExecOutcomeFailed,
@@ -431,6 +452,24 @@ func (w *SQLExecWorker) buildWorkerCallbacks(claimed SQLExecClaimedRun) sqlexec.
 				ErrorCode:     upd.ErrorCode,
 				ErrorSummary:  upd.ErrorSummary,
 			})
+		},
+		LoadActiveGhostExecutions: func(ctx context.Context) ([]sqlexec.ActiveGhostExecution, error) {
+			refs, err := w.repo.ListActiveGhostExecutionsForTarget(ctx, claimed.TargetResourceID)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]sqlexec.ActiveGhostExecution, 0, len(refs))
+			for _, a := range refs {
+				out = append(out, sqlexec.ActiveGhostExecution{
+					ExecutionKey: a.ExecutionKey,
+					DatabaseName: a.DatabaseName,
+					TableName:    a.TableName,
+				})
+			}
+			return out, nil
+		},
+		Now: func() time.Time {
+			return w.clock.Now().UTC()
 		},
 	}
 }
@@ -710,7 +749,9 @@ func isWorkerSupportedExecMode(mode string) bool {
 		model.SQLExecModeMySQLInstant,
 		model.SQLExecModeMySQLInplace,
 		model.SQLExecModeTiDBNative,
-		model.SQLExecModePGSafeDDL:
+		model.SQLExecModePGSafeDDL,
+		model.SQLExecModeThrottledArchive,
+		model.SQLExecModeGhostOrphanCleanup:
 		return true
 	default:
 		return false

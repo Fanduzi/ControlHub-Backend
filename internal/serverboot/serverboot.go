@@ -78,6 +78,8 @@ type Parts struct {
 	UserMFAService *service.UserMFAService
 	// DBDiagnosticsService exposes the concrete database diagnostics & remediation service.
 	DBDiagnosticsService *service.DBDiagnosticsService
+	// DBMaintenanceService exposes v1.24.0 cluster lock, archive estimate, and gh-ost orphan services.
+	DBMaintenanceService *service.DBMaintenanceService
 	// IncidentForensicsService owns the bounded async alert auto-forensics worker pool.
 	// Drained cleanly by Close() before OutboxWorker, WebhookDispatcher, TargetPools, and VaultKeyring.
 	IncidentForensicsService *service.IncidentForensicsService
@@ -486,7 +488,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	if dbDiagnosticsSvc != nil {
 		dbDiagnosticsSvc.WithSQLAuditRuleService(phase3.sqlAuditRuleSvc)
 	}
-	sqlExec := buildSQLExecSubsystems(db, cfg, credKeyring, userMFASvc, phase3.sqlAuditRuleSvc, replicaID, metricsRegistry)
+	sqlExec := buildSQLExecSubsystems(db, cfg, credKeyring, userMFASvc, phase3.sqlAuditRuleSvc, dbDiagRepo, replicaID, metricsRegistry)
 
 	expectedSchemaVersion, _ := migrations.LatestVersion()
 	readinessChecker := mysql.NewReadinessChecker(db, expectedSchemaVersion)
@@ -615,6 +617,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			SchemaDiffService:              schemaDiffSvc,
 			DisclosureDiscoveryService:     disclosureDiscoverySvc,
 			DBDiagnosticsService:           dbDiagnosticsSvc,
+			DBMaintenanceService:           sqlExec.maintSvc,
 			DBExecCredentialService:        sqlExec.credSvc,
 			DBDDLRunnerService:             sqlExec.runnerSvc,
 			SQLExecPlanService:             sqlExec.planSvc,
@@ -680,6 +683,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			LoginRateLimiter:          loginRateLimiter,
 			UserMFAService:            userMFASvc,
 			DBDiagnosticsService:      dbDiagnosticsSvc,
+			DBMaintenanceService:      sqlExec.maintSvc,
 			IncidentForensicsService:  ops.incidentForensicsSvc,
 			SQLExecService:            sqlExec.execSvc,
 			DBDDLRunnerService:        sqlExec.runnerSvc,

@@ -151,9 +151,9 @@ func TestSQLExecService_ControlAndRollbackGovernance(t *testing.T) {
 	if _, err := svc.ControlExecution(context.Background(), editor, 1, model.ChangeSQLExecutionControlRequest{Action: "throttle_update"}); !errors.Is(err, ErrValidationFailed) {
 		t.Fatalf("empty throttle_update expected ErrValidationFailed, got %v", err)
 	}
-	tooSmall := uint32(50)
+	tooSmall := uint32(5)
 	if _, err := svc.ControlExecution(context.Background(), editor, 1, model.ChangeSQLExecutionControlRequest{Action: "throttle_update", BatchSize: &tooSmall}); !errors.Is(err, ErrValidationFailed) {
-		t.Fatalf("batchSize=50 expected ErrValidationFailed, got %v", err)
+		t.Fatalf("batchSize=5 expected ErrValidationFailed, got %v", err)
 	}
 	validBatch := uint32(250)
 	if _, err := svc.ControlExecution(context.Background(), editor, 1, model.ChangeSQLExecutionControlRequest{Action: "throttle_update", BatchSize: &validBatch}); err != nil {

@@ -17,6 +17,7 @@ type sqlExecSubsystems struct {
 	runnerSvc       *service.DBDDLRunnerService
 	planSvc         *service.SQLExecPlanService
 	execSvc         *service.SQLExecService
+	maintSvc        *service.DBMaintenanceService
 	gitopsSvc       *service.GitOpsSQLService
 	rolloutSvc      *service.SQLRolloutService
 	worker          *service.SQLExecWorker
@@ -29,6 +30,7 @@ func buildSQLExecSubsystems(
 	keyring *credvault.Keyring,
 	stepUp service.SQLExecStepUpVerifier,
 	auditRules service.SQLAuditRulePolicyResolver,
+	diagRepo service.DBMaintenanceDiagTargetReader,
 	replicaID string,
 	metricsRegistry *metrics.Registry,
 ) sqlExecSubsystems {
@@ -62,8 +64,11 @@ func buildSQLExecSubsystems(
 	credSvc := service.NewDBExecCredentialService(credRepo, keyring, cfg.SQLExec, RealClock{})
 	runnerSvc := service.NewDBDDLRunnerService(runnerRepo, keyring, RealClock{}).
 		WithBinlogServerAuth(cfg.DBDiagnostics.BinlogServerAuthToken, cfg.DBDiagnostics.BinlogServerAuthHeader)
+	maintRepo := mysql.NewDBMaintenanceRepository(db)
+	maintSvc := service.NewDBMaintenanceService(maintRepo, credRepo, diagRepo, keyring, cfg.SQLExec, cfg.DBDiagnostics, RealClock{})
 	planSvc := service.NewSQLExecPlanService(planRepo, credRepo, keyring, cfg.SQLExec, dsClient, RealClock{}).
-		WithSQLAuditRuleService(auditRules)
+		WithSQLAuditRuleService(auditRules).
+		WithMaintenanceRepo(maintRepo)
 	execSvc := service.NewSQLExecService(execRepo, stepUp, RealClock{}).WithRollbackSupport(keyring, cfg.SQLExec)
 	gitopsRepo := mysql.NewGitOpsSQLRepository(db)
 	alertRateLimitRepo := mysql.NewAlertIngestRateLimitRepository(db)
@@ -104,6 +109,7 @@ func buildSQLExecSubsystems(
 		runnerSvc:       runnerSvc,
 		planSvc:         planSvc,
 		execSvc:         execSvc,
+		maintSvc:        maintSvc,
 		gitopsSvc:       gitopsSvc,
 		rolloutSvc:      rolloutSvc,
 		worker:          worker,

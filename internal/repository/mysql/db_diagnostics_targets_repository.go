@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -186,6 +187,12 @@ func (r *DBDiagnosticsRepository) CreateTargetWithAudit(
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// Serialize monitored-replica topology mutations with cluster maintenance lock
+	// admissions by locking affected resource rows in ascending ID order first.
+	if err := lockResourcesAscendingForUpdateTx(ctx, tx, deduplicateAndSortResourceIDs(rec.ResourceID, rec.MonitoredReplicaResourceIDs)); err != nil {
+		return model.DBDiagTarget{}, err
+	}
+
 	nowUTC := now.UTC().Truncate(time.Microsecond)
 	nextGen, err := allocateNextTargetGenerationTx(ctx, tx, rec.ResourceID, 0, nowUTC)
 	if err != nil {
@@ -255,11 +262,44 @@ func (r *DBDiagnosticsRepository) UpdateTargetWithAudit(
 		return model.DBDiagTarget{}, err
 	}
 
+	for attempt := 0; attempt < maxClusterScopeLockRetries; attempt++ {
+		updated, err := r.updateTargetWithAuditOnce(ctx, actorUserID, rec, replicasArg, ticdcArg, binlogArg, threshRaw, bumpGeneration, loadedVersion, expectedVersion, now)
+		if errors.Is(err, errClusterScopeChanged) {
+			continue
+		}
+		return updated, err
+	}
+	return model.DBDiagTarget{}, service.ErrDBDiagTargetConflict
+}
+
+func (r *DBDiagnosticsRepository) updateTargetWithAuditOnce(
+	ctx context.Context,
+	actorUserID uint64,
+	rec model.DBDiagTarget,
+	replicasArg, ticdcArg, binlogArg any,
+	threshRaw []byte,
+	bumpGeneration bool,
+	loadedVersion uint64,
+	expectedVersion *uint64,
+	now time.Time,
+) (model.DBDiagTarget, error) {
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return model.DBDiagTarget{}, fmt.Errorf("begin update db diag target tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	peekCur, err := scanDBDiagTarget(tx.QueryRowContext(ctx, `select `+dbDiagTargetSelectCols+dbDiagTargetFrom+` where t.id = ?`, rec.ID))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return model.DBDiagTarget{}, service.ErrDBDiagTargetNotFound
+		}
+		return model.DBDiagTarget{}, err
+	}
+	affectedIDs := deduplicateAndSortResourceIDs(peekCur.ResourceID, append(append([]uint64(nil), peekCur.MonitoredReplicaResourceIDs...), rec.MonitoredReplicaResourceIDs...))
+	if err := lockResourcesAscendingForUpdateTx(ctx, tx, affectedIDs); err != nil {
+		return model.DBDiagTarget{}, err
+	}
 
 	cur, err := scanDBDiagTarget(tx.QueryRowContext(ctx, `select `+dbDiagTargetSelectCols+dbDiagTargetFrom+` where t.id = ? for update of t`, rec.ID))
 	if err != nil {
@@ -267,6 +307,10 @@ func (r *DBDiagnosticsRepository) UpdateTargetWithAudit(
 			return model.DBDiagTarget{}, service.ErrDBDiagTargetNotFound
 		}
 		return model.DBDiagTarget{}, err
+	}
+	curAffected := deduplicateAndSortResourceIDs(cur.ResourceID, append(append([]uint64(nil), cur.MonitoredReplicaResourceIDs...), rec.MonitoredReplicaResourceIDs...))
+	if !slices.Equal(affectedIDs, curAffected) {
+		return model.DBDiagTarget{}, errClusterScopeChanged
 	}
 	if cur.Version != loadedVersion || (expectedVersion != nil && cur.Version != *expectedVersion) {
 		return model.DBDiagTarget{}, service.ErrDBDiagTargetConflict
@@ -324,11 +368,34 @@ func (r *DBDiagnosticsRepository) UpdateTargetWithAudit(
 }
 
 func (r *DBDiagnosticsRepository) DeleteTargetWithAudit(ctx context.Context, actorUserID, id uint64) error {
+	for attempt := 0; attempt < maxClusterScopeLockRetries; attempt++ {
+		err := r.deleteTargetWithAuditOnce(ctx, actorUserID, id)
+		if errors.Is(err, errClusterScopeChanged) {
+			continue
+		}
+		return err
+	}
+	return service.ErrDBDiagTargetConflict
+}
+
+func (r *DBDiagnosticsRepository) deleteTargetWithAuditOnce(ctx context.Context, actorUserID, id uint64) error {
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return fmt.Errorf("begin delete db diag target tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	peekCur, err := scanDBDiagTarget(tx.QueryRowContext(ctx, `select `+dbDiagTargetSelectCols+dbDiagTargetFrom+` where t.id = ?`, id))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return service.ErrDBDiagTargetNotFound
+		}
+		return err
+	}
+	affectedIDs := deduplicateAndSortResourceIDs(peekCur.ResourceID, peekCur.MonitoredReplicaResourceIDs)
+	if err := lockResourcesAscendingForUpdateTx(ctx, tx, affectedIDs); err != nil {
+		return err
+	}
 
 	cur, err := scanDBDiagTarget(tx.QueryRowContext(ctx, `select `+dbDiagTargetSelectCols+dbDiagTargetFrom+` where t.id = ? for update of t`, id))
 	if err != nil {
@@ -336,6 +403,9 @@ func (r *DBDiagnosticsRepository) DeleteTargetWithAudit(ctx context.Context, act
 			return service.ErrDBDiagTargetNotFound
 		}
 		return err
+	}
+	if !slices.Equal(affectedIDs, deduplicateAndSortResourceIDs(cur.ResourceID, cur.MonitoredReplicaResourceIDs)) {
+		return errClusterScopeChanged
 	}
 	if _, err := tx.ExecContext(ctx, `delete from db_diagnostic_targets where id = ?`, cur.ID); err != nil {
 		return fmt.Errorf("delete db diagnostic target: %w", err)

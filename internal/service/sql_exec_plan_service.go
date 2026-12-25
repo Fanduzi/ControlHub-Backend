@@ -35,14 +35,17 @@ type SQLExecDeltaScopeAuditor interface {
 // execution credential, optionally runs DeltaScope Server HTTP audit, and
 // atomically attaches the compiled plan to the change request.
 type SQLExecPlanService struct {
-	planRepo   SQLExecPlanRepository
-	credRepo   DBExecCredentialRepository
-	keyring    *credvault.Keyring
-	cfg        config.SQLExecConfig
-	deltaScope SQLExecDeltaScopeAuditor
-	auditRules SQLAuditRulePolicyResolver
-	clock      Clock
-	inspectFn  sqlExecTableInspectorFunc
+	planRepo          SQLExecPlanRepository
+	credRepo          DBExecCredentialRepository
+	maintRepo         DBMaintenanceRepository
+	keyring           *credvault.Keyring
+	cfg               config.SQLExecConfig
+	deltaScope        SQLExecDeltaScopeAuditor
+	auditRules        SQLAuditRulePolicyResolver
+	clock             Clock
+	inspectFn         sqlExecTableInspectorFunc
+	archiveValidateFn archiveValidateFunc
+	ghostScanFn       ghostOrphanScanFunc
 }
 
 // NewSQLExecPlanService constructs a SQLExecPlanService.
@@ -58,14 +61,41 @@ func NewSQLExecPlanService(
 		clock = realSystemClock{}
 	}
 	return &SQLExecPlanService{
-		planRepo:   planRepo,
-		credRepo:   credRepo,
-		keyring:    keyring,
-		cfg:        cfg,
-		deltaScope: deltaScope,
-		clock:      clock,
-		inspectFn:  sqlexec.InspectTableSafety,
+		planRepo:          planRepo,
+		credRepo:          credRepo,
+		keyring:           keyring,
+		cfg:               cfg,
+		deltaScope:        deltaScope,
+		clock:             clock,
+		inspectFn:         sqlexec.InspectTableSafety,
+		archiveValidateFn: sqlexec.ValidateAndEstimateArchive,
+		ghostScanFn:       sqlexec.ScanMySQLGhostOrphans,
 	}
+}
+
+// WithMaintenanceRepo attaches cluster-wide active mysql_ghost lookup for
+// ghost_orphan_cleanup plan compilation.
+func (s *SQLExecPlanService) WithMaintenanceRepo(repo DBMaintenanceRepository) *SQLExecPlanService {
+	if s != nil {
+		s.maintRepo = repo
+	}
+	return s
+}
+
+// WithArchiveValidator overrides live archive validation for unit tests.
+func (s *SQLExecPlanService) WithArchiveValidator(fn archiveValidateFunc) *SQLExecPlanService {
+	if s != nil && fn != nil {
+		s.archiveValidateFn = fn
+	}
+	return s
+}
+
+// WithGhostOrphanScanner overrides live gh-ost orphan scanning for unit tests.
+func (s *SQLExecPlanService) WithGhostOrphanScanner(fn ghostOrphanScanFunc) *SQLExecPlanService {
+	if s != nil && fn != nil {
+		s.ghostScanFn = fn
+	}
+	return s
 }
 
 // WithTableInspector overrides live read-only table metadata probing for tests.
@@ -247,6 +277,15 @@ func (s *SQLExecPlanService) CompileAndAttach(
 	bounds, err := resolveSQLExecPlanBounds(cred, mode, req, isProd)
 	if err != nil {
 		return model.ChangeSQLExecutionPlan{}, err
+	}
+
+	// Handle v1.24.0 governed maintenance modes (throttled_archive, ghost_orphan_cleanup)
+	// directly with live AST/EXPLAIN and 3-layer active-migration verification.
+	if mode == model.SQLExecModeThrottledArchive {
+		return s.compileThrottledArchivePlan(ctx, actor, changeID, parent, cred, targetTier, dbName, schemaName, bounds, req)
+	}
+	if mode == model.SQLExecModeGhostOrphanCleanup {
+		return s.compileGhostOrphanCleanupPlan(ctx, actor, changeID, parent, cred, targetTier, dbName, bounds, req)
 	}
 
 	// Resolve source SQL + precheck provenance.
@@ -817,9 +856,532 @@ func resolveSQLExecPlanBounds(
 		}
 		return bounds, nil
 
+	case model.SQLExecModeThrottledArchive:
+		if req.EnableLocalRollback != nil && *req.EnableLocalRollback {
+			return model.SQLExecPlanBounds{}, fmt.Errorf("%w: enableLocalRollback is only supported for PostgreSQL dml_batched", ErrSQLExecPlanRejected)
+		}
+		if req.ArchiveOptions == nil {
+			return model.SQLExecPlanBounds{}, fmt.Errorf("%w: archiveOptions is required for throttled_archive mode", ErrValidationFailed)
+		}
+		action, aErr := model.ValidateArchiveAction(req.ArchiveOptions.ArchiveAction)
+		if aErr != nil {
+			return model.SQLExecPlanBounds{}, fmt.Errorf("%w: %v", ErrValidationFailed, aErr)
+		}
+		tblName, tErr := model.ValidatePlainTextInput("archiveOptions.tableName", req.ArchiveOptions.TableName, 1, model.MaxSQLExecDatabaseNameLen, false)
+		if tErr != nil {
+			return model.SQLExecPlanBounds{}, fmt.Errorf("%w: %v", ErrValidationFailed, tErr)
+		}
+		if action == model.ArchiveActionPurge && strings.TrimSpace(req.ArchiveOptions.ArchiveTargetTable) != "" {
+			return model.SQLExecPlanBounds{}, fmt.Errorf("%w: archiveOptions.archiveTargetTable must be omitted when archiveAction is purge", ErrValidationFailed)
+		}
+		var targetTbl string
+		if action == model.ArchiveActionCopyThenDelete {
+			targetTbl, tErr = model.ValidatePlainTextInput("archiveOptions.archiveTargetTable", req.ArchiveOptions.ArchiveTargetTable, 1, model.MaxSQLExecDatabaseNameLen, false)
+			if tErr != nil {
+				return model.SQLExecPlanBounds{}, fmt.Errorf("%w: %v", ErrValidationFailed, tErr)
+			}
+		}
+		minBatch := uint32(model.DefaultArchiveMinBatchSize)
+		if req.ArchiveOptions.MinBatchSize != nil {
+			if *req.ArchiveOptions.MinBatchSize < model.MinArchiveMinBatchSize || *req.ArchiveOptions.MinBatchSize > model.MaxArchiveMinBatchSize {
+				return model.SQLExecPlanBounds{}, fmt.Errorf("%w: archiveOptions.minBatchSize must be between %d and %d", ErrValidationFailed, model.MinArchiveMinBatchSize, model.MaxArchiveMinBatchSize)
+			}
+			minBatch = *req.ArchiveOptions.MinBatchSize
+		}
+		maxBatch := uint32(model.DefaultArchiveMaxBatchSize)
+		if maxBatch < minBatch {
+			maxBatch = minBatch
+		}
+		if req.ArchiveOptions.MaxBatchSize != nil {
+			if *req.ArchiveOptions.MaxBatchSize < minBatch || *req.ArchiveOptions.MaxBatchSize > model.MaxArchiveMaxBatchSize {
+				return model.SQLExecPlanBounds{}, fmt.Errorf("%w: archiveOptions.maxBatchSize must be between %d and %d", ErrValidationFailed, minBatch, model.MaxArchiveMaxBatchSize)
+			}
+			maxBatch = *req.ArchiveOptions.MaxBatchSize
+		}
+		targetLat := uint32(model.DefaultArchiveTargetLatency)
+		if req.ArchiveOptions.TargetBatchLatencyMs != nil {
+			if *req.ArchiveOptions.TargetBatchLatencyMs < model.MinArchiveTargetLatencyMs || *req.ArchiveOptions.TargetBatchLatencyMs > model.MaxArchiveTargetLatencyMs {
+				return model.SQLExecPlanBounds{}, fmt.Errorf("%w: archiveOptions.targetBatchLatencyMs must be between %d and %d", ErrValidationFailed, model.MinArchiveTargetLatencyMs, model.MaxArchiveTargetLatencyMs)
+			}
+			targetLat = *req.ArchiveOptions.TargetBatchLatencyMs
+		}
+		maxThreads := uint32(model.DefaultArchiveMaxThreads)
+		if req.ArchiveOptions.MaxThreadsRunning != nil {
+			if *req.ArchiveOptions.MaxThreadsRunning < model.MinArchiveMaxThreadsRunning || *req.ArchiveOptions.MaxThreadsRunning > model.MaxArchiveMaxThreadsRunning {
+				return model.SQLExecPlanBounds{}, fmt.Errorf("%w: archiveOptions.maxThreadsRunning must be between %d and %d", ErrValidationFailed, model.MinArchiveMaxThreadsRunning, model.MaxArchiveMaxThreadsRunning)
+			}
+			maxThreads = *req.ArchiveOptions.MaxThreadsRunning
+		}
+
+		maxRows := cred.MaxDMLRowsPerChange
+		if req.MaxAffectedRows != nil {
+			if *req.MaxAffectedRows == 0 {
+				return model.SQLExecPlanBounds{}, fmt.Errorf("%w: maxAffectedRows must be positive", ErrValidationFailed)
+			}
+			if *req.MaxAffectedRows > cred.MaxDMLRowsPerChange {
+				return model.SQLExecPlanBounds{}, fmt.Errorf("%w: maxAffectedRows (%d) exceeds execution credential limit (%d)", ErrSQLExecPlanRejected, *req.MaxAffectedRows, cred.MaxDMLRowsPerChange)
+			}
+			maxRows = *req.MaxAffectedRows
+		}
+		batchSize := uint32(500)
+		if batchSize < minBatch {
+			batchSize = minBatch
+		}
+		if batchSize > maxBatch {
+			batchSize = maxBatch
+		}
+		if req.BatchSize != nil {
+			if *req.BatchSize < minBatch || *req.BatchSize > maxBatch {
+				return model.SQLExecPlanBounds{}, fmt.Errorf("%w: batchSize must be between %d and %d", ErrValidationFailed, minBatch, maxBatch)
+			}
+			batchSize = *req.BatchSize
+		}
+		sleepMs := uint32(100)
+		if req.SleepMs != nil {
+			if *req.SleepMs > model.MaxSQLExecSleepMs {
+				return model.SQLExecPlanBounds{}, fmt.Errorf("%w: sleepMs must be between 0 and %d", ErrValidationFailed, model.MaxSQLExecSleepMs)
+			}
+			sleepMs = *req.SleepMs
+		}
+		maxLagMs := uint32(model.DefaultSQLExecMaxLagMs)
+		if req.MaxLagMs != nil {
+			if *req.MaxLagMs > model.MaxSQLExecMaxLagMs {
+				return model.SQLExecPlanBounds{}, fmt.Errorf("%w: maxLagMs must be between 0 and %d", ErrValidationFailed, model.MaxSQLExecMaxLagMs)
+			}
+			maxLagMs = *req.MaxLagMs
+		}
+		lagMode, lErr := model.ValidateSQLExecLagCheckMode(req.LagCheckMode)
+		if lErr != nil {
+			return model.SQLExecPlanBounds{}, fmt.Errorf("%w: %v", ErrValidationFailed, lErr)
+		}
+		if lagMode == model.SQLExecLagCheckRequired && maxLagMs == 0 {
+			return model.SQLExecPlanBounds{}, fmt.Errorf("%w: lagCheckMode=required requires maxLagMs > 0", ErrValidationFailed)
+		}
+		lagHoldSec := uint32(model.DefaultSQLExecLagHoldTimeoutSec)
+		if req.LagHoldTimeoutSec != nil {
+			if *req.LagHoldTimeoutSec < 1 || *req.LagHoldTimeoutSec > model.MaxSQLExecLagHoldTimeoutSec {
+				return model.SQLExecPlanBounds{}, fmt.Errorf("%w: lagHoldTimeoutSec must be between 1 and %d", ErrValidationFailed, model.MaxSQLExecLagHoldTimeoutSec)
+			}
+			lagHoldSec = *req.LagHoldTimeoutSec
+		}
+
+		bounds.MaxAffectedRows = maxRows
+		bounds.BatchSize = batchSize
+		bounds.SleepMs = sleepMs
+		bounds.MaxLagMs = maxLagMs
+		bounds.LagCheckMode = lagMode
+		bounds.LagHoldTimeoutSec = lagHoldSec
+		bounds.ArchiveOptions = &model.SQLExecArchiveBounds{
+			ArchiveAction:        action,
+			ArchiveTargetTable:   targetTbl,
+			TableName:            tblName,
+			MinBatchSize:         minBatch,
+			MaxBatchSize:         maxBatch,
+			TargetBatchLatencyMs: targetLat,
+			MaxThreadsRunning:    maxThreads,
+		}
+		return bounds, nil
+
+	case model.SQLExecModeGhostOrphanCleanup:
+		if req.EnableLocalRollback != nil && *req.EnableLocalRollback {
+			return model.SQLExecPlanBounds{}, fmt.Errorf("%w: enableLocalRollback is only supported for PostgreSQL dml_batched", ErrSQLExecPlanRejected)
+		}
+		if req.GhostOrphanCleanupOptions == nil || len(req.GhostOrphanCleanupOptions.Tables) == 0 {
+			return model.SQLExecPlanBounds{}, fmt.Errorf("%w: ghostOrphanCleanupOptions.tables must contain 1..%d tables", ErrValidationFailed, model.MaxGhostOrphanCleanupTables)
+		}
+		if len(req.GhostOrphanCleanupOptions.Tables) > model.MaxGhostOrphanCleanupTables {
+			return model.SQLExecPlanBounds{}, fmt.Errorf("%w: ghostOrphanCleanupOptions.tables exceeds max %d", ErrValidationFailed, model.MaxGhostOrphanCleanupTables)
+		}
+		minCooldown := model.DefaultGhostOrphanCooldownHours
+		if req.GhostOrphanCleanupOptions.MinCooldownHours != nil {
+			if *req.GhostOrphanCleanupOptions.MinCooldownHours < model.MinGhostOrphanCooldownHours || *req.GhostOrphanCleanupOptions.MinCooldownHours > model.MaxGhostOrphanCooldownHours {
+				return model.SQLExecPlanBounds{}, fmt.Errorf("%w: ghostOrphanCleanupOptions.minCooldownHours must be between %d and %d", ErrValidationFailed, model.MinGhostOrphanCooldownHours, model.MaxGhostOrphanCooldownHours)
+			}
+			minCooldown = *req.GhostOrphanCleanupOptions.MinCooldownHours
+		}
+		drainLarge := true
+		if req.GhostOrphanCleanupOptions.DrainLargeTables != nil {
+			drainLarge = *req.GhostOrphanCleanupOptions.DrainLargeTables
+		}
+		drainBatch := uint32(model.DefaultGhostDrainBatchSize)
+		if req.GhostOrphanCleanupOptions.DrainBatchSize != nil {
+			if *req.GhostOrphanCleanupOptions.DrainBatchSize < model.MinGhostDrainBatchSize || *req.GhostOrphanCleanupOptions.DrainBatchSize > model.MaxGhostDrainBatchSize {
+				return model.SQLExecPlanBounds{}, fmt.Errorf("%w: ghostOrphanCleanupOptions.drainBatchSize must be between %d and %d", ErrValidationFailed, model.MinGhostDrainBatchSize, model.MaxGhostDrainBatchSize)
+			}
+			drainBatch = *req.GhostOrphanCleanupOptions.DrainBatchSize
+		}
+		drainSleep := uint32(model.DefaultGhostDrainSleepMs)
+		if req.GhostOrphanCleanupOptions.DrainSleepMs != nil {
+			if *req.GhostOrphanCleanupOptions.DrainSleepMs > model.MaxGhostDrainSleepMs {
+				return model.SQLExecPlanBounds{}, fmt.Errorf("%w: ghostOrphanCleanupOptions.drainSleepMs must be between 0 and %d", ErrValidationFailed, model.MaxGhostDrainSleepMs)
+			}
+			drainSleep = *req.GhostOrphanCleanupOptions.DrainSleepMs
+		}
+		maxLagMs := uint32(model.DefaultSQLExecMaxLagMs)
+		if req.MaxLagMs != nil {
+			if *req.MaxLagMs > model.MaxSQLExecMaxLagMs {
+				return model.SQLExecPlanBounds{}, fmt.Errorf("%w: maxLagMs must be between 0 and %d", ErrValidationFailed, model.MaxSQLExecMaxLagMs)
+			}
+			maxLagMs = *req.MaxLagMs
+		}
+		lagMode, lErr := model.ValidateSQLExecLagCheckMode(req.LagCheckMode)
+		if lErr != nil {
+			return model.SQLExecPlanBounds{}, fmt.Errorf("%w: %v", ErrValidationFailed, lErr)
+		}
+		lagHoldSec := uint32(model.DefaultSQLExecLagHoldTimeoutSec)
+		if req.LagHoldTimeoutSec != nil {
+			if *req.LagHoldTimeoutSec < 1 || *req.LagHoldTimeoutSec > model.MaxSQLExecLagHoldTimeoutSec {
+				return model.SQLExecPlanBounds{}, fmt.Errorf("%w: lagHoldTimeoutSec must be between 1 and %d", ErrValidationFailed, model.MaxSQLExecLagHoldTimeoutSec)
+			}
+			lagHoldSec = *req.LagHoldTimeoutSec
+		}
+
+		bounds.BatchSize = drainBatch
+		bounds.SleepMs = drainSleep
+		bounds.MaxLagMs = maxLagMs
+		bounds.LagCheckMode = lagMode
+		bounds.LagHoldTimeoutSec = lagHoldSec
+		bounds.GhostOrphanCleanupOptions = &model.SQLExecGhostOrphanCleanupBounds{
+			MinCooldownHours: minCooldown,
+			DrainLargeTables: drainLarge,
+			DrainBatchSize:   drainBatch,
+			DrainSleepMs:     drainSleep,
+		}
+		return bounds, nil
+
 	default:
 		return model.SQLExecPlanBounds{}, fmt.Errorf("%w: unsupported execution mode %q", ErrSQLExecPlanRejected, mode)
 	}
+}
+
+func (s *SQLExecPlanService) compileThrottledArchivePlan(
+	ctx context.Context,
+	actor AuthenticatedUser,
+	changeID uint64,
+	parent SQLExecPlanCompileParent,
+	cred *model.DBExecCredentialRecord,
+	targetTier, dbName, schemaName string,
+	bounds model.SQLExecPlanBounds,
+	req model.ChangeSQLExecutionPlanCreateRequest,
+) (model.ChangeSQLExecutionPlan, error) {
+	rawDSN, err := s.keyring.DecryptContext(ctx, DBExecCredentialAAD(cred.SecretRef), cred.DSNCiphertext)
+	if err != nil {
+		return model.ChangeSQLExecutionPlan{}, errors.New("failed to decrypt execution credential")
+	}
+	pin := sqlexec.TargetPin{Host: cred.BoundHost, Port: cred.BoundPort}
+
+	val, err := s.archiveValidateFn(ctx, sqlexec.ArchiveValidateInput{
+		ResourceID:            cred.ResourceID,
+		Engine:                cred.Engine,
+		RawDSN:                rawDSN,
+		DatabaseName:          dbName,
+		SchemaName:            schemaName,
+		TableName:             bounds.ArchiveOptions.TableName,
+		WherePredicate:        req.ArchiveOptions.WherePredicate,
+		ArchiveAction:         bounds.ArchiveOptions.ArchiveAction,
+		ArchiveTargetTable:    bounds.ArchiveOptions.ArchiveTargetTable,
+		MaxDMLRowsPerChange:   cred.MaxDMLRowsPerChange,
+		CredentialModeAllowed: true,
+		DatabaseAllowed:       true,
+		Policy:                s.dsnPolicy(),
+		Pin:                   pin,
+	})
+	if err != nil {
+		return model.ChangeSQLExecutionPlan{}, mapSQLExecInspectError(err)
+	}
+	if !val.Estimate.Safe {
+		return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: throttled_archive rejected (%s)", ErrSQLExecPlanRejected, strings.Join(val.Estimate.RejectionReasons, ", "))
+	}
+
+	steps, err := sqlexec.CompileArchivePlan(val)
+	if err != nil {
+		return model.ChangeSQLExecutionPlan{}, mapSQLExecCompileError(err)
+	}
+
+	bounds.ArchiveOptions.TableName = val.Estimate.TableName
+	bounds.ArchiveOptions.ArchiveTargetTable = val.Estimate.ArchiveTargetTable
+	bounds.ArchiveOptions.PKColumn = val.Estimate.PKColumn
+	bounds.ArchiveOptions.EstimatedRows = val.Estimate.EstimatedRows
+	bounds.ArchiveOptions.IndexUsed = val.Estimate.IndexUsed
+	if req.BatchSize == nil {
+		rec := val.Estimate.RecommendedBatchSize
+		if rec < bounds.ArchiveOptions.MinBatchSize {
+			rec = bounds.ArchiveOptions.MinBatchSize
+		}
+		if rec > bounds.ArchiveOptions.MaxBatchSize {
+			rec = bounds.ArchiveOptions.MaxBatchSize
+		}
+		bounds.BatchSize = rec
+	}
+
+	var (
+		precheckID     uint64
+		originalSQLSHA string
+		autoPrecheck   *AttachSQLPrecheckInput
+	)
+	lintDialect := sqlLintDialectForExecEngine(cred.Engine)
+	if req.PrecheckID != nil {
+		if parent.Precheck == nil {
+			return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: precheckId not found on change request", ErrValidationFailed)
+		}
+		if parent.Precheck.ChangeSpecSHA256 != parent.ChangeSpecSHA256 {
+			return model.ChangeSQLExecutionPlan{}, ErrChangeSpecChanged
+		}
+		if !sqlPrecheckEngineMatchesExecEngine(parent.Precheck.Engine, cred.Engine) {
+			return model.ChangeSQLExecutionPlan{}, ErrSQLExecPlanMismatch
+		}
+		if parent.Precheck.TargetResourceID != nil && *parent.Precheck.TargetResourceID != cred.ResourceID {
+			return model.ChangeSQLExecutionPlan{}, ErrSQLExecPlanMismatch
+		}
+		if strings.TrimSpace(parent.Precheck.DatabaseName) != "" && !strings.EqualFold(strings.TrimSpace(parent.Precheck.DatabaseName), dbName) {
+			return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: precheck database %q does not match plan database %q", ErrSQLExecPlanRejected, parent.Precheck.DatabaseName, dbName)
+		}
+		if err := sqlexec.VerifyArchiveDeleteSQLMatches(cred.Engine, dbName, val.Estimate.SchemaName, val.Estimate.TableName, val.RenderedWhere, parent.Precheck.SQLText); err != nil {
+			return model.ChangeSQLExecutionPlan{}, mapSQLExecCompileError(err)
+		}
+		precheckID = parent.Precheck.ID
+		originalSQLSHA = parent.Precheck.SQLSHA256
+	} else {
+		if strings.TrimSpace(req.SQL) != "" {
+			if err := sqlexec.VerifyArchiveDeleteSQLMatches(cred.Engine, dbName, val.Estimate.SchemaName, val.Estimate.TableName, val.RenderedWhere, req.SQL); err != nil {
+				return model.ChangeSQLExecutionPlan{}, mapSQLExecCompileError(err)
+			}
+		}
+		// Always derive the canonical precheck SQL from the validated archiveOptions
+		// so precheck text, lint findings, audit, and compiled steps bind to ONE operation.
+		effectiveSQL := val.Estimate.SuggestedSQL
+
+		var (
+			lintRes sqllint.Result
+			lErr    error
+		)
+		if s.auditRules != nil {
+			envID := uint64(0)
+			if parent.ScopeEnvironmentID != nil {
+				envID = *parent.ScopeEnvironmentID
+			}
+			policy, pErr := s.auditRules.ResolveEffectivePolicy(ctx, envID)
+			if pErr != nil {
+				return model.ChangeSQLExecutionPlan{}, pErr
+			}
+			lintRes, lErr = sqllint.LintWithPolicy(lintDialect, effectiveSQL, policy)
+		} else {
+			lintRes, lErr = sqllint.Lint(lintDialect, effectiveSQL)
+		}
+		if lErr != nil {
+			if errors.Is(lErr, sqllint.ErrInvalidInput) {
+				return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: %v", ErrValidationFailed, lErr)
+			}
+			return model.ChangeSQLExecutionPlan{}, lErr
+		}
+		findingsBytes, mErr := json.Marshal(toModelFindings(lintRes.Findings))
+		if mErr != nil {
+			return model.ChangeSQLExecutionPlan{}, fmt.Errorf("marshal auto precheck findings: %w", mErr)
+		}
+		resID := cred.ResourceID
+		tierCopy := targetTier
+		autoPrecheck = &AttachSQLPrecheckInput{
+			Engine:                lintRes.Engine,
+			TargetResourceID:      &resID,
+			TargetEnvironmentTier: &tierCopy,
+			DatabaseName:          dbName,
+			SchemaName:            val.Estimate.SchemaName,
+			SQLText:               effectiveSQL,
+			SQLSHA256:             lintRes.SQLSHA256,
+			StatementCount:        lintRes.StatementCount,
+			RiskLevel:             lintRes.RiskLevel,
+			HasCriticalFindings:   lintRes.HasCriticalFindings,
+			FindingsTruncated:     lintRes.FindingsTruncated,
+			FindingsJSON:          findingsBytes,
+			LiveCheckStatus:       model.LiveCheckStatusNotRequested,
+		}
+		originalSQLSHA = lintRes.SQLSHA256
+	}
+
+	var extAudit *model.SQLExecExternalAudit
+	if s.deltaScope != nil && val.Estimate.SuggestedSQL != "" {
+		extAudit = s.deltaScope.Audit(ctx, val.Estimate.SuggestedSQL, cred.Engine, val.Estimate.SchemaName, val.SourceMeta.EngineVersion)
+		if extAudit != nil && extAudit.Verdict == "reject" {
+			return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: rejected by DeltaScope audit policy (%d blocker(s))", ErrSQLExecPlanRejected, auditBlockerCount(extAudit))
+		}
+	}
+
+	return s.planRepo.SaveExecutionPlanWithAudit(ctx, actor, changeID, SQLExecPlanSaveInput{
+		ExpectedChangeSpecSHA256:    parent.ChangeSpecSHA256,
+		PrecheckID:                  precheckID,
+		AutoPrecheck:                autoPrecheck,
+		OriginalSQLSHA256:           originalSQLSHA,
+		PhysicalEngine:              cred.Engine,
+		ServerFlavor:                val.SourceMeta.ServerFlavor,
+		EngineVersion:               val.SourceMeta.EngineVersion,
+		TargetResourceID:            cred.ResourceID,
+		TargetEnvironmentTier:       targetTier,
+		DatabaseName:                dbName,
+		SchemaName:                  val.Estimate.SchemaName,
+		ExecCredentialID:            cred.ID,
+		ExecCredentialPolicyVersion: cred.PolicyVersion,
+		ExecutionMode:               model.SQLExecModeThrottledArchive,
+		RenderedSteps:               steps,
+		Bounds:                      bounds,
+		ExternalAudit:               extAudit,
+		Now:                         s.clock.Now().UTC().Truncate(time.Microsecond),
+	})
+}
+
+func (s *SQLExecPlanService) compileGhostOrphanCleanupPlan(
+	ctx context.Context,
+	actor AuthenticatedUser,
+	changeID uint64,
+	parent SQLExecPlanCompileParent,
+	cred *model.DBExecCredentialRecord,
+	targetTier, dbName string,
+	bounds model.SQLExecPlanBounds,
+	req model.ChangeSQLExecutionPlanCreateRequest,
+) (model.ChangeSQLExecutionPlan, error) {
+	opts := req.GhostOrphanCleanupOptions
+	// Fast fail BEFORE touching MySQL if any table violates ^_(.+)_(gho|ghc|del)$ or allowedDatabases.
+	for _, ref := range opts.Tables {
+		if _, _, ok := model.ParseGhostOrphanTableName(strings.TrimSpace(ref.TableName)); !ok {
+			return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: table %q is not a valid gh-ost shadow table matching ^_(.+)_(gho|ghc|del)$", ErrSQLExecPlanRejected, ref.TableName)
+		}
+		if _, allowed := findAllowedDatabase(cred.AllowedDatabases, ref.DatabaseName); !allowed {
+			return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: database %q is not in execution credential allowlist", ErrSQLExecPlanRejected, ref.DatabaseName)
+		}
+	}
+
+	var activeGhostExecs []sqlexec.ActiveGhostExecution
+	if s.maintRepo != nil {
+		_, memberIDs, err := s.maintRepo.ResolveClusterMaintenanceScope(ctx, cred.ResourceID)
+		if err != nil {
+			return model.ChangeSQLExecutionPlan{}, err
+		}
+		refs, err := s.maintRepo.ListActiveGhostExecutionsOnCluster(ctx, memberIDs)
+		if err != nil {
+			return model.ChangeSQLExecutionPlan{}, err
+		}
+		for _, a := range refs {
+			activeGhostExecs = append(activeGhostExecs, sqlexec.ActiveGhostExecution{
+				ExecutionKey: a.ExecutionKey,
+				DatabaseName: a.DatabaseName,
+				TableName:    a.TableName,
+			})
+		}
+	}
+
+	rawDSN, err := s.keyring.DecryptContext(ctx, DBExecCredentialAAD(cred.SecretRef), cred.DSNCiphertext)
+	if err != nil {
+		return model.ChangeSQLExecutionPlan{}, errors.New("failed to decrypt execution credential")
+	}
+	pin := sqlexec.TargetPin{Host: cred.BoundHost, Port: cred.BoundPort}
+
+	liveOrphans, err := s.ghostScanFn(ctx, rawDSN, s.dsnPolicy(), pin, sqlexec.GhostOrphanScanOptions{
+		MinCooldownHours:      bounds.GhostOrphanCleanupOptions.MinCooldownHours,
+		Now:                   s.clock.Now().UTC(),
+		ActiveGhostExecutions: activeGhostExecs,
+		DatabaseFilter:        cred.AllowedDatabases,
+	})
+	if err != nil {
+		return model.ChangeSQLExecutionPlan{}, mapSQLExecInspectError(err)
+	}
+
+	steps, ghostBounds, err := sqlexec.CompileGhostOrphanCleanupPlan(
+		opts.Tables,
+		cred.AllowedDatabases,
+		liveOrphans,
+		bounds.GhostOrphanCleanupOptions.MinCooldownHours,
+		bounds.GhostOrphanCleanupOptions.DrainLargeTables,
+		bounds.GhostOrphanCleanupOptions.DrainBatchSize,
+		bounds.GhostOrphanCleanupOptions.DrainSleepMs,
+	)
+	if err != nil {
+		return model.ChangeSQLExecutionPlan{}, mapSQLExecCompileError(err)
+	}
+	bounds.GhostOrphanCleanupOptions = &ghostBounds
+
+	sqlLines := make([]string, len(steps))
+	for i, st := range steps {
+		sqlLines[i] = st.RenderedSQL + ";"
+	}
+	effectiveSQL := strings.Join(sqlLines, "\n")
+
+	var (
+		precheckID     uint64
+		originalSQLSHA string
+		autoPrecheck   *AttachSQLPrecheckInput
+	)
+	if req.PrecheckID != nil {
+		if parent.Precheck == nil {
+			return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: precheckId not found on change request", ErrValidationFailed)
+		}
+		if parent.Precheck.ChangeSpecSHA256 != parent.ChangeSpecSHA256 {
+			return model.ChangeSQLExecutionPlan{}, ErrChangeSpecChanged
+		}
+		if !sqlPrecheckEngineMatchesExecEngine(parent.Precheck.Engine, cred.Engine) {
+			return model.ChangeSQLExecutionPlan{}, ErrSQLExecPlanMismatch
+		}
+		if parent.Precheck.TargetResourceID != nil && *parent.Precheck.TargetResourceID != cred.ResourceID {
+			return model.ChangeSQLExecutionPlan{}, ErrSQLExecPlanMismatch
+		}
+		if err := sqlexec.VerifyGhostCleanupPrecheckSQLMatches(steps, dbName, parent.Precheck.SQLText); err != nil {
+			return model.ChangeSQLExecutionPlan{}, mapSQLExecCompileError(err)
+		}
+		precheckID = parent.Precheck.ID
+		originalSQLSHA = parent.Precheck.SQLSHA256
+	} else {
+		if strings.TrimSpace(req.SQL) != "" {
+			if err := sqlexec.VerifyGhostCleanupPrecheckSQLMatches(steps, dbName, req.SQL); err != nil {
+				return model.ChangeSQLExecutionPlan{}, mapSQLExecCompileError(err)
+			}
+		}
+		sum := sha256.Sum256([]byte(effectiveSQL))
+		shaHex := hex.EncodeToString(sum[:])
+		resID := cred.ResourceID
+		tierCopy := targetTier
+		autoPrecheck = &AttachSQLPrecheckInput{
+			Engine:                sqllint.EngineMySQL,
+			TargetResourceID:      &resID,
+			TargetEnvironmentTier: &tierCopy,
+			DatabaseName:          dbName,
+			SchemaName:            "",
+			SQLText:               effectiveSQL,
+			SQLSHA256:             shaHex,
+			StatementCount:        len(steps),
+			RiskLevel:             sqllint.SeverityMedium,
+			HasCriticalFindings:   false,
+			FindingsTruncated:     false,
+			FindingsJSON:          []byte("[]"),
+			LiveCheckStatus:       model.LiveCheckStatusNotRequested,
+		}
+		originalSQLSHA = shaHex
+	}
+
+	serverFlavor := "mysql"
+	engineVersion := ""
+	if probe, pErr := sqlexec.TestCredential(ctx, cred.Engine, rawDSN, dbName, s.dsnPolicy(), pin); pErr == nil {
+		serverFlavor = probe.ServerFlavor
+		engineVersion = probe.EngineVersion
+	}
+
+	return s.planRepo.SaveExecutionPlanWithAudit(ctx, actor, changeID, SQLExecPlanSaveInput{
+		ExpectedChangeSpecSHA256:    parent.ChangeSpecSHA256,
+		PrecheckID:                  precheckID,
+		AutoPrecheck:                autoPrecheck,
+		OriginalSQLSHA256:           originalSQLSHA,
+		PhysicalEngine:              cred.Engine,
+		ServerFlavor:                serverFlavor,
+		EngineVersion:               engineVersion,
+		TargetResourceID:            cred.ResourceID,
+		TargetEnvironmentTier:       targetTier,
+		DatabaseName:                dbName,
+		SchemaName:                  "",
+		ExecCredentialID:            cred.ID,
+		ExecCredentialPolicyVersion: cred.PolicyVersion,
+		ExecutionMode:               model.SQLExecModeGhostOrphanCleanup,
+		RenderedSteps:               steps,
+		Bounds:                      bounds,
+		ExternalAudit:               nil,
+		Now:                         s.clock.Now().UTC().Truncate(time.Microsecond),
+	})
 }
 
 func mergePGRepackDirectiveBounds(

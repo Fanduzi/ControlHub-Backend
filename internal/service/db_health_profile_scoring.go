@@ -344,6 +344,19 @@ func buildTableLifecycleHref(resourceID uint64, databaseName, tableName string) 
 	return "/databases/dictionary?" + q.Encode()
 }
 
+func buildMaintenanceArchiveHref(resourceID uint64, databaseName, tableName string) string {
+	q := url.Values{}
+	q.Set("tab", "maintenance")
+	q.Set("action", "archive")
+	if strings.TrimSpace(databaseName) != "" {
+		q.Set("database", databaseName)
+	}
+	if strings.TrimSpace(tableName) != "" {
+		q.Set("table", tableName)
+	}
+	return fmt.Sprintf("/databases/%d/diagnostics?%s", resourceID, q.Encode())
+}
+
 func buildDraftChangeHref(resourceID uint64, changeType string) string {
 	return fmt.Sprintf("/changes?create=1&resourceId=%d&changeType=%s", resourceID, url.QueryEscape(changeType))
 }
@@ -662,6 +675,12 @@ func EvaluateHealthProfileScore(
 				sev = model.DBHealthSeverityCritical
 				ded = 15
 			}
+			largeHref := lh
+			largeLabel := "Inspect Table Growth & Lifecycle"
+			if eng != model.DBDiagEnginePostgreSQL {
+				largeHref = buildMaintenanceArchiveHref(resourceID, ts.DatabaseName, ts.TableName)
+				largeLabel = "Plan Throttled Data Archive"
+			}
 			addFinding(model.DBHealthFinding{
 				ID:           fmt.Sprintf("%s:%s", model.DBHealthFindingLargeTable, tableRef),
 				Code:         model.DBHealthFindingLargeTable,
@@ -680,8 +699,8 @@ func EvaluateHealthProfileScore(
 				},
 				ActionHint: model.DBHealthActionHint{
 					Kind:          model.DBHealthActionPlanArchiveOrCleanup,
-					Label:         "Inspect Table Growth & Lifecycle",
-					Href:          lh,
+					Label:         largeLabel,
+					Href:          largeHref,
 					LifecycleHref: &lh,
 				},
 			})
@@ -706,14 +725,14 @@ func EvaluateHealthProfileScore(
 				action = model.DBHealthActionHint{
 					Kind:          model.DBHealthActionOpenPGAdvisor,
 					Label:         "Open PG Maintenance Advisor",
-					Href:          fmt.Sprintf("/databases/%d/diagnostics?tab=pgMaintenance", resourceID),
+					Href:          fmt.Sprintf("/databases/%d/diagnostics?tab=maintenance", resourceID),
 					LifecycleHref: &lh,
 				}
 			} else {
 				action = model.DBHealthActionHint{
 					Kind:          model.DBHealthActionPlanArchiveOrCleanup,
-					Label:         "Inspect Fragmentation Lifecycle",
-					Href:          lh,
+					Label:         "Plan Archive or Orphan Cleanup",
+					Href:          buildMaintenanceArchiveHref(resourceID, ts.DatabaseName, ts.TableName),
 					LifecycleHref: &lh,
 				}
 			}
@@ -778,8 +797,8 @@ func EvaluateHealthProfileScore(
 				},
 				ActionHint: model.DBHealthActionHint{
 					Kind:  model.DBHealthActionPlanArchiveOrCleanup,
-					Label: "Review Workload & Top Tables",
-					Href:  fmt.Sprintf("/databases/%d/diagnostics?tab=workload", resourceID),
+					Label: "Plan Throttled Data Archive",
+					Href:  buildMaintenanceArchiveHref(resourceID, "", ""),
 				},
 			})
 		} else if capacityForecast.DaysUntilThreshold != nil && int(*capacityForecast.DaysUntilThreshold) <= thresholds.RunwayDaysWarn {
@@ -842,7 +861,7 @@ func EvaluateHealthProfileScore(
 				ActionHint: model.DBHealthActionHint{
 					Kind:  model.DBHealthActionOpenPGAdvisor,
 					Label: "Open PG Maintenance Advisor",
-					Href:  fmt.Sprintf("/databases/%d/diagnostics?tab=pgMaintenance", resourceID),
+					Href:  fmt.Sprintf("/databases/%d/diagnostics?tab=maintenance", resourceID),
 				},
 			})
 		}

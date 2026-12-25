@@ -387,6 +387,10 @@ func (r *stubSQLExecRepo) UpdateStepStatus(context.Context, SQLExecStepUpdateInp
 	return nil
 }
 
+func (r *stubSQLExecRepo) ListActiveGhostExecutionsForTarget(context.Context, uint64) ([]ActiveGhostExecutionRef, error) {
+	return nil, nil
+}
+
 func TestDBExecCredentialServiceLifecycleAndPolicyVersion(t *testing.T) {
 	kr := newTestExecKeyring(t)
 	repo := &stubDBExecCredRepo{

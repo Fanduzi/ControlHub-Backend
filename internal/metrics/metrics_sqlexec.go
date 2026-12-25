@@ -22,9 +22,9 @@ var DefaultSQLExecDurationBuckets = []float64{
 var (
 	sqlExecEngines       = []string{"mysql", "postgresql", "tidb"}
 	sqlExecModesByEngine = map[string][]string{
-		"mysql":      {"dml_batched", "dml_single_tx", "mysql_ghost", "mysql_inplace", "mysql_instant"},
-		"postgresql": {"dml_batched", "dml_single_tx", "pg_repack", "pg_safe_ddl"},
-		"tidb":       {"dml_batched", "dml_single_tx", "tidb_native_ddl"},
+		"mysql":      {"dml_batched", "dml_single_tx", "ghost_orphan_cleanup", "mysql_ghost", "mysql_inplace", "mysql_instant", "throttled_archive"},
+		"postgresql": {"dml_batched", "dml_single_tx", "pg_repack", "pg_safe_ddl", "throttled_archive"},
+		"tidb":       {"dml_batched", "dml_single_tx", "throttled_archive", "tidb_native_ddl"},
 	}
 	sqlExecEnvironmentTiers  = []string{"development", "production", "staging", "test"}
 	sqlExecCompletedOutcomes = []string{"cancelled", "failed", "rolled_back", "succeeded", "unknown"}

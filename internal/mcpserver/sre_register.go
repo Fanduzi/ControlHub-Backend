@@ -66,6 +66,15 @@ func registerSRETools(s *mcp.Server, c *client, allowed map[string]struct{}) {
 	}, c.getDBHealthProfile)
 
 	addFilteredRawJSONTool(s, c, allowed, &mcp.Tool{
+		Name:        "get_db_maintenance_status",
+		Description: "Read the cluster-wide maintenance mutex lock status, resolved cluster lock key, connected member database instances, and active or unknown_held lock holder metadata (redacted when out of caller's live AccessScope) for one scoped database instance. Requires ops:read scope.",
+		Annotations: readOnly,
+		InputSchema: objectSchema(map[string]any{
+			"resourceId": positiveUint64Prop("Positive database_instance resource ID to inspect"),
+		}, "resourceId"),
+	}, c.getDBMaintenanceStatus)
+
+	addFilteredRawJSONTool(s, c, allowed, &mcp.Tool{
 		Name:        "get_table_lifecycle_timeline",
 		Description: "Read the single-table full lifecycle timeline including storage/row curves, noise-filtered canonical DDL version history and adjacent unified diffs, linked SQL changes, rollouts, maintenance executions, disclosure policy audits, and upstream impacted services (never triggers live database probes). Requires ops:read scope.",
 		Annotations: readOnly,

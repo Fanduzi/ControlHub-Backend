@@ -415,24 +415,33 @@ func (r *DBDiagnosticsRepository) listScopedTableSQLExecutions(
 	since time.Time,
 	limit int,
 ) ([]model.DBTableLifecycleEvent, error) {
+	tblLike := "%" + escapeSQLLikeLiteral(tableName) + "%"
 	query := `
 		SELECT e.id, e.execution_key, e.change_request_id, e.engine, e.execution_mode, e.status,
 		       e.rows_affected, COALESCE(e.finished_at, e.started_at, e.created_at),
 		       e.initiated_by_user_id,
 		       COALESCE(u.display_name, ''),
-		       COALESCE(p.engine, ''), COALESCE(p.database_name, ''), COALESCE(p.schema_name, ''), COALESCE(p.sql_text, '')
+		       COALESCE(p.engine, ''), COALESCE(p.database_name, ''), COALESCE(p.schema_name, ''), COALESCE(p.sql_text, ''),
+		       COALESCE(pl.database_name, ''), COALESCE(pl.schema_name, ''),
+		       pl.rendered_steps_json, pl.bounds_json
 		FROM change_sql_executions e
 		JOIN change_requests c ON c.id = e.change_request_id
 		INNER JOIN change_sql_prechecks p ON p.id = e.precheck_id
+		LEFT JOIN change_sql_execution_plans pl ON pl.id = e.plan_id
 		LEFT JOIN users u ON u.id = e.initiated_by_user_id
 		WHERE e.target_resource_id = ?
 		  AND e.created_at >= ?
-		  AND LOWER(p.sql_text) LIKE ? ESCAPE '|'
+		  AND (
+		      LOWER(p.sql_text) LIKE ? ESCAPE '|'
+		      OR LOWER(CAST(pl.rendered_steps_json AS CHAR)) LIKE ? ESCAPE '|'
+		      OR LOWER(CAST(pl.bounds_json AS CHAR)) LIKE ? ESCAPE '|'
+		  )
 	`
-	args := []any{resourceID, since, "%" + escapeSQLLikeLiteral(tableName) + "%"}
+	args := []any{resourceID, since, tblLike, tblLike, tblLike}
 	if db := strings.TrimSpace(databaseName); db != "" {
-		query += ` AND (LOWER(p.database_name) = LOWER(?) OR LOWER(p.schema_name) = LOWER(?) OR LOWER(p.sql_text) LIKE ? ESCAPE '|')`
-		args = append(args, db, db, "%"+escapeSQLLikeLiteral(db)+"%")
+		dbLike := "%" + escapeSQLLikeLiteral(db) + "%"
+		query += ` AND (LOWER(p.database_name) = LOWER(?) OR LOWER(p.schema_name) = LOWER(?) OR LOWER(p.sql_text) LIKE ? ESCAPE '|' OR LOWER(pl.database_name) = LOWER(?) OR LOWER(pl.schema_name) = LOWER(?) OR LOWER(CAST(pl.rendered_steps_json AS CHAR)) LIKE ? ESCAPE '|' OR LOWER(CAST(pl.bounds_json AS CHAR)) LIKE ? ESCAPE '|')`
+		args = append(args, db, db, dbLike, db, db, dbLike, dbLike)
 	}
 	if pred, predArgs, restricted := denormalizedScopePredicate(ctx, "c.scope_environment_id", "c.scope_owner_id", "c.owning_team_id"); restricted {
 		query += " AND (" + pred + ")"
@@ -450,18 +459,24 @@ func (r *DBDiagnosticsRepository) listScopedTableSQLExecutions(
 	out := make([]model.DBTableLifecycleEvent, 0)
 	for rows.Next() {
 		var (
-			id, changeID, rowsAff, initiatorID                           uint64
-			execKey, execEng, mode, status, actor, pEng, pDB, pSch, sqlT string
-			occurredAt                                                   time.Time
+			id, changeID, rowsAff, initiatorID                                        uint64
+			execKey, execEng, mode, status, actor, pEng, pDB, pSch, sqlT, plDB, plSch string
+			stepsRaw, boundsRaw                                                       []byte
+			occurredAt                                                                time.Time
 		)
-		if scanErr := rows.Scan(&id, &execKey, &changeID, &execEng, &mode, &status, &rowsAff, &occurredAt, &initiatorID, &actor, &pEng, &pDB, &pSch, &sqlT); scanErr != nil {
+		if scanErr := rows.Scan(
+			&id, &execKey, &changeID, &execEng, &mode, &status, &rowsAff, &occurredAt, &initiatorID, &actor,
+			&pEng, &pDB, &pSch, &sqlT, &plDB, &plSch, &stepsRaw, &boundsRaw,
+		); scanErr != nil {
 			return nil, fmt.Errorf("scan table sql execution: %w", scanErr)
 		}
 		eng := strings.TrimSpace(execEng)
 		if eng == "" {
 			eng = pEng
 		}
-		if !sqlReferencesTable(eng, sqlT, pDB, pSch, databaseName, tableName) {
+		matched := sqlReferencesTable(eng, sqlT, pDB, pSch, databaseName, tableName) ||
+			executionPlanMatchesTable(eng, plDB, plSch, stepsRaw, boundsRaw, databaseName, tableName)
+		if !matched {
 			continue
 		}
 		href := fmt.Sprintf("/changes/%d", changeID)
@@ -480,6 +495,91 @@ func (r *DBDiagnosticsRepository) listScopedTableSQLExecutions(
 		}
 	}
 	return out, rows.Err()
+}
+
+// executionPlanMatchesTable checks structured plan rendered_steps_json and
+// bounds_json (including throttled_archive archiveOptions.tableName and
+// ghost_orphan_cleanup ghostOrphanCleanupOptions.tables[].baseTableName) so
+// governed archive and gh-ost orphan cleanup executions always appear on the
+// base table's lifecycle timeline.
+func executionPlanMatchesTable(
+	engine, planDB, planSchema string,
+	stepsRaw, boundsRaw []byte,
+	filterDB, tableName string,
+) bool {
+	tbl := strings.TrimSpace(tableName)
+	if tbl == "" {
+		return false
+	}
+	isPG := strings.EqualFold(strings.TrimSpace(engine), model.DBDiagEnginePostgreSQL)
+	fDB := strings.TrimSpace(filterDB)
+	if isPG {
+		if dot := strings.LastIndexByte(fDB, '.'); dot > 0 && dot < len(fDB)-1 {
+			fDB = strings.TrimSpace(fDB[dot+1:])
+		}
+	}
+	identEq := func(a, b string) bool {
+		if isPG {
+			return a == b
+		}
+		return strings.EqualFold(a, b)
+	}
+	dbOK := func(rowDB, rowSch string) bool {
+		if fDB == "" {
+			return true
+		}
+		return matchesKnownDatabaseContext(isPG, fDB, rowDB, rowSch)
+	}
+
+	if len(stepsRaw) > 0 && string(stepsRaw) != "null" {
+		var steps []model.SQLExecPlanStep
+		if json.Unmarshal(stepsRaw, &steps) == nil {
+			for _, st := range steps {
+				sDB := strings.TrimSpace(st.DatabaseName)
+				if sDB == "" {
+					sDB = planDB
+				}
+				sSch := strings.TrimSpace(st.SchemaName)
+				if sSch == "" {
+					sSch = planSchema
+				}
+				if !dbOK(sDB, sSch) {
+					continue
+				}
+				if identEq(strings.TrimSpace(st.TableName), tbl) ||
+					identEq(strings.TrimSpace(st.BaseTableName), tbl) ||
+					identEq(strings.TrimSpace(st.ObjectName), tbl) {
+					return true
+				}
+			}
+		}
+	}
+
+	if len(boundsRaw) > 0 && string(boundsRaw) != "null" {
+		var bounds model.SQLExecPlanBounds
+		if json.Unmarshal(boundsRaw, &bounds) == nil {
+			if bounds.ArchiveOptions != nil {
+				if dbOK(planDB, planSchema) && identEq(strings.TrimSpace(bounds.ArchiveOptions.TableName), tbl) {
+					return true
+				}
+			}
+			if bounds.GhostOrphanCleanupOptions != nil {
+				for _, t := range bounds.GhostOrphanCleanupOptions.Tables {
+					tDB := strings.TrimSpace(t.DatabaseName)
+					if tDB == "" {
+						tDB = planDB
+					}
+					if !dbOK(tDB, "") {
+						continue
+					}
+					if identEq(strings.TrimSpace(t.BaseTableName), tbl) || identEq(strings.TrimSpace(t.TableName), tbl) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 func (r *DBDiagnosticsRepository) listScopedTableDisclosureAudits(

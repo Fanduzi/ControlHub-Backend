@@ -15,14 +15,16 @@ const (
 
 // Closed SQL execution mode allowlist.
 const (
-	SQLExecModeDMLSingleTX  = "dml_single_tx"
-	SQLExecModeDMLBatched   = "dml_batched"
-	SQLExecModeMySQLInstant = "mysql_instant"
-	SQLExecModeMySQLInplace = "mysql_inplace"
-	SQLExecModeMySQLGhost   = "mysql_ghost"
-	SQLExecModeTiDBNative   = "tidb_native_ddl"
-	SQLExecModePGSafeDDL    = "pg_safe_ddl"
-	SQLExecModePGRepack     = "pg_repack"
+	SQLExecModeDMLSingleTX        = "dml_single_tx"
+	SQLExecModeDMLBatched         = "dml_batched"
+	SQLExecModeMySQLInstant       = "mysql_instant"
+	SQLExecModeMySQLInplace       = "mysql_inplace"
+	SQLExecModeMySQLGhost         = "mysql_ghost"
+	SQLExecModeTiDBNative         = "tidb_native_ddl"
+	SQLExecModePGSafeDDL          = "pg_safe_ddl"
+	SQLExecModePGRepack           = "pg_repack"
+	SQLExecModeThrottledArchive   = "throttled_archive"
+	SQLExecModeGhostOrphanCleanup = "ghost_orphan_cleanup"
 )
 
 // Closed change_sql_executions.status lifecycle states.
@@ -177,7 +179,9 @@ func IsValidSQLExecMode(mode string) bool {
 		SQLExecModeMySQLGhost,
 		SQLExecModeTiDBNative,
 		SQLExecModePGSafeDDL,
-		SQLExecModePGRepack:
+		SQLExecModePGRepack,
+		SQLExecModeThrottledArchive,
+		SQLExecModeGhostOrphanCleanup:
 		return true
 	default:
 		return false
@@ -187,9 +191,9 @@ func IsValidSQLExecMode(mode string) bool {
 // ModeCompatibleWithEngine reports whether mode is valid for engine.
 func ModeCompatibleWithEngine(engine, mode string) bool {
 	switch mode {
-	case SQLExecModeDMLSingleTX, SQLExecModeDMLBatched:
+	case SQLExecModeDMLSingleTX, SQLExecModeDMLBatched, SQLExecModeThrottledArchive:
 		return engine == DBExecEngineMySQL || engine == DBExecEngineTiDB || engine == DBExecEnginePostgreSQL
-	case SQLExecModeMySQLInstant, SQLExecModeMySQLInplace, SQLExecModeMySQLGhost:
+	case SQLExecModeMySQLInstant, SQLExecModeMySQLInplace, SQLExecModeMySQLGhost, SQLExecModeGhostOrphanCleanup:
 		return engine == DBExecEngineMySQL
 	case SQLExecModeTiDBNative:
 		return engine == DBExecEngineTiDB
@@ -334,21 +338,23 @@ type DBExecCredentialTestResult struct {
 
 // SQLExecPlanBounds carries immutable safety limits pinned on an execution plan.
 type SQLExecPlanBounds struct {
-	MaxAffectedRows     uint32                 `json:"maxAffectedRows"`
-	StatementTimeoutSec uint32                 `json:"statementTimeoutSec"`
-	BatchSize           uint32                 `json:"batchSize"`
-	MaxLagMs            uint32                 `json:"maxLagMs"`
-	CutoverRequired     bool                   `json:"cutoverRequired"`
-	AllowOnMaster       bool                   `json:"allowOnMaster,omitempty"`
-	CriticalLoad        string                 `json:"criticalLoad,omitempty"`
-	SleepMs             uint32                 `json:"sleepMs,omitempty"`
-	LagCheckMode        string                 `json:"lagCheckMode,omitempty"`
-	LagHoldTimeoutSec   uint32                 `json:"lagHoldTimeoutSec,omitempty"`
-	LockTimeoutSec      uint32                 `json:"lockTimeoutSec,omitempty"`
-	MaxLockRetries      uint32                 `json:"maxLockRetries,omitempty"`
-	EnableLocalRollback bool                   `json:"enableLocalRollback,omitempty"`
-	RollbackTTLHours    uint32                 `json:"rollbackTtlHours,omitempty"`
-	PGRepackOptions     *SQLExecPGRepackBounds `json:"pgRepackOptions,omitempty"`
+	MaxAffectedRows           uint32                           `json:"maxAffectedRows"`
+	StatementTimeoutSec       uint32                           `json:"statementTimeoutSec"`
+	BatchSize                 uint32                           `json:"batchSize"`
+	MaxLagMs                  uint32                           `json:"maxLagMs"`
+	CutoverRequired           bool                             `json:"cutoverRequired"`
+	AllowOnMaster             bool                             `json:"allowOnMaster,omitempty"`
+	CriticalLoad              string                           `json:"criticalLoad,omitempty"`
+	SleepMs                   uint32                           `json:"sleepMs,omitempty"`
+	LagCheckMode              string                           `json:"lagCheckMode,omitempty"`
+	LagHoldTimeoutSec         uint32                           `json:"lagHoldTimeoutSec,omitempty"`
+	LockTimeoutSec            uint32                           `json:"lockTimeoutSec,omitempty"`
+	MaxLockRetries            uint32                           `json:"maxLockRetries,omitempty"`
+	EnableLocalRollback       bool                             `json:"enableLocalRollback,omitempty"`
+	RollbackTTLHours          uint32                           `json:"rollbackTtlHours,omitempty"`
+	PGRepackOptions           *SQLExecPGRepackBounds           `json:"pgRepackOptions,omitempty"`
+	ArchiveOptions            *SQLExecArchiveBounds            `json:"archiveOptions,omitempty"`
+	GhostOrphanCleanupOptions *SQLExecGhostOrphanCleanupBounds `json:"ghostOrphanCleanupOptions,omitempty"`
 }
 
 // SQLExecPlanStep carries one immutable compiled execution step shown to the
@@ -373,7 +379,15 @@ type SQLExecPlanStep struct {
 	LockClause          string            `json:"lockClause,omitempty"`
 	GhostAlterClause    string            `json:"ghostAlterClause,omitempty"`
 	LockSelectSQL       string            `json:"lockSelectSql,omitempty"`
+	CopySQLTemplate     string            `json:"copySqlTemplate,omitempty"`
 	ApplySQLTemplate    string            `json:"applySqlTemplate,omitempty"`
+	ArchiveAction       string            `json:"archiveAction,omitempty"`
+	ArchiveTargetTable  string            `json:"archiveTargetTable,omitempty"`
+	BaseTableName       string            `json:"baseTableName,omitempty"`
+	OrphanSuffix        string            `json:"orphanSuffix,omitempty"`
+	EstimatedRows       uint64            `json:"estimatedRows,omitempty"`
+	SizeBytes           uint64            `json:"sizeBytes,omitempty"`
+	RequiresPreDrain    bool              `json:"requiresPreDrain,omitempty"`
 	RenderedSQL         string            `json:"renderedSql"`
 }
 
@@ -452,27 +466,29 @@ type ChangeSQLExecutionPlanSummary struct {
 
 // ChangeSQLExecutionPlanCreateRequest is the payload for POST /changes/{id}/execution-plans.
 type ChangeSQLExecutionPlanCreateRequest struct {
-	PrecheckID          *uint64                 `json:"precheckId,omitempty"`
-	SQL                 string                  `json:"sql,omitempty"`
-	ExecCredentialID    uint64                  `json:"execCredentialId"`
-	DatabaseName        string                  `json:"databaseName"`
-	SchemaName          string                  `json:"schemaName,omitempty"`
-	ExecutionMode       string                  `json:"executionMode,omitempty"`
-	MaxAffectedRows     *uint32                 `json:"maxAffectedRows,omitempty"`
-	StatementTimeoutSec *uint32                 `json:"statementTimeoutSec,omitempty"`
-	BatchSize           *uint32                 `json:"batchSize,omitempty"`
-	SleepMs             *uint32                 `json:"sleepMs,omitempty"`
-	MaxLagMs            *uint32                 `json:"maxLagMs,omitempty"`
-	LagCheckMode        string                  `json:"lagCheckMode,omitempty"`
-	LagHoldTimeoutSec   *uint32                 `json:"lagHoldTimeoutSec,omitempty"`
-	LockTimeoutSec      *uint32                 `json:"lockTimeoutSec,omitempty"`
-	MaxLockRetries      *uint32                 `json:"maxLockRetries,omitempty"`
-	EnableLocalRollback *bool                   `json:"enableLocalRollback,omitempty"`
-	RollbackTTLHours    *uint32                 `json:"rollbackTtlHours,omitempty"`
-	CutoverRequired     *bool                   `json:"cutoverRequired,omitempty"`
-	AllowOnMaster       *bool                   `json:"allowOnMaster,omitempty"`
-	CriticalLoad        string                  `json:"criticalLoad,omitempty"`
-	PGRepackOptions     *SQLExecPGRepackOptions `json:"pgRepackOptions,omitempty"`
+	PrecheckID                *uint64                           `json:"precheckId,omitempty"`
+	SQL                       string                            `json:"sql,omitempty"`
+	ExecCredentialID          uint64                            `json:"execCredentialId"`
+	DatabaseName              string                            `json:"databaseName"`
+	SchemaName                string                            `json:"schemaName,omitempty"`
+	ExecutionMode             string                            `json:"executionMode,omitempty"`
+	MaxAffectedRows           *uint32                           `json:"maxAffectedRows,omitempty"`
+	StatementTimeoutSec       *uint32                           `json:"statementTimeoutSec,omitempty"`
+	BatchSize                 *uint32                           `json:"batchSize,omitempty"`
+	SleepMs                   *uint32                           `json:"sleepMs,omitempty"`
+	MaxLagMs                  *uint32                           `json:"maxLagMs,omitempty"`
+	LagCheckMode              string                            `json:"lagCheckMode,omitempty"`
+	LagHoldTimeoutSec         *uint32                           `json:"lagHoldTimeoutSec,omitempty"`
+	LockTimeoutSec            *uint32                           `json:"lockTimeoutSec,omitempty"`
+	MaxLockRetries            *uint32                           `json:"maxLockRetries,omitempty"`
+	EnableLocalRollback       *bool                             `json:"enableLocalRollback,omitempty"`
+	RollbackTTLHours          *uint32                           `json:"rollbackTtlHours,omitempty"`
+	CutoverRequired           *bool                             `json:"cutoverRequired,omitempty"`
+	AllowOnMaster             *bool                             `json:"allowOnMaster,omitempty"`
+	CriticalLoad              string                            `json:"criticalLoad,omitempty"`
+	PGRepackOptions           *SQLExecPGRepackOptions           `json:"pgRepackOptions,omitempty"`
+	ArchiveOptions            *SQLExecArchiveOptions            `json:"archiveOptions,omitempty"`
+	GhostOrphanCleanupOptions *SQLExecGhostOrphanCleanupOptions `json:"ghostOrphanCleanupOptions,omitempty"`
 }
 
 // ChangeSQLExecutionPlanListResponse wraps GET /changes/{id}/execution-plans.

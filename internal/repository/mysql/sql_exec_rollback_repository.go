@@ -81,6 +81,23 @@ func (r *SQLExecRepository) BeginRollbackWithAudit(
 	reason, stepUpProofRef string,
 	leaseTTL time.Duration,
 ) (*service.SQLExecRollbackLock, error) {
+	for attempt := 0; attempt < maxClusterScopeLockRetries; attempt++ {
+		res, err := r.beginRollbackWithAuditOnce(ctx, actor, changeID, reason, stepUpProofRef, leaseTTL)
+		if errors.Is(err, errClusterScopeChanged) {
+			continue
+		}
+		return res, err
+	}
+	return nil, service.ErrSQLExecTargetBusy
+}
+
+func (r *SQLExecRepository) beginRollbackWithAuditOnce(
+	ctx context.Context,
+	actor service.AuthenticatedUser,
+	changeID uint64,
+	reason, stepUpProofRef string,
+	leaseTTL time.Duration,
+) (*service.SQLExecRollbackLock, error) {
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return nil, fmt.Errorf("begin rollback lock tx: %w", err)
@@ -93,10 +110,31 @@ func (r *SQLExecRepository) BeginRollbackWithAudit(
 	}
 	dbNowStr := formatMySQLUTC(dbNow)
 
-	// Consistent lock order across all SQL execution TXs:
-	// change_requests FIRST, then change_sql_executions SECOND.
+	// Canonical InnoDB lock order: sql_rollout_runs -> change_requests ->
+	// resources ORDER BY id ASC FOR UPDATE -> db_cluster_maintenance_locks ->
+	// change_sql_executions.
+	if _, _, _, err := lockParentRolloutForChangeTx(ctx, tx, changeID); err != nil {
+		return nil, err
+	}
 	curChange, _, err := lockScopedChangeRequestTx(ctx, tx, changeID)
 	if err != nil {
+		return nil, err
+	}
+	var peekTargetResID uint64
+	if err := tx.QueryRowContext(ctx, `select target_resource_id from change_sql_executions where change_request_id = ?`, curChange.ID).Scan(&peekTargetResID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, service.ErrSQLExecNotFound
+		}
+		return nil, err
+	}
+	clusterScope, err := resolveAndLockClusterScopeTx(ctx, tx, peekTargetResID)
+	if err != nil {
+		if errors.Is(err, errClusterScopeChanged) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("resolve cluster maintenance scope for rollback: %w", err)
+	}
+	if err := checkClusterMaintenanceLockConflictTx(ctx, tx, clusterScope, 0, curChange.ID); err != nil {
 		return nil, err
 	}
 	curExec, err := scanSQLExec(tx.QueryRowContext(ctx, `
@@ -205,6 +243,9 @@ func (r *SQLExecRepository) BeginRollbackWithAudit(
 		}
 		return nil, fmt.Errorf("acquire rollback lock on change_sql_executions: %w", err)
 	}
+	if err := insertClusterMaintenanceLockTx(ctx, tx, clusterScope, curExec.ID, curChange.ID, curExec.TargetResourceID, curExec.ExecutionMode, dbNowStr); err != nil {
+		return nil, err
+	}
 
 	var maxOrd int
 	if err := tx.QueryRowContext(ctx, `select coalesce(max(step_ordinal), 0) from change_sql_execution_steps where execution_id = ?`, curExec.ID).Scan(&maxOrd); err != nil {
@@ -285,6 +326,7 @@ func (r *SQLExecRepository) FinalizeRollbackWithAudit(
 
 	var (
 		curStatus      string
+		curExecMode    string
 		curLease       sql.NullString
 		curEpoch       uint64
 		curLeaseExpRaw sql.NullString
@@ -292,13 +334,13 @@ func (r *SQLExecRepository) FinalizeRollbackWithAudit(
 		targetResID    uint64
 	)
 	if err := tx.QueryRowContext(ctx, `
-		select status, lease_token, attempt_epoch,
+		select status, execution_mode, lease_token, attempt_epoch,
 		       date_format(lease_expires_at, '%Y-%m-%d %H:%i:%s.%f'),
 		       execution_key, target_resource_id
 		from change_sql_executions
 		where id = ? and change_request_id = ?
 		for update
-	`, in.ExecutionID, in.ChangeRequestID).Scan(&curStatus, &curLease, &curEpoch, &curLeaseExpRaw, &execKey, &targetResID); err != nil {
+	`, in.ExecutionID, in.ChangeRequestID).Scan(&curStatus, &curExecMode, &curLease, &curEpoch, &curLeaseExpRaw, &execKey, &targetResID); err != nil {
 		return model.ChangeSQLExecution{}, err
 	}
 	if curStatus != model.SQLExecStatusRunning || !curLease.Valid || curLease.String != in.LeaseToken || curEpoch != in.AttemptEpoch || !curLeaseExpRaw.Valid {
@@ -399,6 +441,16 @@ func (r *SQLExecRepository) FinalizeRollbackWithAudit(
 		return model.ChangeSQLExecution{}, aErr
 	} else if affected != 1 {
 		return model.ChangeSQLExecution{}, service.ErrSQLExecInvalidState
+	}
+
+	if nextExecStatus == model.SQLExecStatusUnknown {
+		if err := markClusterMaintenanceLockUnknownTx(ctx, tx, in.ExecutionID, in.ChangeRequestID, targetResID, curExecMode, dbNowStr); err != nil {
+			return model.ChangeSQLExecution{}, err
+		}
+	} else {
+		if err := releaseClusterMaintenanceLockTx(ctx, tx, in.ExecutionID); err != nil {
+			return model.ChangeSQLExecution{}, err
+		}
 	}
 
 	switch in.Outcome {

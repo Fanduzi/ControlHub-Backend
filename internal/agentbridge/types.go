@@ -13,9 +13,9 @@ import (
 
 const (
 	ProtocolVersion        = "controlhub.agent-bridge/v1"
-	BridgeVersion          = "v1.23.0"
+	BridgeVersion          = "v1.24.0"
 	ContextSchemaV1        = "controlhub.agent-context/v1"
-	ControlHubMCPToolCount = 41
+	ControlHubMCPToolCount = 42
 
 	DefaultListenAddr         = "127.0.0.1:4318"
 	DefaultPairingTTL         = 10 * time.Minute
@@ -147,7 +147,7 @@ func MCPToolsForAction(action Action) []string {
 			"list_resources", "get_resource_profile", "traverse_topology", "list_targets",
 			"describe_table", "explain_query", "get_pg_lock_evidence", "get_service_investigation",
 			"get_deployment_investigation", "get_db_workload_attribution", "get_db_health_profile",
-			"get_table_lifecycle_timeline", "list_investigations", "get_investigation", "save_investigation_draft",
+			"get_db_maintenance_status", "get_table_lifecycle_timeline", "list_investigations", "get_investigation", "save_investigation_draft",
 		}
 	case ActionTopologyQA:
 		return []string{
@@ -158,7 +158,7 @@ func MCPToolsForAction(action Action) []string {
 		return []string{
 			"list_resources", "get_resource_profile", "traverse_topology", "get_blast_radius",
 			"list_incidents", "get_incident", "get_incident_forensics", "get_db_workload_attribution",
-			"get_db_health_profile", "get_table_lifecycle_timeline", "list_changes", "get_change", "run_change_preflight",
+			"get_db_health_profile", "get_db_maintenance_status", "get_table_lifecycle_timeline", "list_changes", "get_change", "run_change_preflight",
 			"list_governance_windows", "list_runbooks", "get_runbook", "dry_run_runbook",
 			"get_sre_metrics", "list_service_slos", "list_discovery_runs",
 			"get_service_investigation", "get_deployment_investigation",
@@ -166,7 +166,7 @@ func MCPToolsForAction(action Action) []string {
 			"get_postmortem_draft", "save_postmortem_draft",
 		}
 	case ActionConsoleAssistant:
-		// nil leaves --allowed-tools unset so controlhub-mcp exposes all 41 governed
+		// nil leaves --allowed-tools unset so controlhub-mcp exposes all 42 governed
 		// read-only and draft tools (strictly enforced server-side by personal token scopes).
 		return nil
 	default:

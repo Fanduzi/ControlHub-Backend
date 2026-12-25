@@ -72,9 +72,12 @@ func TestSweepExpiredRunningExecutions_DistinguishesRollbackVsForwardUnknown(t *
 		AddRow(11, 101, 2, "EX-000011", 6, 1, "postgresql", "running", "dml_batched", nil, 1)
 	mock.ExpectQuery(`select id, change_request_id.*binlogviz_flashback_apply.*pg_local_rollback`).WillReturnRows(rows)
 	mock.ExpectExec(`update change_sql_executions.*binlogviz_flashback_plan`).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(`select date_format\(utc_timestamp\(6\)`).
+		WillReturnRows(sqlmock.NewRows([]string{"now"}).AddRow("2026-12-25 10:00:00.000000"))
 
 	for range 2 {
 		mock.ExpectExec(`update change_sql_executions\s+set status = 'unknown'`).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec(`UPDATE db_cluster_maintenance_locks\s+SET lock_state = 'unknown_held'`).WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectExec(`update change_sql_execution_steps\s+set status = 'unknown'`).WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectExec(`insert into audit_events`).WillReturnResult(sqlmock.NewResult(1, 1))
 	}

@@ -131,7 +131,7 @@ func (r *DBDDLRunnerRepository) CompleteRunnerJobWithAudit(
 		resp, err = completeFlashbackPlanTx(ctx, tx, dbNowStr, curChange, execID, execKey, curStatus, initiatedBy, targetResID, runnerID, &ctrlParams, existingCoords, hasExistingCoords, req)
 		resp.Duration = -1
 	case model.DDLRunnerJobKindFlashbackApply:
-		resp, err = completeFlashbackApplyTx(ctx, tx, dbNow, dbNowStr, rolloutRunID, curChange, execID, execKey, curStatus, initiatedBy, targetResID, runnerID, &ctrlParams, req, r.notifyRolloutOutcome)
+		resp, err = completeFlashbackApplyTx(ctx, tx, dbNow, dbNowStr, rolloutRunID, curChange, execID, execKey, curStatus, curExecMode, initiatedBy, targetResID, runnerID, &ctrlParams, req, r.notifyRolloutOutcome)
 	default:
 		resp, err = completeExternalDDLRunnerTx(ctx, tx, dbNow, dbNowStr, rolloutRunID, curChange, execID, execKey, curStatus, curEngine, curExecMode, initiatedBy, targetResID, runnerID, existingCoords, hasExistingCoords, req, r.notifyRolloutOutcome)
 		resp.Duration = runnerDur
@@ -264,7 +264,7 @@ func completeFlashbackApplyTx(
 	rolloutRunID uint64,
 	curChange model.ChangeRequest,
 	execID uint64,
-	execKey, curStatus string,
+	execKey, curStatus, curExecMode string,
 	initiatedBy, targetResID, runnerID uint64,
 	ctrlParams *model.SQLExecControlParams,
 	req model.DDLRunnerCompleteRequest,
@@ -368,6 +368,15 @@ func completeFlashbackApplyTx(
 	}
 	if n, aErr := finRes.RowsAffected(); aErr != nil || n != 1 {
 		return model.DDLRunnerCompleteResponse{}, service.ErrSQLExecInvalidState
+	}
+	if nextExecStatus == model.SQLExecStatusUnknown {
+		if err := markClusterMaintenanceLockUnknownTx(ctx, tx, execID, curChange.ID, targetResID, curExecMode, dbNowStr); err != nil {
+			return model.DDLRunnerCompleteResponse{}, err
+		}
+	} else {
+		if err := releaseClusterMaintenanceLockTx(ctx, tx, execID); err != nil {
+			return model.DDLRunnerCompleteResponse{}, err
+		}
 	}
 
 	if stepOrd > 0 {
@@ -621,6 +630,9 @@ func completeExternalDDLRunnerTx(
 	}
 
 	if outcome == model.SQLExecStatusUnknown {
+		if err := markClusterMaintenanceLockUnknownTx(ctx, tx, execID, curChange.ID, targetResID, curExecMode, dbNowStr); err != nil {
+			return model.DDLRunnerCompleteResponse{}, err
+		}
 		changes := []model.AuditChange{
 			{Field: "change.id", Operation: model.AuditChangeUpdate, After: curChange.ID},
 			{Field: "execution.id", Operation: model.AuditChangeUpdate, After: execID},
@@ -644,6 +656,9 @@ func completeExternalDDLRunnerTx(
 		return model.DDLRunnerCompleteResponse{ExecutionID: execID, Status: model.SQLExecStatusUnknown}, nil
 	}
 
+	if err := releaseClusterMaintenanceLockTx(ctx, tx, execID); err != nil {
+		return model.DDLRunnerCompleteResponse{}, err
+	}
 	parentOutcome := model.ChangeStatusCompleted
 	toolLabel := "gh-ost online DDL"
 	toolShort := "gh-ost"

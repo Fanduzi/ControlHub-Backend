@@ -947,7 +947,7 @@ func TestServerHealthRescanSessionOptionsAndPersistentPairingHTTP(t *testing.T) 
 		t.Fatal(err)
 	}
 	hResp.Body.Close()
-	if !health.OK || health.BridgeVersion != "v1.23.0" || !health.PersistentPairing || len(health.Adapters) != 1 || health.Adapters[0].Available {
+	if !health.OK || health.BridgeVersion != "v1.24.0" || !health.PersistentPairing || len(health.Adapters) != 1 || health.Adapters[0].Available {
 		t.Fatalf("unexpected /v1/health response: %+v", health)
 	}
 
@@ -1380,7 +1380,7 @@ func TestServerDiagnosticLoggingRedactsSecretsPromptsAndCoversLifecycle(t *testi
 	for _, want := range []string{
 		"session start failed: adapter=unknown action=console_assistant code=bad_request reason=invalid_request",
 		"mcp configure rejected: code=bad_request reason=invalid_mcp_url",
-		"mcp configured: tools=41",
+		"mcp configured: tools=42",
 		"session start failed: session=",
 		"adapter=pi action=console_assistant mcp=true code=internal_error reason=runtime_rejected",
 		"turn start failed: session=",
