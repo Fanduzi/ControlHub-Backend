@@ -522,7 +522,7 @@ func TestRunMCPEnvFileStartupLoadingAndProcessEnvPrecedence(t *testing.T) {
 	}
 	_ = json.NewDecoder(pairResp.Body).Decode(&paired)
 	pairResp.Body.Close()
-	if !paired.Capabilities.MCPConfigured || paired.Capabilities.MCPToolCount != 40 || !paired.Capabilities.MCPBinaryAvailable {
+	if !paired.Capabilities.MCPConfigured || paired.Capabilities.MCPToolCount != 41 || !paired.Capabilities.MCPBinaryAvailable {
 		cancel()
 		t.Fatalf("unexpected capabilities from --mcp-env-file: %+v", paired.Capabilities)
 	}

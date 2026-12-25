@@ -440,7 +440,7 @@ func loadLatestChangeSQLExecutionPlanSummary(ctx context.Context, q sqlQuerier, 
 	)
 	err := q.QueryRowContext(ctx, `
 		select id, precheck_id, plan_sha256, execution_mode, database_name, schema_name,
-		       target_environment_tier, rendered_steps_json, external_audit_json,
+		       target_environment_tier, created_by_user_id, rendered_steps_json, external_audit_json,
 		       date_format(created_at, '%Y-%m-%d %H:%i:%s.%f')
 		from change_sql_execution_plans
 		where change_request_id = ?
@@ -448,7 +448,7 @@ func loadLatestChangeSQLExecutionPlanSummary(ctx context.Context, q sqlQuerier, 
 		limit 1
 	`, changeID).Scan(
 		&sum.ID, &sum.PrecheckID, &sum.PlanSHA256, &sum.ExecutionMode,
-		&sum.DatabaseName, &sum.SchemaName, &sum.TargetEnvironmentTier, &stepsRaw, &extRaw, &createdRaw,
+		&sum.DatabaseName, &sum.SchemaName, &sum.TargetEnvironmentTier, &sum.CreatedByUserID, &stepsRaw, &extRaw, &createdRaw,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

@@ -47,11 +47,13 @@ var (
 	}
 	approveDataExportAllowedFields = map[string][]string{
 		"expectedSpecSha256": nil,
+		"expectedStageOrder": nil,
 		"note":               nil,
 		"totpCode":           nil,
 	}
 	decisionDataExportAllowedFields = map[string][]string{
-		"note": nil,
+		"expectedStageOrder": nil,
+		"note":               nil,
 	}
 )
 
@@ -67,11 +69,8 @@ func registerDataExportRoutes(router *chi.Mux, deps Dependencies, emitter servic
 		r.With(requireNonViewerActor(emitter)).Post("/data-exports/{id}/cancel", handleCancelDataExport(deps.DataExportService))
 		r.With(requireNonViewerActor(emitter)).Post("/data-exports/{id}/revoke", handleRevokeDataExport(deps.DataExportService))
 		r.With(requireNonViewerActor(emitter)).Get("/data-exports/{id}/download", handleDownloadDataExport(deps.DataExportService))
-		r.Group(func(r chi.Router) {
-			r.Use(requireAdminActor(emitter))
-			r.Post("/data-exports/{id}/approve", handleApproveDataExport(deps.DataExportService))
-			r.Post("/data-exports/{id}/reject", handleRejectDataExport(deps.DataExportService))
-		})
+		r.With(requireNonViewerActor(emitter)).Post("/data-exports/{id}/approve", handleApproveDataExport(deps.DataExportService))
+		r.With(requireNonViewerActor(emitter)).Post("/data-exports/{id}/reject", handleRejectDataExport(deps.DataExportService))
 	})
 }
 
@@ -170,6 +169,7 @@ func handleApproveDataExport(svc dataExportAPI) http.HandlerFunc {
 		var req model.DataExportApproveRequest
 		if err := decodeStrictDataExportBody(r, dataExportDecisionMaxBodyBytes, false, approveDataExportAllowedFields, &req,
 			nullScalarField{"expectedSpecSha256", "string"},
+			nullScalarField{"expectedStageOrder", "integer"},
 			nullScalarField{"note", "string"},
 			nullScalarField{"totpCode", "string"},
 		); err != nil {
@@ -200,6 +200,7 @@ func handleRejectDataExport(svc dataExportAPI) http.HandlerFunc {
 		}
 		var req model.DataExportDecisionRequest
 		if err := decodeStrictDataExportBody(r, dataExportDecisionMaxBodyBytes, true, decisionDataExportAllowedFields, &req,
+			nullScalarField{"expectedStageOrder", "integer"},
 			nullScalarField{"note", "string"},
 		); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
@@ -440,6 +441,8 @@ func writeDataExportError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusNotFound, "data_export_not_found", err.Error())
 	case errors.Is(err, service.ErrDataExportConflict):
 		writeJSONError(w, http.StatusConflict, "data_export_conflict", err.Error())
+	case errors.Is(err, service.ErrChangeSpecChanged):
+		writeJSONError(w, http.StatusConflict, "change_spec_changed", err.Error())
 	case errors.Is(err, service.ErrDataExportTooLarge):
 		writeJSONError(w, http.StatusRequestEntityTooLarge, "data_export_too_large", err.Error())
 	case errors.Is(err, service.ErrQueryTimeout):

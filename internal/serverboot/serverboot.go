@@ -85,8 +85,12 @@ type Parts struct {
 	SQLExecService *service.SQLExecService
 	// DBDDLRunnerService exposes the concrete pull-mode DDL runner management & protocol service.
 	DBDDLRunnerService *service.DBDDLRunnerService
+	// ScheduledChangeExecWorker runs the HA scheduled maintenance-window auto-execution
+	// dispatcher. Closed STRICTLY FIRST before SQLExecWorker, OutboxWorker,
+	// WebhookDispatcher, and ControlPlaneStore.
+	ScheduledChangeExecWorker *service.ScheduledChangeExecWorker
 	// SQLExecWorker runs the background HA managed SQL change execution loop.
-	// Closed STRICTLY FIRST before ActiveQueryRegistry, OutboxWorker,
+	// Closed STRICTLY BEFORE ActiveQueryRegistry, OutboxWorker,
 	// WebhookDispatcher, AuditGroupCommitter, ControlPlaneStore, TargetPools,
 	// and VaultKeyring.
 	SQLExecWorker *service.SQLExecWorker
@@ -103,6 +107,9 @@ type Parts struct {
 
 // Close releases process-level resources owned by the assembled services.
 func (p Parts) Close() {
+	if p.ScheduledChangeExecWorker != nil {
+		_ = p.ScheduledChangeExecWorker.Close()
+	}
 	if p.SQLExecWorker != nil {
 		_ = p.SQLExecWorker.Close()
 	}
@@ -585,6 +592,8 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			ProbeConfigService:             ops.probeConfigSvc,
 			GovernanceWindowService:        ops.govWindowSvc,
 			ChangeRequestService:           ops.changeReqSvc,
+			ChangePreflightService:         ops.changePreflightSvc,
+			ApprovalWorkflowService:        ops.approvalWorkflowSvc,
 			RunbookTargetService:           ops.runbookTargetSvc,
 			RunbookService:                 ops.runbookSvc,
 			RunbookExecutionService:        ops.runbookExecSvc,
@@ -656,28 +665,29 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 				Clock: time.Now,
 			},
 		}, Parts{
-			MachinePrincipals:        machinePrincipalSvc,
-			QueryExecutionService:    queryExecutionSvc,
-			QueryTargetService:       queryTargetSvc,
-			QueryExecutions:          queryExecutionRepo,
-			TargetPools:              targetPools,
-			ControlPlaneStore:        cpStore,
-			AuditGroupCommitter:      auditCommitter,
-			BuiltinScheduler:         ops.builtinScheduler,
-			EscalationTicker:         ops.escalationTicker,
-			OutboxWorker:             ops.outboxWorker,
-			WebhookDispatcher:        webhookDispatcher,
-			ActiveQueryRegistry:      queryExecutionSvc.ActiveQueryRegistry(),
-			LoginRateLimiter:         loginRateLimiter,
-			UserMFAService:           userMFASvc,
-			DBDiagnosticsService:     dbDiagnosticsSvc,
-			IncidentForensicsService: ops.incidentForensicsSvc,
-			SQLExecService:           sqlExec.execSvc,
-			DBDDLRunnerService:       sqlExec.runnerSvc,
-			SQLExecWorker:            sqlExec.worker,
-			DataExportWorker:         dataExportWorker,
-			CHPreview:                preview,
-			VaultKeyring:             credKeyring,
+			MachinePrincipals:         machinePrincipalSvc,
+			QueryExecutionService:     queryExecutionSvc,
+			QueryTargetService:        queryTargetSvc,
+			QueryExecutions:           queryExecutionRepo,
+			TargetPools:               targetPools,
+			ControlPlaneStore:         cpStore,
+			AuditGroupCommitter:       auditCommitter,
+			BuiltinScheduler:          ops.builtinScheduler,
+			EscalationTicker:          ops.escalationTicker,
+			OutboxWorker:              ops.outboxWorker,
+			WebhookDispatcher:         webhookDispatcher,
+			ActiveQueryRegistry:       queryExecutionSvc.ActiveQueryRegistry(),
+			LoginRateLimiter:          loginRateLimiter,
+			UserMFAService:            userMFASvc,
+			DBDiagnosticsService:      dbDiagnosticsSvc,
+			IncidentForensicsService:  ops.incidentForensicsSvc,
+			SQLExecService:            sqlExec.execSvc,
+			DBDDLRunnerService:        sqlExec.runnerSvc,
+			ScheduledChangeExecWorker: sqlExec.scheduledWorker,
+			SQLExecWorker:             sqlExec.worker,
+			DataExportWorker:          dataExportWorker,
+			CHPreview:                 preview,
+			VaultKeyring:              credKeyring,
 		}
 }
 

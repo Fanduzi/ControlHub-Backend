@@ -344,6 +344,11 @@ func (r *SQLExecRepository) AdmitExecutionWithAudit(
 		    freeze_override_by_user_id = ?,
 		    freeze_override_reason = ?,
 		    freeze_override_at = ?,
+		    schedule_status_reason = case when schedule_status in ('armed','held_freeze','held_lag','held_busy') then 'superseded_by_manual_admit' else schedule_status_reason end,
+		    scheduled_step_up_proof_ref = case when schedule_status in ('armed','held_freeze','held_lag','held_busy') then NULL else scheduled_step_up_proof_ref end,
+		    schedule_status = case when schedule_status in ('armed','held_freeze','held_lag','held_busy') then 'cancelled' else schedule_status end,
+		    scheduled_lease_token = NULL,
+		    scheduled_lease_expires_at = NULL,
 		    started_at = ?,
 		    version = ?,
 		    updated_at = ?

@@ -30,6 +30,7 @@ const (
 	WebhookEventChangeStarted               = "change.started"
 	WebhookEventChangeCompleted             = "change.completed"
 	WebhookEventChangeFreezeOverride        = "change.freeze_override"
+	WebhookEventChangeScheduleHeld          = "change.schedule_held"
 	WebhookEventRunbookApprovalRequested    = "runbook.approval_requested"
 	WebhookEventRunbookExecuted             = "runbook.executed"
 	WebhookEventGovernanceWindowCreated     = "governance_window.created"
@@ -69,6 +70,7 @@ func SupportedGovernanceWebhookEvents() []string {
 		WebhookEventChangeStarted,
 		WebhookEventChangeCompleted,
 		WebhookEventChangeFreezeOverride,
+		WebhookEventChangeScheduleHeld,
 		WebhookEventRunbookApprovalRequested,
 		WebhookEventRunbookExecuted,
 		WebhookEventGovernanceWindowCreated,
@@ -108,6 +110,7 @@ func IsSupportedGovernanceWebhookEvent(eventType string) bool {
 		WebhookEventChangeStarted,
 		WebhookEventChangeCompleted,
 		WebhookEventChangeFreezeOverride,
+		WebhookEventChangeScheduleHeld,
 		WebhookEventRunbookApprovalRequested,
 		WebhookEventRunbookExecuted,
 		WebhookEventGovernanceWindowCreated,

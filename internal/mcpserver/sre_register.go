@@ -116,6 +116,15 @@ func registerSRETools(s *mcp.Server, c *client, allowed map[string]struct{}) {
 	}, c.getChange)
 
 	addFilteredRawJSONTool(s, c, allowed, &mcp.Tool{
+		Name:        "run_change_preflight",
+		Description: "Run the strictly read-only 3-second 8-check pre-flight safety evaluation for one scoped change request (SQL static audit, read-only impact, governance windows, active incidents, runtime health, cluster conflicts, table write peak, and blast radius) with zero DB writes and redacted out-of-scope signals. Requires ops:read scope.",
+		Annotations: readOnly,
+		InputSchema: objectSchema(map[string]any{
+			"changeId": positiveUint64Prop("Positive change request ID to evaluate"),
+		}, "changeId"),
+	}, c.runChangePreflight)
+
+	addFilteredRawJSONTool(s, c, allowed, &mcp.Tool{
 		Name:        "list_governance_windows",
 		Description: "List scoped maintenance windows and change freeze windows. Requires ops:read scope.",
 		Annotations: readOnly,

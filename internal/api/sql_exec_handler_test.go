@@ -50,6 +50,12 @@ func (e *errSQLExecAPI) GetExecution(context.Context, uint64) (model.ChangeSQLEx
 func (e *errSQLExecAPI) AdmitExecution(context.Context, service.AuthenticatedUser, uint64, model.ChangeSQLExecutionAdmitRequest) (model.ChangeSQLExecution, error) {
 	return model.ChangeSQLExecution{}, e.err
 }
+func (e *errSQLExecAPI) ScheduleExecution(context.Context, service.AuthenticatedUser, uint64, model.ChangeSQLExecutionScheduleRequest) (model.ChangeRequest, error) {
+	return model.ChangeRequest{}, e.err
+}
+func (e *errSQLExecAPI) CancelScheduledExecution(context.Context, service.AuthenticatedUser, uint64, model.ChangeSQLExecutionScheduleCancelRequest) (model.ChangeRequest, error) {
+	return model.ChangeRequest{}, e.err
+}
 func (e *errSQLExecAPI) ReconcileExecution(context.Context, service.AuthenticatedUser, uint64, model.ChangeSQLExecutionReconcileRequest) (model.ChangeSQLExecution, error) {
 	return model.ChangeSQLExecution{}, e.err
 }

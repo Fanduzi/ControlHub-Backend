@@ -55,6 +55,41 @@ func TestFormatInteractiveCards_NonProdEligibleVsProductionInformational(t *test
 		}
 	}
 
+	// v1.23.0 multi-stage card carries stepOrder, entityVersion, and stage highlight (WeCom 6-part key).
+	multiStageChange := model.GovernanceWebhookEvent{
+		EventType:  model.WebhookEventChangeSubmitted,
+		OccurredAt: now,
+		Summary: map[string]any{
+			"entityType":         model.IMCallbackEntityChangeRequest,
+			"entityId":           uint64(42),
+			"entityKey":          "CHG-000042",
+			"entityVersion":      uint64(3),
+			"stepOrder":          2,
+			"stageLabel":         "DBA Sign-Off",
+			"totalStages":        2,
+			"title":              "Staging Config Rollout",
+			"status":             model.ChangeStatusPendingApproval,
+			"riskLevel":          model.ChangeRiskLow,
+			"environmentTier":    model.EnvironmentTierStaging,
+			"imApprovalEligible": true,
+			"consolePath":        "/changes/42",
+		},
+	}
+	wecomRaw, err := FormatPayload(model.WebhookPayloadFormatWeCom, "dlv_stage_2", multiStageChange)
+	if err != nil {
+		t.Fatalf("FormatPayload(wecom multi-stage): %v", err)
+	}
+	if !strings.Contains(string(wecomRaw), "ch:change_request:42:3:2:approve") || !strings.Contains(string(wecomRaw), "Stage 2/2 - DBA Sign-Off") {
+		t.Fatalf("wecom multi-stage card missing 6-part key or stage highlight: %s", string(wecomRaw))
+	}
+	slackRaw, err := FormatPayload(model.WebhookPayloadFormatSlack, "dlv_stage_2", multiStageChange)
+	if err != nil {
+		t.Fatalf("FormatPayload(slack multi-stage): %v", err)
+	}
+	if !strings.Contains(string(slackRaw), `\"stepOrder\":2`) || !strings.Contains(string(slackRaw), "Stage 2/2 - DBA Sign-Off") {
+		t.Fatalf("slack multi-stage card missing stepOrder or stage highlight: %s", string(slackRaw))
+	}
+
 	// Production, global (empty tier), high-risk, and even spoofed imApprovalEligible=true on production
 	// MUST NEVER render Approve/Reject interactive buttons (ADR-7 / [W2-P0-4]).
 	ineligibleCases := []struct {

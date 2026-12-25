@@ -46,6 +46,48 @@ const (
 	ChangeStatusCancelled       = "cancelled"
 )
 
+// Closed change_requests.schedule_status values for scheduled maintenance execution.
+const (
+	ChangeScheduleStatusNone       = "none"
+	ChangeScheduleStatusArmed      = "armed"
+	ChangeScheduleStatusHeldFreeze = "held_freeze"
+	ChangeScheduleStatusHeldLag    = "held_lag"
+	ChangeScheduleStatusHeldBusy   = "held_busy"
+	ChangeScheduleStatusDispatched = "dispatched"
+	ChangeScheduleStatusCancelled  = "cancelled"
+)
+
+const (
+	MaxChangeScheduleLeadTime = 30 * 24 * time.Hour
+)
+
+// ChangeScheduledExecutionSummary is the non-secret scheduled execution state
+// embedded on ChangeRequest when a schedule has been configured.
+type ChangeScheduledExecutionSummary struct {
+	Status                 string     `json:"status"`
+	ScheduledExecuteAt     *time.Time `json:"scheduledExecuteAt"`
+	ScheduledWindowID      *uint64    `json:"scheduledWindowId"`
+	ScheduledWindowName    *string    `json:"scheduledWindowName,omitempty"`
+	StatusReason           *string    `json:"statusReason"`
+	ScheduledByUserID      *uint64    `json:"scheduledByUserId"`
+	ScheduledByDisplayName *string    `json:"scheduledByDisplayName,omitempty"`
+	ExpectedPlanSHA256     *string    `json:"expectedPlanSha256,omitempty"`
+}
+
+// ChangeSQLExecutionScheduleRequest is the payload for POST /changes/{id}/execution/schedule.
+type ChangeSQLExecutionScheduleRequest struct {
+	ScheduledExecuteAt time.Time `json:"scheduledExecuteAt"`
+	ScheduledWindowID  *uint64   `json:"scheduledWindowId,omitempty"`
+	ExpectedPlanSHA256 string    `json:"expectedPlanSha256"`
+	TOTPCode           string    `json:"totpCode,omitempty"`
+}
+
+// ChangeSQLExecutionScheduleCancelRequest is the optional payload for
+// POST /changes/{id}/execution/schedule/cancel.
+type ChangeSQLExecutionScheduleCancelRequest struct {
+	Reason string `json:"reason,omitempty"`
+}
+
 const (
 	DefaultChangeApprovalTTL     = 24 * time.Hour
 	MaxChangeApprovalTTL         = 7 * 24 * time.Hour
@@ -184,57 +226,59 @@ func ComputeChangeSpecSHA256(in ChangeSpecHashInput) [32]byte {
 
 // ChangeRequest is the API representation of one governed operational change.
 type ChangeRequest struct {
-	ID                         uint64                         `json:"id"`
-	ChangeKey                  string                         `json:"changeKey"`
-	Title                      string                         `json:"title"`
-	Description                string                         `json:"description"`
-	ChangeType                 string                         `json:"changeType"`
-	ExecutionKind              string                         `json:"executionKind,omitempty"`
-	RiskLevel                  string                         `json:"riskLevel"`
-	Status                     string                         `json:"status"`
-	ResourceID                 *uint64                        `json:"resourceId"`
-	ScopeEnvironmentID         *uint64                        `json:"scopeEnvironmentId"`
-	ScopeOwnerID               *uint64                        `json:"scopeOwnerId"`
-	OwningTeamID               *uint64                        `json:"owningTeamId"`
-	PlannedStartAt             *time.Time                     `json:"plannedStartAt"`
-	PlannedEndAt               *time.Time                     `json:"plannedEndAt"`
-	RollbackPlan               *string                        `json:"rollbackPlan"`
-	SpecSHA256                 string                         `json:"specSha256"`
-	ApprovedSQLPrecheckID      *uint64                        `json:"approvedSqlPrecheckId,omitempty"`
-	ApprovedSQLExecutionPlanID *uint64                        `json:"approvedSqlExecutionPlanId,omitempty"`
-	LatestSQLPrecheck          *ChangeSQLPrecheckSummary      `json:"latestSqlPrecheck,omitempty"`
-	LatestSQLExecutionPlan     *ChangeSQLExecutionPlanSummary `json:"latestSqlExecutionPlan,omitempty"`
-	RequesterUserID            uint64                         `json:"requesterUserId"`
-	ActorMachinePrincipalID    *uint64                        `json:"actorMachinePrincipalId,omitempty"`
-	ApprovedByUserID           *uint64                        `json:"approvedByUserId"`
-	ApprovedAt                 *time.Time                     `json:"approvedAt"`
-	ApprovalExpiresAt          *time.Time                     `json:"approvalExpiresAt"`
-	RejectedByUserID           *uint64                        `json:"rejectedByUserId"`
-	RejectionReason            *string                        `json:"rejectionReason"`
-	FreezeOverride             bool                           `json:"freezeOverride"`
-	FreezeOverrideWindowID     *uint64                        `json:"freezeOverrideWindowId"`
-	FreezeOverrideByUserID     *uint64                        `json:"freezeOverrideByUserId"`
-	FreezeOverrideReason       *string                        `json:"freezeOverrideReason"`
-	FreezeOverrideAt           *time.Time                     `json:"freezeOverrideAt"`
-	LinkedIncidentID           *uint64                        `json:"linkedIncidentId"`
-	StartedAt                  *time.Time                     `json:"startedAt"`
-	CompletedAt                *time.Time                     `json:"completedAt"`
-	OutcomeSummary             *string                        `json:"outcomeSummary"`
-	Version                    uint64                         `json:"version"`
-	CreatedAt                  time.Time                      `json:"createdAt"`
-	UpdatedAt                  time.Time                      `json:"updatedAt"`
-	EnvironmentName            *string                        `json:"environmentName,omitempty"`
-	EnvironmentTier            *string                        `json:"environmentTier,omitempty"`
-	OwningTeamSlug             *string                        `json:"owningTeamSlug,omitempty"`
-	OwningTeamName             *string                        `json:"owningTeamName,omitempty"`
-	RequesterEmail             *string                        `json:"requesterEmail,omitempty"`
-	RequesterDisplayName       *string                        `json:"requesterDisplayName,omitempty"`
-	ApproverEmail              *string                        `json:"approverEmail,omitempty"`
-	ApproverDisplayName        *string                        `json:"approverDisplayName,omitempty"`
-	RejectedByEmail            *string                        `json:"rejectedByEmail,omitempty"`
-	RejectedByDisplayName      *string                        `json:"rejectedByDisplayName,omitempty"`
-	ResourceName               *string                        `json:"resourceName,omitempty"`
-	ResourceDisplayName        *string                        `json:"resourceDisplayName,omitempty"`
+	ID                         uint64                           `json:"id"`
+	ChangeKey                  string                           `json:"changeKey"`
+	Title                      string                           `json:"title"`
+	Description                string                           `json:"description"`
+	ChangeType                 string                           `json:"changeType"`
+	ExecutionKind              string                           `json:"executionKind,omitempty"`
+	RiskLevel                  string                           `json:"riskLevel"`
+	Status                     string                           `json:"status"`
+	ResourceID                 *uint64                          `json:"resourceId"`
+	ScopeEnvironmentID         *uint64                          `json:"scopeEnvironmentId"`
+	ScopeOwnerID               *uint64                          `json:"scopeOwnerId"`
+	OwningTeamID               *uint64                          `json:"owningTeamId"`
+	PlannedStartAt             *time.Time                       `json:"plannedStartAt"`
+	PlannedEndAt               *time.Time                       `json:"plannedEndAt"`
+	RollbackPlan               *string                          `json:"rollbackPlan"`
+	SpecSHA256                 string                           `json:"specSha256"`
+	ApprovedSQLPrecheckID      *uint64                          `json:"approvedSqlPrecheckId,omitempty"`
+	ApprovedSQLExecutionPlanID *uint64                          `json:"approvedSqlExecutionPlanId,omitempty"`
+	LatestSQLPrecheck          *ChangeSQLPrecheckSummary        `json:"latestSqlPrecheck,omitempty"`
+	LatestSQLExecutionPlan     *ChangeSQLExecutionPlanSummary   `json:"latestSqlExecutionPlan,omitempty"`
+	RequesterUserID            uint64                           `json:"requesterUserId"`
+	ActorMachinePrincipalID    *uint64                          `json:"actorMachinePrincipalId,omitempty"`
+	ApprovedByUserID           *uint64                          `json:"approvedByUserId"`
+	ApprovedAt                 *time.Time                       `json:"approvedAt"`
+	ApprovalExpiresAt          *time.Time                       `json:"approvalExpiresAt"`
+	RejectedByUserID           *uint64                          `json:"rejectedByUserId"`
+	RejectionReason            *string                          `json:"rejectionReason"`
+	FreezeOverride             bool                             `json:"freezeOverride"`
+	FreezeOverrideWindowID     *uint64                          `json:"freezeOverrideWindowId"`
+	FreezeOverrideByUserID     *uint64                          `json:"freezeOverrideByUserId"`
+	FreezeOverrideReason       *string                          `json:"freezeOverrideReason"`
+	FreezeOverrideAt           *time.Time                       `json:"freezeOverrideAt"`
+	LinkedIncidentID           *uint64                          `json:"linkedIncidentId"`
+	StartedAt                  *time.Time                       `json:"startedAt"`
+	CompletedAt                *time.Time                       `json:"completedAt"`
+	OutcomeSummary             *string                          `json:"outcomeSummary"`
+	Version                    uint64                           `json:"version"`
+	CreatedAt                  time.Time                        `json:"createdAt"`
+	UpdatedAt                  time.Time                        `json:"updatedAt"`
+	EnvironmentName            *string                          `json:"environmentName,omitempty"`
+	EnvironmentTier            *string                          `json:"environmentTier,omitempty"`
+	OwningTeamSlug             *string                          `json:"owningTeamSlug,omitempty"`
+	OwningTeamName             *string                          `json:"owningTeamName,omitempty"`
+	RequesterEmail             *string                          `json:"requesterEmail,omitempty"`
+	RequesterDisplayName       *string                          `json:"requesterDisplayName,omitempty"`
+	ApproverEmail              *string                          `json:"approverEmail,omitempty"`
+	ApproverDisplayName        *string                          `json:"approverDisplayName,omitempty"`
+	RejectedByEmail            *string                          `json:"rejectedByEmail,omitempty"`
+	RejectedByDisplayName      *string                          `json:"rejectedByDisplayName,omitempty"`
+	ResourceName               *string                          `json:"resourceName,omitempty"`
+	ResourceDisplayName        *string                          `json:"resourceDisplayName,omitempty"`
+	ApprovalWorkflow           *ApprovalWorkflowProgress        `json:"approvalWorkflow,omitempty"`
+	ScheduledExecution         *ChangeScheduledExecutionSummary `json:"scheduledExecution,omitempty"`
 }
 
 // Scope returns the change request's ScopeTuple for freeze matching.
@@ -306,11 +350,13 @@ type ChangeRequestApproveRequest struct {
 	CriticalPrecheckID     *uint64 `json:"criticalPrecheckId,omitempty"`
 	ExpectedPrecheckID     *uint64 `json:"expectedPrecheckId,omitempty"`
 	ExpectedPlanSHA256     string  `json:"expectedPlanSha256,omitempty"`
+	ExpectedStageOrder     *int    `json:"expectedStageOrder,omitempty"`
 }
 
 // ChangeRequestRejectRequest is the payload for POST /changes/{id}/reject.
 type ChangeRequestRejectRequest struct {
-	Reason string `json:"reason,omitempty"`
+	Reason             string `json:"reason,omitempty"`
+	ExpectedStageOrder *int   `json:"expectedStageOrder,omitempty"`
 }
 
 // ChangeRequestStartRequest is the optional payload for POST /changes/{id}/start.

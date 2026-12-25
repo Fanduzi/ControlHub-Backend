@@ -78,6 +78,7 @@ type IMApprovalAuditContext struct {
 	Provider           string
 	CallbackConfigID   uint64
 	ExternalUserIDHash string
+	StepOrder          int
 }
 
 // IMApprovalRepository performs transactional non-production approval/rejection
@@ -596,12 +597,17 @@ func (s *IMCallbackService) ProcessCallback(
 
 	scopedCtx := model.WithAccessScope(ctx, actor.AccessScope)
 	scopedCtx = WithActorMFAState(scopedCtx, actor.MFAEnrolled, actor.SecurityPolicy.RequireMFAForProductionAccess)
+	scopedCtx = WithAuthenticatedActor(scopedCtx, actor)
+	if parsed.StepOrder > 0 {
+		scopedCtx = WithExpectedApprovalStageOrder(scopedCtx, parsed.StepOrder)
+	}
 
 	extHash := sha256.Sum256([]byte(rec.Provider + ":" + rec.ExpectedTenantID + ":" + parsed.ExternalUserID))
 	auditCtx := IMApprovalAuditContext{
 		Provider:           rec.Provider,
 		CallbackConfigID:   rec.ID,
 		ExternalUserIDHash: hex.EncodeToString(extHash[:16]),
+		StepOrder:          parsed.StepOrder,
 	}
 
 	var outcome string

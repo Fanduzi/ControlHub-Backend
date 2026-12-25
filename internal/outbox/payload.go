@@ -127,6 +127,9 @@ type GovernancePayloadInput struct {
 	EntityID           uint64
 	EntityKey          string
 	EntityVersion      uint64
+	StepOrder          int
+	StageLabel         string
+	TotalStages        int
 	Title              string
 	Status             string
 	RiskLevel          string
@@ -134,6 +137,8 @@ type GovernancePayloadInput struct {
 	IMApprovalEligible bool
 	WindowKind         string
 	FreezeOverride     bool
+	ScheduleStatus     string
+	ScheduleReason     string
 	ConsolePath        string
 }
 
@@ -156,6 +161,21 @@ func MarshalSanitizedGovernancePayload(in GovernancePayloadInput) (string, error
 	}
 	if in.EntityVersion > 0 {
 		summary["entityVersion"] = in.EntityVersion
+	}
+	if in.StepOrder > 0 {
+		summary["stepOrder"] = in.StepOrder
+	}
+	if in.StageLabel != "" {
+		summary["stageLabel"] = sanitizeBoundedText(in.StageLabel, 120)
+	}
+	if in.TotalStages > 0 {
+		summary["totalStages"] = in.TotalStages
+	}
+	if in.ScheduleStatus != "" {
+		summary["scheduleStatus"] = sanitizeBoundedText(in.ScheduleStatus, 32)
+	}
+	if in.ScheduleReason != "" {
+		summary["scheduleReason"] = sanitizeBoundedText(in.ScheduleReason, 240)
 	}
 	if in.Title != "" {
 		summary["title"] = sanitizeBoundedText(in.Title, maxOutboxTitleRunes)
@@ -309,6 +329,10 @@ func MarshalSanitizedDBRemediationPayload(in DBRemediationPayloadInput) (string,
 type DataExportPayloadInput struct {
 	OccurredAt         time.Time
 	TicketID           uint64
+	EntityVersion      uint64
+	StepOrder          int
+	StageLabel         string
+	TotalStages        int
 	TargetResourceID   uint64
 	TargetName         string
 	Engine             string
@@ -364,6 +388,18 @@ func MarshalSanitizedDataExportPayload(in DataExportPayloadInput) (string, error
 	}
 	if in.SchemaName != "" {
 		summary["schemaName"] = sanitizeBoundedText(in.SchemaName, 128)
+	}
+	if in.EntityVersion > 0 {
+		summary["entityVersion"] = in.EntityVersion
+	}
+	if in.StepOrder > 0 {
+		summary["stepOrder"] = in.StepOrder
+	}
+	if in.StageLabel != "" {
+		summary["stageLabel"] = sanitizeBoundedText(in.StageLabel, 120)
+	}
+	if in.TotalStages > 0 {
+		summary["totalStages"] = in.TotalStages
 	}
 	ev := model.GovernanceWebhookEvent{
 		EventType:        model.WebhookEventDataExportSubmitted,

@@ -96,6 +96,16 @@ func TestSREToolsEndToEndAndLeastPrivilegeCeiling(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(model.ChangeRequest{ID: 21, ChangeKey: "CHG-000021", Title: "Deploy payments", Status: "approved"})
 		case r.Method == http.MethodGet && r.URL.Path == "/governance-windows":
 			_ = json.NewEncoder(w).Encode(model.GovernanceWindowListResponse{Items: []model.GovernanceWindow{{ID: 31, WindowKind: "change_freeze", Name: "Holiday Freeze"}}})
+		case r.Method == http.MethodGet && r.URL.Path == "/changes/21/preflight":
+			_ = json.NewEncoder(w).Encode(model.ChangePreflightResult{
+				ChangeRequestID: 21,
+				ChangeKey:       "CHG-000021",
+				Verdict:         model.PreflightStatusGreen,
+				DurationMs:      42,
+				EvaluatedAt:     now,
+				Checks:          []model.ChangePreflightCheckItem{{CheckKey: model.PreflightCheckSQLStaticAudit, Status: model.PreflightStatusGreen, Severity: model.PreflightSeverityInfo, DetailCode: "clean"}},
+				AffectedOwners:  []model.ChangePreflightAffectedOwner{},
+			})
 		case r.Method == http.MethodGet && r.URL.Path == "/runbooks":
 			_ = json.NewEncoder(w).Encode(model.RunbookListResponse{
 				Items:    []model.Runbook{{ID: 41, Slug: "restart-orders", Name: "Restart Orders"}},
@@ -160,6 +170,7 @@ func TestSREToolsEndToEndAndLeastPrivilegeCeiling(t *testing.T) {
 		{"get_blast_radius", map[string]any{"resourceId": 42, "depth": 3}, `"rootResourceId":42`},
 		{"list_changes", map[string]any{"status": "approved"}, `"CHG-000021"`},
 		{"get_change", map[string]any{"changeId": 21}, `"/changes/21"`},
+		{"run_change_preflight", map[string]any{"changeId": 21}, `"verdict":"green"`},
 		{"list_governance_windows", map[string]any{"activeOnly": true}, `"Holiday Freeze"`},
 		{"list_runbooks", map[string]any{"status": "published"}, `"restart-orders"`},
 		{"get_runbook", map[string]any{"runbookId": 41}, `"/runbooks/41"`},

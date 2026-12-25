@@ -40,16 +40,44 @@ func (r *ChangeRequestRepository) ApproveChangeRequestWithAudit(
 	if cur.RequesterUserID == actor.ID {
 		return model.ChangeRequest{}, service.ErrSelfApprovalForbidden
 	}
-	if err := authorizeChangeReviewer(ctx, actor, cur); err != nil {
-		return model.ChangeRequest{}, err
-	}
 	if !verifyChangeSpecHash(cur, storedHash) {
 		return model.ChangeRequest{}, service.ErrChangeSpecChanged
 	}
 
+	// Lock any materialized multi-stage workflow steps for the latest round.
+	workflowSteps, err := loadLatestApprovalStepsForUpdateTx(ctx, tx, model.ApprovalTicketKindChangeRequest, cur.ID)
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	curStep, nextStep := findCurrentPendingApprovalStep(workflowSteps)
+	if curStep != nil {
+		if expStage, hasExp := service.ExpectedApprovalStageOrderFromContext(ctx); hasExp && expStage != curStep.StageOrder {
+			return model.ChangeRequest{}, service.ErrChangeSpecChanged
+		}
+		if curStep.RequireDistinctApprover && actorAlreadyApprovedPriorStage(workflowSteps, actor.ID, curStep.StageOrder) {
+			return model.ChangeRequest{}, service.ErrSelfApprovalForbidden
+		}
+		if isProdOrGlobalTier(cur.EnvironmentTier) {
+			if err := service.RequireMFAForProductionTier(ctx, cur.EnvironmentTier); err != nil {
+				return model.ChangeRequest{}, err
+			}
+		}
+		userTeamRoles, err := lookupUserTeamRolesQ(ctx, tx, actor.ID)
+		if err != nil {
+			return model.ChangeRequest{}, err
+		}
+		if !checkStageApproverEligibility(actor, *curStep, cur.OwningTeamID, userTeamRoles) {
+			return model.ChangeRequest{}, service.ErrQueryCredentialForbidden
+		}
+	} else {
+		if err := authorizeChangeReviewer(ctx, actor, cur); err != nil {
+			return model.ChangeRequest{}, err
+		}
+	}
+
 	// ADR-4: Check optional latest SQL change precheck under FOR SHARE.
 	// Zero prechecks -> 100% unchanged v1.3.0 behavior (approved_sql_precheck_id = NULL).
-	// Critical precheck -> requires admin role AND anti-TOCTOU criticalPrecheckId == latest.ID.
+	// Critical precheck -> requires admin role AND anti-TOCTOU criticalPrecheckId == latest.ID on final approval.
 	latestPrecheck, err := loadLatestChangeSQLPrecheckForShareTx(ctx, tx, cur.ID)
 	if err != nil {
 		return model.ChangeRequest{}, err
@@ -57,11 +85,11 @@ func (r *ChangeRequestRepository) ApproveChangeRequestWithAudit(
 	var approvedPrecheckID *uint64
 	if latestPrecheck != nil {
 		// Separation of duties: the operator who authored/attached the latest SQL
-		// precheck cannot approve their own SQL change payload.
+		// precheck cannot approve their own SQL change payload at ANY stage.
 		if latestPrecheck.CreatedByUserID == actor.ID {
 			return model.ChangeRequest{}, service.ErrSelfApprovalForbidden
 		}
-		if latestPrecheck.HasCriticalFindings {
+		if latestPrecheck.HasCriticalFindings && nextStep == nil {
 			if actor.Role != "admin" {
 				return model.ChangeRequest{}, service.ErrQueryCredentialForbidden
 			}
@@ -73,10 +101,8 @@ func (r *ChangeRequestRepository) ApproveChangeRequestWithAudit(
 		approvedPrecheckID = &pid
 	}
 
-	// v1.9.0 Wave 1: For managed_sql changes, require explicit anti-TOCTOU
-	// pinning of (expectedPrecheckId, expectedPlanSha256) matching the latest
-	// compiled immutable plan, enforce separation of duties on the plan author,
-	// and bind approved_sql_execution_plan_id atomically.
+	// v1.9.0 Wave 1: For managed_sql changes, enforce plan-author SoD at every
+	// stage and require explicit anti-TOCTOU pinning on final approval.
 	var (
 		approvedPlanID *uint64
 		latestPlan     *latestSQLExecPlanRow
@@ -98,15 +124,118 @@ func (r *ChangeRequestRepository) ApproveChangeRequestWithAudit(
 		if lp.ExternalAuditVerdict == "reject" {
 			return model.ChangeRequest{}, service.ErrSQLExecPlanRejected
 		}
-		if req.ExpectedPrecheckID == nil || *req.ExpectedPrecheckID != latestPrecheck.ID ||
-			req.ExpectedPlanSHA256 == "" || !strings.EqualFold(req.ExpectedPlanSHA256, lp.PlanSHA256) {
-			return model.ChangeRequest{}, service.ErrSQLExecPlanMismatch
+		if nextStep == nil {
+			if req.ExpectedPrecheckID == nil || *req.ExpectedPrecheckID != latestPrecheck.ID ||
+				req.ExpectedPlanSHA256 == "" || !strings.EqualFold(req.ExpectedPlanSHA256, lp.PlanSHA256) {
+				return model.ChangeRequest{}, service.ErrSQLExecPlanMismatch
+			}
 		}
 		planID := lp.ID
 		approvedPlanID = &planID
 		latestPlan = lp
 	} else if req.ExpectedPlanSHA256 != "" {
 		return model.ChangeRequest{}, service.ErrSQLExecPlanMismatch
+	}
+
+	// Multi-stage intermediate advancement: mark current stage approved, bump
+	// version, keep change_requests.status='pending_approval', and emit next stage card.
+	if curStep != nil && nextStep != nil {
+		dbNow, err := queryDBUTCNowTx(ctx, tx)
+		if err != nil {
+			return model.ChangeRequest{}, err
+		}
+		dbNowStr := formatMySQLUTC(dbNow)
+		if _, err := tx.ExecContext(ctx, `
+			update approval_workflow_steps
+			set status = 'approved', decided_by_user_id = ?, decided_at = ?, updated_at = ?
+			where id = ? and status = 'pending'
+		`, actor.ID, dbNowStr, dbNowStr, curStep.ID); err != nil {
+			return model.ChangeRequest{}, fmt.Errorf("approve workflow step %d: %w", curStep.StageOrder, err)
+		}
+		nextVersion := cur.Version + 1
+		if _, err := tx.ExecContext(ctx, `
+			update change_requests
+			set version = ?, updated_at = ?
+			where id = ?
+		`, nextVersion, dbNowStr, cur.ID); err != nil {
+			return model.ChangeRequest{}, fmt.Errorf("bump change version on stage approve: %w", err)
+		}
+		stageChanges := []model.AuditChange{
+			{Field: "change.id", Operation: model.AuditChangeUpdate, After: cur.ID},
+			{Field: "change.key", Operation: model.AuditChangeUpdate, After: cur.ChangeKey},
+			{Field: "approvalWorkflow.stageOrder", Operation: model.AuditChangeUpdate, After: curStep.StageOrder},
+			{Field: "approvalWorkflow.stageLabel", Operation: model.AuditChangeAdd, After: curStep.StageLabel},
+			{Field: "approvalWorkflow.nextStageOrder", Operation: model.AuditChangeAdd, After: nextStep.StageOrder},
+		}
+		if err := insertOperationalAuditTx(ctx, tx, actor.ID, cur.ResourceID, "approval_workflow.stage_approved", stageChanges); err != nil {
+			return model.ChangeRequest{}, err
+		}
+		envTier := ""
+		if cur.EnvironmentTier != nil {
+			envTier = *cur.EnvironmentTier
+		}
+		imEligible := cur.ScopeEnvironmentID != nil &&
+			model.IsNonProductionEnvironmentTier(cur.EnvironmentTier) &&
+			(cur.RiskLevel == model.ChangeRiskLow || cur.RiskLevel == model.ChangeRiskMedium) &&
+			cur.ExecutionKind != model.ChangeExecutionKindManagedSQL &&
+			cur.ActorMachinePrincipalID == nil &&
+			(latestPrecheck == nil || !latestPrecheck.HasCriticalFindings)
+		actorID := actor.ID
+		payloadJSON, err := outbox.MarshalSanitizedGovernancePayload(outbox.GovernancePayloadInput{
+			EventType:          model.WebhookEventChangeSubmitted,
+			OccurredAt:         dbNow,
+			ActorUserID:        &actorID,
+			TargetResourceID:   cur.ResourceID,
+			EntityType:         model.IMCallbackEntityChangeRequest,
+			EntityID:           cur.ID,
+			EntityKey:          cur.ChangeKey,
+			EntityVersion:      nextVersion,
+			StepOrder:          nextStep.StageOrder,
+			StageLabel:         nextStep.StageLabel,
+			TotalStages:        len(workflowSteps),
+			Title:              cur.Title,
+			Status:             model.ChangeStatusPendingApproval,
+			RiskLevel:          cur.RiskLevel,
+			EnvironmentTier:    envTier,
+			IMApprovalEligible: imEligible,
+			ConsolePath:        fmt.Sprintf("/changes/%d", cur.ID),
+		})
+		if err != nil {
+			return model.ChangeRequest{}, err
+		}
+		dedupeKey := fmt.Sprintf("change:%d:submitted:v%d:s%d", cur.ID, nextVersion, nextStep.StageOrder)
+		if err := insertOutboxEventWithTypeTx(ctx, tx, "change_request", model.WebhookEventChangeSubmitted, cur.ID, nextVersion, dedupeKey, cur.OwningTeamID, payloadJSON); err != nil {
+			return model.ChangeRequest{}, err
+		}
+		updated, err := loadChangeRequestTx(ctx, tx, cur.ID)
+		if err != nil {
+			return model.ChangeRequest{}, err
+		}
+		if lp, pErr := loadLatestChangeSQLPrecheckSummary(ctx, tx, cur.ID, true); pErr == nil {
+			updated.LatestSQLPrecheck = lp
+		}
+		if lpl, plErr := loadLatestChangeSQLExecutionPlanSummary(ctx, tx, cur.ID); plErr == nil {
+			updated.LatestSQLExecutionPlan = lpl
+		}
+		slice := []model.ChangeRequest{updated}
+		if wErr := hydrateChangeApprovalWorkflows(service.WithAuthenticatedActor(ctx, actor), tx, slice); wErr != nil {
+			return model.ChangeRequest{}, wErr
+		}
+		updated = slice[0]
+		if err := tx.Commit(); err != nil {
+			return model.ChangeRequest{}, fmt.Errorf("commit stage approve change request tx: %w", err)
+		}
+		return updated, nil
+	}
+
+	if curStep != nil {
+		if _, err := tx.ExecContext(ctx, `
+			update approval_workflow_steps
+			set status = 'approved', decided_by_user_id = ?, decided_at = utc_timestamp(6), updated_at = utc_timestamp(6)
+			where id = ? and status = 'pending'
+		`, actor.ID, curStep.ID); err != nil {
+			return model.ChangeRequest{}, fmt.Errorf("approve final workflow step %d: %w", curStep.StageOrder, err)
+		}
 	}
 
 	ttlSeconds := int64(ttl / time.Second)
@@ -192,6 +321,11 @@ func (r *ChangeRequestRepository) ApproveChangeRequestWithAudit(
 		return model.ChangeRequest{}, err
 	}
 
+	slice := []model.ChangeRequest{updated}
+	if wErr := hydrateChangeApprovalWorkflows(service.WithAuthenticatedActor(ctx, actor), tx, slice); wErr != nil {
+		return model.ChangeRequest{}, wErr
+	}
+	updated = slice[0]
 	if err := tx.Commit(); err != nil {
 		return model.ChangeRequest{}, fmt.Errorf("commit approve change request tx: %w", err)
 	}
@@ -221,11 +355,52 @@ func (r *ChangeRequestRepository) RejectChangeRequestWithAudit(
 	if cur.RequesterUserID == actor.ID {
 		return model.ChangeRequest{}, service.ErrSelfApprovalForbidden
 	}
-	if err := authorizeChangeReviewer(ctx, actor, cur); err != nil {
+
+	workflowSteps, err := loadLatestApprovalStepsForUpdateTx(ctx, tx, model.ApprovalTicketKindChangeRequest, cur.ID)
+	if err != nil {
 		return model.ChangeRequest{}, err
+	}
+	curStep, _ := findCurrentPendingApprovalStep(workflowSteps)
+	if curStep != nil {
+		if expStage, hasExp := service.ExpectedApprovalStageOrderFromContext(ctx); hasExp && expStage != curStep.StageOrder {
+			return model.ChangeRequest{}, service.ErrChangeSpecChanged
+		}
+		if isProdOrGlobalTier(cur.EnvironmentTier) {
+			if err := service.RequireMFAForProductionTier(ctx, cur.EnvironmentTier); err != nil {
+				return model.ChangeRequest{}, err
+			}
+		}
+		userTeamRoles, err := lookupUserTeamRolesQ(ctx, tx, actor.ID)
+		if err != nil {
+			return model.ChangeRequest{}, err
+		}
+		if !checkStageApproverEligibility(actor, *curStep, cur.OwningTeamID, userTeamRoles) {
+			return model.ChangeRequest{}, service.ErrQueryCredentialForbidden
+		}
+	} else {
+		if err := authorizeChangeReviewer(ctx, actor, cur); err != nil {
+			return model.ChangeRequest{}, err
+		}
 	}
 
 	nowUTC := now.UTC().Truncate(time.Microsecond)
+	if curStep != nil {
+		tsStr := formatMySQLUTC(nowUTC)
+		if _, err := tx.ExecContext(ctx, `
+			update approval_workflow_steps
+			set status = 'rejected', decided_by_user_id = ?, decided_at = ?, decision_note = ?, updated_at = ?
+			where id = ? and status = 'pending'
+		`, actor.ID, tsStr, reason, tsStr, curStep.ID); err != nil {
+			return model.ChangeRequest{}, fmt.Errorf("reject workflow step: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			update approval_workflow_steps
+			set status = 'skipped', decision_note = 'prior_stage_rejected', decided_at = ?, updated_at = ?
+			where ticket_kind = ? and ticket_id = ? and workflow_round = ? and status = 'pending'
+		`, tsStr, tsStr, model.ApprovalTicketKindChangeRequest, cur.ID, curStep.WorkflowRound); err != nil {
+			return model.ChangeRequest{}, fmt.Errorf("skip remaining workflow steps after reject: %w", err)
+		}
+	}
 	var reasonPtr *string
 	if reason != "" {
 		reasonPtr = &reason
@@ -249,6 +424,11 @@ func (r *ChangeRequestRepository) RejectChangeRequestWithAudit(
 	if err != nil {
 		return model.ChangeRequest{}, err
 	}
+	slice := []model.ChangeRequest{updated}
+	if wErr := hydrateChangeApprovalWorkflows(service.WithAuthenticatedActor(ctx, actor), tx, slice); wErr != nil {
+		return model.ChangeRequest{}, wErr
+	}
+	updated = slice[0]
 	if err := tx.Commit(); err != nil {
 		return model.ChangeRequest{}, fmt.Errorf("commit reject change request tx: %w", err)
 	}
@@ -531,9 +711,18 @@ func (r *ChangeRequestRepository) CancelChangeRequestWithAudit(
 	}
 
 	nowUTC := now.UTC().Truncate(time.Microsecond)
+	if err := skipPendingApprovalStepsTx(ctx, tx, model.ApprovalTicketKindChangeRequest, cur.ID, "change_cancelled", nowUTC); err != nil {
+		return model.ChangeRequest{}, err
+	}
 	if _, err := tx.ExecContext(ctx, `
 		update change_requests
-		set status = 'cancelled', version = version + 1, updated_at = ?
+		set status = 'cancelled',
+		    schedule_status_reason = case when schedule_status in ('armed','held_freeze','held_lag','held_busy') then 'change_cancelled' else schedule_status_reason end,
+		    scheduled_step_up_proof_ref = case when schedule_status in ('armed','held_freeze','held_lag','held_busy') then NULL else scheduled_step_up_proof_ref end,
+		    schedule_status = case when schedule_status in ('armed','held_freeze','held_lag','held_busy') then 'cancelled' else schedule_status end,
+		    scheduled_lease_token = NULL,
+		    scheduled_lease_expires_at = NULL,
+		    version = version + 1, updated_at = ?
 		where id = ?
 	`, nowUTC, cur.ID); err != nil {
 		return model.ChangeRequest{}, fmt.Errorf("cancel change request: %w", err)
@@ -586,6 +775,13 @@ func (r *ChangeRequestRepository) WithdrawChangeRequestWithAudit(
 		return model.ChangeRequest{}, service.ErrChangeInvalidTransition
 	}
 
+	dbNow, err := queryDBUTCNowTx(ctx, tx)
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	if err := skipPendingApprovalStepsTx(ctx, tx, model.ApprovalTicketKindChangeRequest, cur.ID, "change_withdrawn", dbNow); err != nil {
+		return model.ChangeRequest{}, err
+	}
 	if _, err := tx.ExecContext(ctx, `
 		update change_requests
 		set status = 'draft', version = version + 1, updated_at = utc_timestamp(6)

@@ -139,6 +139,7 @@ type QueryAccessRequest struct {
 	RevokedAt                *time.Time                        `json:"revokedAt"`
 	CreatedAt                time.Time                         `json:"createdAt"`
 	UpdatedAt                time.Time                         `json:"updatedAt"`
+	ApprovalWorkflow         *ApprovalWorkflowProgress         `json:"approvalWorkflow,omitempty"`
 }
 
 // QueryAccessRequestListResponse is the { items: [...] } envelope for
@@ -187,11 +188,13 @@ type QueryDisclosureRevealGrant struct {
 type QueryAccessRequestApproveInput struct {
 	ApprovedDurationMinutes *int   `json:"approvedDurationMinutes,omitempty"`
 	DecisionNote            string `json:"decisionNote,omitempty"`
+	ExpectedStageOrder      *int   `json:"expectedStageOrder,omitempty"`
 }
 
 // QueryAccessRequestRejectInput is the payload for rejecting a request.
 type QueryAccessRequestRejectInput struct {
-	DecisionNote string `json:"decisionNote"`
+	DecisionNote       string `json:"decisionNote"`
+	ExpectedStageOrder *int   `json:"expectedStageOrder,omitempty"`
 }
 
 // QueryAccessRequestRevokeInput is the optional payload for revoking an active grant.

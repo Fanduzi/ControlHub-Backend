@@ -73,6 +73,27 @@ func (r *IMApprovalRepository) ProcessIMChangeDecision(
 		return "", service.ErrSelfApprovalForbidden
 	}
 
+	workflowSteps, err := loadLatestApprovalStepsForUpdateTx(ctx, tx, model.ApprovalTicketKindChangeRequest, cur.ID)
+	if err != nil {
+		return "", err
+	}
+	curStep, nextStep := findCurrentPendingApprovalStep(workflowSteps)
+	if curStep != nil {
+		if auditCtx.StepOrder > 0 && auditCtx.StepOrder != curStep.StageOrder {
+			return "", service.ErrChangeSpecChanged
+		}
+		if action == model.IMCallbackActionApprove && curStep.RequireDistinctApprover && actorAlreadyApprovedPriorStage(workflowSteps, actor.ID, curStep.StageOrder) {
+			return "", service.ErrSelfApprovalForbidden
+		}
+		userTeamRoles, err := lookupUserTeamRolesQ(ctx, tx, actor.ID)
+		if err != nil {
+			return "", err
+		}
+		if !checkStageApproverEligibility(actor, *curStep, cur.OwningTeamID, userTeamRoles) {
+			return "", service.ErrQueryCredentialForbidden
+		}
+	}
+
 	nowUTC := now.UTC().Truncate(time.Microsecond)
 	switch action {
 	case model.IMCallbackActionApprove:
@@ -106,6 +127,81 @@ func (r *IMApprovalRepository) ProcessIMChangeDecision(
 			}
 			pid := latestPrecheck.ID
 			approvedPrecheckID = &pid
+		}
+
+		// Intermediate multi-stage IM approval: advance to stage k+1, bump
+		// version, and emit a fresh interactive IM card for stage k+1.
+		if curStep != nil && nextStep != nil {
+			tsStr := formatMySQLUTC(nowUTC)
+			if _, err := tx.ExecContext(ctx, `
+				update approval_workflow_steps
+				set status = 'approved', decided_by_user_id = ?, decided_at = ?, decision_note = ?, updated_at = ?
+				where id = ? and status = 'pending'
+			`, actor.ID, tsStr, reason, tsStr, curStep.ID); err != nil {
+				return "", fmt.Errorf("im approve workflow step: %w", err)
+			}
+			nextVersion := cur.Version + 1
+			if _, err := tx.ExecContext(ctx, `
+				update change_requests
+				set version = ?, updated_at = ?
+				where id = ?
+			`, nextVersion, nowUTC, cur.ID); err != nil {
+				return "", fmt.Errorf("im bump change version on stage approve: %w", err)
+			}
+			changes := append([]model.AuditChange{
+				{Field: "change.id", Operation: model.AuditChangeUpdate, After: cur.ID},
+				{Field: "change.key", Operation: model.AuditChangeUpdate, After: cur.ChangeKey},
+				{Field: "approvalWorkflow.stageOrder", Operation: model.AuditChangeUpdate, After: curStep.StageOrder},
+				{Field: "approvalWorkflow.nextStageOrder", Operation: model.AuditChangeAdd, After: nextStep.StageOrder},
+			}, imAuditChannelChanges(auditCtx)...)
+			if err := insertOperationalAuditTx(ctx, tx, actor.ID, cur.ResourceID, "approval_workflow.stage_approved", changes); err != nil {
+				return "", err
+			}
+			envTier := ""
+			if cur.EnvironmentTier != nil {
+				envTier = *cur.EnvironmentTier
+			}
+			actorID := actor.ID
+			payloadJSON, err := outbox.MarshalSanitizedGovernancePayload(outbox.GovernancePayloadInput{
+				EventType:          model.WebhookEventChangeSubmitted,
+				OccurredAt:         nowUTC,
+				ActorUserID:        &actorID,
+				TargetResourceID:   cur.ResourceID,
+				EntityType:         model.IMCallbackEntityChangeRequest,
+				EntityID:           cur.ID,
+				EntityKey:          cur.ChangeKey,
+				EntityVersion:      nextVersion,
+				StepOrder:          nextStep.StageOrder,
+				StageLabel:         nextStep.StageLabel,
+				TotalStages:        len(workflowSteps),
+				Title:              cur.Title,
+				Status:             model.ChangeStatusPendingApproval,
+				RiskLevel:          cur.RiskLevel,
+				EnvironmentTier:    envTier,
+				IMApprovalEligible: true,
+				ConsolePath:        fmt.Sprintf("/changes/%d", cur.ID),
+			})
+			if err != nil {
+				return "", err
+			}
+			dedupeKey := fmt.Sprintf("change:%d:submitted:v%d:s%d", cur.ID, nextVersion, nextStep.StageOrder)
+			if err := insertOutboxEventWithTypeTx(ctx, tx, "change_request", model.WebhookEventChangeSubmitted, cur.ID, nextVersion, dedupeKey, cur.OwningTeamID, payloadJSON); err != nil {
+				return "", err
+			}
+			if err := tx.Commit(); err != nil {
+				return "", fmt.Errorf("commit im stage approve change tx: %w", err)
+			}
+			return model.ChangeStatusPendingApproval, nil
+		}
+		if curStep != nil {
+			tsStr := formatMySQLUTC(nowUTC)
+			if _, err := tx.ExecContext(ctx, `
+				update approval_workflow_steps
+				set status = 'approved', decided_by_user_id = ?, decided_at = ?, decision_note = ?, updated_at = ?
+				where id = ? and status = 'pending'
+			`, actor.ID, tsStr, reason, tsStr, curStep.ID); err != nil {
+				return "", fmt.Errorf("im approve final workflow step: %w", err)
+			}
 		}
 		ttlSeconds := int64(model.DefaultChangeApprovalTTL / time.Second)
 		nextVersion := cur.Version + 1
@@ -172,6 +268,23 @@ func (r *IMApprovalRepository) ProcessIMChangeDecision(
 		return model.ChangeStatusApproved, nil
 
 	case model.IMCallbackActionReject:
+		if curStep != nil {
+			tsStr := formatMySQLUTC(nowUTC)
+			if _, err := tx.ExecContext(ctx, `
+				update approval_workflow_steps
+				set status = 'rejected', decided_by_user_id = ?, decided_at = ?, decision_note = ?, updated_at = ?
+				where id = ? and status = 'pending'
+			`, actor.ID, tsStr, reason, tsStr, curStep.ID); err != nil {
+				return "", fmt.Errorf("im reject workflow step: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx, `
+				update approval_workflow_steps
+				set status = 'skipped', decision_note = 'prior_stage_rejected', decided_at = ?, updated_at = ?
+				where ticket_kind = ? and ticket_id = ? and workflow_round = ? and status = 'pending'
+			`, tsStr, tsStr, model.ApprovalTicketKindChangeRequest, cur.ID, curStep.WorkflowRound); err != nil {
+				return "", fmt.Errorf("im skip remaining workflow steps: %w", err)
+			}
+		}
 		var reasonPtr *string
 		if reason != "" {
 			reasonPtr = &reason
@@ -355,10 +468,6 @@ func (r *IMApprovalRepository) ProcessIMQueryAccessDecision(
 	auditCtx service.IMApprovalAuditContext,
 	now time.Time,
 ) (string, error) {
-	if actor.Role != "admin" {
-		return "", service.ErrQueryAccessForbidden
-	}
-
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return "", fmt.Errorf("begin im query access decision tx: %w", err)
@@ -447,6 +556,33 @@ func (r *IMApprovalRepository) ProcessIMQueryAccessDecision(
 		return "", service.ErrQueryAccessRequestConflict
 	}
 
+	owningTeamID, err := lookupResourceOwningTeamIDTx(ctx, tx, targetResID)
+	if err != nil {
+		return "", err
+	}
+	workflowSteps, err := loadLatestApprovalStepsForUpdateTx(ctx, tx, model.ApprovalTicketKindQueryAccess, id)
+	if err != nil {
+		return "", err
+	}
+	curStep, nextStep := findCurrentPendingApprovalStep(workflowSteps)
+	if curStep != nil {
+		if auditCtx.StepOrder > 0 && auditCtx.StepOrder != curStep.StageOrder {
+			return "", service.ErrChangeSpecChanged
+		}
+		if action == model.IMCallbackActionApprove && curStep.RequireDistinctApprover && actorAlreadyApprovedPriorStage(workflowSteps, actor.ID, curStep.StageOrder) {
+			return "", service.ErrSelfApprovalForbidden
+		}
+		userTeamRoles, err := lookupUserTeamRolesQ(ctx, tx, actor.ID)
+		if err != nil {
+			return "", err
+		}
+		if !checkStageApproverEligibility(actor, *curStep, owningTeamID, userTeamRoles) {
+			return "", service.ErrQueryAccessForbidden
+		}
+	} else if actor.Role != "admin" {
+		return "", service.ErrQueryAccessForbidden
+	}
+
 	appendRevealScopeChanges := func(changes []model.AuditChange) []model.AuditChange {
 		if databaseName != "" {
 			changes = append(changes, model.AuditChange{Field: "databaseName", Operation: model.AuditChangeAdd, After: databaseName})
@@ -472,6 +608,41 @@ func (r *IMApprovalRepository) ProcessIMQueryAccessDecision(
 		note := reason
 		if note == "" {
 			note = "Approved via IM callback"
+		}
+		if curStep != nil && nextStep != nil {
+			tsStr := formatMySQLUTC(nowMS)
+			if _, err := tx.ExecContext(ctx, `
+				update approval_workflow_steps
+				set status = 'approved', decided_by_user_id = ?, decided_at = ?, decision_note = ?, updated_at = ?
+				where id = ? and status = 'pending'
+			`, actor.ID, tsStr, note, tsStr, curStep.ID); err != nil {
+				return "", fmt.Errorf("im approve query access workflow step: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx, `update query_access_requests set updated_at = ? where id = ?`, nowMS, id); err != nil {
+				return "", fmt.Errorf("im touch query access request: %w", err)
+			}
+			changes := append([]model.AuditChange{
+				{Field: "requestId", Operation: model.AuditChangeUpdate, After: id},
+				{Field: "approvalWorkflow.stageOrder", Operation: model.AuditChangeUpdate, After: curStep.StageOrder},
+				{Field: "approvalWorkflow.nextStageOrder", Operation: model.AuditChangeAdd, After: nextStep.StageOrder},
+			}, imAuditChannelChanges(auditCtx)...)
+			if err := insertAuditEventWithChanges(ctx, tx, actor.ID, targetResID, "approval_workflow.stage_approved", "approved", changes); err != nil {
+				return "", err
+			}
+			if err := tx.Commit(); err != nil {
+				return "", fmt.Errorf("commit im stage approve query access tx: %w", err)
+			}
+			return string(model.QueryAccessRequestStatusPending), nil
+		}
+		if curStep != nil {
+			tsStr := formatMySQLUTC(nowMS)
+			if _, err := tx.ExecContext(ctx, `
+				update approval_workflow_steps
+				set status = 'approved', decided_by_user_id = ?, decided_at = ?, decision_note = ?, updated_at = ?
+				where id = ? and status = 'pending'
+			`, actor.ID, tsStr, note, tsStr, curStep.ID); err != nil {
+				return "", fmt.Errorf("im approve final query access workflow step: %w", err)
+			}
 		}
 		if _, err := tx.ExecContext(ctx, `
 			update query_access_requests
@@ -508,6 +679,23 @@ func (r *IMApprovalRepository) ProcessIMQueryAccessDecision(
 		note := reason
 		if note == "" {
 			note = "Rejected via IM callback"
+		}
+		if curStep != nil {
+			tsStr := formatMySQLUTC(nowMS)
+			if _, err := tx.ExecContext(ctx, `
+				update approval_workflow_steps
+				set status = 'rejected', decided_by_user_id = ?, decided_at = ?, decision_note = ?, updated_at = ?
+				where id = ? and status = 'pending'
+			`, actor.ID, tsStr, note, tsStr, curStep.ID); err != nil {
+				return "", fmt.Errorf("im reject query access workflow step: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx, `
+				update approval_workflow_steps
+				set status = 'skipped', decision_note = 'prior_stage_rejected', decided_at = ?, updated_at = ?
+				where ticket_kind = ? and ticket_id = ? and workflow_round = ? and status = 'pending'
+			`, tsStr, tsStr, model.ApprovalTicketKindQueryAccess, id, curStep.WorkflowRound); err != nil {
+				return "", fmt.Errorf("im skip remaining query access workflow steps: %w", err)
+			}
 		}
 		if _, err := tx.ExecContext(ctx, `
 			update query_access_requests
@@ -553,10 +741,6 @@ func (r *IMApprovalRepository) ProcessIMDataExportDecision(
 	auditCtx service.IMApprovalAuditContext,
 	now time.Time,
 ) (string, error) {
-	if actor.Role != "admin" {
-		return "", service.ErrQueryCredentialForbidden
-	}
-
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return "", fmt.Errorf("begin im data export decision tx: %w", err)
@@ -629,12 +813,114 @@ func (r *IMApprovalRepository) ProcessIMDataExportDecision(
 		return "", service.ErrDataExportConflict
 	}
 
+	owningTeamID, err := lookupResourceOwningTeamIDTx(ctx, tx, targetResID)
+	if err != nil {
+		return "", err
+	}
+	workflowSteps, err := loadLatestApprovalStepsForUpdateTx(ctx, tx, model.ApprovalTicketKindDataExport, id)
+	if err != nil {
+		return "", err
+	}
+	curStep, nextStep := findCurrentPendingApprovalStep(workflowSteps)
+	if curStep != nil {
+		if auditCtx.StepOrder > 0 && auditCtx.StepOrder != curStep.StageOrder {
+			return "", service.ErrChangeSpecChanged
+		}
+		if action == model.IMCallbackActionApprove && curStep.RequireDistinctApprover && actorAlreadyApprovedPriorStage(workflowSteps, actor.ID, curStep.StageOrder) {
+			return "", service.ErrDataExportSelfApprovalForbidden
+		}
+		userTeamRoles, err := lookupUserTeamRolesQ(ctx, tx, actor.ID)
+		if err != nil {
+			return "", err
+		}
+		if !checkStageApproverEligibility(actor, *curStep, owningTeamID, userTeamRoles) {
+			return "", service.ErrQueryCredentialForbidden
+		}
+	} else if actor.Role != "admin" {
+		return "", service.ErrQueryCredentialForbidden
+	}
+
 	ts := now.UTC().Truncate(time.Microsecond)
 	switch action {
 	case model.IMCallbackActionApprove:
 		note := reason
 		if note == "" {
 			note = "Approved via IM callback"
+		}
+		if curStep != nil && nextStep != nil {
+			tsStr := formatMySQLUTC(ts)
+			if _, err := tx.ExecContext(ctx, `
+				update approval_workflow_steps
+				set status = 'approved', decided_by_user_id = ?, decided_at = ?, decision_note = ?, updated_at = ?
+				where id = ? and status = 'pending'
+			`, actor.ID, tsStr, note, tsStr, curStep.ID); err != nil {
+				return "", fmt.Errorf("im approve data export workflow step: %w", err)
+			}
+			var curVer uint64
+			_ = tx.QueryRowContext(ctx, `select version from data_export_requests where id = ?`, id).Scan(&curVer)
+			nextVer := curVer + 1
+			if _, err := tx.ExecContext(ctx, `
+				update data_export_requests
+				set version = version + 1, updated_at = ?
+				where id = ? and status = 'pending_approval'
+			`, ts, id); err != nil {
+				return "", fmt.Errorf("im bump data export version: %w", err)
+			}
+			changes := append([]model.AuditChange{
+				{Field: "exportId", Operation: model.AuditChangeUpdate, After: id},
+				{Field: "approvalWorkflow.stageOrder", Operation: model.AuditChangeUpdate, After: curStep.StageOrder},
+				{Field: "approvalWorkflow.nextStageOrder", Operation: model.AuditChangeAdd, After: nextStep.StageOrder},
+			}, imAuditChannelChanges(auditCtx)...)
+			if err := insertAuditEventWithChanges(ctx, tx, actor.ID, targetResID, "approval_workflow.stage_approved", "succeeded", changes); err != nil {
+				return "", err
+			}
+			envTierStr := ""
+			if envTierNull.Valid {
+				envTierStr = envTierNull.String
+			}
+			payloadJSON, err := outbox.MarshalSanitizedDataExportPayload(outbox.DataExportPayloadInput{
+				OccurredAt:         ts,
+				TicketID:           id,
+				EntityVersion:      nextVer,
+				StepOrder:          nextStep.StageOrder,
+				StageLabel:         nextStep.StageLabel,
+				TotalStages:        len(workflowSteps),
+				TargetResourceID:   targetResID,
+				Status:             model.DataExportStatusPendingApproval,
+				RequesterUserID:    requesterID,
+				EnvironmentTier:    envTierStr,
+				IMApprovalEligible: true,
+			})
+			if err != nil {
+				return "", err
+			}
+			dedupeKey := fmt.Sprintf("data_export:%d:submitted:v%d:s%d", id, nextVer, nextStep.StageOrder)
+			if err := insertOutboxEventWithTypeTx(
+				ctx, tx,
+				model.IMCallbackEntityDataExportTicket,
+				model.WebhookEventDataExportSubmitted,
+				id,
+				nextVer,
+				dedupeKey,
+				owningTeamID,
+				payloadJSON,
+			); err != nil {
+				return "", err
+			}
+			if err := tx.Commit(); err != nil {
+				return "", fmt.Errorf("commit im stage approve data export tx: %w", err)
+			}
+			return model.DataExportStatusPendingApproval, nil
+		}
+		if curStep != nil {
+			tsStr := formatMySQLUTC(ts)
+			if _, err := tx.ExecContext(ctx, `
+				update approval_workflow_steps
+				set status = 'approved', decided_by_user_id = ?, decided_at = ?, decision_note = ?, updated_at = ?
+				where id = ? and status = 'pending'
+			`, actor.ID, tsStr, note, tsStr, curStep.ID); err != nil {
+				return "", fmt.Errorf("im approve final data export workflow step: %w", err)
+			}
 		}
 		res, err := tx.ExecContext(ctx, `
 			update data_export_requests
@@ -671,6 +957,23 @@ func (r *IMApprovalRepository) ProcessIMDataExportDecision(
 		note := reason
 		if note == "" {
 			note = "Rejected via IM callback"
+		}
+		if curStep != nil {
+			tsStr := formatMySQLUTC(ts)
+			if _, err := tx.ExecContext(ctx, `
+				update approval_workflow_steps
+				set status = 'rejected', decided_by_user_id = ?, decided_at = ?, decision_note = ?, updated_at = ?
+				where id = ? and status = 'pending'
+			`, actor.ID, tsStr, note, tsStr, curStep.ID); err != nil {
+				return "", fmt.Errorf("im reject data export workflow step: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx, `
+				update approval_workflow_steps
+				set status = 'skipped', decision_note = 'prior_stage_rejected', decided_at = ?, updated_at = ?
+				where ticket_kind = ? and ticket_id = ? and workflow_round = ? and status = 'pending'
+			`, tsStr, tsStr, model.ApprovalTicketKindDataExport, id, curStep.WorkflowRound); err != nil {
+				return "", fmt.Errorf("im skip remaining data export workflow steps: %w", err)
+			}
 		}
 		res, err := tx.ExecContext(ctx, `
 			update data_export_requests

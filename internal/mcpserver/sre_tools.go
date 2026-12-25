@@ -565,6 +565,51 @@ func (c *client) getChange(ctx context.Context, in getChangeInput) (any, error) 
 	}, nil
 }
 
+type runChangePreflightInput struct {
+	ChangeID uint64 `json:"changeId"`
+}
+
+func (in *runChangePreflightInput) UnmarshalJSON(data []byte) error {
+	if err := rejectExplicitNullJSONFields(data); err != nil {
+		return err
+	}
+	type alias runChangePreflightInput
+	var a alias
+	if err := decodeStrictToolObject(data, &a); err != nil {
+		return err
+	}
+	*in = runChangePreflightInput(a)
+	return nil
+}
+
+type changePreflightOutput struct {
+	model.ChangePreflightResult
+	ReviewPath string `json:"reviewPath"`
+}
+
+func (c *client) runChangePreflight(ctx context.Context, in runChangePreflightInput) (any, error) {
+	if in.ChangeID == 0 {
+		return nil, errors.New("changeId must be a positive integer")
+	}
+	var out model.ChangePreflightResult
+	if err := c.getJSON(ctx, fmt.Sprintf("/changes/%d/preflight", in.ChangeID), model.MachineScopeOpsRead, &out); err != nil {
+		return nil, err
+	}
+	if out.ChangeRequestID != in.ChangeID {
+		return nil, errors.New("unexpected change preflight response")
+	}
+	if out.Checks == nil {
+		out.Checks = []model.ChangePreflightCheckItem{}
+	}
+	if out.AffectedOwners == nil {
+		out.AffectedOwners = []model.ChangePreflightAffectedOwner{}
+	}
+	return changePreflightOutput{
+		ChangePreflightResult: out,
+		ReviewPath:            fmt.Sprintf("/changes/%d", out.ChangeRequestID),
+	}, nil
+}
+
 type listGovernanceWindowsInput struct {
 	WindowKind    string `json:"windowKind,omitempty"`
 	ActiveOnly    bool   `json:"activeOnly,omitempty"`

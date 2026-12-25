@@ -13,13 +13,14 @@ import (
 )
 
 type sqlExecSubsystems struct {
-	credSvc    *service.DBExecCredentialService
-	runnerSvc  *service.DBDDLRunnerService
-	planSvc    *service.SQLExecPlanService
-	execSvc    *service.SQLExecService
-	gitopsSvc  *service.GitOpsSQLService
-	rolloutSvc *service.SQLRolloutService
-	worker     *service.SQLExecWorker
+	credSvc         *service.DBExecCredentialService
+	runnerSvc       *service.DBDDLRunnerService
+	planSvc         *service.SQLExecPlanService
+	execSvc         *service.SQLExecService
+	gitopsSvc       *service.GitOpsSQLService
+	rolloutSvc      *service.SQLRolloutService
+	worker          *service.SQLExecWorker
+	scheduledWorker *service.ScheduledChangeExecWorker
 }
 
 func buildSQLExecSubsystems(
@@ -82,6 +83,10 @@ func buildSQLExecSubsystems(
 		rolloutSvc.WithMetricsObserver(metricsRegistry.RecordRolloutRun)
 	}
 
+	scheduledWorker := service.NewScheduledChangeExecWorker(execRepo, RealClock{}, service.ScheduledChangeExecWorkerOptions{})
+	if metricsRegistry != nil {
+		scheduledWorker.WithMetricsObserver(metricsRegistry)
+	}
 	var worker *service.SQLExecWorker
 	if cfg.SQLExec.WorkerEnabled {
 		worker = service.NewSQLExecWorker(execRepo, keyring, cfg.SQLExec, RealClock{}, service.SQLExecWorkerOptions{
@@ -91,15 +96,17 @@ func buildSQLExecSubsystems(
 			worker.WithMetricsObserver(metricsRegistry)
 		}
 		worker.Start()
+		scheduledWorker.Start()
 	}
 
 	return sqlExecSubsystems{
-		credSvc:    credSvc,
-		runnerSvc:  runnerSvc,
-		planSvc:    planSvc,
-		execSvc:    execSvc,
-		gitopsSvc:  gitopsSvc,
-		rolloutSvc: rolloutSvc,
-		worker:     worker,
+		credSvc:         credSvc,
+		runnerSvc:       runnerSvc,
+		planSvc:         planSvc,
+		execSvc:         execSvc,
+		gitopsSvc:       gitopsSvc,
+		rolloutSvc:      rolloutSvc,
+		worker:          worker,
+		scheduledWorker: scheduledWorker,
 	}
 }

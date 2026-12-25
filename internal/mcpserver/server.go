@@ -14,7 +14,7 @@ import (
 // ServerOptions configures optional tool restrictions on NewFullServerWithOptions.
 type ServerOptions struct {
 	// AllowedTools restricts which full-stack MCP tools are registered.
-	// When empty, all 40 tools are registered. Unknown tool names fail closed.
+	// When empty, all 41 tools are registered. Unknown tool names fail closed.
 	AllowedTools []string
 }
 
@@ -22,7 +22,7 @@ var knownFullTools = map[string]struct{}{
 	"get_pg_lock_evidence": {}, "list_targets": {}, "describe_table": {}, "run_readonly_query": {}, "search_redis_keys": {},
 	"list_resources": {}, "get_resource_profile": {}, "traverse_topology": {}, "explain_query": {},
 	"get_service_investigation": {}, "get_deployment_investigation": {}, "list_investigations": {}, "get_investigation": {}, "save_investigation_draft": {},
-	"list_incidents": {}, "get_incident": {}, "get_incident_forensics": {}, "get_db_workload_attribution": {}, "get_db_health_profile": {}, "get_table_lifecycle_timeline": {}, "get_blast_radius": {}, "list_changes": {}, "get_change": {},
+	"list_incidents": {}, "get_incident": {}, "get_incident_forensics": {}, "get_db_workload_attribution": {}, "get_db_health_profile": {}, "get_table_lifecycle_timeline": {}, "get_blast_radius": {}, "list_changes": {}, "get_change": {}, "run_change_preflight": {},
 	"list_governance_windows": {}, "list_runbooks": {}, "get_runbook": {}, "dry_run_runbook": {},
 	"get_sre_metrics": {}, "list_service_slos": {}, "list_discovery_runs": {},
 	"get_postmortem_draft": {}, "save_postmortem_draft": {},
@@ -310,7 +310,7 @@ func buildFullServerInstructions(allowed map[string]struct{}) string {
 	}{
 		{"inventory", []string{"list_resources", "get_resource_profile"}},
 		{"topology", []string{"traverse_topology", "get_blast_radius"}},
-		{"SRE operations", []string{"list_incidents", "get_incident", "get_incident_forensics", "get_db_workload_attribution", "get_db_health_profile", "get_table_lifecycle_timeline", "list_changes", "get_change", "list_governance_windows", "list_runbooks", "get_runbook", "dry_run_runbook", "get_sre_metrics", "list_service_slos", "list_discovery_runs", "get_postmortem_draft", "save_postmortem_draft"}},
+		{"SRE operations", []string{"list_incidents", "get_incident", "get_incident_forensics", "get_db_workload_attribution", "get_db_health_profile", "get_table_lifecycle_timeline", "list_changes", "get_change", "run_change_preflight", "list_governance_windows", "list_runbooks", "get_runbook", "dry_run_runbook", "get_sre_metrics", "list_service_slos", "list_discovery_runs", "get_postmortem_draft", "save_postmortem_draft"}},
 		{"SQL change governance and access", []string{"get_mcp_capabilities", "lint_sql_change", "create_sql_change_draft", "run_sql_change_precheck", "diff_database_schema", "explain_column_masking", "list_my_query_access_requests", "request_query_access"}},
 		{"investigation", []string{"get_service_investigation", "get_deployment_investigation", "list_investigations", "get_investigation", "save_investigation_draft"}},
 		{"explain", []string{"explain_query"}},

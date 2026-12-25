@@ -71,7 +71,10 @@ func TestDataExportHandlers_ValidationAndBinaryDownload(t *testing.T) {
 				SpecSHA256: strings.Repeat("a", 64), ProjectedColumns: []string{"id"}, MaskedColumns: []string{},
 			}, nil
 		},
-		approveFn: func(_ context.Context, _ service.AuthenticatedUser, _ uint64, _ model.DataExportApproveRequest) (model.DataExportTicket, error) {
+		approveFn: func(_ context.Context, actor service.AuthenticatedUser, _ uint64, _ model.DataExportApproveRequest) (model.DataExportTicket, error) {
+			if actor.Role != "admin" {
+				return model.DataExportTicket{}, service.ErrQueryCredentialForbidden
+			}
 			return model.DataExportTicket{}, service.ErrDataExportStepUpRequired
 		},
 		downloadFn: func(_ context.Context, actor service.AuthenticatedUser, id uint64) (model.DataExportDownloadPayload, error) {

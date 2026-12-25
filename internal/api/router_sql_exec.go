@@ -63,6 +63,8 @@ func registerSQLExecRoutes(
 			r.Use(fresh)
 			r.Use(requireNonViewerActor(emitter))
 			r.Post("/changes/{id}/execution", handleAdmitChangeSQLExecution(deps.SQLExecService))
+			r.Post("/changes/{id}/execution/schedule", handleScheduleChangeSQLExecution(deps.SQLExecService))
+			r.Post("/changes/{id}/execution/schedule/cancel", handleCancelChangeSQLExecutionSchedule(deps.SQLExecService))
 			r.Post("/changes/{id}/execution/control", handleControlChangeSQLExecution(deps.SQLExecService))
 			r.Post("/changes/{id}/execution/cut-over", handleApproveChangeSQLExecutionCutover(deps.SQLExecService))
 			r.Post("/changes/{id}/execution/flashback-plan", handleRequestChangeSQLFlashbackPlan(deps.SQLExecService))
@@ -116,5 +118,9 @@ func registerSQLExecRoutes(
 			r.Post("/sql-rollouts/{id}/resume", handleResumeSQLRollout(deps.SQLRolloutService))
 			r.Post("/sql-rollouts/{id}/cancel", handleCancelSQLRollout(deps.SQLRolloutService))
 		})
+	}
+
+	if deps.ChangePreflightService != nil {
+		router.With(fresh).Get("/sql-rollouts/{id}/stages/{stageOrdinal}/preflight", handleGetSQLRolloutStagePreflight(deps.ChangePreflightService))
 	}
 }

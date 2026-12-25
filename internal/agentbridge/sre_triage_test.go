@@ -46,7 +46,7 @@ func TestIncidentTriageActionAndContextValidation(t *testing.T) {
 	for _, required := range []string{
 		"list_incidents", "get_incident", "get_incident_forensics", "get_db_workload_attribution",
 		"get_db_health_profile", "get_table_lifecycle_timeline", "get_blast_radius",
-		"list_changes", "get_change", "list_governance_windows",
+		"list_changes", "get_change", "run_change_preflight", "list_governance_windows",
 		"list_runbooks", "get_runbook", "dry_run_runbook",
 		"get_sre_metrics", "list_service_slos", "list_discovery_runs",
 		"get_postmortem_draft", "save_postmortem_draft",

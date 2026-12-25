@@ -502,6 +502,12 @@ func (s *ChangeRequestService) Approve(ctx context.Context, actor AuthenticatedU
 		}
 		req.ExpectedPlanSHA256 = normSHA
 	}
+	if req.ExpectedStageOrder != nil {
+		if *req.ExpectedStageOrder < 1 || *req.ExpectedStageOrder > model.MaxApprovalWorkflowStages {
+			return model.ChangeRequest{}, fmt.Errorf("%w: expectedStageOrder must be between 1 and %d", ErrValidationFailed, model.MaxApprovalWorkflowStages)
+		}
+		ctx = WithExpectedApprovalStageOrder(ctx, *req.ExpectedStageOrder)
+	}
 	cr, err := s.repo.ApproveChangeRequestWithAudit(ctx, actor, id, ttl, req, s.clock.Now().UTC().Truncate(time.Microsecond))
 	if err == nil {
 		s.recordChange("approved")
@@ -521,6 +527,12 @@ func (s *ChangeRequestService) Reject(ctx context.Context, actor AuthenticatedUs
 	reason, err := model.ValidateGovernanceText("reason", req.Reason, 0, model.MaxChangeRejectionRunes, false)
 	if err != nil {
 		return model.ChangeRequest{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
+	}
+	if req.ExpectedStageOrder != nil {
+		if *req.ExpectedStageOrder < 1 || *req.ExpectedStageOrder > model.MaxApprovalWorkflowStages {
+			return model.ChangeRequest{}, fmt.Errorf("%w: expectedStageOrder must be between 1 and %d", ErrValidationFailed, model.MaxApprovalWorkflowStages)
+		}
+		ctx = WithExpectedApprovalStageOrder(ctx, *req.ExpectedStageOrder)
 	}
 	cr, err := s.repo.RejectChangeRequestWithAudit(ctx, actor, id, reason, s.clock.Now().UTC().Truncate(time.Microsecond))
 	if err == nil {

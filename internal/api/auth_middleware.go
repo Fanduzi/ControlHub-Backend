@@ -53,6 +53,7 @@ func withAuthenticatedUserContext(ctx context.Context, user *service.Authenticat
 	ctx = context.WithValue(ctx, actorRoleContextKey{}, user.Role)
 	ctx = context.WithValue(ctx, actorEmailContextKey{}, user.Email)
 	ctx = context.WithValue(ctx, actorUserContextKey{}, *user)
+	ctx = service.WithAuthenticatedActor(ctx, *user)
 	ctx = service.WithActiveQueryActorEmail(ctx, user.Email)
 	ctx = model.WithAccessScope(ctx, user.AccessScope)
 	ctx = service.WithActorMFAState(ctx, user.MFAEnrolled, user.SecurityPolicy.RequireMFAForProductionAccess)
