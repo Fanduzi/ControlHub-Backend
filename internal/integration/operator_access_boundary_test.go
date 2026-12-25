@@ -264,7 +264,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		t.Run("editor "+op.Method+" "+op.Path, func(t *testing.T) {
 			got, body := doBoundaryRequest(t, router, op.Method, pathForActor(op, editorID), bodyForOp(op), editorToken)
 			switch op.Class {
-			case operatoraccess.RouterAdmin, operatoraccess.HandlerAdmin, operatoraccess.FreshTargetApproval:
+			case operatoraccess.RouterAdmin, operatoraccess.HandlerAdmin, operatoraccess.FreshTargetApproval, operatoraccess.ConditionalApprovalDecision:
 				if got != http.StatusForbidden {
 					t.Fatalf("status = %d, want 403; body=%s", got, body)
 				}
@@ -356,6 +356,68 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		}
 		if got, _ := doBoundaryRequest(t, router, http.MethodDelete, fmt.Sprintf("%s/%d", listPath, adminPersonalID), "", adminToken); got != http.StatusNoContent {
 			t.Fatalf("admin delete own personal = %d, want 204", got)
+		}
+	})
+
+	// P2-09 conditional approval decision authorization against real MySQL:
+	// an assigned non-admin stage-approver editor succeeds (200) while a
+	// non-eligible editor receives 403 forbidden.
+	t.Run("conditional approval decision stage-approver vs non-eligible editor", func(t *testing.T) {
+		nowUTC := time.Now().UTC().Truncate(time.Microsecond)
+		teamRes, err := db.Exec(`INSERT INTO teams (slug, name, description, created_at, updated_at) VALUES (?, 'Boundary Approver Team', '', ?, ?)`,
+			fmt.Sprintf("boundary-appr-%d", time.Now().UnixNano()), nowUTC, nowUTC)
+		if err != nil {
+			t.Fatalf("seed boundary team: %v", err)
+		}
+		teamID64, _ := teamRes.LastInsertId()
+		teamID := uint64(teamID64)
+		t.Cleanup(func() {
+			_, _ = db.Exec(`DELETE FROM approval_workflow_steps WHERE policy_id IN (SELECT id FROM approval_workflow_policies WHERE name LIKE 'Boundary QAR Stage%')`)
+			_, _ = db.Exec(`DELETE FROM approval_workflow_policies WHERE name LIKE 'Boundary QAR Stage%'`)
+			_, _ = db.Exec(`DELETE FROM team_members WHERE team_id = ?`, teamID)
+			_, _ = db.Exec(`DELETE FROM teams WHERE id = ?`, teamID)
+		})
+		if _, err := db.Exec(`INSERT INTO team_members (team_id, user_id, role, created_at) VALUES (?, ?, 'lead', ?)`, teamID, editorID, nowUTC); err != nil {
+			t.Fatalf("seed boundary team lead: %v", err)
+		}
+		stagesJSON := fmt.Sprintf(`[{"stageOrder":1,"label":"Team Lead","approverKind":"team_lead","approverTeamId":%d,"allowAdminFallback":true,"requireDistinctApprover":true},{"stageOrder":2,"label":"Admin","approverKind":"admin","allowAdminFallback":true,"requireDistinctApprover":true}]`, teamID)
+		if _, err := db.Exec(`
+			INSERT INTO approval_workflow_policies (
+				name, description, ticket_kind, enabled, priority, environment_tier,
+				auto_approve, stages_json, version, created_by_user_id, created_at, updated_at
+			) VALUES (?, '', 'query_access', 1, 1, 'staging', 0, ?, 1, ?, ?, ?)
+		`, fmt.Sprintf("Boundary QAR Stage %d", time.Now().UnixNano()), stagesJSON, adminID, nowUTC, nowUTC); err != nil {
+			t.Fatalf("seed boundary QAR workflow policy: %v", err)
+		}
+
+		// Admin submits two staging query access requests so editor (team lead) is non-self.
+		seedStgQAR := func() uint64 {
+			created, err := queryAccessSvc.Submit(context.Background(), service.AuthenticatedUser{ID: adminID, Role: "admin"}, model.QueryAccessRequestCreateInput{
+				Kind: model.QueryAccessRequestKindTargetAccess, TargetResourceID: stagingDBID,
+				Reason: "boundary conditional approval", RequestedDurationMinutes: 60,
+			})
+			if err != nil {
+				t.Fatalf("submit staging QAR: %v", err)
+			}
+			return created.ID
+		}
+		qarApproveID := seedStgQAR()
+		qarRejectID := seedStgQAR()
+
+		// Non-eligible editor2 (not in team) -> 403 forbidden on both approve and reject.
+		if got, body := doBoundaryRequest(t, router, http.MethodPost, fmt.Sprintf("/query-access-requests/%d/approve", qarApproveID), `{"expectedStageOrder":1}`, editor2Token); got != http.StatusForbidden {
+			t.Fatalf("non-eligible editor2 approve QAR = %d, want 403; body=%s", got, body)
+		}
+		if got, body := doBoundaryRequest(t, router, http.MethodPost, fmt.Sprintf("/query-access-requests/%d/reject", qarRejectID), `{"decisionNote":"not allowed","expectedStageOrder":1}`, editor2Token); got != http.StatusForbidden {
+			t.Fatalf("non-eligible editor2 reject QAR = %d, want 403; body=%s", got, body)
+		}
+
+		// Assigned team-lead editor -> 200 OK on stage 1 approve (stays pending) and reject!
+		if got, body := doBoundaryRequest(t, router, http.MethodPost, fmt.Sprintf("/query-access-requests/%d/approve", qarApproveID), `{"expectedStageOrder":1,"decisionNote":"lead ok"}`, editorToken); got != http.StatusOK || !strings.Contains(body, `"status":"pending"`) {
+			t.Fatalf("assigned editor approve QAR stage 1 = %d, want 200 pending; body=%s", got, body)
+		}
+		if got, body := doBoundaryRequest(t, router, http.MethodPost, fmt.Sprintf("/query-access-requests/%d/reject", qarRejectID), `{"decisionNote":"lead reject","expectedStageOrder":1}`, editorToken); got != http.StatusOK || !strings.Contains(body, `"status":"rejected"`) {
+			t.Fatalf("assigned editor reject QAR stage 1 = %d, want 200 rejected; body=%s", got, body)
 		}
 	})
 }

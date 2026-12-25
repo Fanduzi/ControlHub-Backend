@@ -508,6 +508,12 @@ func (s *ChangeRequestService) Approve(ctx context.Context, actor AuthenticatedU
 		}
 		ctx = WithExpectedApprovalStageOrder(ctx, *req.ExpectedStageOrder)
 	}
+	if req.ExpectedWorkflowRound != nil {
+		if *req.ExpectedWorkflowRound < 1 {
+			return model.ChangeRequest{}, fmt.Errorf("%w: expectedWorkflowRound must be at least 1", ErrValidationFailed)
+		}
+		ctx = WithExpectedApprovalWorkflowRound(ctx, *req.ExpectedWorkflowRound)
+	}
 	cr, err := s.repo.ApproveChangeRequestWithAudit(ctx, actor, id, ttl, req, s.clock.Now().UTC().Truncate(time.Microsecond))
 	if err == nil {
 		s.recordChange("approved")
@@ -533,6 +539,12 @@ func (s *ChangeRequestService) Reject(ctx context.Context, actor AuthenticatedUs
 			return model.ChangeRequest{}, fmt.Errorf("%w: expectedStageOrder must be between 1 and %d", ErrValidationFailed, model.MaxApprovalWorkflowStages)
 		}
 		ctx = WithExpectedApprovalStageOrder(ctx, *req.ExpectedStageOrder)
+	}
+	if req.ExpectedWorkflowRound != nil {
+		if *req.ExpectedWorkflowRound < 1 {
+			return model.ChangeRequest{}, fmt.Errorf("%w: expectedWorkflowRound must be at least 1", ErrValidationFailed)
+		}
+		ctx = WithExpectedApprovalWorkflowRound(ctx, *req.ExpectedWorkflowRound)
 	}
 	cr, err := s.repo.RejectChangeRequestWithAudit(ctx, actor, id, reason, s.clock.Now().UTC().Truncate(time.Microsecond))
 	if err == nil {

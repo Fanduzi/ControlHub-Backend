@@ -93,7 +93,7 @@ func (r *SQLExecRepository) ApproveCutoverWithAudit(
 		return model.ChangeSQLExecution{}, err
 	}
 	touchesProd := isProdOrGlobalTier(curChange.EnvironmentTier) || isProdOrGlobalTier(&liveRes.EnvironmentTier)
-	if touchesProd && strings.TrimSpace(stepUpProofRef) == "" {
+	if touchesProd && !hasVerifiedStepUpProof(stepUpProofRef) {
 		return model.ChangeSQLExecution{}, service.ErrSQLExecStepUpRequired
 	}
 
@@ -401,7 +401,7 @@ func (r *SQLExecRepository) BeginMySQLFlashbackRollbackWithAudit(
 		return model.ChangeSQLExecution{}, err
 	}
 	touchesProd := isProdOrGlobalTier(curChange.EnvironmentTier) || isProdOrGlobalTier(&liveRes.EnvironmentTier)
-	if touchesProd && strings.TrimSpace(stepUpProofRef) == "" {
+	if touchesProd && !hasVerifiedStepUpProof(stepUpProofRef) {
 		return model.ChangeSQLExecution{}, service.ErrSQLExecStepUpRequired
 	}
 

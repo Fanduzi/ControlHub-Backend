@@ -427,15 +427,6 @@ func (r *DataExportRepository) ApproveWithAudit(ctx context.Context, actor servi
 	if err != nil {
 		return model.DataExportTicket{}, err
 	}
-	if locked.RequesterUserID == actor.ID {
-		return model.DataExportTicket{}, service.ErrDataExportSelfApprovalForbidden
-	}
-	if locked.Status != model.DataExportStatusPendingApproval {
-		return model.DataExportTicket{}, service.ErrDataExportConflict
-	}
-	if locked.SpecSHA256 != expectedSpecSHA256 {
-		return model.DataExportTicket{}, service.ErrDataExportConflict
-	}
 
 	owningTeamID, err := lookupResourceOwningTeamIDTx(ctx, tx, locked.TargetResourceID)
 	if err != nil {
@@ -446,9 +437,34 @@ func (r *DataExportRepository) ApproveWithAudit(ctx context.Context, actor servi
 		return model.DataExportTicket{}, err
 	}
 	curStep, nextStep := findCurrentPendingApprovalStep(workflowSteps)
-	if curStep != nil {
-		if expStage, hasExp := service.ExpectedApprovalStageOrderFromContext(ctx); hasExp && expStage != curStep.StageOrder {
+	if curStep == nil {
+		if actor.Role != "admin" {
+			return model.DataExportTicket{}, service.ErrQueryCredentialForbidden
+		}
+		if locked.RequesterUserID == actor.ID {
+			return model.DataExportTicket{}, service.ErrDataExportSelfApprovalForbidden
+		}
+		if locked.Status != model.DataExportStatusPendingApproval {
 			return model.DataExportTicket{}, service.ErrDataExportConflict
+		}
+		if locked.SpecSHA256 != expectedSpecSHA256 {
+			return model.DataExportTicket{}, service.ErrDataExportConflict
+		}
+		if err := verifyExpectedWorkflowStepTx(ctx, nil, service.ErrDataExportConflict); err != nil {
+			return model.DataExportTicket{}, err
+		}
+	} else {
+		if locked.RequesterUserID == actor.ID {
+			return model.DataExportTicket{}, service.ErrDataExportSelfApprovalForbidden
+		}
+		if locked.Status != model.DataExportStatusPendingApproval {
+			return model.DataExportTicket{}, service.ErrDataExportConflict
+		}
+		if locked.SpecSHA256 != expectedSpecSHA256 {
+			return model.DataExportTicket{}, service.ErrDataExportConflict
+		}
+		if err := verifyExpectedWorkflowStepTx(ctx, curStep, service.ErrDataExportConflict); err != nil {
+			return model.DataExportTicket{}, err
 		}
 		if curStep.RequireDistinctApprover && actorAlreadyApprovedPriorStage(workflowSteps, actor.ID, curStep.StageOrder) {
 			return model.DataExportTicket{}, service.ErrDataExportSelfApprovalForbidden
@@ -460,8 +476,6 @@ func (r *DataExportRepository) ApproveWithAudit(ctx context.Context, actor servi
 		if !checkStageApproverEligibility(actor, *curStep, owningTeamID, userTeamRoles) {
 			return model.DataExportTicket{}, service.ErrQueryCredentialForbidden
 		}
-	} else if actor.Role != "admin" {
-		return model.DataExportTicket{}, service.ErrQueryCredentialForbidden
 	}
 
 	ts := now.UTC().Truncate(time.Microsecond)
@@ -604,12 +618,6 @@ func (r *DataExportRepository) RejectWithAudit(ctx context.Context, actor servic
 	if err != nil {
 		return model.DataExportTicket{}, err
 	}
-	if locked.RequesterUserID == actor.ID {
-		return model.DataExportTicket{}, service.ErrDataExportSelfApprovalForbidden
-	}
-	if locked.Status != model.DataExportStatusPendingApproval {
-		return model.DataExportTicket{}, service.ErrDataExportConflict
-	}
 
 	owningTeamID, err := lookupResourceOwningTeamIDTx(ctx, tx, locked.TargetResourceID)
 	if err != nil {
@@ -620,9 +628,28 @@ func (r *DataExportRepository) RejectWithAudit(ctx context.Context, actor servic
 		return model.DataExportTicket{}, err
 	}
 	curStep, _ := findCurrentPendingApprovalStep(workflowSteps)
-	if curStep != nil {
-		if expStage, hasExp := service.ExpectedApprovalStageOrderFromContext(ctx); hasExp && expStage != curStep.StageOrder {
+	if curStep == nil {
+		if actor.Role != "admin" {
+			return model.DataExportTicket{}, service.ErrQueryCredentialForbidden
+		}
+		if locked.RequesterUserID == actor.ID {
+			return model.DataExportTicket{}, service.ErrDataExportSelfApprovalForbidden
+		}
+		if locked.Status != model.DataExportStatusPendingApproval {
 			return model.DataExportTicket{}, service.ErrDataExportConflict
+		}
+		if err := verifyExpectedWorkflowStepTx(ctx, nil, service.ErrDataExportConflict); err != nil {
+			return model.DataExportTicket{}, err
+		}
+	} else {
+		if locked.RequesterUserID == actor.ID {
+			return model.DataExportTicket{}, service.ErrDataExportSelfApprovalForbidden
+		}
+		if locked.Status != model.DataExportStatusPendingApproval {
+			return model.DataExportTicket{}, service.ErrDataExportConflict
+		}
+		if err := verifyExpectedWorkflowStepTx(ctx, curStep, service.ErrDataExportConflict); err != nil {
+			return model.DataExportTicket{}, err
 		}
 		userTeamRoles, err := lookupUserTeamRolesQ(ctx, tx, actor.ID)
 		if err != nil {
@@ -631,8 +658,6 @@ func (r *DataExportRepository) RejectWithAudit(ctx context.Context, actor servic
 		if !checkStageApproverEligibility(actor, *curStep, owningTeamID, userTeamRoles) {
 			return model.DataExportTicket{}, service.ErrQueryCredentialForbidden
 		}
-	} else if actor.Role != "admin" {
-		return model.DataExportTicket{}, service.ErrQueryCredentialForbidden
 	}
 
 	ts := now.UTC().Truncate(time.Microsecond)

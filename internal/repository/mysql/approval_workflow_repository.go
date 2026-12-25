@@ -494,6 +494,100 @@ func findCurrentPendingApprovalStep(steps []approvalStepRow) (current *approvalS
 	return current, next
 }
 
+// verifyExpectedWorkflowStepTx enforces anti-TOCTOU stageOrder and
+// workflowRound pinning under the ticket lock. If a caller supplies either
+// expectation when the ticket has NO active pending workflow stage (for
+// example, withdrawn and resubmitted without a matching policy), or if either
+// value disagrees with the locked active pending step, conflictErr is returned.
+func verifyExpectedWorkflowStepTx(ctx context.Context, curStep *approvalStepRow, conflictErr error) error {
+	expStage, hasExpStage := service.ExpectedApprovalStageOrderFromContext(ctx)
+	expRound, hasExpRound := service.ExpectedApprovalWorkflowRoundFromContext(ctx)
+	if curStep == nil {
+		if hasExpStage || hasExpRound {
+			return conflictErr
+		}
+		return nil
+	}
+	if hasExpStage && expStage != curStep.StageOrder {
+		return conflictErr
+	}
+	if hasExpRound && uint32(expRound) != curStep.WorkflowRound {
+		return conflictErr
+	}
+	return nil
+}
+
+// resolveLiveTargetTierForChangeSubmitTx reads the live environment tier of the
+// bound resource (and compiled plan's target resource for managed_sql) under
+// FOR SHARE, verifies resource/plan binding consistency, and returns the
+// effective conservative tier for policy matching alongside the live target
+// tier so staging drafts whose bound resource moved to production can never
+// auto-approve.
+func resolveLiveTargetTierForChangeSubmitTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	cur model.ChangeRequest,
+	latestPlan *latestSQLExecPlanRow,
+) (hasTarget bool, liveTargetTier *string, effectiveMatchTier *string, err error) {
+	if cur.ResourceID != nil && *cur.ResourceID > 0 && latestPlan != nil && latestPlan.TargetResourceID > 0 && *cur.ResourceID != latestPlan.TargetResourceID {
+		return false, nil, nil, service.ErrSQLExecPlanMismatch
+	}
+	var targetResID uint64
+	if latestPlan != nil && latestPlan.TargetResourceID > 0 {
+		targetResID = latestPlan.TargetResourceID
+	} else if cur.ResourceID != nil && *cur.ResourceID > 0 {
+		targetResID = *cur.ResourceID
+	}
+	if targetResID > 0 {
+		var (
+			archivedAt sql.NullTime
+			liveTier   string
+		)
+		if qErr := tx.QueryRowContext(ctx, `
+			SELECT r.archived_at, e.tier
+			FROM resources r
+			JOIN environments e ON e.id = r.environment_id
+			WHERE r.id = ?
+			FOR SHARE OF r
+		`, targetResID).Scan(&archivedAt, &liveTier); qErr != nil {
+			if errors.Is(qErr, sql.ErrNoRows) {
+				if latestPlan != nil {
+					return false, nil, nil, service.ErrSQLExecPlanMismatch
+				}
+				return false, nil, nil, service.ErrResourceNotFound
+			}
+			return false, nil, nil, fmt.Errorf("read live target resource tier on submit: %w", qErr)
+		}
+		if archivedAt.Valid {
+			if latestPlan != nil {
+				return false, nil, nil, service.ErrSQLExecPlanMismatch
+			}
+			return false, nil, nil, service.ErrResourceNotFound
+		}
+		if latestPlan != nil && latestPlan.TargetEnvironmentTier != "" && !strings.EqualFold(strings.TrimSpace(liveTier), strings.TrimSpace(latestPlan.TargetEnvironmentTier)) {
+			return false, nil, nil, service.ErrSQLExecPlanMismatch
+		}
+		t := strings.ToLower(strings.TrimSpace(liveTier))
+		hasTarget = true
+		liveTargetTier = &t
+	}
+
+	if isProdOrGlobalTier(cur.EnvironmentTier) || (hasTarget && isProdOrGlobalTier(liveTargetTier)) {
+		if (liveTargetTier != nil && strings.EqualFold(*liveTargetTier, model.EnvironmentTierProduction)) ||
+			(cur.EnvironmentTier != nil && strings.EqualFold(*cur.EnvironmentTier, model.EnvironmentTierProduction)) {
+			prod := model.EnvironmentTierProduction
+			effectiveMatchTier = &prod
+		} else {
+			effectiveMatchTier = nil
+		}
+	} else if cur.EnvironmentTier != nil {
+		effectiveMatchTier = cur.EnvironmentTier
+	} else {
+		effectiveMatchTier = liveTargetTier
+	}
+	return hasTarget, liveTargetTier, effectiveMatchTier, nil
+}
+
 func actorAlreadyApprovedPriorStage(steps []approvalStepRow, actorUserID uint64, currentStageOrder int) bool {
 	for _, st := range steps {
 		if st.StageOrder < currentStageOrder &&
@@ -711,6 +805,16 @@ func hydrateApprovalWorkflowProgressBatch(
 	result := make(map[uint64]*model.ApprovalWorkflowProgress, len(grouped))
 	for tid, stepRows := range grouped {
 		meta := metaByID[tid]
+		// If the ticket is currently pending (e.g. withdrawn and resubmitted
+		// after policies were disabled) and the latest historical round has
+		// zero pending steps, omit WorkflowProgress so legacy admin fallback
+		// controls work cleanly while preserving the historical step rows.
+		if meta.IsPending {
+			curStep, _ := findCurrentPendingApprovalStep(stepRows)
+			if curStep == nil {
+				continue
+			}
+		}
 		prog := buildApprovalWorkflowProgress(ctx, stepRows, meta, actor, userTeamRoles)
 		result[tid] = &prog
 	}

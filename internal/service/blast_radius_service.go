@@ -343,6 +343,16 @@ func (s *BlastRadiusService) Analyze(ctx context.Context, rootID uint64, depth i
 			highestTierRank = rank
 			highestTierVal = effTier
 		}
+		var owningTeamID *uint64
+		if team, ok := teamByOwner[res.OwnerID]; ok {
+			tid := team.ID
+			owningTeamID = &tid
+			impactedTeamsMap[team.ID] = model.BlastRadiusImpactedTeam{
+				ID:   team.ID,
+				Slug: team.Slug,
+				Name: team.Name,
+			}
+		}
 		if res.ResourceType == model.ResourceTypeService {
 			impactedServices = append(impactedServices, model.BlastRadiusImpactedService{
 				ID:              res.ID,
@@ -353,14 +363,8 @@ func (s *BlastRadiusService) Analyze(ctx context.Context, rootID uint64, depth i
 				EnvironmentTier: effTier,
 				Hop:             hopMap[id],
 				ImpactKind:      impactMap[id],
+				OwningTeamID:    owningTeamID,
 			})
-		}
-		if team, ok := teamByOwner[res.OwnerID]; ok {
-			impactedTeamsMap[team.ID] = model.BlastRadiusImpactedTeam{
-				ID:   team.ID,
-				Slug: team.Slug,
-				Name: team.Name,
-			}
 		}
 	}
 

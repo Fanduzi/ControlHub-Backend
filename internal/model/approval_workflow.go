@@ -34,7 +34,7 @@ const (
 	MaxApprovalWorkflowNameRunes     = 120
 	MaxApprovalWorkflowDescRunes     = 500
 	DefaultApprovalWorkflowPriority  = 100
-	MaxApprovalWorkflowPriority      = 100000
+	MaxApprovalWorkflowPriority      = 10000
 )
 
 // ValidateApprovalTicketKind validates the closed ticket_kind enum.
@@ -167,7 +167,7 @@ type ApprovalWorkflowStep struct {
 	DecidedByUserID         *uint64    `json:"decidedByUserId"`
 	DecidedByDisplayName    *string    `json:"decidedByDisplayName,omitempty"`
 	DecidedAt               *time.Time `json:"decidedAt"`
-	DecisionNote            string     `json:"decisionNote,omitempty"`
+	DecisionNote            string     `json:"decisionNote"`
 }
 
 // ApprovalWorkflowProgress is the optional workflow progress summary embedded
@@ -187,14 +187,27 @@ type ApprovalWorkflowProgress struct {
 // ApprovalWorkflowMatchInput supplies live ticket attributes for deterministic
 // policy matching and auto-approve safety enforcement.
 type ApprovalWorkflowMatchInput struct {
-	TicketKind      string
-	EnvironmentTier *string
-	RiskLevel       string
-	HasCriticalSQL  bool
-	HasPII          bool
-	ChangeType      string
-	ExecutionKind   string
-	IsAgentOrigin   bool
+	TicketKind            string
+	EnvironmentTier       *string
+	HasTargetResource     bool
+	TargetEnvironmentTier *string
+	RiskLevel             string
+	HasCriticalSQL        bool
+	HasPII                bool
+	ChangeType            string
+	ExecutionKind         string
+	IsAgentOrigin         bool
+}
+
+// ComputeQueryAccessRevision encodes a deterministic positive revision token
+// for a query access workflow round and stage order (used as entityVersion in
+// interactive IM cards and anti-TOCTOU verification). Returns 1 for single-stage
+// legacy requests without active workflow steps.
+func ComputeQueryAccessRevision(workflowRound uint32, stageOrder int) uint64 {
+	if workflowRound == 0 || stageOrder <= 0 {
+		return 1
+	}
+	return uint64(workflowRound)*10 + uint64(stageOrder)
 }
 
 // MatchesPolicy evaluates whether policy matches the supplied ticket input.
@@ -236,6 +249,9 @@ func (p ApprovalWorkflowPolicy) CanAutoApproveSafely(in ApprovalWorkflowMatchInp
 		return false
 	}
 	if !IsNonProductionEnvironmentTier(in.EnvironmentTier) {
+		return false
+	}
+	if in.HasTargetResource && !IsNonProductionEnvironmentTier(in.TargetEnvironmentTier) {
 		return false
 	}
 	if in.TicketKind == ApprovalTicketKindChangeRequest && !strings.EqualFold(strings.TrimSpace(in.RiskLevel), ChangeRiskLow) {

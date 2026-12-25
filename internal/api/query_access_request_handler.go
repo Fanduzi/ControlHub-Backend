@@ -46,10 +46,12 @@ var (
 		"approvedDurationMinutes": nil,
 		"decisionNote":            nil,
 		"expectedStageOrder":      nil,
+		"expectedWorkflowRound":   nil,
 	}
 	rejectQueryAccessAllowedFields = map[string][]string{
-		"decisionNote":       nil,
-		"expectedStageOrder": nil,
+		"decisionNote":          nil,
+		"expectedStageOrder":    nil,
+		"expectedWorkflowRound": nil,
 	}
 	revokeQueryAccessAllowedFields = map[string][]string{
 		"decisionNote": nil,
@@ -237,6 +239,7 @@ func handleApproveQueryAccessRequest(svc queryAccessRequestAPI) http.HandlerFunc
 			nullScalarField{"approvedDurationMinutes", "integer"},
 			nullScalarField{"decisionNote", "string"},
 			nullScalarField{"expectedStageOrder", "integer"},
+			nullScalarField{"expectedWorkflowRound", "integer"},
 		); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
@@ -267,6 +270,7 @@ func handleRejectQueryAccessRequest(svc queryAccessRequestAPI) http.HandlerFunc 
 		if err := decodeStrictQueryAccessBody(r, false, rejectQueryAccessAllowedFields, &req,
 			nullScalarField{"decisionNote", "string"},
 			nullScalarField{"expectedStageOrder", "integer"},
+			nullScalarField{"expectedWorkflowRound", "integer"},
 		); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return

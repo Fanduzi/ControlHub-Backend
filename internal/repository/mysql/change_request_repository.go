@@ -43,6 +43,7 @@ const changeRequestSelectCols = `
 	u_app.email, u_app.display_name,
 	u_rej.email, u_rej.display_name,
 	r.name, r.display_name,
+	srt.rollout_run_id,
 	c.schedule_status, c.scheduled_execute_at, c.scheduled_window_id, gw_sched.name,
 	c.schedule_status_reason, c.scheduled_by_user_id, u_sched.display_name, c.scheduled_expected_plan_sha256
 `
@@ -55,6 +56,7 @@ const changeRequestBaseFrom = `
 	left join users u_app on u_app.id = c.approved_by_user_id
 	left join users u_rej on u_rej.id = c.rejected_by_user_id
 	left join resources r on r.id = c.resource_id
+	left join sql_rollout_run_targets srt on srt.change_request_id = c.id
 	left join governance_windows gw_sched on gw_sched.id = c.scheduled_window_id
 	left join users u_sched on u_sched.id = c.scheduled_by_user_id
 `
@@ -653,6 +655,11 @@ func (r *ChangeRequestRepository) SubmitChangeRequestWithAudit(ctx context.Conte
 			return model.ChangeRequest{}, service.ErrSQLExecPlanMismatch
 		}
 	}
+	hasTarget, liveTargetTier, effectiveMatchTier, err := resolveLiveTargetTierForChangeSubmitTx(ctx, tx, cur, latestPlan)
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+
 	nowUTC, err := queryDBUTCNowTx(ctx, tx)
 	if err != nil {
 		return model.ChangeRequest{}, err
@@ -662,19 +669,22 @@ func (r *ChangeRequestRepository) SubmitChangeRequestWithAudit(ctx context.Conte
 	}
 
 	matchIn := model.ApprovalWorkflowMatchInput{
-		TicketKind:      model.ApprovalTicketKindChangeRequest,
-		EnvironmentTier: cur.EnvironmentTier,
-		RiskLevel:       cur.RiskLevel,
-		HasCriticalSQL:  latestPrecheck != nil && latestPrecheck.HasCriticalFindings,
-		ChangeType:      cur.ChangeType,
-		ExecutionKind:   cur.ExecutionKind,
-		IsAgentOrigin:   cur.ActorMachinePrincipalID != nil,
+		TicketKind:            model.ApprovalTicketKindChangeRequest,
+		EnvironmentTier:       effectiveMatchTier,
+		HasTargetResource:     hasTarget,
+		TargetEnvironmentTier: liveTargetTier,
+		RiskLevel:             cur.RiskLevel,
+		HasCriticalSQL:        latestPrecheck != nil && latestPrecheck.HasCriticalFindings,
+		ChangeType:            cur.ChangeType,
+		ExecutionKind:         cur.ExecutionKind,
+		IsAgentOrigin:         cur.ActorMachinePrincipalID != nil,
 	}
 	matchedPolicy, err := matchApprovalWorkflowPolicyTx(ctx, tx, matchIn)
 	if err != nil {
 		return model.ChangeRequest{}, err
 	}
 	autoApproved := matchedPolicy != nil &&
+		model.IsNonProductionEnvironmentTier(cur.EnvironmentTier) &&
 		matchedPolicy.CanAutoApproveSafely(matchIn) &&
 		(latestPlan == nil || latestPlan.ExternalAuditVerdict != "reject")
 
@@ -781,11 +791,14 @@ func (r *ChangeRequestRepository) SubmitChangeRequestWithAudit(ctx context.Conte
 		}
 	} else {
 		envTier := ""
-		if updated.EnvironmentTier != nil {
+		if effectiveMatchTier != nil {
+			envTier = *effectiveMatchTier
+		} else if updated.EnvironmentTier != nil {
 			envTier = *updated.EnvironmentTier
 		}
 		imEligible := updated.ScopeEnvironmentID != nil &&
 			model.IsNonProductionEnvironmentTier(updated.EnvironmentTier) &&
+			(!hasTarget || model.IsNonProductionEnvironmentTier(liveTargetTier)) &&
 			(updated.RiskLevel == model.ChangeRiskLow || updated.RiskLevel == model.ChangeRiskMedium)
 		if imEligible && latestPrecheck != nil && latestPrecheck.HasCriticalFindings {
 			imEligible = false
@@ -883,6 +896,7 @@ func scanChangeRequest(s alertRowScanner) (model.ChangeRequest, []byte, error) {
 		appEmail, appDisplayName                       sql.NullString
 		rejEmail, rejDisplayName                       sql.NullString
 		resName, resDisplayName                        sql.NullString
+		rolloutRunID                                   sql.Null[uint64]
 		specHash                                       []byte
 		freezeOverrideInt                              int
 		schedStatus                                    string
@@ -907,6 +921,7 @@ func scanChangeRequest(s alertRowScanner) (model.ChangeRequest, []byte, error) {
 		&appEmail, &appDisplayName,
 		&rejEmail, &rejDisplayName,
 		&resName, &resDisplayName,
+		&rolloutRunID,
 		&schedStatus, &schedExecuteAt, &schedWindowID, &schedWindowName,
 		&schedReason, &schedByUserID, &schedByName, &schedExpectedPlanSHA,
 	); err != nil {
@@ -949,6 +964,7 @@ func scanChangeRequest(s alertRowScanner) (model.ChangeRequest, []byte, error) {
 	c.RejectedByDisplayName = nullStringToPtr(rejDisplayName)
 	c.ResourceName = nullStringToPtr(resName)
 	c.ResourceDisplayName = nullStringToPtr(resDisplayName)
+	c.RolloutRunID = nullUint64ToPtr(rolloutRunID)
 	if schedStatus != "" && schedStatus != model.ChangeScheduleStatusNone {
 		c.ScheduledExecution = &model.ChangeScheduledExecutionSummary{
 			Status:                 schedStatus,

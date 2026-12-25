@@ -24,6 +24,11 @@ const (
 	// statements; admin 2xx for shared templates and own personal statements,
 	// 404 for others' personal statements. Not a uniform admin-only gate.
 	ConditionalSavedStatementMutation Class = "conditional-saved-statement-mutation"
+	// ConditionalApprovalDecision: anonymous 401; viewer 403; non-eligible
+	// editor (or no matching workflow policy) 403; assigned non-self stage
+	// approver editor under an active matching workflow policy 2xx; admin 2xx
+	// (fallback or assigned admin stage).
+	ConditionalApprovalDecision Class = "conditional-approval-decision"
 )
 
 // Operation describes one protected operation.
@@ -40,7 +45,7 @@ type Operation struct {
 // saved-statement mutations. The result is a fresh slice.
 func (c Class) RequiredOpenAPIResponses() []string {
 	switch c {
-	case RouterAdmin, HandlerAdmin, FreshTargetApproval:
+	case RouterAdmin, HandlerAdmin, FreshTargetApproval, ConditionalApprovalDecision:
 		return []string{"401", "403"}
 	case ConditionalSavedStatementMutation:
 		return []string{"401", "403", "404"}
@@ -366,8 +371,8 @@ func All() []Operation {
 		{FreshAnyRole, "GET", "/query-access-requests", "/query-access-requests"},
 		{FreshAnyRole, "GET", "/query-access-requests/{id}", "/query-access-requests/1"},
 		{FreshAnyRole, "POST", "/query-access-requests/{id}/cancel", "/query-access-requests/1/cancel"},
-		{HandlerAdmin, "POST", "/query-access-requests/{id}/approve", "/query-access-requests/1/approve"},
-		{HandlerAdmin, "POST", "/query-access-requests/{id}/reject", "/query-access-requests/1/reject"},
+		{ConditionalApprovalDecision, "POST", "/query-access-requests/{id}/approve", "/query-access-requests/1/approve"},
+		{ConditionalApprovalDecision, "POST", "/query-access-requests/{id}/reject", "/query-access-requests/1/reject"},
 		{RouterAdmin, "POST", "/query-access-requests/{id}/revoke", "/query-access-requests/1/revoke"},
 		{FreshAnyRole, "POST", "/query-targets/{id}/execute", "/query-targets/22/execute"},
 		{FreshAnyRole, "POST", "/query-targets/{id}/explain", "/query-targets/22/explain"},
@@ -435,8 +440,8 @@ func All() []Operation {
 		{FreshAnyRole, "GET", "/data-exports", "/data-exports"},
 		{FreshAnyRole, "POST", "/data-exports", "/data-exports"},
 		{FreshAnyRole, "GET", "/data-exports/{id}", "/data-exports/1"},
-		{HandlerAdmin, "POST", "/data-exports/{id}/approve", "/data-exports/1/approve"},
-		{HandlerAdmin, "POST", "/data-exports/{id}/reject", "/data-exports/1/reject"},
+		{ConditionalApprovalDecision, "POST", "/data-exports/{id}/approve", "/data-exports/1/approve"},
+		{ConditionalApprovalDecision, "POST", "/data-exports/{id}/reject", "/data-exports/1/reject"},
 		{FreshAnyRole, "POST", "/data-exports/{id}/cancel", "/data-exports/1/cancel"},
 		{FreshAnyRole, "POST", "/data-exports/{id}/revoke", "/data-exports/1/revoke"},
 		{FreshAnyRole, "GET", "/data-exports/{id}/download", "/data-exports/1/download"},

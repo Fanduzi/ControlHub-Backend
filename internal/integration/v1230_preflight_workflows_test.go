@@ -62,13 +62,20 @@ func TestV1230_Migration00075_GuardAndUpDownUp(t *testing.T) {
 	}
 	assertUpgradeSchemaVersion(t, db, 75)
 
-	// 1. DB CHECK chk_awp_auto_approve_safe rejects production auto-approve at SQL layer.
+	// 1. DB CHECK chk_awp_auto_approve_safe rejects BOTH production AND NULL environment_tier auto_approve=1 at SQL layer.
 	if _, err := db.Exec(`
 		INSERT INTO approval_workflow_policies (
 			name, description, ticket_kind, enabled, priority, environment_tier, auto_approve, stages_json, version, created_by_user_id, created_at, updated_at
 		) VALUES ('illegal-prod-auto', '', 'change_request', 1, 10, 'production', 1, JSON_ARRAY(), 1, ?, ?, ?)
 	`, adminID, now, now); err == nil {
 		t.Fatal("expected chk_awp_auto_approve_safe to reject production auto_approve=1")
+	}
+	if _, err := db.Exec(`
+		INSERT INTO approval_workflow_policies (
+			name, description, ticket_kind, enabled, priority, environment_tier, auto_approve, stages_json, version, created_by_user_id, created_at, updated_at
+		) VALUES ('illegal-null-tier-auto', '', 'change_request', 1, 10, NULL, 1, JSON_ARRAY(), 1, ?, ?, ?)
+	`, adminID, now, now); err == nil {
+		t.Fatal("expected chk_awp_auto_approve_safe to reject NULL environment_tier auto_approve=1")
 	}
 
 	// 2. Guard refuses DownTo(74) when approval_workflow_policies has data.
@@ -100,12 +107,55 @@ func TestV1230_Migration00075_GuardAndUpDownUp(t *testing.T) {
 	}
 	mustExec(t, db, `DELETE FROM change_preflight_reports`)
 
-	// 4. Guard refuses DownTo(74) when change_requests has armed schedule rows.
-	mustExec(t, db, `UPDATE change_requests SET schedule_status = 'armed', scheduled_execute_at = ? WHERE id = ?`, now.Add(time.Hour), chgID)
-	if err := goose.DownTo(db, ".", 74); err == nil || !strings.Contains(err.Error(), "scheduled") {
-		t.Fatalf("expected guard_v123_down refusal for scheduled change_requests, got %v", err)
+	// 4. Guard refuses DownTo(74) when ANY of the 9 scheduled execution columns is non-default individually.
+	mwRes := mustExecResult(t, db, `
+		INSERT INTO governance_windows (
+			window_kind, name, reason, suppress_alerts, block_changes, allow_emergency_override,
+			starts_at, ends_at, created_by_user_id, created_at, updated_at
+		) VALUES ('maintenance_window', 'Guard Maint Window', 'guard test', 0, 0, 0, ?, ?, ?, ?, ?)
+	`, now, now.Add(2*time.Hour), adminID, now, now)
+	mwID, _ := mwRes.LastInsertId()
+
+	resetSchedCols := func() {
+		mustExec(t, db, `
+			UPDATE change_requests
+			SET schedule_status = 'none',
+			    scheduled_execute_at = NULL,
+			    scheduled_window_id = NULL,
+			    schedule_status_reason = NULL,
+			    scheduled_by_user_id = NULL,
+			    scheduled_step_up_proof_ref = NULL,
+			    scheduled_expected_plan_sha256 = NULL,
+			    scheduled_lease_token = NULL,
+			    scheduled_lease_expires_at = NULL
+			WHERE id = ?
+		`, chgID)
 	}
+	schedColCases := []struct {
+		name string
+		sql  string
+		arg  any
+	}{
+		{"schedule_status", `UPDATE change_requests SET schedule_status = ? WHERE id = ?`, "armed"},
+		{"scheduled_execute_at", `UPDATE change_requests SET scheduled_execute_at = ? WHERE id = ?`, now.Add(time.Hour)},
+		{"scheduled_window_id", `UPDATE change_requests SET scheduled_window_id = ? WHERE id = ?`, mwID},
+		{"schedule_status_reason", `UPDATE change_requests SET schedule_status_reason = ? WHERE id = ?`, "held_by_operator"},
+		{"scheduled_by_user_id", `UPDATE change_requests SET scheduled_by_user_id = ? WHERE id = ?`, adminID},
+		{"scheduled_step_up_proof_ref", `UPDATE change_requests SET scheduled_step_up_proof_ref = ? WHERE id = ?`, "totp:guard:1"},
+		{"scheduled_expected_plan_sha256", `UPDATE change_requests SET scheduled_expected_plan_sha256 = ? WHERE id = ?`, strings.Repeat("b", 64)},
+		{"scheduled_lease_token", `UPDATE change_requests SET scheduled_lease_token = ? WHERE id = ?`, strings.Repeat("c", 32)},
+		{"scheduled_lease_expires_at", `UPDATE change_requests SET scheduled_lease_expires_at = ? WHERE id = ?`, now.Add(time.Minute)},
+	}
+	for _, tc := range schedColCases {
+		resetSchedCols()
+		mustExec(t, db, tc.sql, tc.arg, chgID)
+		if err := goose.DownTo(db, ".", 74); err == nil || !strings.Contains(err.Error(), "scheduled") {
+			t.Fatalf("expected guard_v123_down refusal for %s alone, got %v", tc.name, err)
+		}
+	}
+	resetSchedCols()
 	mustExec(t, db, `DELETE FROM change_requests WHERE id = ?`, chgID)
+	mustExec(t, db, `DELETE FROM governance_windows WHERE id = ?`, mwID)
 
 	// 5. Clean DownTo(74) -> UpTo(75) succeeds cleanly.
 	if err := goose.DownTo(db, ".", 74); err != nil {

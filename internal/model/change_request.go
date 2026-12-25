@@ -277,6 +277,7 @@ type ChangeRequest struct {
 	RejectedByDisplayName      *string                          `json:"rejectedByDisplayName,omitempty"`
 	ResourceName               *string                          `json:"resourceName,omitempty"`
 	ResourceDisplayName        *string                          `json:"resourceDisplayName,omitempty"`
+	RolloutRunID               *uint64                          `json:"rolloutRunId,omitempty"`
 	ApprovalWorkflow           *ApprovalWorkflowProgress        `json:"approvalWorkflow,omitempty"`
 	ScheduledExecution         *ChangeScheduledExecutionSummary `json:"scheduledExecution,omitempty"`
 }
@@ -351,12 +352,14 @@ type ChangeRequestApproveRequest struct {
 	ExpectedPrecheckID     *uint64 `json:"expectedPrecheckId,omitempty"`
 	ExpectedPlanSHA256     string  `json:"expectedPlanSha256,omitempty"`
 	ExpectedStageOrder     *int    `json:"expectedStageOrder,omitempty"`
+	ExpectedWorkflowRound  *int    `json:"expectedWorkflowRound,omitempty"`
 }
 
 // ChangeRequestRejectRequest is the payload for POST /changes/{id}/reject.
 type ChangeRequestRejectRequest struct {
-	Reason             string `json:"reason,omitempty"`
-	ExpectedStageOrder *int   `json:"expectedStageOrder,omitempty"`
+	Reason                string `json:"reason,omitempty"`
+	ExpectedStageOrder    *int   `json:"expectedStageOrder,omitempty"`
+	ExpectedWorkflowRound *int   `json:"expectedWorkflowRound,omitempty"`
 }
 
 // ChangeRequestStartRequest is the optional payload for POST /changes/{id}/start.

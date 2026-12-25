@@ -2798,14 +2798,33 @@ api_expect "200,201,409" POST /admin/approval-workflows "$(python3 -c 'import js
 api_expect "200,201,409" POST /admin/approval-workflows '{"name":"Development Low-Risk Auto-Approve (Template)","description":"Disabled example policy demonstrating safe non-production low-risk auto-approval","ticketKind":"change_request","enabled":false,"priority":200,"environmentTier":"development","minRiskLevel":"low","autoApprove":true,"stages":[]}'
 
 api_expect "200" GET "/governance-windows?windowKind=maintenance_window"
-EXISTING_MAINT_WIN="$(printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; items=json.load(sys.stdin).get("items",[]); print(next((str(w["id"]) for w in items if w.get("name")=="Demo Upcoming Maintenance Window" and not w.get("cancelledAt")), ""))')"
+EXISTING_MAINT_WIN="$(printf '%s' "${API_RESP_BODY}" | python3 -c 'import datetime,json,sys
+now = datetime.datetime.now(datetime.timezone.utc)
+items = json.load(sys.stdin).get("items", [])
+found = ""
+for w in items:
+    if w.get("name") != "Demo Upcoming Maintenance Window" or w.get("cancelledAt"):
+        continue
+    ends_raw = w.get("endsAt") or ""
+    if not ends_raw:
+        continue
+    try:
+        ends_at = datetime.datetime.fromisoformat(ends_raw.replace("Z", "+00:00"))
+    except ValueError:
+        continue
+    if ends_at.tzinfo is None:
+        ends_at = ends_at.replace(tzinfo=datetime.timezone.utc)
+    if ends_at > now:
+        found = str(w["id"])
+        break
+print(found)')"
 if [ -z "${EXISTING_MAINT_WIN}" ]; then
   MAINT_WIN_PAYLOAD="$(python3 -c 'import datetime,json
 now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
 print(json.dumps({
   "windowKind": "maintenance_window",
   "name": "Demo Upcoming Maintenance Window",
-  "description": "Scheduled database maintenance window for trying v1.23.0 auto-execution",
+  "reason": "Scheduled database maintenance window for trying v1.23.0 auto-execution",
   "startsAt": (now + datetime.timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ"),
   "endsAt": (now + datetime.timedelta(hours=26)).strftime("%Y-%m-%dT%H:%M:%SZ"),
   "suppressAlerts": False

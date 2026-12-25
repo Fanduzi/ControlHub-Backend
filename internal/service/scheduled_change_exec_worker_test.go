@@ -13,6 +13,8 @@ import (
 type fakeScheduledExecRepo struct {
 	cand       *ScheduledChangeCandidate
 	safety     ScheduledChangePreDispatchCheck
+	safetyErr  error
+	admitErr   error
 	heldStatus string
 	heldReason string
 	admitted   bool
@@ -28,6 +30,9 @@ func (f *fakeScheduledExecRepo) ClaimNextDueScheduledChange(context.Context, str
 }
 
 func (f *fakeScheduledExecRepo) EvaluateScheduledPreDispatchSafety(context.Context, ScheduledChangeCandidate, time.Time) (ScheduledChangePreDispatchCheck, error) {
+	if f.safetyErr != nil {
+		return ScheduledChangePreDispatchCheck{}, f.safetyErr
+	}
 	return f.safety, nil
 }
 
@@ -38,6 +43,9 @@ func (f *fakeScheduledExecRepo) MarkScheduledChangeHeldOrCancelledWithAudit(_ co
 }
 
 func (f *fakeScheduledExecRepo) AdmitScheduledExecutionWithAudit(_ context.Context, cand ScheduledChangeCandidate, _ time.Time) (model.ChangeSQLExecution, error) {
+	if f.admitErr != nil {
+		return model.ChangeSQLExecution{}, f.admitErr
+	}
 	f.admitted = true
 	return model.ChangeSQLExecution{ID: 77, ExecutionKey: "SQLEXEC-000077", ChangeRequestID: cand.ChangeID, Status: model.SQLExecStatusQueued, Engine: "mysql", ExecutionMode: "mysql_instant"}, nil
 }
@@ -87,6 +95,39 @@ func TestScheduledChangeExecWorker_ProcessOnceTransitions(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("indeterminate diagnostic read error does not dispatch", func(t *testing.T) {
+		repo := &fakeScheduledExecRepo{cand: baseCand, safetyErr: errors.New("diagnostics db read timeout")}
+		w := NewScheduledChangeExecWorker(repo, fixedPreflightClock{now: now}, ScheduledChangeExecWorkerOptions{})
+		if _, err := w.ProcessOnce(context.Background()); err != nil {
+			t.Fatalf("ProcessOnce: %v", err)
+		}
+		if repo.admitted || repo.heldStatus != "" {
+			t.Fatalf("indeterminate read must not dispatch or cancel: admitted=%v heldStatus=%q", repo.admitted, repo.heldStatus)
+		}
+	})
+
+	t.Run("maintenance window invalidated before final admission cancels cleanly", func(t *testing.T) {
+		repo := &fakeScheduledExecRepo{cand: baseCand, admitErr: ErrScheduledWindowInvalid}
+		w := NewScheduledChangeExecWorker(repo, fixedPreflightClock{now: now}, ScheduledChangeExecWorkerOptions{})
+		if _, err := w.ProcessOnce(context.Background()); err != nil {
+			t.Fatalf("ProcessOnce: %v", err)
+		}
+		if repo.admitted || repo.heldStatus != model.ChangeScheduleStatusCancelled {
+			t.Fatalf("invalidated window must cancel with zero dispatch: admitted=%v heldStatus=%q", repo.admitted, repo.heldStatus)
+		}
+	})
+
+	t.Run("expired lease fencing error neither dispatches nor cancels", func(t *testing.T) {
+		repo := &fakeScheduledExecRepo{cand: baseCand, admitErr: ErrSQLExecInvalidState}
+		w := NewScheduledChangeExecWorker(repo, fixedPreflightClock{now: now}, ScheduledChangeExecWorkerOptions{})
+		if _, err := w.ProcessOnce(context.Background()); err != nil {
+			t.Fatalf("ProcessOnce: %v", err)
+		}
+		if repo.admitted || repo.heldStatus != "" {
+			t.Fatalf("expired lease must neither dispatch nor cancel: admitted=%v heldStatus=%q", repo.admitted, repo.heldStatus)
+		}
+	})
 }
 
 type fakeScheduleServiceRepo struct {
@@ -111,14 +152,27 @@ func (f *fakeScheduleServiceRepo) CancelScheduledExecutionWithAudit(_ context.Co
 }
 
 type stubScheduleStepUp struct {
-	ref string
-	err error
+	ref       string
+	err       error
+	usedCodes map[string]bool
 }
 
-func (s stubScheduleStepUp) VerifyStepUpTOTP(context.Context, uint64, string) (string, error) {
-	return s.ref, s.err
+func (s *stubScheduleStepUp) VerifyStepUpTOTP(_ context.Context, _ uint64, code string) (string, error) {
+	if strings.TrimSpace(code) == "" {
+		return "", ErrDBRemediationStepUpRequired
+	}
+	if s.err != nil {
+		return "", s.err
+	}
+	if s.usedCodes != nil {
+		if s.usedCodes[code] {
+			return "", ErrInvalidMFACode
+		}
+		s.usedCodes[code] = true
+	}
+	return s.ref, nil
 }
-func (s stubScheduleStepUp) IsUserMFAEnabled(context.Context, uint64) (bool, error) {
+func (s *stubScheduleStepUp) IsUserMFAEnabled(context.Context, uint64) (bool, error) {
 	return true, nil
 }
 
@@ -173,7 +227,7 @@ func TestSQLExecService_ScheduleValidationAndStepUp(t *testing.T) {
 			},
 			ApprovalExpiresAt: &exp,
 		}}
-		svc := NewSQLExecService(repo, stubScheduleStepUp{err: ErrDBRemediationStepUpRequired}, fixedPreflightClock{now: now})
+		svc := NewSQLExecService(repo, &stubScheduleStepUp{err: ErrDBRemediationStepUpRequired}, fixedPreflightClock{now: now})
 		_, err := svc.ScheduleExecution(context.Background(), actor, 10, model.ChangeSQLExecutionScheduleRequest{
 			ScheduledExecuteAt: now.Add(time.Hour), ExpectedPlanSHA256: sha,
 		})
@@ -182,12 +236,49 @@ func TestSQLExecService_ScheduleValidationAndStepUp(t *testing.T) {
 		}
 
 		// Valid TOTP stores sealed proof ref and arms schedule.
-		svcOK := NewSQLExecService(repo, stubScheduleStepUp{ref: "totp:step:12345"}, fixedPreflightClock{now: now})
+		svcOK := NewSQLExecService(repo, &stubScheduleStepUp{ref: "totp:step:12345"}, fixedPreflightClock{now: now})
 		got, err := svcOK.ScheduleExecution(context.Background(), actor, 10, model.ChangeSQLExecutionScheduleRequest{
 			ScheduledExecuteAt: now.Add(time.Hour), ExpectedPlanSHA256: sha, TOTPCode: "123456",
 		})
 		if err != nil || !repo.scheduled || repo.proofRef != "totp:step:12345" || got.ScheduledExecution == nil {
 			t.Fatalf("prod valid TOTP schedule failed: got=%+v proof=%q err=%v", got, repo.proofRef, err)
+		}
+	})
+
+	t.Run("nil parent (global) with staging target requires single-use Step-Up TOTP and blocks replay", func(t *testing.T) {
+		repo := &fakeScheduleServiceRepo{preflight: SQLExecSchedulePreflight{
+			SQLExecAdmitPreflight: SQLExecAdmitPreflight{
+				ChangeID: 11, ChangeStatus: model.ChangeStatusApproved, ExecutionKind: model.ChangeExecutionKindManagedSQL,
+				ParentEnvironmentTier: nil, TargetEnvironmentTier: stg, ApprovedPlanID: &planID, ApprovedPlanSHA256: sha,
+			},
+			ApprovalExpiresAt: &exp,
+		}}
+		stepUp := &stubScheduleStepUp{ref: "totp:step:global-99", usedCodes: map[string]bool{}}
+		svc := NewSQLExecService(repo, stepUp, fixedPreflightClock{now: now})
+
+		// Missing TOTP code MUST fail closed (never mint nonprod: proof).
+		if _, err := svc.ScheduleExecution(context.Background(), actor, 11, model.ChangeSQLExecutionScheduleRequest{
+			ScheduledExecuteAt: now.Add(time.Hour), ExpectedPlanSHA256: sha,
+		}); !errors.Is(err, ErrSQLExecStepUpRequired) {
+			t.Fatalf("nil parent + staging without TOTP err = %v, want ErrSQLExecStepUpRequired", err)
+		}
+		if repo.scheduled || strings.HasPrefix(repo.proofRef, "nonprod:") {
+			t.Fatalf("nil parent + staging must never mint nonprod proof: scheduled=%v proof=%q", repo.scheduled, repo.proofRef)
+		}
+
+		// Valid single-use TOTP code succeeds and stores verified totp proof ref.
+		got, err := svc.ScheduleExecution(context.Background(), actor, 11, model.ChangeSQLExecutionScheduleRequest{
+			ScheduledExecuteAt: now.Add(time.Hour), ExpectedPlanSHA256: sha, TOTPCode: "654321",
+		})
+		if err != nil || !repo.scheduled || repo.proofRef != "totp:step:global-99" || got.ScheduledExecution == nil {
+			t.Fatalf("nil parent + staging valid TOTP failed: got=%+v proof=%q err=%v", got, repo.proofRef, err)
+		}
+
+		// Replaying the exact same TOTP code is rejected.
+		if _, err := svc.ScheduleExecution(context.Background(), actor, 11, model.ChangeSQLExecutionScheduleRequest{
+			ScheduledExecuteAt: now.Add(time.Hour), ExpectedPlanSHA256: sha, TOTPCode: "654321",
+		}); !errors.Is(err, ErrInvalidMFACode) {
+			t.Fatalf("nil parent + staging TOTP replay err = %v, want ErrInvalidMFACode", err)
 		}
 	})
 

@@ -181,6 +181,10 @@ func writeChangePreflightError(w http.ResponseWriter, err error) {
 	if writePersonalSREError(w, err) {
 		return
 	}
+	if errors.Is(err, service.ErrQueryTimeout) || errors.Is(err, context.DeadlineExceeded) {
+		writeJSONError(w, http.StatusGatewayTimeout, "query_timeout", "pre-flight context load exceeded evaluation budget")
+		return
+	}
 	if errors.Is(err, service.ErrSQLRolloutRunNotFound) {
 		writeJSONError(w, http.StatusNotFound, "sql_rollout_run_not_found", err.Error())
 		return

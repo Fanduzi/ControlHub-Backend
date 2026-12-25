@@ -853,7 +853,7 @@ func (s *SQLExecService) verifyStepUpIfRequired(
 	targetTier string,
 	totpCode string,
 ) (string, error) {
-	isProd := isProductionOrUnknownTier(parentTier, targetTier)
+	isProd := isProdOrGlobalTierPair(parentTier, targetTier)
 	requireTOTP := isProd || strings.TrimSpace(totpCode) != ""
 	if !requireTOTP {
 		return generateSQLExecNonProdProofRef()
@@ -869,6 +869,22 @@ func (s *SQLExecService) verifyStepUpIfRequired(
 		return "", err
 	}
 	return proof, nil
+}
+
+// isProdOrGlobalTierPair returns true whenever the parent change scope is
+// global (nil/empty) or production, OR the target resource tier is unknown or
+// production. Matches repository isProdOrGlobalTier on both dimensions so a
+// global change targeting a staging resource always requires real Step-Up TOTP.
+func isProdOrGlobalTierPair(parentTier *string, targetTier string) bool {
+	if parentTier == nil {
+		return true
+	}
+	pt := strings.ToLower(strings.TrimSpace(*parentTier))
+	if pt == "" || pt == model.EnvironmentTierProduction {
+		return true
+	}
+	tt := strings.ToLower(strings.TrimSpace(targetTier))
+	return tt == "" || tt == model.EnvironmentTierProduction
 }
 
 func isProductionOrUnknownTier(parentTier *string, targetTier string) bool {

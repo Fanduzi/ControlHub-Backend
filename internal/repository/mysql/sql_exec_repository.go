@@ -273,7 +273,7 @@ func (r *SQLExecRepository) AdmitExecutionWithAudit(
 		}
 	}
 	touchesProd := isProdOrGlobalTier(cur.EnvironmentTier) || isProdOrGlobalTier(&liveRes.EnvironmentTier) || (rolloutLinked && rolloutGate.StageTouchesProd)
-	if (touchesProd || req.FreezeOverride) && strings.TrimSpace(stepUpProofRef) == "" {
+	if (touchesProd || req.FreezeOverride) && !hasVerifiedStepUpProof(stepUpProofRef) {
 		return model.ChangeSQLExecution{}, service.ErrSQLExecStepUpRequired
 	}
 
@@ -566,7 +566,7 @@ func (r *SQLExecRepository) ReconcileUnknownExecutionWithAudit(
 	if err := service.RequireMFAForProductionTier(ctx, &targetTier); err != nil {
 		return model.ChangeSQLExecution{}, err
 	}
-	if (isProdOrGlobalTier(curChange.EnvironmentTier) || isProdOrGlobalTier(&targetTier)) && strings.TrimSpace(stepUpProofRef) == "" {
+	if (isProdOrGlobalTier(curChange.EnvironmentTier) || isProdOrGlobalTier(&targetTier)) && !hasVerifiedStepUpProof(stepUpProofRef) {
 		return model.ChangeSQLExecution{}, service.ErrSQLExecStepUpRequired
 	}
 

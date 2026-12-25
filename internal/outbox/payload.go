@@ -415,6 +415,110 @@ func MarshalSanitizedDataExportPayload(in DataExportPayloadInput) (string, error
 	return string(raw), nil
 }
 
+// QueryAccessPayloadInput supplies strictly allowlisted non-secret fields
+// serialized into ops_event_outbox.payload_json for query_access_request.submitted
+// stage advancement notifications.
+type QueryAccessPayloadInput struct {
+	OccurredAt               time.Time
+	ActorUserID              *uint64
+	RequestID                uint64
+	EntityVersion            uint64
+	StepOrder                int
+	StageLabel               string
+	TotalStages              int
+	Kind                     string
+	Status                   string
+	TargetResourceID         uint64
+	TargetName               string
+	DatabaseName             string
+	SchemaName               string
+	ObjectName               string
+	ColumnName               string
+	RequesterUserID          uint64
+	RequestedDurationMinutes int
+	EnvironmentTier          string
+	IMApprovalEligible       bool
+}
+
+// MarshalSanitizedQueryAccessPayload builds an allowlist-only JSON payload for
+// query_access_request.submitted outbox events (zero raw justification/emails).
+func MarshalSanitizedQueryAccessPayload(in QueryAccessPayloadInput) (string, error) {
+	occurredAt := in.OccurredAt.UTC()
+	if occurredAt.IsZero() {
+		occurredAt = time.Now().UTC()
+	}
+	resID := in.TargetResourceID
+	summary := map[string]any{
+		"entityType":               model.IMCallbackEntityQueryAccessRequest,
+		"entityId":                 in.RequestID,
+		"entityKey":                fmt.Sprintf("QAR-%06d", in.RequestID),
+		"requestId":                in.RequestID,
+		"kind":                     sanitizeBoundedText(in.Kind, 32),
+		"status":                   sanitizeBoundedText(in.Status, 32),
+		"requesterUserId":          in.RequesterUserID,
+		"requestedDurationMinutes": in.RequestedDurationMinutes,
+		"environmentTier":          sanitizeBoundedText(in.EnvironmentTier, 32),
+		"imApprovalEligible":       in.IMApprovalEligible,
+		"consolePath":              fmt.Sprintf("/query-access?requestId=%d", in.RequestID),
+	}
+	if in.EntityVersion > 0 {
+		summary["entityVersion"] = in.EntityVersion
+	}
+	if in.StepOrder > 0 {
+		summary["stepOrder"] = in.StepOrder
+	}
+	if in.StageLabel != "" {
+		summary["stageLabel"] = sanitizeBoundedText(in.StageLabel, 120)
+	}
+	if in.TotalStages > 0 {
+		summary["totalStages"] = in.TotalStages
+	}
+	if in.TargetName != "" {
+		summary["targetName"] = sanitizeBoundedText(in.TargetName, 120)
+	}
+	if in.DatabaseName != "" {
+		summary["databaseName"] = sanitizeBoundedText(in.DatabaseName, 128)
+	}
+	if in.Kind == string(model.QueryAccessRequestKindDisclosureReveal) {
+		if in.SchemaName != "" {
+			summary["schemaName"] = sanitizeBoundedText(in.SchemaName, 128)
+		}
+		if in.ObjectName != "" {
+			summary["objectName"] = sanitizeBoundedText(in.ObjectName, 128)
+		}
+		if in.ColumnName != "" {
+			summary["columnName"] = sanitizeBoundedText(in.ColumnName, 128)
+		}
+		colParts := make([]string, 0, 3)
+		if in.SchemaName != "" {
+			colParts = append(colParts, sanitizeBoundedText(in.SchemaName, 128))
+		} else if in.DatabaseName != "" {
+			colParts = append(colParts, sanitizeBoundedText(in.DatabaseName, 128))
+		}
+		if in.ObjectName != "" {
+			colParts = append(colParts, sanitizeBoundedText(in.ObjectName, 128))
+		}
+		if in.ColumnName != "" {
+			colParts = append(colParts, sanitizeBoundedText(in.ColumnName, 128))
+		}
+		if len(colParts) > 0 {
+			summary["columnPath"] = strings.Join(colParts, ".")
+		}
+	}
+	ev := model.GovernanceWebhookEvent{
+		EventType:        model.WebhookEventQueryAccessSubmitted,
+		OccurredAt:       occurredAt,
+		ActorUserID:      in.ActorUserID,
+		TargetResourceID: &resID,
+		Summary:          summary,
+	}
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return "", fmt.Errorf("marshal sanitized query access outbox payload: %w", err)
+	}
+	return string(raw), nil
+}
+
 // DBHealthDigestPayloadInput supplies strictly allowlisted non-secret fields
 // serialized into ops_event_outbox.payload_json for db.health_digest.
 type DBHealthDigestPayloadInput struct {

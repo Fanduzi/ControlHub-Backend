@@ -46,14 +46,16 @@ var (
 		"reason":           nil,
 	}
 	approveDataExportAllowedFields = map[string][]string{
-		"expectedSpecSha256": nil,
-		"expectedStageOrder": nil,
-		"note":               nil,
-		"totpCode":           nil,
+		"expectedSpecSha256":    nil,
+		"expectedStageOrder":    nil,
+		"expectedWorkflowRound": nil,
+		"note":                  nil,
+		"totpCode":              nil,
 	}
 	decisionDataExportAllowedFields = map[string][]string{
-		"expectedStageOrder": nil,
-		"note":               nil,
+		"expectedStageOrder":    nil,
+		"expectedWorkflowRound": nil,
+		"note":                  nil,
 	}
 )
 
@@ -170,6 +172,7 @@ func handleApproveDataExport(svc dataExportAPI) http.HandlerFunc {
 		if err := decodeStrictDataExportBody(r, dataExportDecisionMaxBodyBytes, false, approveDataExportAllowedFields, &req,
 			nullScalarField{"expectedSpecSha256", "string"},
 			nullScalarField{"expectedStageOrder", "integer"},
+			nullScalarField{"expectedWorkflowRound", "integer"},
 			nullScalarField{"note", "string"},
 			nullScalarField{"totpCode", "string"},
 		); err != nil {
@@ -201,6 +204,7 @@ func handleRejectDataExport(svc dataExportAPI) http.HandlerFunc {
 		var req model.DataExportDecisionRequest
 		if err := decodeStrictDataExportBody(r, dataExportDecisionMaxBodyBytes, true, decisionDataExportAllowedFields, &req,
 			nullScalarField{"expectedStageOrder", "integer"},
+			nullScalarField{"expectedWorkflowRound", "integer"},
 			nullScalarField{"note", "string"},
 		); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())

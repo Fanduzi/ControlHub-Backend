@@ -81,7 +81,7 @@ func (r *ChangePreflightRepository) LoadPreflightChangeContext(ctx context.Conte
 			teamID   sql.Null[uint64]
 			envTier  sql.NullString
 		)
-		if err := r.db.QueryRowContext(ctx, `
+		err := r.db.QueryRowContext(ctx, `
 			SELECT COALESCE(NULLIF(r.display_name, ''), r.name),
 			       r.environment_id,
 			       r.owner_id,
@@ -90,14 +90,28 @@ func (r *ChangePreflightRepository) LoadPreflightChangeContext(ctx context.Conte
 			FROM resources r
 			LEFT JOIN environments e ON e.id = r.environment_id
 			WHERE r.id = ?
-		`, *targetResID).Scan(&dispName, &envID, &ownerID, &teamID, &envTier); err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("load preflight target metadata: %w", err)
+		`, *targetResID).Scan(&dispName, &envID, &ownerID, &teamID, &envTier)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				// Target resource missing: fail closed for scoped callers.
+				if scope, hasScope := model.AccessScopeFromContext(ctx); hasScope && scope.IsRestricted() {
+					return nil, service.ErrChangeRequestNotFound
+				}
+			} else {
+				return nil, fmt.Errorf("load preflight target metadata: %w", err)
+			}
+		} else {
+			// Enforce live AccessScope resource visibility BEFORE populating
+			// targetDisplayName or allowing target-scoped checks to run.
+			if !liveResourceNameVisible(ctx, envID, ownerID) {
+				return nil, service.ErrChangeRequestNotFound
+			}
+			out.TargetDisplayName = nullStringToPtr(dispName)
+			out.TargetEnvironmentID = nullUint64ToPtr(envID)
+			out.TargetOwnerID = nullUint64ToPtr(ownerID)
+			out.TargetTeamID = nullUint64ToPtr(teamID)
+			out.TargetTier = nullStringToPtr(envTier)
 		}
-		out.TargetDisplayName = nullStringToPtr(dispName)
-		out.TargetEnvironmentID = nullUint64ToPtr(envID)
-		out.TargetOwnerID = nullUint64ToPtr(ownerID)
-		out.TargetTeamID = nullUint64ToPtr(teamID)
-		out.TargetTier = nullStringToPtr(envTier)
 	}
 
 	var (
@@ -253,48 +267,82 @@ func (r *ChangePreflightRepository) ListOverlappingGovernanceWindows(
 	return out, rows.Err()
 }
 
+const (
+	clusterPeerPageSize = 512
+	maxClusterPeersCap  = 10240
+)
+
 func (r *ChangePreflightRepository) ListClusterPeerResourceIDs(ctx context.Context, resourceID uint64) ([]uint64, error) {
+	return listClusterPeerResourceIDsQ(ctx, r.db, resourceID)
+}
+
+func listClusterPeerResourceIDsQ(ctx context.Context, q sqlQuerier, resourceID uint64) ([]uint64, error) {
 	if resourceID == 0 {
 		return nil, nil
 	}
 	// Collect direct member_of / replicates_to neighbors AND sibling members of
-	// any shared cluster parent.
-	rows, err := r.db.QueryContext(ctx, `
-		SELECT DISTINCT peer_id
-		FROM (
-			SELECT to_resource_id AS peer_id
-			FROM resource_relations
-			WHERE from_resource_id = ? AND relation_type IN ('member_of','replicates_to')
-			UNION
-			SELECT from_resource_id AS peer_id
-			FROM resource_relations
-			WHERE to_resource_id = ? AND relation_type IN ('member_of','replicates_to')
-			UNION
-			SELECT r2.from_resource_id AS peer_id
-			FROM resource_relations r1
-			JOIN resource_relations r2
-			  ON r2.to_resource_id = r1.to_resource_id
-			 AND r2.relation_type = 'member_of'
-			WHERE r1.from_resource_id = ? AND r1.relation_type = 'member_of'
-		) peers
-		LIMIT 64
-	`, resourceID, resourceID, resourceID)
-	if err != nil {
-		return nil, fmt.Errorf("list cluster peer resources: %w", err)
-	}
-	defer rows.Close()
-
+	// any shared cluster parent using cursor pagination so clusters larger than
+	// 64 members are never silently truncated. Fail closed if exceeding safety cap.
 	out := make([]uint64, 0)
-	for rows.Next() {
-		var id uint64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
+	var afterID uint64
+	for {
+		rows, err := q.QueryContext(ctx, `
+			SELECT DISTINCT peer_id
+			FROM (
+				SELECT to_resource_id AS peer_id
+				FROM resource_relations
+				WHERE from_resource_id = ? AND relation_type IN ('member_of','replicates_to')
+				UNION
+				SELECT from_resource_id AS peer_id
+				FROM resource_relations
+				WHERE to_resource_id = ? AND relation_type IN ('member_of','replicates_to')
+				UNION
+				SELECT r2.from_resource_id AS peer_id
+				FROM resource_relations r1
+				JOIN resource_relations r2
+				  ON r2.to_resource_id = r1.to_resource_id
+				 AND r2.relation_type = 'member_of'
+				WHERE r1.from_resource_id = ? AND r1.relation_type = 'member_of'
+			) peers
+			WHERE peer_id > ?
+			ORDER BY peer_id ASC
+			LIMIT ?
+		`, resourceID, resourceID, resourceID, afterID, clusterPeerPageSize+1)
+		if err != nil {
+			return nil, fmt.Errorf("list cluster peer resources: %w", err)
 		}
-		if id > 0 {
+		pageCount := 0
+		hasMore := false
+		for rows.Next() {
+			var id uint64
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			if id == 0 {
+				continue
+			}
+			pageCount++
+			if pageCount > clusterPeerPageSize {
+				hasMore = true
+				break
+			}
 			out = append(out, id)
+			afterID = id
+		}
+		rowsErr := rows.Err()
+		_ = rows.Close()
+		if rowsErr != nil {
+			return nil, rowsErr
+		}
+		if len(out) > maxClusterPeersCap || (hasMore && len(out) >= maxClusterPeersCap) {
+			return nil, fmt.Errorf("cluster peer list exceeded safety cap of %d resources", maxClusterPeersCap)
+		}
+		if !hasMore {
+			break
 		}
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (r *ChangePreflightRepository) ListOpenHighSevIncidentsForResources(ctx context.Context, resourceIDs []uint64) ([]service.PreflightIncidentSignal, error) {
@@ -373,6 +421,10 @@ func denormalizedScopeAllows(scope model.AccessScope, envID, ownerID, teamID *ui
 }
 
 func (r *ChangePreflightRepository) GetLatestDiagnosticStateForPreflight(ctx context.Context, resourceID uint64) (service.PreflightDiagSnapshotState, error) {
+	return getLatestDiagnosticStateForPreflightQ(ctx, r.db, resourceID)
+}
+
+func getLatestDiagnosticStateForPreflightQ(ctx context.Context, q sqlQuerier, resourceID uint64) (service.PreflightDiagSnapshotState, error) {
 	var (
 		enabledInt int
 		targetGen  uint64
@@ -381,7 +433,7 @@ func (r *ChangePreflightRepository) GetLatestDiagnosticStateForPreflight(ctx con
 		liveHost   sql.NullString
 		livePort   sql.NullInt64
 	)
-	err := r.db.QueryRowContext(ctx, `
+	err := q.QueryRowContext(ctx, `
 		SELECT t.enabled, t.target_generation, t.bound_host, t.bound_port, p.host, p.port
 		FROM db_diagnostic_targets t
 		LEFT JOIN resource_profiles_database_instance p ON p.resource_id = t.resource_id
@@ -416,7 +468,7 @@ func (r *ChangePreflightRepository) GetLatestDiagnosticStateForPreflight(ctx con
 		maxTrx     sql.Null[uint32]
 		repLag     sql.NullInt64
 	)
-	err = r.db.QueryRowContext(ctx, `
+	err = q.QueryRowContext(ctx, `
 		SELECT captured_at, status, active_sessions, blocked_sessions, max_trx_age_sec, replication_lag_ms
 		FROM db_diagnostic_snapshots
 		WHERE resource_id = ? AND target_generation = ?
@@ -456,6 +508,15 @@ func (r *ChangePreflightRepository) ListActiveExecutionConflictsForResources(
 	excludeChangeID uint64,
 	resourceIDs []uint64,
 ) ([]service.PreflightConflictSignal, error) {
+	return listActiveExecutionConflictsForResourcesQ(ctx, r.db, excludeChangeID, resourceIDs)
+}
+
+func listActiveExecutionConflictsForResourcesQ(
+	ctx context.Context,
+	q sqlQuerier,
+	excludeChangeID uint64,
+	resourceIDs []uint64,
+) ([]service.PreflightConflictSignal, error) {
 	if len(resourceIDs) == 0 {
 		return nil, nil
 	}
@@ -464,7 +525,7 @@ func (r *ChangePreflightRepository) ListActiveExecutionConflictsForResources(
 	for _, id := range resourceIDs {
 		args = append(args, id)
 	}
-	rows, err := r.db.QueryContext(ctx, `
+	rows, err := q.QueryContext(ctx, `
 		SELECT e.execution_key, e.status, c.scope_environment_id, c.scope_owner_id, c.owning_team_id
 		FROM change_sql_executions e
 		JOIN change_requests c ON c.id = e.change_request_id
@@ -808,6 +869,7 @@ func (r *ChangePreflightRepository) LoadRolloutStageForPreflight(
 	rows, err := r.db.QueryContext(ctx, `
 		SELECT rt.id, rt.stage_ordinal, rt.target_ordinal, rt.target_resource_id,
 		       COALESCE(NULLIF(res.display_name, ''), res.name),
+		       res.environment_id, res.owner_id,
 		       e.tier, rt.database_name, rt.schema_name, rt.canonical_db_key,
 		       rt.exec_credential_id, rt.execution_mode,
 		       rt.change_request_id, c.change_key, c.status
@@ -824,15 +886,22 @@ func (r *ChangePreflightRepository) LoadRolloutStageForPreflight(
 	defer rows.Close()
 
 	targets := make([]model.SQLRolloutRunTargetView, 0)
+	restrictedChanges := make(map[uint64]bool)
 	touchesProd := false
 	for rows.Next() {
 		var (
-			t       model.SQLRolloutRunTargetView
-			envTier sql.NullString
+			t             model.SQLRolloutRunTargetView
+			targetDisplay sql.NullString
+			resEnvID      sql.Null[uint64]
+			resOwnerID    sql.Null[uint64]
+			envTier       sql.NullString
+			dbName        string
+			schemaName    string
 		)
 		if err := rows.Scan(
 			&t.ID, &t.StageOrdinal, &t.TargetOrdinal, &t.TargetResourceID,
-			&t.TargetDisplayName, &envTier, &t.DatabaseName, &t.SchemaName, &t.CanonicalDBKey,
+			&targetDisplay, &resEnvID, &resOwnerID,
+			&envTier, &dbName, &schemaName, &t.CanonicalDBKey,
 			&t.ExecCredentialID, &t.ExecutionMode,
 			&t.ChangeRequestID, &t.ChangeKey, &t.ChangeStatus,
 		); err != nil {
@@ -841,6 +910,19 @@ func (r *ChangePreflightRepository) LoadRolloutStageForPreflight(
 		t.EnvironmentTier = nullStringToPtr(envTier)
 		if !model.IsNonProductionEnvironmentTier(t.EnvironmentTier) {
 			touchesProd = true
+		}
+		// Enforce live resource visibility BEFORE populating TargetDisplayName
+		// or DatabaseName so neither success, timeout, nor error paths leak
+		// out-of-scope target metadata.
+		if liveResourceNameVisible(ctx, resEnvID, resOwnerID) {
+			t.TargetDisplayName = targetDisplay.String
+			t.DatabaseName = dbName
+			t.SchemaName = schemaName
+		} else {
+			t.TargetDisplayName = ""
+			t.DatabaseName = ""
+			t.SchemaName = ""
+			restrictedChanges[t.ChangeRequestID] = true
 		}
 		targets = append(targets, t)
 	}
@@ -851,11 +933,184 @@ func (r *ChangePreflightRepository) LoadRolloutStageForPreflight(
 		return nil, service.ErrSQLRolloutRunNotFound
 	}
 	return &service.PreflightRolloutStageContext{
-		RolloutRunID: rolloutID,
-		StageOrdinal: stageOrdinal,
-		TouchesProd:  touchesProd,
-		Targets:      targets,
+		RolloutRunID:        rolloutID,
+		StageOrdinal:        stageOrdinal,
+		TouchesProd:         touchesProd,
+		Targets:             targets,
+		RestrictedChangeIDs: restrictedChanges,
 	}, nil
 }
 
-var _ service.ChangePreflightRepository = (*ChangePreflightRepository)(nil)
+// FilterPreflightHistoryVisibility evaluates live AccessScope visibility for
+// saved history snapshot identifiers so narrower readers (or readers whose
+// scope narrowed after persistence) never receive out-of-scope incident keys,
+// execution keys, team/lead names, service names, or target display names.
+func (r *ChangePreflightRepository) FilterPreflightHistoryVisibility(
+	ctx context.Context,
+	req service.PreflightHistoryVisibilityRequest,
+) (service.PreflightHistoryVisibilityResult, error) {
+	scope, hasScope := model.AccessScopeFromContext(ctx)
+	if !hasScope || !scope.IsRestricted() {
+		return service.PreflightHistoryVisibilityResult{Restricted: false}, nil
+	}
+	out := service.PreflightHistoryVisibilityResult{
+		Restricted:          true,
+		VisibleIncidentKeys: make(map[string]bool),
+		VisibleExecKeys:     make(map[string]bool),
+		VisibleTeamIDs:      make(map[uint64]bool),
+		VisibleTeamServices: make(map[uint64]map[string]bool),
+		VisibleTargetIDs:    make(map[uint64]bool),
+	}
+
+	if len(req.IncidentKeys) > 0 {
+		args := make([]any, 0, len(req.IncidentKeys)+4)
+		for _, k := range req.IncidentKeys {
+			args = append(args, k)
+		}
+		q := `SELECT i.incident_key FROM incidents i WHERE i.incident_key IN (` + buildInClause(len(req.IncidentKeys)) + `)`
+		if pred, predArgs, restricted := denormalizedScopePredicate(ctx, "i.scope_environment_id", "i.scope_owner_id", "i.owning_team_id"); restricted {
+			q += " AND (" + pred + ")"
+			args = append(args, predArgs...)
+		}
+		rows, err := r.db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return service.PreflightHistoryVisibilityResult{}, fmt.Errorf("filter preflight history incident keys: %w", err)
+		}
+		for rows.Next() {
+			var k string
+			if err := rows.Scan(&k); err != nil {
+				_ = rows.Close()
+				return service.PreflightHistoryVisibilityResult{}, err
+			}
+			out.VisibleIncidentKeys[k] = true
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return service.PreflightHistoryVisibilityResult{}, err
+		}
+		_ = rows.Close()
+	}
+
+	if len(req.ExecutionKeys) > 0 {
+		args := make([]any, 0, len(req.ExecutionKeys)+4)
+		for _, k := range req.ExecutionKeys {
+			args = append(args, k)
+		}
+		q := `
+			SELECT e.execution_key
+			FROM change_sql_executions e
+			JOIN change_requests c ON c.id = e.change_request_id
+			WHERE e.execution_key IN (` + buildInClause(len(req.ExecutionKeys)) + `)
+		`
+		if pred, predArgs, restricted := denormalizedScopePredicate(ctx, "c.scope_environment_id", "c.scope_owner_id", "c.owning_team_id"); restricted {
+			q += " AND (" + pred + ")"
+			args = append(args, predArgs...)
+		}
+		rows, err := r.db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return service.PreflightHistoryVisibilityResult{}, fmt.Errorf("filter preflight history execution keys: %w", err)
+		}
+		for rows.Next() {
+			var k string
+			if err := rows.Scan(&k); err != nil {
+				_ = rows.Close()
+				return service.PreflightHistoryVisibilityResult{}, err
+			}
+			out.VisibleExecKeys[k] = true
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return service.PreflightHistoryVisibilityResult{}, err
+		}
+		_ = rows.Close()
+	}
+
+	if len(req.TargetResourceIDs) > 0 {
+		args := make([]any, 0, len(req.TargetResourceIDs)+4)
+		for _, id := range req.TargetResourceIDs {
+			args = append(args, id)
+		}
+		q := `SELECT r.id FROM resources r WHERE r.id IN (` + buildInClause(len(req.TargetResourceIDs)) + `)`
+		if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
+			q += " AND (" + pred + ")"
+			args = append(args, predArgs...)
+		}
+		rows, err := r.db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return service.PreflightHistoryVisibilityResult{}, fmt.Errorf("filter preflight history target resources: %w", err)
+		}
+		for rows.Next() {
+			var id uint64
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return service.PreflightHistoryVisibilityResult{}, err
+			}
+			out.VisibleTargetIDs[id] = true
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return service.PreflightHistoryVisibilityResult{}, err
+		}
+		_ = rows.Close()
+	}
+
+	if len(req.TeamIDs) > 0 {
+		for _, tid := range req.TeamIDs {
+			if scope.HasTeam(tid) {
+				out.VisibleTeamIDs[tid] = true
+			}
+		}
+		args := make([]any, 0, len(req.TeamIDs)+4)
+		for _, tid := range req.TeamIDs {
+			args = append(args, tid)
+		}
+		q := `
+			SELECT t.id, r.name, COALESCE(r.display_name, '')
+			FROM teams t
+			JOIN resources r ON r.owner_id = t.owner_id AND r.archived_at IS NULL AND r.resource_type = 'service'
+			WHERE t.archived_at IS NULL
+			  AND t.id IN (` + buildInClause(len(req.TeamIDs)) + `)
+		`
+		if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
+			q += " AND (" + pred + ")"
+			args = append(args, predArgs...)
+		}
+		rows, err := r.db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return service.PreflightHistoryVisibilityResult{}, fmt.Errorf("filter preflight history teams/services: %w", err)
+		}
+		for rows.Next() {
+			var (
+				tid      uint64
+				name     string
+				dispName string
+			)
+			if err := rows.Scan(&tid, &name, &dispName); err != nil {
+				_ = rows.Close()
+				return service.PreflightHistoryVisibilityResult{}, err
+			}
+			out.VisibleTeamIDs[tid] = true
+			if out.VisibleTeamServices[tid] == nil {
+				out.VisibleTeamServices[tid] = make(map[string]bool)
+			}
+			if clean := strings.ToLower(service.SanitizePreflightDisplayText(name)); clean != "" {
+				out.VisibleTeamServices[tid][clean] = true
+			}
+			if clean := strings.ToLower(service.SanitizePreflightDisplayText(dispName)); clean != "" {
+				out.VisibleTeamServices[tid][clean] = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return service.PreflightHistoryVisibilityResult{}, err
+		}
+		_ = rows.Close()
+	}
+
+	return out, nil
+}
+
+var (
+	_ service.ChangePreflightRepository        = (*ChangePreflightRepository)(nil)
+	_ service.PreflightHistoryVisibilityFilter = (*ChangePreflightRepository)(nil)
+)

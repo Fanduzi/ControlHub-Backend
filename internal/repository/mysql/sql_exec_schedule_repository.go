@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -131,7 +132,7 @@ func (r *SQLExecRepository) ScheduleExecutionWithAudit(
 	if err := service.RequireMFAForProductionTier(ctx, &liveRes.EnvironmentTier); err != nil {
 		return model.ChangeRequest{}, err
 	}
-	if (isProdOrGlobalTier(cur.EnvironmentTier) || isProdOrGlobalTier(&liveRes.EnvironmentTier)) && strings.TrimSpace(stepUpProofRef) == "" {
+	if (isProdOrGlobalTier(cur.EnvironmentTier) || isProdOrGlobalTier(&liveRes.EnvironmentTier)) && !hasVerifiedStepUpProof(stepUpProofRef) {
 		return model.ChangeRequest{}, service.ErrSQLExecStepUpRequired
 	}
 
@@ -239,7 +240,12 @@ func (r *SQLExecRepository) CancelScheduledExecutionWithAudit(
 	if strings.TrimSpace(reason) == "" {
 		reason = "cancelled_by_operator"
 	}
-	tsStr := formatMySQLUTC(now.UTC().Truncate(time.Microsecond))
+	dbNow, err := queryDBUTCNowTx(ctx, tx)
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	_ = now
+	tsStr := formatMySQLUTC(dbNow)
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE change_requests
 		SET schedule_status = 'cancelled',
@@ -360,9 +366,12 @@ func (r *SQLExecRepository) ClaimNextDueScheduledChange(
 		return nil, fmt.Errorf("begin claim scheduled change tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	_ = now
 
-	nowStr := formatMySQLUTC(now.UTC().Truncate(time.Microsecond))
-	leaseExpStr := formatMySQLUTC(now.UTC().Add(leaseTTL).Truncate(time.Microsecond))
+	leaseMicros := leaseTTL.Microseconds()
+	if leaseMicros <= 0 {
+		leaseMicros = (90 * time.Second).Microseconds()
+	}
 
 	var (
 		cand        service.ScheduledChangeCandidate
@@ -381,12 +390,12 @@ func (r *SQLExecRepository) ClaimNextDueScheduledChange(
 		FROM change_requests c
 		LEFT JOIN change_sql_execution_plans p ON p.id = c.approved_sql_execution_plan_id
 		WHERE c.schedule_status = 'armed'
-		  AND c.scheduled_execute_at <= ?
-		  AND (c.scheduled_lease_expires_at IS NULL OR c.scheduled_lease_expires_at <= ?)
+		  AND c.scheduled_execute_at <= UTC_TIMESTAMP(6)
+		  AND (c.scheduled_lease_expires_at IS NULL OR c.scheduled_lease_expires_at <= UTC_TIMESTAMP(6))
 		ORDER BY c.scheduled_execute_at ASC, c.id ASC
 		LIMIT 1
 		FOR UPDATE OF c SKIP LOCKED
-	`, nowStr, nowStr).Scan(
+	`).Scan(
 		&cand.ChangeID, &cand.ChangeKey, &cand.ChangeTitle, &cand.ScheduledExecuteAt, &schedWinID,
 		&schedByID, &proofRef, &expectedSHA, &resID, &planResID, &planBounds,
 	)
@@ -399,9 +408,10 @@ func (r *SQLExecRepository) ClaimNextDueScheduledChange(
 
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE change_requests
-		SET scheduled_lease_token = ?, scheduled_lease_expires_at = ?
+		SET scheduled_lease_token = ?,
+		    scheduled_lease_expires_at = DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? MICROSECOND)
 		WHERE id = ? AND schedule_status = 'armed'
-	`, leaseToken, leaseExpStr, cand.ChangeID); err != nil {
+	`, leaseToken, leaseMicros, cand.ChangeID); err != nil {
 		return nil, fmt.Errorf("lease due scheduled change %d: %w", cand.ChangeID, err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -441,6 +451,12 @@ func (r *SQLExecRepository) EvaluateScheduledPreDispatchSafety(
 		return service.ScheduledChangePreDispatchCheck{}, fmt.Errorf("begin scheduled pre-dispatch check tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	_ = now
+
+	dbNow, err := queryDBUTCNowTx(unscopedCtx, tx)
+	if err != nil {
+		return service.ScheduledChangePreDispatchCheck{}, err
+	}
 
 	cur, storedHash, err := scanChangeRequest(tx.QueryRowContext(unscopedCtx, `select `+changeRequestSelectCols+changeRequestBaseFrom+` where c.id = ?`, cand.ChangeID))
 	if err != nil {
@@ -455,7 +471,7 @@ func (r *SQLExecRepository) EvaluateScheduledPreDispatchSafety(
 	if !verifyChangeSpecHash(cur, storedHash) {
 		return service.ScheduledChangePreDispatchCheck{InvalidReason: "change_spec_changed"}, nil
 	}
-	if cur.ApprovalExpiresAt != nil && !cur.ApprovalExpiresAt.UTC().After(now.UTC()) {
+	if cur.ApprovalExpiresAt == nil || !cur.ApprovalExpiresAt.UTC().After(dbNow) {
 		return service.ScheduledChangePreDispatchCheck{InvalidReason: "approval_expired"}, nil
 	}
 	if cur.ApprovedSQLPrecheckID == nil || cur.ApprovedSQLExecutionPlanID == nil {
@@ -482,6 +498,9 @@ func (r *SQLExecRepository) EvaluateScheduledPreDispatchSafety(
 	if err != nil {
 		return service.ScheduledChangePreDispatchCheck{InvalidReason: "target_or_credential_drifted"}, nil
 	}
+	if (isProdOrGlobalTier(cur.EnvironmentTier) || isProdOrGlobalTier(&liveRes.EnvironmentTier)) && !hasVerifiedStepUpProof(cand.ScheduledStepUpProofRef) {
+		return service.ScheduledChangePreDispatchCheck{InvalidReason: "step_up_proof_required"}, nil
+	}
 
 	targetEnvID := liveRes.EnvironmentID
 	targetResID := liveRes.ResourceID
@@ -492,7 +511,7 @@ func (r *SQLExecRepository) EvaluateScheduledPreDispatchSafety(
 		ResourceID:    &targetResID,
 	}
 	if cand.ScheduledWindowID != nil {
-		if wErr := verifyMaintenanceWindowForScheduleTx(unscopedCtx, tx, *cand.ScheduledWindowID, now.UTC(), cur.Scope(), targetScope, false); wErr != nil {
+		if wErr := verifyMaintenanceWindowForScheduleTx(unscopedCtx, tx, *cand.ScheduledWindowID, dbNow, cur.Scope(), targetScope, false); wErr != nil {
 			return service.ScheduledChangePreDispatchCheck{InvalidReason: "maintenance_window_expired_or_cancelled"}, nil
 		}
 	}
@@ -511,10 +530,13 @@ func (r *SQLExecRepository) EvaluateScheduledPreDispatchSafety(
 	}
 
 	// 2. Recent diagnostic snapshot lag / lock contention check (within 30m).
-	preflightRepo := NewChangePreflightRepository(r.db)
-	diagState, err := preflightRepo.GetLatestDiagnosticStateForPreflight(unscopedCtx, targetResID)
-	if err == nil && diagState.Configured && diagState.Enabled && !diagState.EndpointDrift && diagState.HasSnapshot {
-		age := now.UTC().Sub(diagState.CapturedAt.UTC())
+	// Fail-honest: never swallow diagnostic read errors as "healthy/unconfigured".
+	diagState, err := getLatestDiagnosticStateForPreflightQ(unscopedCtx, tx, targetResID)
+	if err != nil {
+		return service.ScheduledChangePreDispatchCheck{}, fmt.Errorf("read scheduled target diagnostics state: %w", err)
+	}
+	if diagState.Configured && diagState.Enabled && !diagState.EndpointDrift && diagState.HasSnapshot {
+		age := dbNow.Sub(diagState.CapturedAt.UTC())
 		if age >= -time.Minute && age <= model.PreflightSnapshotMaxFreshness {
 			maxLag := cand.MaxLagMs
 			if maxLag <= 0 {
@@ -542,9 +564,13 @@ func (r *SQLExecRepository) EvaluateScheduledPreDispatchSafety(
 	}
 
 	// 3. Active conflicting SQL execution on target or cluster peers.
-	peers, _ := preflightRepo.ListClusterPeerResourceIDs(unscopedCtx, targetResID)
-	clusterIDs := append([]uint64{targetResID}, peers...)
-	conflicts, err := preflightRepo.ListActiveExecutionConflictsForResources(unscopedCtx, cur.ID, clusterIDs)
+	// Fail-honest: never discard peer lookup or truncation errors.
+	peers, err := listClusterPeerResourceIDsQ(unscopedCtx, tx, targetResID)
+	if err != nil {
+		return service.ScheduledChangePreDispatchCheck{}, fmt.Errorf("read scheduled cluster peers: %w", err)
+	}
+	clusterIDs := deduplicateAndSortResourceIDs(targetResID, peers)
+	conflicts, err := listActiveExecutionConflictsForResourcesQ(unscopedCtx, tx, cur.ID, clusterIDs)
 	if err != nil {
 		return service.ScheduledChangePreDispatchCheck{}, err
 	}
@@ -566,6 +592,7 @@ func (r *SQLExecRepository) MarkScheduledChangeHeldOrCancelledWithAudit(
 		return fmt.Errorf("begin mark scheduled change held tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	_ = now
 
 	var curVersion uint64
 	var curTitle, curRisk string
@@ -573,16 +600,23 @@ func (r *SQLExecRepository) MarkScheduledChangeHeldOrCancelledWithAudit(
 	if err := tx.QueryRowContext(ctx, `
 		SELECT version, title, risk_level, owning_team_id, resource_id
 		FROM change_requests
-		WHERE id = ? AND schedule_status = 'armed' AND scheduled_lease_token = ?
+		WHERE id = ?
+		  AND schedule_status = 'armed'
+		  AND scheduled_lease_token = ?
+		  AND scheduled_lease_expires_at > UTC_TIMESTAMP(6)
 		FOR UPDATE
 	`, cand.ChangeID, cand.LeaseToken).Scan(&curVersion, &curTitle, &curRisk, &owningTeamID, &resID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil // lease lost or concurrently modified
+			return nil // lease lost, expired, or concurrently modified
 		}
 		return err
 	}
 
-	nowStr := formatMySQLUTC(now.UTC().Truncate(time.Microsecond))
+	dbNow, err := queryDBUTCNowTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	nowStr := formatMySQLUTC(dbNow)
 	nextVer := curVersion + 1
 	clearProof := nextStatus == model.ChangeScheduleStatusCancelled
 	if clearProof {
@@ -636,7 +670,7 @@ func (r *SQLExecRepository) MarkScheduledChangeHeldOrCancelledWithAudit(
 	}
 	payloadJSON, err := outbox.MarshalSanitizedGovernancePayload(outbox.GovernancePayloadInput{
 		EventType:        model.WebhookEventChangeScheduleHeld,
-		OccurredAt:       now.UTC(),
+		OccurredAt:       dbNow,
 		ActorUserID:      actorPtr,
 		TargetResourceID: targetResPtr,
 		EntityType:       "change_request",
@@ -671,25 +705,30 @@ func (r *SQLExecRepository) AdmitScheduledExecutionWithAudit(
 		return model.ChangeSQLExecution{}, fmt.Errorf("begin admit scheduled execution tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-
-	dbNow, err := queryDBUTCNowTx(unscopedCtx, tx)
-	if err != nil {
-		return model.ChangeSQLExecution{}, err
-	}
 	_ = now
 
-	var leaseTokenNull sql.NullString
-	var schedStatus string
-	var schedByID sql.Null[uint64]
-	var proofRef sql.NullString
-	var expectedPlanSHA sql.NullString
+	var (
+		schedStatus     string
+		schedExecuteAt  sql.NullTime
+		schedWindowID   sql.Null[uint64]
+		leaseTokenNull  sql.NullString
+		leaseExpiresAt  sql.NullTime
+		schedByID       sql.Null[uint64]
+		proofRef        sql.NullString
+		expectedPlanSHA sql.NullString
+	)
 	if err := tx.QueryRowContext(unscopedCtx, `
-		SELECT schedule_status, scheduled_lease_token, scheduled_by_user_id,
-		       scheduled_step_up_proof_ref, scheduled_expected_plan_sha256
+		SELECT schedule_status, scheduled_execute_at, scheduled_window_id,
+		       scheduled_lease_token, scheduled_lease_expires_at,
+		       scheduled_by_user_id, scheduled_step_up_proof_ref, scheduled_expected_plan_sha256
 		FROM change_requests
 		WHERE id = ?
 		FOR UPDATE
-	`, cand.ChangeID).Scan(&schedStatus, &leaseTokenNull, &schedByID, &proofRef, &expectedPlanSHA); err != nil {
+	`, cand.ChangeID).Scan(
+		&schedStatus, &schedExecuteAt, &schedWindowID,
+		&leaseTokenNull, &leaseExpiresAt,
+		&schedByID, &proofRef, &expectedPlanSHA,
+	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return model.ChangeSQLExecution{}, service.ErrChangeRequestNotFound
 		}
@@ -711,9 +750,6 @@ func (r *SQLExecRepository) AdmitScheduledExecutionWithAudit(
 	}
 	if !verifyChangeSpecHash(cur, storedHash) {
 		return model.ChangeSQLExecution{}, service.ErrChangeSpecChanged
-	}
-	if cur.ApprovalExpiresAt != nil && !cur.ApprovalExpiresAt.UTC().After(dbNow) {
-		return model.ChangeSQLExecution{}, service.ErrChangeApprovalExpired
 	}
 	if cur.ApprovedSQLPrecheckID == nil || cur.ApprovedSQLExecutionPlanID == nil {
 		return model.ChangeSQLExecution{}, service.ErrSQLExecPlanMismatch
@@ -737,18 +773,45 @@ func (r *SQLExecRepository) AdmitScheduledExecutionWithAudit(
 		return model.ChangeSQLExecution{}, service.ErrSQLExecPlanRejected
 	}
 
+	// Discover target + all cluster peers and lock all resource rows in
+	// deterministic ascending ID order BEFORE reading live target state or
+	// checking cluster conflicts (prevents S->X lock upgrade deadlocks and
+	// serializes concurrent scheduled workers across sibling cluster members
+	// and multiple databases on the same target).
+	peers, err := listClusterPeerResourceIDsQ(unscopedCtx, tx, plan.TargetResourceID)
+	if err != nil {
+		return model.ChangeSQLExecution{}, fmt.Errorf("list cluster peers in admission tx: %w", err)
+	}
+	clusterIDs := deduplicateAndSortResourceIDs(plan.TargetResourceID, peers)
+	if err := lockResourcesAscendingForUpdateTx(unscopedCtx, tx, clusterIDs); err != nil {
+		return model.ChangeSQLExecution{}, err
+	}
+
+	// Sample fresh DB UTC clock AFTER acquiring FOR UPDATE locks on
+	// change_requests and all cluster resource rows so wait delays cannot
+	// allow dispatch after lease expiry, approval expiry, or window close.
+	dbNow, err := queryDBUTCNowTx(unscopedCtx, tx)
+	if err != nil {
+		return model.ChangeSQLExecution{}, err
+	}
+	if !leaseExpiresAt.Valid || !leaseExpiresAt.Time.UTC().After(dbNow) {
+		return model.ChangeSQLExecution{}, service.ErrSQLExecInvalidState
+	}
+	if !schedExecuteAt.Valid || schedExecuteAt.Time.UTC().After(dbNow) {
+		return model.ChangeSQLExecution{}, service.ErrSQLExecInvalidState
+	}
+	if cur.ApprovalExpiresAt == nil || !cur.ApprovalExpiresAt.UTC().After(dbNow) {
+		return model.ChangeSQLExecution{}, service.ErrChangeApprovalExpired
+	}
+
 	liveRes, _, err := verifyScopedLiveTargetAndCredTx(unscopedCtx, tx, plan, plan.ExecCredentialPolicyVersion, true)
 	if err != nil {
 		return model.ChangeSQLExecution{}, err
 	}
-	if (isProdOrGlobalTier(cur.EnvironmentTier) || isProdOrGlobalTier(&liveRes.EnvironmentTier)) && strings.TrimSpace(proofRef.String) == "" {
+	if (isProdOrGlobalTier(cur.EnvironmentTier) || isProdOrGlobalTier(&liveRes.EnvironmentTier)) && !hasVerifiedStepUpProof(proofRef.String) {
 		return model.ChangeSQLExecution{}, service.ErrSQLExecStepUpRequired
 	}
 
-	freezes, err := listActiveChangeFreezesForShareTx(unscopedCtx, tx)
-	if err != nil {
-		return model.ChangeSQLExecution{}, err
-	}
 	targetEnvID := liveRes.EnvironmentID
 	targetResID := liveRes.ResourceID
 	targetScope := model.ScopeTuple{
@@ -757,8 +820,43 @@ func (r *SQLExecRepository) AdmitScheduledExecutionWithAudit(
 		TeamID:        liveRes.OwningTeamID,
 		ResourceID:    &targetResID,
 	}
+
+	// Re-validate bound maintenance window against fresh dbNow under FOR SHARE.
+	if cand.ScheduledWindowID != nil && (!schedWindowID.Valid || schedWindowID.V != *cand.ScheduledWindowID) {
+		return model.ChangeSQLExecution{}, service.ErrScheduledWindowInvalid
+	}
+	if schedWindowID.Valid && schedWindowID.V > 0 {
+		if wErr := verifyMaintenanceWindowForScheduleTx(unscopedCtx, tx, schedWindowID.V, dbNow, cur.Scope(), targetScope, false); wErr != nil {
+			return model.ChangeSQLExecution{}, fmt.Errorf("%w: %v", service.ErrScheduledWindowInvalid, wErr)
+		}
+	}
+
+	freezes, err := listActiveChangeFreezesForShareTx(unscopedCtx, tx)
+	if err != nil {
+		return model.ChangeSQLExecution{}, err
+	}
 	if len(mergeBlockingFreezes(findBlockingChangeFreezes(freezes, cur.Scope()), findBlockingChangeFreezes(freezes, targetScope))) > 0 {
 		return model.ChangeSQLExecution{}, service.ErrChangeFreezeActive
+	}
+
+	// Serialized cluster-wide active execution re-check under locked resource rows.
+	conflictArgs := make([]any, 0, len(clusterIDs)+1)
+	conflictArgs = append(conflictArgs, cur.ID)
+	for _, id := range clusterIDs {
+		conflictArgs = append(conflictArgs, id)
+	}
+	var activeClusterExecs int
+	if err := tx.QueryRowContext(unscopedCtx, `
+		SELECT COUNT(*)
+		FROM change_sql_executions
+		WHERE change_request_id <> ?
+		  AND target_resource_id IN (`+buildInClause(len(clusterIDs))+`)
+		  AND status IN ('queued','running','paused','awaiting_cutover','unknown')
+	`, conflictArgs...).Scan(&activeClusterExecs); err != nil {
+		return model.ChangeSQLExecution{}, fmt.Errorf("recheck cluster active executions in admission tx: %w", err)
+	}
+	if activeClusterExecs > 0 {
+		return model.ChangeSQLExecution{}, service.ErrSQLExecTargetBusy
 	}
 
 	nextVersion := cur.Version + 1
@@ -893,6 +991,53 @@ func (r *SQLExecRepository) AdmitScheduledExecutionWithAudit(
 		return model.ChangeSQLExecution{}, fmt.Errorf("commit admit scheduled execution tx: %w", err)
 	}
 	return saved, nil
+}
+
+func deduplicateAndSortResourceIDs(targetID uint64, peers []uint64) []uint64 {
+	seen := make(map[uint64]struct{}, len(peers)+1)
+	out := make([]uint64, 0, len(peers)+1)
+	if targetID > 0 {
+		seen[targetID] = struct{}{}
+		out = append(out, targetID)
+	}
+	for _, id := range peers {
+		if id == 0 {
+			continue
+		}
+		if _, dup := seen[id]; !dup {
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func lockResourcesAscendingForUpdateTx(ctx context.Context, tx *sql.Tx, resourceIDs []uint64) error {
+	if len(resourceIDs) == 0 {
+		return nil
+	}
+	args := make([]any, 0, len(resourceIDs))
+	for _, id := range resourceIDs {
+		args = append(args, id)
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id FROM resources
+		WHERE id IN (`+buildInClause(len(resourceIDs))+`)
+		ORDER BY id ASC
+		FOR UPDATE
+	`, args...)
+	if err != nil {
+		return fmt.Errorf("lock cluster resources for update: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id uint64
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }
 
 func unmarshalJSONStrictOrLoose(raw []byte, dst any) error {

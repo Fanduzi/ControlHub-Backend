@@ -50,10 +50,10 @@ func (r *ChangeRequestRepository) ApproveChangeRequestWithAudit(
 		return model.ChangeRequest{}, err
 	}
 	curStep, nextStep := findCurrentPendingApprovalStep(workflowSteps)
+	if err := verifyExpectedWorkflowStepTx(ctx, curStep, service.ErrChangeSpecChanged); err != nil {
+		return model.ChangeRequest{}, err
+	}
 	if curStep != nil {
-		if expStage, hasExp := service.ExpectedApprovalStageOrderFromContext(ctx); hasExp && expStage != curStep.StageOrder {
-			return model.ChangeRequest{}, service.ErrChangeSpecChanged
-		}
 		if curStep.RequireDistinctApprover && actorAlreadyApprovedPriorStage(workflowSteps, actor.ID, curStep.StageOrder) {
 			return model.ChangeRequest{}, service.ErrSelfApprovalForbidden
 		}
@@ -356,15 +356,33 @@ func (r *ChangeRequestRepository) RejectChangeRequestWithAudit(
 		return model.ChangeRequest{}, service.ErrSelfApprovalForbidden
 	}
 
+	// Separation of duties: the author of the latest SQL precheck or managed SQL
+	// execution plan cannot decide (approve OR reject) their own SQL payload at
+	// any stage.
+	latestPrecheck, err := loadLatestChangeSQLPrecheckForShareTx(ctx, tx, cur.ID)
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	if latestPrecheck != nil && latestPrecheck.CreatedByUserID == actor.ID {
+		return model.ChangeRequest{}, service.ErrSelfApprovalForbidden
+	}
+	latestPlan, err := loadLatestSQLExecPlanForShareTx(ctx, tx, cur.ID)
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	if latestPlan != nil && latestPlan.CreatedByUserID == actor.ID {
+		return model.ChangeRequest{}, service.ErrSelfApprovalForbidden
+	}
+
 	workflowSteps, err := loadLatestApprovalStepsForUpdateTx(ctx, tx, model.ApprovalTicketKindChangeRequest, cur.ID)
 	if err != nil {
 		return model.ChangeRequest{}, err
 	}
 	curStep, _ := findCurrentPendingApprovalStep(workflowSteps)
+	if err := verifyExpectedWorkflowStepTx(ctx, curStep, service.ErrChangeSpecChanged); err != nil {
+		return model.ChangeRequest{}, err
+	}
 	if curStep != nil {
-		if expStage, hasExp := service.ExpectedApprovalStageOrderFromContext(ctx); hasExp && expStage != curStep.StageOrder {
-			return model.ChangeRequest{}, service.ErrChangeSpecChanged
-		}
 		if isProdOrGlobalTier(cur.EnvironmentTier) {
 			if err := service.RequireMFAForProductionTier(ctx, cur.EnvironmentTier); err != nil {
 				return model.ChangeRequest{}, err

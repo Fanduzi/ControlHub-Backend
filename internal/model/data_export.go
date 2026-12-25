@@ -185,16 +185,18 @@ type DataExportCreateRequest struct {
 // DataExportApproveRequest approves a pending data export ticket with anti-TOCTOU
 // spec pinning and optional production Step-Up TOTP code.
 type DataExportApproveRequest struct {
-	ExpectedSpecSHA256 string `json:"expectedSpecSha256"`
-	Note               string `json:"note,omitempty"`
-	TOTPCode           string `json:"totpCode,omitempty"`
-	ExpectedStageOrder *int   `json:"expectedStageOrder,omitempty"`
+	ExpectedSpecSHA256    string `json:"expectedSpecSha256"`
+	Note                  string `json:"note,omitempty"`
+	TOTPCode              string `json:"totpCode,omitempty"`
+	ExpectedStageOrder    *int   `json:"expectedStageOrder,omitempty"`
+	ExpectedWorkflowRound *int   `json:"expectedWorkflowRound,omitempty"`
 }
 
 // DataExportDecisionRequest carries an optional note for reject, cancel, or revoke.
 type DataExportDecisionRequest struct {
-	Note               string `json:"note,omitempty"`
-	ExpectedStageOrder *int   `json:"expectedStageOrder,omitempty"`
+	Note                  string `json:"note,omitempty"`
+	ExpectedStageOrder    *int   `json:"expectedStageOrder,omitempty"`
+	ExpectedWorkflowRound *int   `json:"expectedWorkflowRound,omitempty"`
 }
 
 // DataExportListQuery filters governed data export tickets.

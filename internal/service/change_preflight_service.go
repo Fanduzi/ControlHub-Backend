@@ -15,7 +15,37 @@ import (
 	"github.com/fan/controlhub/internal/sqllint"
 )
 
-var preflightEmailLikeRE = regexp.MustCompile(`(?i)[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}`)
+var (
+	preflightEmailLikeRE  = regexp.MustCompile(`(?i)[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}`)
+	preflightSQLLiteralRE = regexp.MustCompile(`'(?:[^'\\]|\\.|'')*'`)
+	preflightSecretKVRE   = regexp.MustCompile(`(?i)\b(password|passwd|secret|token|api[_-]?key|dsn|ssn|card)\s*[:=]\s*[^\s,;)]+`)
+)
+
+// PreflightHistoryVisibilityRequest asks the repository to evaluate live
+// AccessScope visibility for identifiers persisted inside historical snapshots.
+type PreflightHistoryVisibilityRequest struct {
+	IncidentKeys      []string
+	ExecutionKeys     []string
+	TeamIDs           []uint64
+	TargetResourceIDs []uint64
+}
+
+// PreflightHistoryVisibilityResult carries the current reader's live
+// AccessScope visibility sets for safe history projection.
+type PreflightHistoryVisibilityResult struct {
+	Restricted          bool
+	VisibleIncidentKeys map[string]bool
+	VisibleExecKeys     map[string]bool
+	VisibleTeamIDs      map[uint64]bool
+	VisibleTeamServices map[uint64]map[string]bool
+	VisibleTargetIDs    map[uint64]bool
+}
+
+// PreflightHistoryVisibilityFilter is implemented by ChangePreflightRepository
+// to re-project immutable saved pre-flight snapshots for the current reader.
+type PreflightHistoryVisibilityFilter interface {
+	FilterPreflightHistoryVisibility(ctx context.Context, req PreflightHistoryVisibilityRequest) (PreflightHistoryVisibilityResult, error)
+}
 
 // PreflightChangeContext carries scoped read-only change request inputs loaded
 // once before the 3-second concurrent check fan-out.
@@ -67,10 +97,11 @@ type PreflightConflictSignal struct {
 
 // PreflightRolloutStageContext carries scoped stage targets for rollout pre-flight rollup.
 type PreflightRolloutStageContext struct {
-	RolloutRunID uint64
-	StageOrdinal uint32
-	TouchesProd  bool
-	Targets      []model.SQLRolloutRunTargetView
+	RolloutRunID        uint64
+	StageOrdinal        uint32
+	TouchesProd         bool
+	Targets             []model.SQLRolloutRunTargetView
+	RestrictedChangeIDs map[uint64]bool
 }
 
 // PreflightBlastRadiusAnalyzer matches *BlastRadiusService for check #8.
@@ -126,17 +157,34 @@ func (s *ChangePreflightService) WithTimeout(d time.Duration) *ChangePreflightSe
 	return s
 }
 
+func (s *ChangePreflightService) effectiveBudget() time.Duration {
+	if s != nil && s.timeout > 0 {
+		return s.timeout
+	}
+	return model.DefaultPreflightBudget
+}
+
 // Evaluate runs a strictly read-only 3-second concurrent 8-check Pre-Flight
 // evaluation for changeID (zero DB writes, live AccessScope, prod MFA fail-closed).
+// One end-to-end deadline starts BEFORE the first DB call so slow context loads
+// cannot exceed the 3-second budget.
 func (s *ChangePreflightService) Evaluate(ctx context.Context, changeID uint64) (model.ChangePreflightResult, error) {
 	if changeID == 0 {
 		return model.ChangePreflightResult{}, fmt.Errorf("%w: change id must be positive", ErrValidationFailed)
 	}
-	pctx, err := s.loadAndAuthorizeChangeContext(ctx, changeID)
+	startWall := time.Now()
+	budget := s.effectiveBudget()
+	evalCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+
+	pctx, err := s.loadAndAuthorizeChangeContext(evalCtx, changeID)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || (evalCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil) {
+			return model.ChangePreflightResult{}, fmt.Errorf("%w: preflight context load exceeded budget", ErrQueryTimeout)
+		}
 		return model.ChangePreflightResult{}, err
 	}
-	return s.evaluateContext(ctx, pctx), nil
+	return s.evaluateContextWithBudget(evalCtx, startWall, budget, pctx), nil
 }
 
 // EvaluateAndPersist runs the 3-second Pre-Flight evaluation and persists an
@@ -148,11 +196,19 @@ func (s *ChangePreflightService) EvaluateAndPersist(ctx context.Context, actor A
 	if changeID == 0 {
 		return model.ChangePreflightResult{}, fmt.Errorf("%w: change id must be positive", ErrValidationFailed)
 	}
-	pctx, err := s.loadAndAuthorizeChangeContext(ctx, changeID)
+	startWall := time.Now()
+	budget := s.effectiveBudget()
+	evalCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+
+	pctx, err := s.loadAndAuthorizeChangeContext(evalCtx, changeID)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || (evalCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil) {
+			return model.ChangePreflightResult{}, fmt.Errorf("%w: preflight context load exceeded budget", ErrQueryTimeout)
+		}
 		return model.ChangePreflightResult{}, err
 	}
-	res := s.evaluateContext(ctx, pctx)
+	res := s.evaluateContextWithBudget(evalCtx, startWall, budget, pctx)
 	var actorMachineID *uint64
 	if pc, ok := PersonalMachineCallerFromContext(ctx); ok && pc.MachinePrincipalID > 0 {
 		id := pc.MachinePrincipalID
@@ -166,7 +222,8 @@ func (s *ChangePreflightService) EvaluateAndPersist(ctx context.Context, actor A
 	return saved, nil
 }
 
-// History returns recent persisted Pre-Flight snapshots for changeID (limit 1..20, default 10).
+// History returns recent persisted Pre-Flight snapshots for changeID (limit 1..20, default 10),
+// projecting each immutable saved report strictly for the current reader's live AccessScope.
 func (s *ChangePreflightService) History(ctx context.Context, changeID uint64, limit int) (model.ChangePreflightHistoryResponse, error) {
 	if changeID == 0 {
 		return model.ChangePreflightHistoryResponse{}, fmt.Errorf("%w: change id must be positive", ErrValidationFailed)
@@ -177,7 +234,8 @@ func (s *ChangePreflightService) History(ctx context.Context, changeID uint64, l
 	if limit < 1 || limit > model.MaxPreflightHistoryLimit {
 		return model.ChangePreflightHistoryResponse{}, fmt.Errorf("%w: limit must be between 1 and %d", ErrValidationFailed, model.MaxPreflightHistoryLimit)
 	}
-	if _, err := s.loadAndAuthorizeChangeContext(ctx, changeID); err != nil {
+	pctx, err := s.loadAndAuthorizeChangeContext(ctx, changeID)
+	if err != nil {
 		return model.ChangePreflightHistoryResponse{}, err
 	}
 	items, err := s.repo.ListPreflightHistory(ctx, changeID, limit)
@@ -187,11 +245,18 @@ func (s *ChangePreflightService) History(ctx context.Context, changeID uint64, l
 	if items == nil {
 		items = []model.ChangePreflightResult{}
 	}
+	if len(items) > 0 {
+		if err := s.projectPreflightHistoryForCaller(ctx, pctx, items); err != nil {
+			return model.ChangePreflightHistoryResponse{}, err
+		}
+	}
 	return model.ChangePreflightHistoryResponse{Items: items}, nil
 }
 
 // EvaluateRolloutStage runs a bounded 3-second concurrent Pre-Flight rollup
 // across all child change requests in one progressive SQL rollout stage.
+// One end-to-end deadline starts BEFORE loading the stage so slow metadata
+// loads cannot exceed the 3-second budget.
 func (s *ChangePreflightService) EvaluateRolloutStage(ctx context.Context, rolloutID uint64, stageOrdinal uint32) (model.SQLRolloutStagePreflightResponse, error) {
 	if rolloutID == 0 {
 		return model.SQLRolloutStagePreflightResponse{}, fmt.Errorf("%w: rollout id must be positive", ErrValidationFailed)
@@ -199,8 +264,17 @@ func (s *ChangePreflightService) EvaluateRolloutStage(ctx context.Context, rollo
 	if stageOrdinal == 0 {
 		return model.SQLRolloutStagePreflightResponse{}, fmt.Errorf("%w: stageOrdinal must be positive", ErrValidationFailed)
 	}
-	stageCtx, err := s.repo.LoadRolloutStageForPreflight(ctx, rolloutID, stageOrdinal)
+	startWall := time.Now()
+	now := s.clock.Now().UTC().Truncate(time.Microsecond)
+	budget := s.effectiveBudget()
+	evalCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+
+	stageCtx, err := s.repo.LoadRolloutStageForPreflight(evalCtx, rolloutID, stageOrdinal)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || (evalCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil) {
+			return model.SQLRolloutStagePreflightResponse{}, fmt.Errorf("%w: rollout stage preflight load exceeded budget", ErrQueryTimeout)
+		}
 		return model.SQLRolloutStagePreflightResponse{}, err
 	}
 	if stageCtx.TouchesProd {
@@ -210,15 +284,6 @@ func (s *ChangePreflightService) EvaluateRolloutStage(ctx context.Context, rollo
 		}
 	}
 
-	startWall := time.Now()
-	now := s.clock.Now().UTC().Truncate(time.Microsecond)
-	budget := s.timeout
-	if budget <= 0 {
-		budget = model.DefaultPreflightBudget
-	}
-	evalCtx, cancel := context.WithTimeout(ctx, budget)
-	defer cancel()
-
 	targets := make([]model.SQLRolloutStagePreflightTargetItem, len(stageCtx.Targets))
 	type targetRes struct {
 		idx  int
@@ -227,8 +292,34 @@ func (s *ChangePreflightService) EvaluateRolloutStage(ctx context.Context, rollo
 	resCh := make(chan targetRes, len(stageCtx.Targets))
 	sem := make(chan struct{}, 8)
 
+	safeTargetDisplay := func(tgt model.SQLRolloutRunTargetView) (string, string, bool) {
+		if stageCtx.RestrictedChangeIDs != nil && stageCtx.RestrictedChangeIDs[tgt.ChangeRequestID] {
+			return "", "", true
+		}
+		return SanitizePreflightDisplayText(tgt.TargetDisplayName), tgt.DatabaseName, false
+	}
+
 	for i, t := range stageCtx.Targets {
 		idx, tgt := i, t
+		dispName, dbName, restricted := safeTargetDisplay(tgt)
+		if restricted {
+			resCh <- targetRes{
+				idx: idx,
+				item: model.SQLRolloutStagePreflightTargetItem{
+					TargetOrdinal:     tgt.TargetOrdinal,
+					TargetResourceID:  tgt.TargetResourceID,
+					TargetDisplayName: "",
+					DatabaseName:      "",
+					ChangeRequestID:   tgt.ChangeRequestID,
+					ChangeKey:         tgt.ChangeKey,
+					Verdict:           model.PreflightStatusGray,
+					UnknownCount:      8,
+					TimedOut:          false,
+					TopDetailCodes:    []string{"target_restricted"},
+				},
+			}
+			continue
+		}
 		go func() {
 			defer func() {
 				if r := recover(); r != nil {
@@ -237,8 +328,8 @@ func (s *ChangePreflightService) EvaluateRolloutStage(ctx context.Context, rollo
 						item: model.SQLRolloutStagePreflightTargetItem{
 							TargetOrdinal:     tgt.TargetOrdinal,
 							TargetResourceID:  tgt.TargetResourceID,
-							TargetDisplayName: tgt.TargetDisplayName,
-							DatabaseName:      tgt.DatabaseName,
+							TargetDisplayName: dispName,
+							DatabaseName:      dbName,
 							ChangeRequestID:   tgt.ChangeRequestID,
 							ChangeKey:         tgt.ChangeKey,
 							Verdict:           model.PreflightStatusGray,
@@ -258,8 +349,8 @@ func (s *ChangePreflightService) EvaluateRolloutStage(ctx context.Context, rollo
 					item: model.SQLRolloutStagePreflightTargetItem{
 						TargetOrdinal:     tgt.TargetOrdinal,
 						TargetResourceID:  tgt.TargetResourceID,
-						TargetDisplayName: tgt.TargetDisplayName,
-						DatabaseName:      tgt.DatabaseName,
+						TargetDisplayName: dispName,
+						DatabaseName:      dbName,
 						ChangeRequestID:   tgt.ChangeRequestID,
 						ChangeKey:         tgt.ChangeKey,
 						Verdict:           model.PreflightStatusGray,
@@ -273,17 +364,22 @@ func (s *ChangePreflightService) EvaluateRolloutStage(ctx context.Context, rollo
 			pctx, pErr := s.repo.LoadPreflightChangeContext(evalCtx, tgt.ChangeRequestID)
 			if pErr != nil {
 				code := "target_eval_unavailable"
+				outDisp, outDB := dispName, dbName
 				timedOut := errors.Is(pErr, context.DeadlineExceeded) || evalCtx.Err() != nil
 				if timedOut {
 					code = "check_timeout"
+				} else if errors.Is(pErr, ErrChangeRequestNotFound) {
+					code = "target_restricted"
+					outDisp = ""
+					outDB = ""
 				}
 				resCh <- targetRes{
 					idx: idx,
 					item: model.SQLRolloutStagePreflightTargetItem{
 						TargetOrdinal:     tgt.TargetOrdinal,
 						TargetResourceID:  tgt.TargetResourceID,
-						TargetDisplayName: tgt.TargetDisplayName,
-						DatabaseName:      tgt.DatabaseName,
+						TargetDisplayName: outDisp,
+						DatabaseName:      outDB,
 						ChangeRequestID:   tgt.ChangeRequestID,
 						ChangeKey:         tgt.ChangeKey,
 						Verdict:           model.PreflightStatusGray,
@@ -294,7 +390,7 @@ func (s *ChangePreflightService) EvaluateRolloutStage(ctx context.Context, rollo
 				}
 				return
 			}
-			eval := s.evaluateContext(evalCtx, pctx)
+			eval := s.evaluateContextWithBudget(evalCtx, startWall, budget, pctx)
 			topCodes := make([]string, 0, 3)
 			for _, ck := range eval.Checks {
 				if ck.Status == model.PreflightStatusRed || ck.Status == model.PreflightStatusYellow || ck.Status == model.PreflightStatusGray {
@@ -309,8 +405,8 @@ func (s *ChangePreflightService) EvaluateRolloutStage(ctx context.Context, rollo
 				item: model.SQLRolloutStagePreflightTargetItem{
 					TargetOrdinal:     tgt.TargetOrdinal,
 					TargetResourceID:  tgt.TargetResourceID,
-					TargetDisplayName: tgt.TargetDisplayName,
-					DatabaseName:      tgt.DatabaseName,
+					TargetDisplayName: dispName,
+					DatabaseName:      dbName,
 					ChangeRequestID:   tgt.ChangeRequestID,
 					ChangeKey:         tgt.ChangeKey,
 					Verdict:           eval.Verdict,
@@ -346,17 +442,24 @@ collectLoop:
 	}
 	for i, tgt := range stageCtx.Targets {
 		if !filled[i] {
+			dispName, dbName, restricted := safeTargetDisplay(tgt)
+			code := "check_timeout"
+			timedOut := true
+			if restricted {
+				code = "target_restricted"
+				timedOut = false
+			}
 			targets[i] = model.SQLRolloutStagePreflightTargetItem{
 				TargetOrdinal:     tgt.TargetOrdinal,
 				TargetResourceID:  tgt.TargetResourceID,
-				TargetDisplayName: tgt.TargetDisplayName,
-				DatabaseName:      tgt.DatabaseName,
+				TargetDisplayName: dispName,
+				DatabaseName:      dbName,
 				ChangeRequestID:   tgt.ChangeRequestID,
 				ChangeKey:         tgt.ChangeKey,
 				Verdict:           model.PreflightStatusGray,
 				UnknownCount:      8,
-				TimedOut:          true,
-				TopDetailCodes:    []string{"check_timeout"},
+				TimedOut:          timedOut,
+				TopDetailCodes:    []string{code},
 			}
 		}
 		if targets[i].TopDetailCodes == nil {
@@ -428,16 +531,8 @@ type preflightCheckOutcome struct {
 	restrictedImpactedCount int
 }
 
-func (s *ChangePreflightService) evaluateContext(parentCtx context.Context, pctx *PreflightChangeContext) model.ChangePreflightResult {
-	startWall := time.Now()
+func (s *ChangePreflightService) evaluateContextWithBudget(evalCtx context.Context, startWall time.Time, budget time.Duration, pctx *PreflightChangeContext) model.ChangePreflightResult {
 	now := s.clock.Now().UTC().Truncate(time.Microsecond)
-
-	budget := s.timeout
-	if budget <= 0 {
-		budget = model.DefaultPreflightBudget
-	}
-	evalCtx, cancel := context.WithTimeout(parentCtx, budget)
-	defer cancel()
 
 	// Memoize shared read-only lookups used by multiple checks (cluster peers & diag state).
 	var (
@@ -605,7 +700,12 @@ waitLoop:
 		planID = &id
 	}
 
-	draft := buildPreflightNotificationDraft(pctx, verdict, hardBlocks, warnings, unknowns, affectedOwners, impactedServiceNames, restrictedImpactedCount)
+	var safeTargetDisplayName *string
+	if pctx.TargetDisplayName != nil {
+		cleaned := SanitizePreflightDisplayText(*pctx.TargetDisplayName)
+		safeTargetDisplayName = &cleaned
+	}
+	draft := buildPreflightNotificationDraft(pctx, safeTargetDisplayName, verdict, hardBlocks, warnings, unknowns, affectedOwners, impactedServiceNames, restrictedImpactedCount)
 
 	return model.ChangePreflightResult{
 		ChangeRequestID:         pctx.Change.ID,
@@ -614,7 +714,7 @@ waitLoop:
 		PrecheckID:              precheckID,
 		PlanID:                  planID,
 		TargetResourceID:        pctx.TargetResourceID,
-		TargetDisplayName:       pctx.TargetDisplayName,
+		TargetDisplayName:       safeTargetDisplayName,
 		Verdict:                 verdict,
 		HardBlockCount:          hardBlocks,
 		WarningCount:            warnings,
@@ -845,7 +945,7 @@ func evaluateReadonlyImpactCheck(pctx *PreflightChangeContext) model.ChangePrefl
 }
 
 func (s *ChangePreflightService) evaluateGovernanceWindowsCheck(ctx context.Context, pctx *PreflightChangeContext, now time.Time) preflightCheckOutcome {
-	href := "/governance-windows"
+	href := "/changes?tab=windows"
 	windows, err := s.repo.ListOverlappingGovernanceWindows(ctx, now, pctx.Change.PlannedStartAt, pctx.Change.PlannedEndAt)
 	if err != nil {
 		return unknownCheckFromErr(err, &href)
@@ -1288,7 +1388,7 @@ func (s *ChangePreflightService) evaluateTableWritePeakCheck(
 			},
 		}
 	}
-	href := fmt.Sprintf("/databases/%d/workload", *pctx.TargetResourceID)
+	href := fmt.Sprintf("/databases/%d/diagnostics?tab=workload", *pctx.TargetResourceID)
 	tables, defaultDB := extractPreflightTargetTables(pctx)
 	if len(tables) == 0 {
 		return preflightCheckOutcome{
@@ -1314,6 +1414,30 @@ func (s *ChangePreflightService) evaluateTableWritePeakCheck(
 				Summary:    "Target table workload telemetry is not configured.",
 				DetailCode: "workload_telemetry_unavailable",
 				Metrics:    map[string]any{"tablesEvaluated": len(tables)},
+				Href:       &href,
+			},
+		}
+	}
+	if !st.Enabled {
+		return preflightCheckOutcome{
+			item: model.ChangePreflightCheckItem{
+				Status:     model.PreflightStatusGray,
+				Severity:   model.PreflightSeverityUnknown,
+				Summary:    "Target database diagnostics collection is disabled.",
+				DetailCode: "workload_telemetry_unavailable",
+				Metrics:    map[string]any{"tablesEvaluated": len(tables), "enabled": false},
+				Href:       &href,
+			},
+		}
+	}
+	if st.EndpointDrift {
+		return preflightCheckOutcome{
+			item: model.ChangePreflightCheckItem{
+				Status:     model.PreflightStatusGray,
+				Severity:   model.PreflightSeverityUnknown,
+				Summary:    "Diagnostic target endpoint drifted from live CMDB profile.",
+				DetailCode: "diagnostics_target_drift",
+				Metrics:    map[string]any{"tablesEvaluated": len(tables), "endpointDrift": true},
 				Href:       &href,
 			},
 		}
@@ -1380,6 +1504,18 @@ func (s *ChangePreflightService) evaluateTableWritePeakCheck(
 		if !r.CapturedAt.UTC().Before(recentCutoff) {
 			recentWrites += w
 			recentIntervalSec += sec
+		}
+	}
+	if recentIntervalSec == 0 {
+		return preflightCheckOutcome{
+			item: model.ChangePreflightCheckItem{
+				Status:     model.PreflightStatusGray,
+				Severity:   model.PreflightSeverityUnknown,
+				Summary:    "No recent table workload samples within the last 30 minutes.",
+				DetailCode: "workload_telemetry_unavailable",
+				Metrics:    map[string]any{"tablesEvaluated": len(tables), "recentIntervalSec": 0},
+				Href:       &href,
+			},
 		}
 	}
 	var peakRate float64
@@ -1480,14 +1616,27 @@ func (s *ChangePreflightService) evaluateBlastRadiusCheck(ctx context.Context, p
 	}
 
 	serviceNames := make([]string, 0, len(br.ImpactedServices))
+	servicesByTeam := make(map[uint64][]string)
+	seenTeamSvc := make(map[uint64]map[string]struct{})
 	prodImpacted := false
 	for _, svc := range br.ImpactedServices {
 		label := strings.TrimSpace(svc.DisplayName)
 		if label == "" {
 			label = svc.Name
 		}
-		if label != "" {
-			serviceNames = append(serviceNames, sanitizePreflightText(label))
+		cleanLabel := SanitizePreflightDisplayText(label)
+		if cleanLabel != "" {
+			serviceNames = append(serviceNames, cleanLabel)
+			if svc.OwningTeamID != nil && *svc.OwningTeamID > 0 {
+				tid := *svc.OwningTeamID
+				if seenTeamSvc[tid] == nil {
+					seenTeamSvc[tid] = make(map[string]struct{})
+				}
+				if _, dup := seenTeamSvc[tid][cleanLabel]; !dup {
+					seenTeamSvc[tid][cleanLabel] = struct{}{}
+					servicesByTeam[tid] = append(servicesByTeam[tid], cleanLabel)
+				}
+			}
 		}
 		if strings.EqualFold(svc.EnvironmentTier, model.EnvironmentTierProduction) || svc.EnvironmentTier == "" {
 			prodImpacted = true
@@ -1498,17 +1647,19 @@ func (s *ChangePreflightService) evaluateBlastRadiusCheck(ctx context.Context, p
 	owners := make([]model.ChangePreflightAffectedOwner, 0, len(br.ImpactedTeams))
 	for _, t := range br.ImpactedTeams {
 		leads := sanitizeLeadDisplayNames(leadNamesByTeam[t.ID])
+		teamSvcs := servicesByTeam[t.ID]
+		if teamSvcs == nil {
+			teamSvcs = []string{}
+		} else {
+			sort.Strings(teamSvcs)
+		}
 		owners = append(owners, model.ChangePreflightAffectedOwner{
 			TeamID:       t.ID,
 			TeamSlug:     t.Slug,
-			TeamName:     sanitizePreflightText(t.Name),
+			TeamName:     SanitizePreflightDisplayText(t.Name),
 			LeadNames:    leads,
-			ServiceNames: []string{},
+			ServiceNames: teamSvcs,
 		})
-	}
-	// Attach visible service names on first owner or across owners deterministically (zero leakage).
-	if len(owners) == 1 && len(serviceNames) > 0 {
-		owners[0].ServiceNames = serviceNames
 	}
 
 	metrics := map[string]any{
@@ -1631,9 +1782,23 @@ func extractPreflightTargetTables(pctx *PreflightChangeContext) ([]sqllint.Table
 	return out, defaultDB
 }
 
-func sanitizePreflightText(s string) string {
-	cleaned := strings.TrimSpace(preflightEmailLikeRE.ReplaceAllString(s, "[redacted]"))
-	return cleaned
+// SanitizePreflightDisplayText redacts email addresses, SQL string literals,
+// and sensitive credential/PII key-value tokens from free-text display metadata
+// used across pre-flight responses, snapshots, notices, and MCP projections.
+func SanitizePreflightDisplayText(s string) string {
+	cleaned := preflightEmailLikeRE.ReplaceAllString(s, "[redacted]")
+	cleaned = preflightSQLLiteralRE.ReplaceAllString(cleaned, "'[redacted]'")
+	cleaned = preflightSecretKVRE.ReplaceAllString(cleaned, "$1=[redacted]")
+	cleaned = strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\t' {
+			return ' '
+		}
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, cleaned)
+	return strings.TrimSpace(cleaned)
 }
 
 func sanitizeLeadDisplayNames(names []string) []string {
@@ -1642,6 +1807,10 @@ func sanitizeLeadDisplayNames(names []string) []string {
 	for _, raw := range names {
 		n := strings.TrimSpace(raw)
 		if n == "" || strings.Contains(n, "@") || preflightEmailLikeRE.MatchString(n) {
+			continue
+		}
+		n = SanitizePreflightDisplayText(n)
+		if n == "" {
 			continue
 		}
 		if _, dup := seen[n]; dup {
@@ -1656,6 +1825,7 @@ func sanitizeLeadDisplayNames(names []string) []string {
 
 func buildPreflightNotificationDraft(
 	pctx *PreflightChangeContext,
+	safeTargetDisplayName *string,
 	verdict string,
 	hardBlocks, warnings, unknowns int,
 	owners []model.ChangePreflightAffectedOwner,
@@ -1663,8 +1833,8 @@ func buildPreflightNotificationDraft(
 	restrictedCount int,
 ) string {
 	targetName := "Unspecified target"
-	if pctx.TargetDisplayName != nil && strings.TrimSpace(*pctx.TargetDisplayName) != "" {
-		targetName = sanitizePreflightText(*pctx.TargetDisplayName)
+	if safeTargetDisplayName != nil && strings.TrimSpace(*safeTargetDisplayName) != "" {
+		targetName = SanitizePreflightDisplayText(*safeTargetDisplayName)
 	}
 	tier := "unspecified"
 	if pctx.TargetTier != nil && *pctx.TargetTier != "" {
@@ -1714,7 +1884,7 @@ func buildPreflightNotificationDraft(
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "[ControlHub Change Pre-Flight] %s: %s\n", pctx.Change.ChangeKey, sanitizePreflightText(pctx.Change.Title))
+	fmt.Fprintf(&b, "[ControlHub Change Pre-Flight] %s: %s\n", pctx.Change.ChangeKey, SanitizePreflightDisplayText(pctx.Change.Title))
 	fmt.Fprintf(&b, "Target: %s (%s)\n", targetName, tier)
 	fmt.Fprintf(&b, "Window: %s\n", windowDesc)
 	fmt.Fprintf(&b, "Verdict: %s (hard blocks: %d, warnings: %d, unknown: %d)\n", strings.ToUpper(verdict), hardBlocks, warnings, unknowns)
@@ -1722,4 +1892,295 @@ func buildPreflightNotificationDraft(
 	fmt.Fprintf(&b, "Affected Teams: %s\n", ownerLine)
 	fmt.Fprintf(&b, "Rollback Readiness: %s", rollbackDesc)
 	return b.String()
+}
+
+func (s *ChangePreflightService) projectPreflightHistoryForCaller(
+	ctx context.Context,
+	pctx *PreflightChangeContext,
+	items []model.ChangePreflightResult,
+) error {
+	incSet := make(map[string]struct{})
+	execSet := make(map[string]struct{})
+	teamSet := make(map[uint64]struct{})
+	targetSet := make(map[uint64]struct{})
+
+	for _, item := range items {
+		if item.TargetResourceID != nil && *item.TargetResourceID > 0 {
+			targetSet[*item.TargetResourceID] = struct{}{}
+		}
+		for _, ao := range item.AffectedOwners {
+			if ao.TeamID > 0 {
+				teamSet[ao.TeamID] = struct{}{}
+			}
+		}
+		for _, ck := range item.Checks {
+			switch ck.CheckKey {
+			case model.PreflightCheckActiveIncidents:
+				for _, k := range metricStringSlice(ck.Metrics, "visibleIncidentKeys") {
+					incSet[k] = struct{}{}
+				}
+			case model.PreflightCheckClusterConflicts:
+				for _, k := range metricStringSlice(ck.Metrics, "visibleExecutionKeys") {
+					execSet[k] = struct{}{}
+				}
+			}
+		}
+	}
+
+	vis := PreflightHistoryVisibilityResult{Restricted: false}
+	if scope, hasScope := model.AccessScopeFromContext(ctx); hasScope && scope.IsRestricted() {
+		if filterRepo, ok := s.repo.(PreflightHistoryVisibilityFilter); ok {
+			req := PreflightHistoryVisibilityRequest{
+				IncidentKeys:      mapKeysSorted(incSet),
+				ExecutionKeys:     mapKeysSorted(execSet),
+				TeamIDs:           mapUint64KeysSorted(teamSet),
+				TargetResourceIDs: mapUint64KeysSorted(targetSet),
+			}
+			var err error
+			vis, err = filterRepo.FilterPreflightHistoryVisibility(ctx, req)
+			if err != nil {
+				return err
+			}
+		} else {
+			vis = PreflightHistoryVisibilityResult{
+				Restricted:          true,
+				VisibleIncidentKeys: map[string]bool{},
+				VisibleExecKeys:     map[string]bool{},
+				VisibleTeamIDs:      map[uint64]bool{},
+				VisibleTeamServices: map[uint64]map[string]bool{},
+				VisibleTargetIDs:    map[uint64]bool{},
+			}
+			for _, tid := range scope.TeamIDs {
+				vis.VisibleTeamIDs[tid] = true
+			}
+		}
+	}
+
+	for i := range items {
+		item := &items[i]
+		// 1. Target display name projection + free-text sanitization.
+		if item.TargetDisplayName != nil {
+			if vis.Restricted && (item.TargetResourceID == nil || !vis.VisibleTargetIDs[*item.TargetResourceID]) {
+				item.TargetDisplayName = nil
+			} else {
+				clean := SanitizePreflightDisplayText(*item.TargetDisplayName)
+				item.TargetDisplayName = &clean
+			}
+		}
+
+		// 2. Restore saved restrictedImpactedCount from blast_radius check metrics.
+		savedRestricted := item.RestrictedImpactedCount
+		blastIdx := -1
+		for idx := range item.Checks {
+			ck := &item.Checks[idx]
+			if ck.Metrics == nil {
+				ck.Metrics = map[string]any{}
+			}
+			switch ck.CheckKey {
+			case model.PreflightCheckActiveIncidents:
+				if vis.Restricted {
+					origKeys := metricStringSlice(ck.Metrics, "visibleIncidentKeys")
+					kept := make([]string, 0, len(origKeys))
+					hidden := 0
+					for _, k := range origKeys {
+						if vis.VisibleIncidentKeys[k] {
+							kept = append(kept, k)
+						} else {
+							hidden++
+						}
+					}
+					ck.Metrics["visibleIncidentKeys"] = kept
+					ck.Metrics["restrictedIncidentCount"] = metricInt(ck.Metrics, "restrictedIncidentCount") + hidden
+				}
+			case model.PreflightCheckClusterConflicts:
+				if vis.Restricted {
+					origKeys := metricStringSlice(ck.Metrics, "visibleExecutionKeys")
+					kept := make([]string, 0, len(origKeys))
+					hidden := 0
+					for _, k := range origKeys {
+						if vis.VisibleExecKeys[k] {
+							kept = append(kept, k)
+						} else {
+							hidden++
+						}
+					}
+					ck.Metrics["visibleExecutionKeys"] = kept
+					ck.Metrics["restrictedConflictCount"] = metricInt(ck.Metrics, "restrictedConflictCount") + hidden
+				}
+			case model.PreflightCheckBlastRadius:
+				blastIdx = idx
+				if mRestr := metricInt(ck.Metrics, "restrictedImpactedCount"); mRestr > savedRestricted {
+					savedRestricted = mRestr
+				}
+			}
+		}
+
+		// 3. Project AffectedOwners and ServiceNames for the current reader.
+		filteredOwners := make([]model.ChangePreflightAffectedOwner, 0, len(item.AffectedOwners))
+		visibleServices := make([]string, 0)
+		seenSvc := make(map[string]struct{})
+		extraRestricted := 0
+		hiddenServiceCount := 0
+		for _, ao := range item.AffectedOwners {
+			if vis.Restricted && !vis.VisibleTeamIDs[ao.TeamID] {
+				dropped := len(ao.ServiceNames)
+				if dropped == 0 {
+					dropped = 1
+				}
+				extraRestricted += dropped
+				hiddenServiceCount += len(ao.ServiceNames)
+				continue
+			}
+			keptSvcs := make([]string, 0, len(ao.ServiceNames))
+			for _, rawSvc := range ao.ServiceNames {
+				cleanSvc := SanitizePreflightDisplayText(rawSvc)
+				if cleanSvc == "" {
+					continue
+				}
+				if vis.Restricted {
+					allowedSvcs := vis.VisibleTeamServices[ao.TeamID]
+					if allowedSvcs == nil || !allowedSvcs[strings.ToLower(cleanSvc)] {
+						extraRestricted++
+						hiddenServiceCount++
+						continue
+					}
+				}
+				keptSvcs = append(keptSvcs, cleanSvc)
+				if _, dup := seenSvc[cleanSvc]; !dup {
+					seenSvc[cleanSvc] = struct{}{}
+					visibleServices = append(visibleServices, cleanSvc)
+				}
+			}
+			sort.Strings(keptSvcs)
+			filteredOwners = append(filteredOwners, model.ChangePreflightAffectedOwner{
+				TeamID:       ao.TeamID,
+				TeamSlug:     ao.TeamSlug,
+				TeamName:     SanitizePreflightDisplayText(ao.TeamName),
+				LeadNames:    sanitizeLeadDisplayNames(ao.LeadNames),
+				ServiceNames: keptSvcs,
+			})
+		}
+		sort.Strings(visibleServices)
+		item.AffectedOwners = filteredOwners
+		item.RestrictedImpactedCount = savedRestricted + extraRestricted
+
+		if blastIdx >= 0 {
+			ck := &item.Checks[blastIdx]
+			ck.Metrics["impactedTeamCount"] = len(filteredOwners)
+			ck.Metrics["restrictedImpactedCount"] = item.RestrictedImpactedCount
+			if vis.Restricted {
+				origSvcCount := metricInt(ck.Metrics, "impactedServiceCount")
+				nextSvcCount := origSvcCount - hiddenServiceCount
+				if nextSvcCount < len(visibleServices) {
+					nextSvcCount = len(visibleServices)
+				}
+				if origSvcCount > 0 && len(filteredOwners) == 0 && len(visibleServices) == 0 {
+					// If every saved owner was hidden, any previously visible services are now restricted.
+					if extraRestricted < origSvcCount {
+						item.RestrictedImpactedCount = savedRestricted + origSvcCount
+						ck.Metrics["restrictedImpactedCount"] = item.RestrictedImpactedCount
+					}
+					nextSvcCount = 0
+				}
+				ck.Metrics["impactedServiceCount"] = nextSvcCount
+				if ck.DetailCode == "upstream_services_impacted" {
+					ck.Summary = fmt.Sprintf("Blast radius impacts %d visible service(s) across %d team(s) (%d restricted).", nextSvcCount, len(filteredOwners), item.RestrictedImpactedCount)
+				} else if ck.DetailCode == "upstream_services_nonprod" {
+					ck.Summary = fmt.Sprintf("Blast radius touches %d non-production service(s) across %d team(s).", nextSvcCount, len(filteredOwners))
+				}
+			}
+		}
+
+		// 4. Re-render notificationDraft strictly from the current reader's safe projection.
+		item.NotificationDraft = buildPreflightNotificationDraft(
+			pctx,
+			item.TargetDisplayName,
+			item.Verdict,
+			item.HardBlockCount,
+			item.WarningCount,
+			item.UnknownCount,
+			item.AffectedOwners,
+			visibleServices,
+			item.RestrictedImpactedCount,
+		)
+	}
+	return nil
+}
+
+func metricStringSlice(m map[string]any, key string) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	raw, ok := m[key]
+	if !ok || raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case []string:
+		out := make([]string, 0, len(v))
+		for _, s := range v {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, elem := range v {
+			if s, ok := elem.(string); ok {
+				if trimmed := strings.TrimSpace(s); trimmed != "" {
+					out = append(out, trimmed)
+				}
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func metricInt(m map[string]any, key string) int {
+	if len(m) == 0 {
+		return 0
+	}
+	raw, ok := m[key]
+	if !ok || raw == nil {
+		return 0
+	}
+	switch v := raw.(type) {
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case uint64:
+		return int(v)
+	case float64:
+		return int(v)
+	default:
+		return 0
+	}
+}
+
+func mapKeysSorted(m map[string]struct{}) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func mapUint64KeysSorted(m map[uint64]struct{}) []uint64 {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]uint64, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
 }

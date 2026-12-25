@@ -2907,17 +2907,25 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
   /query-access-requests/{id}/approve:
     post:
-      summary: Approve another operator's pending query access request
+      summary: Approve another operator's pending query access request (or advance an active workflow stage)
       operationId: approveQueryAccessRequest
       description: >
         Approves another operator's pending query access request for a bounded
         duration (60, 240, or 1440 minutes for target_access/export_exception;
         15, 30, 60, or 240 minutes and <= requestedDurationMinutes for
-        disclosure_reveal; defaulting to requestedDurationMinutes). Requires a
-        fresh administrator session, enforces production MFA enrollment when the
-        target is production (mfa_enrollment_required), and blocks self-approval
-        with 403 self_approval_forbidden. Machine credentials cannot call this
-        endpoint.
+        disclosure_reveal; defaulting to requestedDurationMinutes). When a
+        multi-stage approval workflow policy matches the request, an assigned
+        non-viewer stage approver (such as a team_lead or team_member) or an
+        eligible admin fallback may decide the current stage; approving an
+        intermediate stage returns 200 with status remaining pending and
+        approvalWorkflow advanced to the next stage, while approving the final
+        stage activates the grant. When no workflow policy matches, requires a
+        fresh administrator session. Enforces production MFA enrollment when the
+        target is production (mfa_enrollment_required), optional anti-TOCTOU
+        expectedStageOrder/expectedWorkflowRound guards, and blocks
+        self-approval (or duplicate prior-stage approval when distinct approvers
+        are required) with 403 self_approval_forbidden. Machine credentials
+        cannot call this endpoint.
       security:
         - bearerAuth: []
       parameters:
@@ -2931,14 +2939,14 @@ paths:
             minimum: 1
       requestBody:
         required: false
-        description: Optional approved duration override and decision note. An empty body is accepted.
+        description: Optional approved duration override, decision note, and anti-TOCTOU stage/round guards. An empty body is accepted.
         content:
           application/json:
             schema:
               $ref: "#/components/schemas/ApproveQueryAccessRequestBody"
       responses:
         "200":
-          description: Approved query access request
+          description: Approved query access request (or pending request advanced to the next workflow stage)
           content:
             application/json:
               schema:
@@ -2956,7 +2964,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Admin role required, machine credential denied, production MFA enrollment required (mfa_enrollment_required), or requester attempted self-approval
+          description: Caller is not an eligible stage approver (or admin fallback when no policy applies), machine credential denied, production MFA enrollment required (mfa_enrollment_required), or requester/prior-stage approver attempted self-approval
           content:
             application/json:
               schema:
@@ -2968,7 +2976,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "409":
-          description: Query access request is no longer pending
+          description: Query access request is no longer pending or workflow stage/round mismatch
           content:
             application/json:
               schema:
@@ -2979,8 +2987,11 @@ paths:
       operationId: rejectQueryAccessRequest
       description: >
         Rejects another operator's pending query access request with a mandatory
-        decision note. Requires a fresh administrator session and blocks
-        self-rejection with 403 self_approval_forbidden. Machine credentials
+        decision note. Permitted for an assigned non-viewer stage approver when
+        an active multi-stage approval workflow policy applies, or a fresh
+        administrator session in fallback mode. Blocks self-rejection with 403
+        self_approval_forbidden and enforces optional anti-TOCTOU
+        expectedStageOrder/expectedWorkflowRound guards. Machine credentials
         cannot call this endpoint.
       security:
         - bearerAuth: []
@@ -3019,7 +3030,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Admin role required, machine credential denied, or requester attempted self-rejection
+          description: Caller is not an eligible stage approver (or admin fallback when no policy applies), machine credential denied, or requester attempted self-rejection
           content:
             application/json:
               schema:
@@ -22793,11 +22804,19 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
   /data-exports/{id}/approve:
     post:
-      summary: Approve a pending governed data export ticket
+      summary: Approve a pending governed data export ticket (or advance an active workflow stage)
       description: >
         Approves a pending_approval data export ticket for asynchronous HA worker
-        execution. Requires a fresh admin operator distinct from the requester,
-        matching expectedSpecSha256, and fresh Step-Up TOTP on production targets.
+        execution. When an active multi-stage approval workflow policy applies,
+        an assigned non-viewer stage approver (or eligible admin fallback)
+        distinct from the requester may decide the current stage; approving an
+        intermediate stage returns 200 with status remaining pending_approval
+        and approvalWorkflow advanced to the next stage, while approving the
+        final stage queues the ticket for worker execution. When no policy
+        applies, requires a fresh admin operator distinct from the requester.
+        Enforces matching expectedSpecSha256, optional anti-TOCTOU
+        expectedStageOrder/expectedWorkflowRound guards, and fresh Step-Up TOTP
+        on production targets.
       operationId: approveDataExport
       security:
         - bearerAuth: []
@@ -22817,7 +22836,7 @@ paths:
               $ref: "#/components/schemas/DataExportApproveRequest"
       responses:
         "200":
-          description: Ticket approved and queued for asynchronous export execution
+          description: Ticket approved and queued for asynchronous export execution (or remaining pending_approval after advancing an intermediate workflow stage)
           headers:
             Cache-Control:
               schema: {type: string, enum: ["no-store"]}
@@ -22838,7 +22857,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Non-admin actor, self-approval forbidden, production MFA required, or Step-Up TOTP missing
+          description: Caller is not an eligible stage approver (or admin fallback when no policy applies), self-approval forbidden, production MFA required, or Step-Up TOTP missing
           content:
             application/json:
               schema:
@@ -22850,7 +22869,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "409":
-          description: Ticket is not pending_approval or expectedSpecSha256 mismatch
+          description: Ticket is not pending_approval, expectedSpecSha256 mismatch, or workflow stage/round mismatch
           content:
             application/json:
               schema:
@@ -22859,8 +22878,11 @@ paths:
     post:
       summary: Reject a pending governed data export ticket
       description: >
-        Rejects a pending_approval data export ticket. Requires a fresh admin
-        operator distinct from the requester.
+        Rejects a pending_approval data export ticket. Permitted for an assigned
+        non-viewer stage approver under an active matching multi-stage approval
+        workflow policy, or a fresh admin operator distinct from the requester
+        when no policy applies. Enforces optional anti-TOCTOU
+        expectedStageOrder/expectedWorkflowRound guards.
       operationId: rejectDataExport
       security:
         - bearerAuth: []
@@ -22901,7 +22923,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Non-admin actor, self-review forbidden, or production MFA required
+          description: Caller is not an eligible stage approver (or admin fallback when no policy applies), self-review forbidden, or production MFA required
           content:
             application/json:
               schema:
@@ -27326,6 +27348,10 @@ components:
           minimum: 1
           maximum: 3
           description: Optional anti-TOCTOU stage order guard for multi-stage approval workflows.
+        expectedWorkflowRound:
+          type: integer
+          minimum: 1
+          description: Optional anti-TOCTOU workflow round guard for multi-stage approval workflows.
     RejectQueryAccessRequestBody:
       type: object
       additionalProperties: false
@@ -27340,6 +27366,10 @@ components:
           minimum: 1
           maximum: 3
           description: Optional anti-TOCTOU stage order guard for multi-stage approval workflows.
+        expectedWorkflowRound:
+          type: integer
+          minimum: 1
+          description: Optional anti-TOCTOU workflow round guard for multi-stage approval workflows.
     RevokeQueryAccessRequestBody:
       type: object
       additionalProperties: false
@@ -30702,6 +30732,13 @@ components:
         resourceDisplayName:
           type: string
           nullable: true
+        rolloutRunId:
+          description: Optional parent SQL rollout run ID when this change belongs to a progressive SQL rollout stage.
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
         approvalWorkflow:
           description: Optional multi-stage approval workflow progress when matched by an active approval workflow policy.
           oneOf:
@@ -30868,6 +30905,10 @@ components:
           minimum: 1
           maximum: 3
           description: Optional anti-TOCTOU stage order guard for multi-stage approval workflows.
+        expectedWorkflowRound:
+          type: integer
+          minimum: 1
+          description: Optional anti-TOCTOU workflow round guard for multi-stage approval workflows.
     ChangeRequestRejectRequest:
       type: object
       additionalProperties: false
@@ -30880,6 +30921,10 @@ components:
           minimum: 1
           maximum: 3
           description: Optional anti-TOCTOU stage order guard for multi-stage approval workflows.
+        expectedWorkflowRound:
+          type: integer
+          minimum: 1
+          description: Optional anti-TOCTOU workflow round guard for multi-stage approval workflows.
     ChangeRequestStartRequest:
       type: object
       additionalProperties: false
@@ -40200,6 +40245,10 @@ components:
           minimum: 1
           maximum: 3
           description: Optional anti-TOCTOU stage order guard for multi-stage approval workflows.
+        expectedWorkflowRound:
+          type: integer
+          minimum: 1
+          description: Optional anti-TOCTOU workflow round guard for multi-stage approval workflows.
         note:
           type: string
           maxLength: 500
@@ -40215,6 +40264,10 @@ components:
           minimum: 1
           maximum: 3
           description: Optional anti-TOCTOU stage order guard for multi-stage approval workflows.
+        expectedWorkflowRound:
+          type: integer
+          minimum: 1
+          description: Optional anti-TOCTOU workflow round guard for multi-stage approval workflows.
         note:
           type: string
           maxLength: 500
@@ -42777,6 +42830,10 @@ components:
         statusReason:
           oneOf:
             - {type: string}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        expectedPlanSha256:
+          oneOf:
+            - {type: string, pattern: "^[0-9a-f]{64}$"}
             - {$ref: "#/components/schemas/QueryAccessNullableValue"}
     ChangeSQLExecutionScheduleRequest:
       type: object

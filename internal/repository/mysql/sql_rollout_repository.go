@@ -1143,44 +1143,157 @@ func (r *SQLRolloutRepository) SubmitStageTx(
 			) {
 			return model.SQLRolloutRun{}, service.ErrSQLExecPlanMismatch
 		}
+		hasTarget, liveTargetTier, effectiveMatchTier, tErr := resolveLiveTargetTierForChangeSubmitTx(ctx, tx, cur, pl)
+		if tErr != nil {
+			return model.SQLRolloutRun{}, tErr
+		}
 		ts := nowUTC
 		if ts.Before(pre.CreatedAt) {
 			ts = pre.CreatedAt
 		}
-		if _, err := tx.ExecContext(ctx, `
-			update change_requests
-			set status = 'pending_approval', version = version + 1, updated_at = ?
-			where id = ?
-		`, formatMySQLUTC(ts), cid); err != nil {
-			return model.SQLRolloutRun{}, err
+		matchIn := model.ApprovalWorkflowMatchInput{
+			TicketKind:            model.ApprovalTicketKindChangeRequest,
+			EnvironmentTier:       effectiveMatchTier,
+			HasTargetResource:     hasTarget,
+			TargetEnvironmentTier: liveTargetTier,
+			RiskLevel:             cur.RiskLevel,
+			HasCriticalSQL:        pre.HasCriticalFindings,
+			ChangeType:            cur.ChangeType,
+			ExecutionKind:         cur.ExecutionKind,
+			IsAgentOrigin:         cur.ActorMachinePrincipalID != nil,
 		}
-		if err := insertOperationalAuditTx(ctx, tx, actor.ID, cur.ResourceID, "change.submitted", []model.AuditChange{
-			{Field: "change.id", Operation: model.AuditChangeUpdate, After: cur.ID},
-			{Field: "change.status", Operation: model.AuditChangeUpdate, Before: cur.Status, After: model.ChangeStatusPendingApproval},
-			{Field: "rollout.runId", Operation: model.AuditChangeAdd, After: run.ID},
-		}); err != nil {
-			return model.SQLRolloutRun{}, err
+		matchedPolicy, mPolErr := matchApprovalWorkflowPolicyTx(ctx, tx, matchIn)
+		if mPolErr != nil {
+			return model.SQLRolloutRun{}, mPolErr
 		}
-		actorID := actor.ID
-		payloadJSON, mErr := outbox.MarshalSanitizedGovernancePayload(outbox.GovernancePayloadInput{
-			EventType:        model.WebhookEventChangeSubmitted,
-			OccurredAt:       ts,
-			ActorUserID:      &actorID,
-			TargetResourceID: cur.ResourceID,
-			EntityType:       "change_request",
-			EntityID:         cur.ID,
-			EntityKey:        cur.ChangeKey,
-			Title:            cur.Title,
-			Status:           model.ChangeStatusPendingApproval,
-			RiskLevel:        cur.RiskLevel,
-			ConsolePath:      fmt.Sprintf("/changes/%d", cur.ID),
-		})
-		if mErr != nil {
-			return model.SQLRolloutRun{}, mErr
-		}
-		dedupeKey := fmt.Sprintf("change:%d:submitted:v%d", cur.ID, cur.Version+1)
-		if err := insertOutboxEventWithTypeTx(ctx, tx, "change_request", model.WebhookEventChangeSubmitted, cur.ID, cur.Version+1, dedupeKey, cur.OwningTeamID, payloadJSON); err != nil {
-			return model.SQLRolloutRun{}, err
+		autoApproved := matchedPolicy != nil &&
+			model.IsNonProductionEnvironmentTier(cur.EnvironmentTier) &&
+			matchedPolicy.CanAutoApproveSafely(matchIn) &&
+			pl.ExternalAuditVerdict != "reject"
+
+		nextVer := cur.Version + 1
+		if autoApproved {
+			if _, _, err := materializeApprovalWorkflowStepsTx(ctx, tx, model.ApprovalTicketKindChangeRequest, cid, matchedPolicy, true, ts); err != nil {
+				return model.SQLRolloutRun{}, err
+			}
+			ttlSeconds := int64(r.approvalTTL / time.Second)
+			if ttlSeconds < 1 {
+				ttlSeconds = int64(model.DefaultChangeApprovalTTL / time.Second)
+			}
+			tsStr := formatMySQLUTC(ts)
+			if _, err := tx.ExecContext(ctx, `
+				update change_requests
+				set status = 'approved',
+				    approved_sql_precheck_id = ?,
+				    approved_sql_execution_plan_id = ?,
+				    approved_by_user_id = NULL,
+				    approved_at = ?,
+				    approval_expires_at = date_add(?, interval ? second),
+				    version = ?,
+				    updated_at = ?
+				where id = ?
+			`, pre.ID, pl.ID, tsStr, tsStr, ttlSeconds, nextVer, tsStr, cid); err != nil {
+				return model.SQLRolloutRun{}, err
+			}
+			if err := insertOperationalAuditTx(ctx, tx, actor.ID, cur.ResourceID, "approval_workflow.auto_approved", []model.AuditChange{
+				{Field: "change.id", Operation: model.AuditChangeUpdate, After: cur.ID},
+				{Field: "change.status", Operation: model.AuditChangeUpdate, Before: cur.Status, After: model.ChangeStatusApproved},
+				{Field: "rollout.runId", Operation: model.AuditChangeAdd, After: run.ID},
+				{Field: "approvalWorkflow.policyId", Operation: model.AuditChangeAdd, After: matchedPolicy.ID},
+				{Field: "approvalWorkflow.policyName", Operation: model.AuditChangeAdd, After: matchedPolicy.Name},
+				{Field: "approvalWorkflow.autoApproved", Operation: model.AuditChangeAdd, After: true},
+			}); err != nil {
+				return model.SQLRolloutRun{}, err
+			}
+			actorID := actor.ID
+			payloadJSON, mErr := outbox.MarshalSanitizedGovernancePayload(outbox.GovernancePayloadInput{
+				EventType:        model.WebhookEventChangeApproved,
+				OccurredAt:       ts,
+				ActorUserID:      &actorID,
+				TargetResourceID: cur.ResourceID,
+				EntityType:       model.IMCallbackEntityChangeRequest,
+				EntityID:         cur.ID,
+				EntityKey:        cur.ChangeKey,
+				EntityVersion:    nextVer,
+				Title:            cur.Title,
+				Status:           model.ChangeStatusApproved,
+				RiskLevel:        cur.RiskLevel,
+				ConsolePath:      fmt.Sprintf("/changes/%d", cur.ID),
+			})
+			if mErr != nil {
+				return model.SQLRolloutRun{}, mErr
+			}
+			dedupeKey := fmt.Sprintf("change:%d:approved:v%d", cur.ID, nextVer)
+			if err := insertOutboxEventWithTypeTx(ctx, tx, "change_request", model.WebhookEventChangeApproved, cur.ID, nextVer, dedupeKey, cur.OwningTeamID, payloadJSON); err != nil {
+				return model.SQLRolloutRun{}, err
+			}
+		} else {
+			var (
+				firstStepOrder int
+				firstStepLabel string
+				totalStages    int
+			)
+			if matchedPolicy != nil && len(matchedPolicy.Stages) > 0 {
+				_, stages, mErr := materializeApprovalWorkflowStepsTx(ctx, tx, model.ApprovalTicketKindChangeRequest, cid, matchedPolicy, false, ts)
+				if mErr != nil {
+					return model.SQLRolloutRun{}, mErr
+				}
+				if len(stages) > 0 {
+					firstStepOrder = stages[0].StageOrder
+					if firstStepOrder == 0 {
+						firstStepOrder = 1
+					}
+					firstStepLabel = stages[0].Label
+					totalStages = len(stages)
+				}
+			}
+			if _, err := tx.ExecContext(ctx, `
+				update change_requests
+				set status = 'pending_approval', version = ?, updated_at = ?
+				where id = ?
+			`, nextVer, formatMySQLUTC(ts), cid); err != nil {
+				return model.SQLRolloutRun{}, err
+			}
+			if err := insertOperationalAuditTx(ctx, tx, actor.ID, cur.ResourceID, "change.submitted", []model.AuditChange{
+				{Field: "change.id", Operation: model.AuditChangeUpdate, After: cur.ID},
+				{Field: "change.status", Operation: model.AuditChangeUpdate, Before: cur.Status, After: model.ChangeStatusPendingApproval},
+				{Field: "rollout.runId", Operation: model.AuditChangeAdd, After: run.ID},
+			}); err != nil {
+				return model.SQLRolloutRun{}, err
+			}
+			envTier := ""
+			if effectiveMatchTier != nil {
+				envTier = *effectiveMatchTier
+			} else if cur.EnvironmentTier != nil {
+				envTier = *cur.EnvironmentTier
+			}
+			actorID := actor.ID
+			payloadJSON, mErr := outbox.MarshalSanitizedGovernancePayload(outbox.GovernancePayloadInput{
+				EventType:          model.WebhookEventChangeSubmitted,
+				OccurredAt:         ts,
+				ActorUserID:        &actorID,
+				TargetResourceID:   cur.ResourceID,
+				EntityType:         model.IMCallbackEntityChangeRequest,
+				EntityID:           cur.ID,
+				EntityKey:          cur.ChangeKey,
+				EntityVersion:      nextVer,
+				StepOrder:          firstStepOrder,
+				StageLabel:         firstStepLabel,
+				TotalStages:        totalStages,
+				Title:              cur.Title,
+				Status:             model.ChangeStatusPendingApproval,
+				RiskLevel:          cur.RiskLevel,
+				EnvironmentTier:    envTier,
+				IMApprovalEligible: false,
+				ConsolePath:        fmt.Sprintf("/changes/%d", cur.ID),
+			})
+			if mErr != nil {
+				return model.SQLRolloutRun{}, mErr
+			}
+			dedupeKey := fmt.Sprintf("change:%d:submitted:v%d", cur.ID, nextVer)
+			if err := insertOutboxEventWithTypeTx(ctx, tx, "change_request", model.WebhookEventChangeSubmitted, cur.ID, nextVer, dedupeKey, cur.OwningTeamID, payloadJSON); err != nil {
+				return model.SQLRolloutRun{}, err
+			}
 		}
 	}
 
@@ -1245,11 +1358,18 @@ func (r *SQLRolloutRepository) ApproveStageTx(
 	slices.Sort(childIDs)
 
 	type lockedApprovalTarget struct {
-		cur      model.ChangeRequest
-		precheck *latestChangeSQLPrecheckRow
-		plan     *latestSQLExecPlanRow
+		cur           model.ChangeRequest
+		precheck      *latestChangeSQLPrecheckRow
+		plan          *latestSQLExecPlanRow
+		workflowSteps []approvalStepRow
+		curStep       *approvalStepRow
+		nextStep      *approvalStepRow
 	}
 	lockedMap := make(map[uint64]lockedApprovalTarget, len(childIDs))
+	var (
+		userTeamRoles       map[uint64]string
+		loadedUserTeamRoles bool
+	)
 
 	for _, cid := range childIDs {
 		cur, storedHash, lErr := lockScopedChangeRequestTx(ctx, tx, cid)
@@ -1262,11 +1382,38 @@ func (r *SQLRolloutRepository) ApproveStageTx(
 		if cur.RequesterUserID == actor.ID {
 			return model.SQLRolloutRun{}, service.ErrSelfApprovalForbidden
 		}
-		if err := authorizeChangeReviewer(ctx, actor, cur); err != nil {
-			return model.SQLRolloutRun{}, err
-		}
 		if !verifyChangeSpecHash(cur, storedHash) {
 			return model.SQLRolloutRun{}, service.ErrChangeSpecChanged
+		}
+		workflowSteps, wErr := loadLatestApprovalStepsForUpdateTx(ctx, tx, model.ApprovalTicketKindChangeRequest, cid)
+		if wErr != nil {
+			return model.SQLRolloutRun{}, wErr
+		}
+		curStep, nextStep := findCurrentPendingApprovalStep(workflowSteps)
+		if curStep != nil {
+			if curStep.RequireDistinctApprover && actorAlreadyApprovedPriorStage(workflowSteps, actor.ID, curStep.StageOrder) {
+				return model.SQLRolloutRun{}, service.ErrSelfApprovalForbidden
+			}
+			if isProdOrGlobalTier(cur.EnvironmentTier) {
+				if err := service.RequireMFAForProductionTier(ctx, cur.EnvironmentTier); err != nil {
+					return model.SQLRolloutRun{}, err
+				}
+			}
+			if !loadedUserTeamRoles {
+				var rErr error
+				userTeamRoles, rErr = lookupUserTeamRolesQ(ctx, tx, actor.ID)
+				if rErr != nil {
+					return model.SQLRolloutRun{}, rErr
+				}
+				loadedUserTeamRoles = true
+			}
+			if !checkStageApproverEligibility(actor, *curStep, cur.OwningTeamID, userTeamRoles) {
+				return model.SQLRolloutRun{}, service.ErrQueryCredentialForbidden
+			}
+		} else {
+			if err := authorizeChangeReviewer(ctx, actor, cur); err != nil {
+				return model.SQLRolloutRun{}, err
+			}
 		}
 		pre, pErr := loadLatestChangeSQLPrecheckForShareTx(ctx, tx, cid)
 		if pErr != nil {
@@ -1298,7 +1445,7 @@ func (r *SQLRolloutRepository) ApproveStageTx(
 		if pl.ExternalAuditVerdict == "reject" {
 			return model.SQLRolloutRun{}, service.ErrSQLExecPlanRejected
 		}
-		if pre.HasCriticalFindings {
+		if pre.HasCriticalFindings && nextStep == nil {
 			if actor.Role != "admin" {
 				return model.SQLRolloutRun{}, service.ErrQueryCredentialForbidden
 			}
@@ -1306,7 +1453,14 @@ func (r *SQLRolloutRepository) ApproveStageTx(
 				return model.SQLRolloutRun{}, service.ErrChangeSQLCriticalAckRequired
 			}
 		}
-		lockedMap[cid] = lockedApprovalTarget{cur: cur, precheck: pre, plan: pl}
+		lockedMap[cid] = lockedApprovalTarget{
+			cur:           cur,
+			precheck:      pre,
+			plan:          pl,
+			workflowSteps: workflowSteps,
+			curStep:       curStep,
+			nextStep:      nextStep,
+		}
 	}
 
 	// Recompute canonical stagePlansDigestSha256 from LOCKED precheck/plan rows (anti-TOCTOU).
@@ -1329,11 +1483,84 @@ func (r *SQLRolloutRepository) ApproveStageTx(
 	if ttlSeconds < 1 {
 		ttlSeconds = 3600
 	}
+	dbNow, err := queryDBUTCNowTx(ctx, tx)
+	if err != nil {
+		return model.SQLRolloutRun{}, err
+	}
+	dbNowStr := formatMySQLUTC(dbNow)
 
-	// Commit approvals for EVERY child change atomically in this single transaction.
+	// Commit staged workflow advances or final approvals for EVERY child change atomically.
 	for _, cid := range childIDs {
 		lt := lockedMap[cid]
 		nextVer := lt.cur.Version + 1
+		if lt.curStep != nil && lt.nextStep != nil {
+			if _, err := tx.ExecContext(ctx, `
+				update approval_workflow_steps
+				set status = 'approved', decided_by_user_id = ?, decided_at = ?, updated_at = ?
+				where id = ? and status = 'pending'
+			`, actor.ID, dbNowStr, dbNowStr, lt.curStep.ID); err != nil {
+				return model.SQLRolloutRun{}, fmt.Errorf("approve rollout child workflow step %d: %w", lt.curStep.StageOrder, err)
+			}
+			if _, err := tx.ExecContext(ctx, `
+				update change_requests
+				set version = ?, updated_at = ?
+				where id = ?
+			`, nextVer, dbNowStr, cid); err != nil {
+				return model.SQLRolloutRun{}, err
+			}
+			if err := insertOperationalAuditTx(ctx, tx, actor.ID, lt.cur.ResourceID, "approval_workflow.stage_approved", []model.AuditChange{
+				{Field: "change.id", Operation: model.AuditChangeUpdate, After: lt.cur.ID},
+				{Field: "change.key", Operation: model.AuditChangeUpdate, After: lt.cur.ChangeKey},
+				{Field: "rollout.runId", Operation: model.AuditChangeAdd, After: run.ID},
+				{Field: "approvalWorkflow.stageOrder", Operation: model.AuditChangeUpdate, After: lt.curStep.StageOrder},
+				{Field: "approvalWorkflow.stageLabel", Operation: model.AuditChangeAdd, After: lt.curStep.StageLabel},
+				{Field: "approvalWorkflow.nextStageOrder", Operation: model.AuditChangeAdd, After: lt.nextStep.StageOrder},
+			}); err != nil {
+				return model.SQLRolloutRun{}, err
+			}
+			envTier := ""
+			if lt.cur.EnvironmentTier != nil {
+				envTier = *lt.cur.EnvironmentTier
+			}
+			actorID := actor.ID
+			payloadJSON, mErr := outbox.MarshalSanitizedGovernancePayload(outbox.GovernancePayloadInput{
+				EventType:          model.WebhookEventChangeSubmitted,
+				OccurredAt:         dbNow,
+				ActorUserID:        &actorID,
+				TargetResourceID:   lt.cur.ResourceID,
+				EntityType:         model.IMCallbackEntityChangeRequest,
+				EntityID:           lt.cur.ID,
+				EntityKey:          lt.cur.ChangeKey,
+				EntityVersion:      nextVer,
+				StepOrder:          lt.nextStep.StageOrder,
+				StageLabel:         lt.nextStep.StageLabel,
+				TotalStages:        len(lt.workflowSteps),
+				Title:              lt.cur.Title,
+				Status:             model.ChangeStatusPendingApproval,
+				RiskLevel:          lt.cur.RiskLevel,
+				EnvironmentTier:    envTier,
+				IMApprovalEligible: false,
+				ConsolePath:        fmt.Sprintf("/changes/%d", lt.cur.ID),
+			})
+			if mErr != nil {
+				return model.SQLRolloutRun{}, mErr
+			}
+			dedupeKey := fmt.Sprintf("change:%d:submitted:v%d:s%d", lt.cur.ID, nextVer, lt.nextStep.StageOrder)
+			if err := insertOutboxEventWithTypeTx(ctx, tx, "change_request", model.WebhookEventChangeSubmitted, lt.cur.ID, nextVer, dedupeKey, lt.cur.OwningTeamID, payloadJSON); err != nil {
+				return model.SQLRolloutRun{}, err
+			}
+			continue
+		}
+
+		if lt.curStep != nil {
+			if _, err := tx.ExecContext(ctx, `
+				update approval_workflow_steps
+				set status = 'approved', decided_by_user_id = ?, decided_at = ?, updated_at = ?
+				where id = ? and status = 'pending'
+			`, actor.ID, dbNowStr, dbNowStr, lt.curStep.ID); err != nil {
+				return model.SQLRolloutRun{}, fmt.Errorf("approve final rollout child workflow step %d: %w", lt.curStep.StageOrder, err)
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `
 			update change_requests
 			set status = 'approved',

@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -108,7 +109,8 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	now := time.Date(2026, 6, 22, 8, 0, 0, 0, time.UTC)
 	boundaryDeployments, boundarySaveBody, editorRunID, adminRunID, sharedRunID := newBoundaryDeploymentFixture(t, deps.TopologyService, now)
 	deps.DeploymentService = boundaryDeployments
-	accessSvc := service.NewQueryAccessRequestService(newAPITestAccessStore(), nil, boundaryFixedClock{now: now})
+	accessStore := newAPITestAccessStore()
+	accessSvc := service.NewQueryAccessRequestService(accessStore, nil, boundaryFixedClock{now: now})
 	deps.QueryAccessRequestService = accessSvc
 	router := NewRouter(deps)
 
@@ -205,7 +207,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		t.Run("editor "+op.Method+" "+op.Path, func(t *testing.T) {
 			got, body := doBoundaryRequest(t, router, op.Method, requestPathFor(op, 7), requestBodyFor(op), editorToken)
 			switch op.Class {
-			case operatoraccess.RouterAdmin, operatoraccess.HandlerAdmin, operatoraccess.FreshTargetApproval:
+			case operatoraccess.RouterAdmin, operatoraccess.HandlerAdmin, operatoraccess.FreshTargetApproval, operatoraccess.ConditionalApprovalDecision:
 				if got != http.StatusForbidden {
 					t.Fatalf("status = %d, want 403; body=%s", got, body)
 				}
@@ -303,6 +305,74 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		}
 		if got, _ := doBoundaryRequest(t, router, http.MethodDelete, listPath+"/4", "", adminToken); got != http.StatusNoContent {
 			t.Fatalf("admin delete own personal = %d, want 204", got)
+		}
+	})
+
+	// P2-09 conditional approval decision boundary: verify BOTH non-eligible
+	// editor denial (403) AND assigned stage-approver editor success (200) on
+	// /query-access-requests/{id}/approve|reject and /data-exports/{id}/approve|reject.
+	t.Run("conditional approval decision stage-approver vs non-eligible editor", func(t *testing.T) {
+		stageOne := 1
+		// Seed a pending query access request (owned by user 99) where editor (ID 7) IS assigned to stage 1.
+		qarApproveID := uint64(9001)
+		accessStore.requests[qarApproveID] = model.QueryAccessRequest{
+			ID: qarApproveID, Kind: model.QueryAccessRequestKindTargetAccess, TargetResourceID: 22,
+			RequesterUserID: 99, RequestedDurationMinutes: 60, Status: model.QueryAccessRequestStatusPending,
+			CreatedAt: now, UpdatedAt: now,
+			ApprovalWorkflow: &model.ApprovalWorkflowProgress{
+				PolicyName: "Team Lead Stage", WorkflowRound: 1, TotalStages: 2, CurrentStageOrder: &stageOne,
+				CanApproveCurrentStage: true,
+				Steps:                  []model.ApprovalWorkflowStep{{ID: 1, WorkflowRound: 1, StageOrder: 1, StageLabel: "Lead", ApproverKind: model.ApprovalApproverKindTeamLead, Status: model.ApprovalStepStatusPending}},
+			},
+		}
+		if got, body := doBoundaryRequest(t, router, http.MethodPost, fmt.Sprintf("/query-access-requests/%d/approve", qarApproveID), `{"expectedStageOrder":1}`, editorToken); got != http.StatusOK {
+			t.Fatalf("assigned editor approve QAR = %d, want 200; body=%s", got, body)
+		}
+		qarRejectID := uint64(9002)
+		accessStore.requests[qarRejectID] = model.QueryAccessRequest{
+			ID: qarRejectID, Kind: model.QueryAccessRequestKindTargetAccess, TargetResourceID: 22,
+			RequesterUserID: 99, RequestedDurationMinutes: 60, Status: model.QueryAccessRequestStatusPending,
+			CreatedAt: now, UpdatedAt: now,
+			ApprovalWorkflow: &model.ApprovalWorkflowProgress{
+				PolicyName: "Team Lead Stage", WorkflowRound: 1, TotalStages: 2, CurrentStageOrder: &stageOne,
+				CanApproveCurrentStage: true,
+				Steps:                  []model.ApprovalWorkflowStep{{ID: 2, WorkflowRound: 1, StageOrder: 1, StageLabel: "Lead", ApproverKind: model.ApprovalApproverKindTeamLead, Status: model.ApprovalStepStatusPending}},
+			},
+		}
+		if got, body := doBoundaryRequest(t, router, http.MethodPost, fmt.Sprintf("/query-access-requests/%d/reject", qarRejectID), `{"decisionNote":"stage 1 denied","expectedStageOrder":1}`, editorToken); got != http.StatusOK {
+			t.Fatalf("assigned editor reject QAR = %d, want 200; body=%s", got, body)
+		}
+		// Non-eligible editor (CanApproveCurrentStage=false) is denied 403.
+		qarDeniedID := uint64(9003)
+		accessStore.requests[qarDeniedID] = model.QueryAccessRequest{
+			ID: qarDeniedID, Kind: model.QueryAccessRequestKindTargetAccess, TargetResourceID: 22,
+			RequesterUserID: 99, RequestedDurationMinutes: 60, Status: model.QueryAccessRequestStatusPending,
+			CreatedAt: now, UpdatedAt: now,
+			ApprovalWorkflow: &model.ApprovalWorkflowProgress{
+				PolicyName: "Other Team Stage", WorkflowRound: 1, TotalStages: 2, CurrentStageOrder: &stageOne,
+				CanApproveCurrentStage: false, CannotApproveReason: "not_stage_approver",
+				Steps: []model.ApprovalWorkflowStep{{ID: 3, WorkflowRound: 1, StageOrder: 1, StageLabel: "Other", ApproverKind: model.ApprovalApproverKindTeamLead, Status: model.ApprovalStepStatusPending}},
+			},
+		}
+		if got, body := doBoundaryRequest(t, router, http.MethodPost, fmt.Sprintf("/query-access-requests/%d/approve", qarDeniedID), `{"expectedStageOrder":1}`, editorToken); got != http.StatusForbidden {
+			t.Fatalf("non-eligible editor approve QAR = %d, want 403; body=%s", got, body)
+		}
+		if got, body := doBoundaryRequest(t, router, http.MethodPost, fmt.Sprintf("/query-access-requests/%d/reject", qarDeniedID), `{"decisionNote":"denied","expectedStageOrder":1}`, editorToken); got != http.StatusForbidden {
+			t.Fatalf("non-eligible editor reject QAR = %d, want 403; body=%s", got, body)
+		}
+
+		// Data export assigned editor (id 9010) -> 200 on approve & reject; non-eligible editor (id 1) -> 403.
+		if got, body := doBoundaryRequest(t, router, http.MethodPost, "/data-exports/9010/approve", fmt.Sprintf(`{"expectedSpecSha256":"%s","expectedStageOrder":1}`, strings.Repeat("a", 64)), editorToken); got != http.StatusOK {
+			t.Fatalf("assigned editor approve data export = %d, want 200; body=%s", got, body)
+		}
+		if got, body := doBoundaryRequest(t, router, http.MethodPost, "/data-exports/9010/reject", `{"note":"stage 1 denied","expectedStageOrder":1}`, editorToken); got != http.StatusOK {
+			t.Fatalf("assigned editor reject data export = %d, want 200; body=%s", got, body)
+		}
+		if got, body := doBoundaryRequest(t, router, http.MethodPost, "/data-exports/1/approve", fmt.Sprintf(`{"expectedSpecSha256":"%s"}`, strings.Repeat("a", 64)), editorToken); got != http.StatusForbidden {
+			t.Fatalf("non-eligible editor approve data export = %d, want 403; body=%s", got, body)
+		}
+		if got, body := doBoundaryRequest(t, router, http.MethodPost, "/data-exports/1/reject", `{"note":"denied"}`, editorToken); got != http.StatusForbidden {
+			t.Fatalf("non-eligible editor reject data export = %d, want 403; body=%s", got, body)
 		}
 	})
 }
@@ -578,9 +648,9 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 		})
 	}
 
-	// Viewer must also be rejected with 403 on every RouterAdmin and HandlerAdmin operation.
+	// Viewer must also be rejected with 403 on every RouterAdmin, HandlerAdmin, and ConditionalApprovalDecision operation.
 	for _, op := range operatoraccess.All() {
-		if op.Class != operatoraccess.RouterAdmin && op.Class != operatoraccess.HandlerAdmin {
+		if op.Class != operatoraccess.RouterAdmin && op.Class != operatoraccess.HandlerAdmin && op.Class != operatoraccess.ConditionalApprovalDecision {
 			continue
 		}
 		op := op
@@ -2546,13 +2616,13 @@ func (*stubDataExportBoundaryAPI) GetByID(_ context.Context, actor service.Authe
 	return stubBoundaryDataExportTicket(actor, id, model.DataExportStatusPendingApproval), nil
 }
 func (*stubDataExportBoundaryAPI) Approve(_ context.Context, actor service.AuthenticatedUser, id uint64, _ model.DataExportApproveRequest) (model.DataExportTicket, error) {
-	if actor.Role != "admin" {
+	if actor.Role != "admin" && !(actor.Role == "editor" && id == 9010) {
 		return model.DataExportTicket{}, service.ErrQueryCredentialForbidden
 	}
 	return stubBoundaryDataExportTicket(actor, id, model.DataExportStatusApproved), nil
 }
 func (*stubDataExportBoundaryAPI) Reject(_ context.Context, actor service.AuthenticatedUser, id uint64, _ model.DataExportDecisionRequest) (model.DataExportTicket, error) {
-	if actor.Role != "admin" {
+	if actor.Role != "admin" && !(actor.Role == "editor" && id == 9010) {
 		return model.DataExportTicket{}, service.ErrQueryCredentialForbidden
 	}
 	return stubBoundaryDataExportTicket(actor, id, model.DataExportStatusRejected), nil

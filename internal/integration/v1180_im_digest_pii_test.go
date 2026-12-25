@@ -658,12 +658,12 @@ func TestV1180IMDigestAndPIIDiscoveryMySQL(t *testing.T) {
 			// then observe tier='production' and fail with ErrIMCallbackProductionForbidden!
 			exportErrCh := make(chan error, 1)
 			go func() {
-				_, dErr := imApprovalRepo.ProcessIMDataExportDecision(context.Background(), adminActor, raceExportID, model.IMCallbackActionApprove, "race", auditCtx, time.Now().UTC())
+				_, dErr := imApprovalRepo.ProcessIMDataExportDecision(context.Background(), adminActor, raceExportID, 0, model.IMCallbackActionApprove, "race", auditCtx, time.Now().UTC())
 				exportErrCh <- dErr
 			}()
 			qarErrCh := make(chan error, 1)
 			go func() {
-				_, qErr := imApprovalRepo.ProcessIMQueryAccessDecision(context.Background(), adminActor, raceQARID, model.IMCallbackActionApprove, "race", auditCtx, time.Now().UTC())
+				_, qErr := imApprovalRepo.ProcessIMQueryAccessDecision(context.Background(), adminActor, raceQARID, 0, model.IMCallbackActionApprove, "race", auditCtx, time.Now().UTC())
 				qarErrCh <- qErr
 			}()
 

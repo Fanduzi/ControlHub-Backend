@@ -1,12 +1,15 @@
 package openapi_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/getkin/kin-openapi/openapi3"
 
+	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/openapi"
 )
 
@@ -125,10 +128,27 @@ func TestOpenAPIV1230PreflightApprovalWorkflowsAndScheduledExecContract(t *testi
 
 	// 6. Verify additive fields on existing ticket and approve/reject schemas.
 	cr := doc.Components.Schemas["ChangeRequest"].Value
-	for _, prop := range []string{"approvalWorkflow", "scheduledExecution"} {
+	for _, prop := range []string{"approvalWorkflow", "scheduledExecution", "rolloutRunId"} {
 		if cr.Properties[prop] == nil {
 			t.Fatalf("ChangeRequest missing additive property %s", prop)
 		}
+	}
+	if doc.Components.Schemas["ChangeScheduledExecutionSummary"].Value.Properties["expectedPlanSha256"] == nil {
+		t.Fatal("ChangeScheduledExecutionSummary missing additive property expectedPlanSha256")
+	}
+	for _, schemaName := range []string{"ApprovalWorkflowPolicy", "ApprovalWorkflowPolicyUpsertRequest"} {
+		prio := doc.Components.Schemas[schemaName].Value.Properties["priority"].Value
+		if prio.Max == nil || int(*prio.Max) != model.MaxApprovalWorkflowPriority || model.MaxApprovalWorkflowPriority != 10000 {
+			t.Fatalf("%s priority max = %v, Go MaxApprovalWorkflowPriority = %d, want 10000", schemaName, prio.Max, model.MaxApprovalWorkflowPriority)
+		}
+	}
+	// Verify ApprovalWorkflowStep always serializes required decisionNote even when empty.
+	stepRaw, err := json.Marshal(model.ApprovalWorkflowStep{
+		ID: 1, WorkflowRound: 1, StageOrder: 1, StageLabel: "Lead",
+		ApproverKind: model.ApprovalApproverKindTeamLead, Status: model.ApprovalStepStatusPending,
+	})
+	if err != nil || !strings.Contains(string(stepRaw), `"decisionNote":""`) {
+		t.Fatalf("ApprovalWorkflowStep must serialize decisionNote matching OAS required; raw=%s err=%v", string(stepRaw), err)
 	}
 	for _, schemaName := range []string{"DataExportTicket", "QueryAccessRequest"} {
 		if doc.Components.Schemas[schemaName].Value.Properties["approvalWorkflow"] == nil {
@@ -142,6 +162,9 @@ func TestOpenAPIV1230PreflightApprovalWorkflowsAndScheduledExecContract(t *testi
 	} {
 		if doc.Components.Schemas[schemaName].Value.Properties["expectedStageOrder"] == nil {
 			t.Fatalf("%s missing additive property expectedStageOrder", schemaName)
+		}
+		if doc.Components.Schemas[schemaName].Value.Properties["expectedWorkflowRound"] == nil {
+			t.Fatalf("%s missing additive property expectedWorkflowRound", schemaName)
 		}
 	}
 

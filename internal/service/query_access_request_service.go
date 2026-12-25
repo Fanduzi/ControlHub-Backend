@@ -157,6 +157,7 @@ func (s *QueryAccessRequestService) emitWebhook(eventType string, actorID uint64
 		}
 		summary["imApprovalEligible"] = model.IsNonProductionEnvironmentTier(envTier) && req.ActorMachinePrincipalID == nil
 		if req.ApprovalWorkflow != nil && req.ApprovalWorkflow.CurrentStageOrder != nil {
+			summary["entityVersion"] = model.ComputeQueryAccessRevision(req.ApprovalWorkflow.WorkflowRound, *req.ApprovalWorkflow.CurrentStageOrder)
 			summary["stepOrder"] = *req.ApprovalWorkflow.CurrentStageOrder
 			summary["totalStages"] = req.ApprovalWorkflow.TotalStages
 			for _, st := range req.ApprovalWorkflow.Steps {
@@ -165,6 +166,8 @@ func (s *QueryAccessRequestService) emitWebhook(eventType string, actorID uint64
 					break
 				}
 			}
+		} else {
+			summary["entityVersion"] = uint64(1)
 		}
 	}
 	s.webhooks.Emit(model.GovernanceWebhookEvent{
@@ -473,29 +476,57 @@ func (s *QueryAccessRequestService) List(ctx context.Context, caller Authenticat
 
 	ctx = WithAuthenticatedActor(ctx, caller)
 	now := s.now()
+	if scope == "approvable" {
+		excludeID := caller.ID
+		resolved.ExcludeRequesterUserID = &excludeID
+		filtered := make([]model.QueryAccessRequest, 0)
+		var prevLastID uint64
+		const maxInternalPages = 50
+		for page := 0; page < maxInternalPages && len(filtered) < model.QueryAccessListLimit; page++ {
+			batch, err := s.store.List(ctx, resolved, now)
+			if err != nil {
+				return nil, err
+			}
+			if len(batch) == 0 {
+				break
+			}
+			for _, item := range batch {
+				item.EffectiveStatus = model.ComputeQueryAccessEffectiveStatus(item.Status, item.ExpiresAt, now)
+				if item.RequesterUserID == caller.ID || item.Status != model.QueryAccessRequestStatusPending {
+					continue
+				}
+				if item.ApprovalWorkflow != nil && item.ApprovalWorkflow.CurrentStageOrder != nil {
+					if item.ApprovalWorkflow.CanApproveCurrentStage {
+						filtered = append(filtered, item)
+					}
+				} else if caller.Role == "admin" {
+					filtered = append(filtered, item)
+				}
+				if len(filtered) >= model.QueryAccessListLimit {
+					break
+				}
+			}
+			if len(batch) < model.QueryAccessListLimit || len(filtered) >= model.QueryAccessListLimit {
+				break
+			}
+			last := batch[len(batch)-1]
+			if last.ID == 0 || last.ID == prevLastID {
+				break
+			}
+			prevLastID = last.ID
+			ts := last.CreatedAt
+			id := last.ID
+			resolved.CursorCreatedAt = &ts
+			resolved.CursorID = &id
+		}
+		return filtered, nil
+	}
 	items, err := s.store.List(ctx, resolved, now)
 	if err != nil {
 		return nil, err
 	}
 	if items == nil {
 		items = []model.QueryAccessRequest{}
-	}
-	if scope == "approvable" {
-		filtered := make([]model.QueryAccessRequest, 0, len(items))
-		for _, item := range items {
-			item.EffectiveStatus = model.ComputeQueryAccessEffectiveStatus(item.Status, item.ExpiresAt, now)
-			if item.RequesterUserID == caller.ID || item.Status != model.QueryAccessRequestStatusPending {
-				continue
-			}
-			if item.ApprovalWorkflow != nil {
-				if item.ApprovalWorkflow.CanApproveCurrentStage {
-					filtered = append(filtered, item)
-				}
-			} else if caller.Role == "admin" {
-				filtered = append(filtered, item)
-			}
-		}
-		return filtered, nil
 	}
 	for i := range items {
 		items[i].EffectiveStatus = model.ComputeQueryAccessEffectiveStatus(items[i].Status, items[i].ExpiresAt, now)
@@ -600,6 +631,12 @@ func (s *QueryAccessRequestService) Approve(ctx context.Context, caller Authenti
 		}
 		ctx = WithExpectedApprovalStageOrder(ctx, *input.ExpectedStageOrder)
 	}
+	if input.ExpectedWorkflowRound != nil {
+		if *input.ExpectedWorkflowRound < 1 {
+			return model.QueryAccessRequest{}, fmt.Errorf("%w: expectedWorkflowRound must be at least 1", ErrValidationFailed)
+		}
+		ctx = WithExpectedApprovalWorkflowRound(ctx, *input.ExpectedWorkflowRound)
+	}
 	decisionNote, err := validateQueryAccessText(input.DecisionNote, "decisionNote", model.QueryAccessMaxDecisionNoteRunes, false)
 	if err != nil {
 		return model.QueryAccessRequest{}, err
@@ -615,6 +652,10 @@ func (s *QueryAccessRequestService) Approve(ctx context.Context, caller Authenti
 			return model.QueryAccessRequest{}, ErrQueryAccessForbidden
 		}
 		return model.QueryAccessRequest{}, err
+	}
+	hasActiveWF := existing.ApprovalWorkflow != nil && existing.ApprovalWorkflow.CurrentStageOrder != nil
+	if !hasActiveWF && caller.Role != "admin" {
+		return model.QueryAccessRequest{}, ErrQueryAccessForbidden
 	}
 	if existing.RequesterUserID == caller.ID {
 		return model.QueryAccessRequest{}, ErrQueryAccessSelfApprovalForbidden
@@ -636,9 +677,16 @@ func (s *QueryAccessRequestService) Approve(ctx context.Context, caller Authenti
 	if existing.Status != model.QueryAccessRequestStatusPending {
 		return model.QueryAccessRequest{}, ErrQueryAccessRequestConflict
 	}
-	if existing.ApprovalWorkflow != nil {
-		if input.ExpectedStageOrder != nil && (existing.ApprovalWorkflow.CurrentStageOrder == nil || *existing.ApprovalWorkflow.CurrentStageOrder != *input.ExpectedStageOrder) {
-			return model.QueryAccessRequest{}, ErrChangeSpecChanged
+	if !hasActiveWF {
+		if input.ExpectedStageOrder != nil || input.ExpectedWorkflowRound != nil {
+			return model.QueryAccessRequest{}, ErrQueryAccessRequestConflict
+		}
+	} else {
+		if input.ExpectedStageOrder != nil && *existing.ApprovalWorkflow.CurrentStageOrder != *input.ExpectedStageOrder {
+			return model.QueryAccessRequest{}, ErrQueryAccessRequestConflict
+		}
+		if input.ExpectedWorkflowRound != nil && existing.ApprovalWorkflow.WorkflowRound != uint32(*input.ExpectedWorkflowRound) {
+			return model.QueryAccessRequest{}, ErrQueryAccessRequestConflict
 		}
 		if !existing.ApprovalWorkflow.CanApproveCurrentStage {
 			switch existing.ApprovalWorkflow.CannotApproveReason {
@@ -650,8 +698,6 @@ func (s *QueryAccessRequestService) Approve(ctx context.Context, caller Authenti
 				return model.QueryAccessRequest{}, ErrQueryAccessForbidden
 			}
 		}
-	} else if caller.Role != "admin" {
-		return model.QueryAccessRequest{}, ErrQueryAccessForbidden
 	}
 
 	duration := existing.RequestedDurationMinutes
@@ -732,6 +778,12 @@ func (s *QueryAccessRequestService) Reject(ctx context.Context, caller Authentic
 		}
 		ctx = WithExpectedApprovalStageOrder(ctx, *input.ExpectedStageOrder)
 	}
+	if input.ExpectedWorkflowRound != nil {
+		if *input.ExpectedWorkflowRound < 1 {
+			return model.QueryAccessRequest{}, fmt.Errorf("%w: expectedWorkflowRound must be at least 1", ErrValidationFailed)
+		}
+		ctx = WithExpectedApprovalWorkflowRound(ctx, *input.ExpectedWorkflowRound)
+	}
 	decisionNote, err := validateQueryAccessText(input.DecisionNote, "decisionNote", model.QueryAccessMaxDecisionNoteRunes, true)
 	if err != nil {
 		return model.QueryAccessRequest{}, err
@@ -744,6 +796,10 @@ func (s *QueryAccessRequestService) Reject(ctx context.Context, caller Authentic
 			return model.QueryAccessRequest{}, ErrQueryAccessForbidden
 		}
 		return model.QueryAccessRequest{}, err
+	}
+	hasActiveWF := existing.ApprovalWorkflow != nil && existing.ApprovalWorkflow.CurrentStageOrder != nil
+	if !hasActiveWF && caller.Role != "admin" {
+		return model.QueryAccessRequest{}, ErrQueryAccessForbidden
 	}
 	if existing.RequesterUserID == caller.ID {
 		return model.QueryAccessRequest{}, ErrQueryAccessSelfApprovalForbidden
@@ -763,9 +819,16 @@ func (s *QueryAccessRequestService) Reject(ctx context.Context, caller Authentic
 	if existing.Status != model.QueryAccessRequestStatusPending {
 		return model.QueryAccessRequest{}, ErrQueryAccessRequestConflict
 	}
-	if existing.ApprovalWorkflow != nil {
-		if input.ExpectedStageOrder != nil && (existing.ApprovalWorkflow.CurrentStageOrder == nil || *existing.ApprovalWorkflow.CurrentStageOrder != *input.ExpectedStageOrder) {
-			return model.QueryAccessRequest{}, ErrChangeSpecChanged
+	if !hasActiveWF {
+		if input.ExpectedStageOrder != nil || input.ExpectedWorkflowRound != nil {
+			return model.QueryAccessRequest{}, ErrQueryAccessRequestConflict
+		}
+	} else {
+		if input.ExpectedStageOrder != nil && *existing.ApprovalWorkflow.CurrentStageOrder != *input.ExpectedStageOrder {
+			return model.QueryAccessRequest{}, ErrQueryAccessRequestConflict
+		}
+		if input.ExpectedWorkflowRound != nil && existing.ApprovalWorkflow.WorkflowRound != uint32(*input.ExpectedWorkflowRound) {
+			return model.QueryAccessRequest{}, ErrQueryAccessRequestConflict
 		}
 		if !existing.ApprovalWorkflow.CanApproveCurrentStage {
 			switch existing.ApprovalWorkflow.CannotApproveReason {
@@ -777,8 +840,6 @@ func (s *QueryAccessRequestService) Reject(ctx context.Context, caller Authentic
 				return model.QueryAccessRequest{}, ErrQueryAccessForbidden
 			}
 		}
-	} else if caller.Role != "admin" {
-		return model.QueryAccessRequest{}, ErrQueryAccessForbidden
 	}
 
 	now := s.now()

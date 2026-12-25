@@ -321,6 +321,15 @@ func (r *QueryAccessRequestRepository) List(ctx context.Context, filter model.Qu
 		conds = append(conds, "qar.requester_user_id = ?")
 		args = append(args, *filter.RequesterUserID)
 	}
+	if filter.ExcludeRequesterUserID != nil {
+		conds = append(conds, "qar.requester_user_id <> ?")
+		args = append(args, *filter.ExcludeRequesterUserID)
+	}
+	if filter.CursorCreatedAt != nil && filter.CursorID != nil && *filter.CursorID > 0 {
+		cursorTS := filter.CursorCreatedAt.UTC().Truncate(time.Millisecond)
+		conds = append(conds, "(qar.created_at < ? OR (qar.created_at = ? AND qar.id < ?))")
+		args = append(args, cursorTS, cursorTS, *filter.CursorID)
+	}
 	switch filter.Status {
 	case "":
 	case string(model.QueryAccessRequestEffectiveStatusActive):
@@ -842,13 +851,6 @@ func (r *QueryAccessRequestRepository) ApproveWithAudit(
 		}
 		return model.QueryAccessRequest{}, fmt.Errorf("lock query access request for approve: %w", err)
 	}
-	if lockedRequesterID == reviewerUserID {
-		return model.QueryAccessRequest{}, service.ErrQueryAccessSelfApprovalForbidden
-	}
-	if lockedStatus != string(model.QueryAccessRequestStatusPending) {
-		return model.QueryAccessRequest{}, service.ErrQueryAccessRequestConflict
-	}
-
 	actor, hasActor := service.AuthenticatedActorFromContext(ctx)
 	if !hasActor {
 		actor = service.AuthenticatedUser{ID: reviewerUserID, Role: "admin"}
@@ -862,9 +864,28 @@ func (r *QueryAccessRequestRepository) ApproveWithAudit(
 		return model.QueryAccessRequest{}, err
 	}
 	curStep, nextStep := findCurrentPendingApprovalStep(workflowSteps)
-	if curStep != nil {
-		if expStage, hasExp := service.ExpectedApprovalStageOrderFromContext(ctx); hasExp && expStage != curStep.StageOrder {
+	if curStep == nil {
+		if actor.Role != "admin" {
+			return model.QueryAccessRequest{}, service.ErrQueryAccessForbidden
+		}
+		if lockedRequesterID == reviewerUserID {
+			return model.QueryAccessRequest{}, service.ErrQueryAccessSelfApprovalForbidden
+		}
+		if lockedStatus != string(model.QueryAccessRequestStatusPending) {
 			return model.QueryAccessRequest{}, service.ErrQueryAccessRequestConflict
+		}
+		if err := verifyExpectedWorkflowStepTx(ctx, nil, service.ErrQueryAccessRequestConflict); err != nil {
+			return model.QueryAccessRequest{}, err
+		}
+	} else {
+		if lockedRequesterID == reviewerUserID {
+			return model.QueryAccessRequest{}, service.ErrQueryAccessSelfApprovalForbidden
+		}
+		if lockedStatus != string(model.QueryAccessRequestStatusPending) {
+			return model.QueryAccessRequest{}, service.ErrQueryAccessRequestConflict
+		}
+		if err := verifyExpectedWorkflowStepTx(ctx, curStep, service.ErrQueryAccessRequestConflict); err != nil {
+			return model.QueryAccessRequest{}, err
 		}
 		if curStep.RequireDistinctApprover && actorAlreadyApprovedPriorStage(workflowSteps, reviewerUserID, curStep.StageOrder) {
 			return model.QueryAccessRequest{}, service.ErrQueryAccessSelfApprovalForbidden
@@ -876,8 +897,6 @@ func (r *QueryAccessRequestRepository) ApproveWithAudit(
 		if !checkStageApproverEligibility(actor, *curStep, owningTeamID, userTeamRoles) {
 			return model.QueryAccessRequest{}, service.ErrQueryAccessForbidden
 		}
-	} else if actor.Role != "admin" {
-		return model.QueryAccessRequest{}, service.ErrQueryAccessForbidden
 	}
 
 	if curStep != nil && nextStep != nil {
@@ -974,13 +993,6 @@ func (r *QueryAccessRequestRepository) RejectWithAudit(
 		}
 		return model.QueryAccessRequest{}, fmt.Errorf("lock query access request for reject: %w", err)
 	}
-	if lockedRequesterID == reviewerUserID {
-		return model.QueryAccessRequest{}, service.ErrQueryAccessSelfApprovalForbidden
-	}
-	if lockedStatus != string(model.QueryAccessRequestStatusPending) {
-		return model.QueryAccessRequest{}, service.ErrQueryAccessRequestConflict
-	}
-
 	actor, hasActor := service.AuthenticatedActorFromContext(ctx)
 	if !hasActor {
 		actor = service.AuthenticatedUser{ID: reviewerUserID, Role: "admin"}
@@ -994,9 +1006,28 @@ func (r *QueryAccessRequestRepository) RejectWithAudit(
 		return model.QueryAccessRequest{}, err
 	}
 	curStep, _ := findCurrentPendingApprovalStep(workflowSteps)
-	if curStep != nil {
-		if expStage, hasExp := service.ExpectedApprovalStageOrderFromContext(ctx); hasExp && expStage != curStep.StageOrder {
+	if curStep == nil {
+		if actor.Role != "admin" {
+			return model.QueryAccessRequest{}, service.ErrQueryAccessForbidden
+		}
+		if lockedRequesterID == reviewerUserID {
+			return model.QueryAccessRequest{}, service.ErrQueryAccessSelfApprovalForbidden
+		}
+		if lockedStatus != string(model.QueryAccessRequestStatusPending) {
 			return model.QueryAccessRequest{}, service.ErrQueryAccessRequestConflict
+		}
+		if err := verifyExpectedWorkflowStepTx(ctx, nil, service.ErrQueryAccessRequestConflict); err != nil {
+			return model.QueryAccessRequest{}, err
+		}
+	} else {
+		if lockedRequesterID == reviewerUserID {
+			return model.QueryAccessRequest{}, service.ErrQueryAccessSelfApprovalForbidden
+		}
+		if lockedStatus != string(model.QueryAccessRequestStatusPending) {
+			return model.QueryAccessRequest{}, service.ErrQueryAccessRequestConflict
+		}
+		if err := verifyExpectedWorkflowStepTx(ctx, curStep, service.ErrQueryAccessRequestConflict); err != nil {
+			return model.QueryAccessRequest{}, err
 		}
 		userTeamRoles, err := lookupUserTeamRolesQ(ctx, tx, reviewerUserID)
 		if err != nil {
@@ -1020,8 +1051,6 @@ func (r *QueryAccessRequestRepository) RejectWithAudit(
 		`, tsStr, tsStr, model.ApprovalTicketKindQueryAccess, id, curStep.WorkflowRound); err != nil {
 			return model.QueryAccessRequest{}, fmt.Errorf("skip remaining query access workflow steps: %w", err)
 		}
-	} else if actor.Role != "admin" {
-		return model.QueryAccessRequest{}, service.ErrQueryAccessForbidden
 	}
 
 	res, err := tx.ExecContext(

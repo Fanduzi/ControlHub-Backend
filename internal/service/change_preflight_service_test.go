@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -11,21 +12,31 @@ import (
 )
 
 type fakePreflightRepo struct {
-	pctx           *PreflightChangeContext
-	windows        []model.GovernanceWindow
-	peers          []uint64
-	incidents      []PreflightIncidentSignal
-	diagState      PreflightDiagSnapshotState
-	conflicts      []PreflightConflictSignal
-	workloadRows   []model.DBTableWorkloadSnapshotRow
-	leadNames      map[uint64][]string
-	rolloutCtx     *PreflightRolloutStageContext
-	hangOnIncident bool
-	panicOnWindow  bool
-	savedReport    *model.ChangePreflightResult
+	pctx            *PreflightChangeContext
+	windows         []model.GovernanceWindow
+	peers           []uint64
+	incidents       []PreflightIncidentSignal
+	diagState       PreflightDiagSnapshotState
+	conflicts       []PreflightConflictSignal
+	workloadRows    []model.DBTableWorkloadSnapshotRow
+	leadNames       map[uint64][]string
+	rolloutCtx      *PreflightRolloutStageContext
+	hangOnIncident  bool
+	panicOnWindow   bool
+	loadParentDelay time.Duration
+	loadStageDelay  time.Duration
+	saveErr         error
+	savedReport     *model.ChangePreflightResult
 }
 
-func (f *fakePreflightRepo) LoadPreflightChangeContext(context.Context, uint64) (*PreflightChangeContext, error) {
+func (f *fakePreflightRepo) LoadPreflightChangeContext(ctx context.Context, _ uint64) (*PreflightChangeContext, error) {
+	if f.loadParentDelay > 0 {
+		select {
+		case <-time.After(f.loadParentDelay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	return f.pctx, nil
 }
 
@@ -65,6 +76,9 @@ func (f *fakePreflightRepo) ListTeamLeadDisplayNames(context.Context, []uint64) 
 }
 
 func (f *fakePreflightRepo) SavePreflightReportWithAudit(_ context.Context, actor AuthenticatedUser, _ *uint64, res model.ChangePreflightResult, now time.Time) (model.ChangePreflightResult, error) {
+	if f.saveErr != nil {
+		return model.ChangePreflightResult{}, f.saveErr
+	}
 	id := uint64(99)
 	res.ReportID = &id
 	res.LatestSavedReportID = &id
@@ -83,7 +97,14 @@ func (f *fakePreflightRepo) ListPreflightHistory(context.Context, uint64, int) (
 	return []model.ChangePreflightResult{*f.savedReport}, nil
 }
 
-func (f *fakePreflightRepo) LoadRolloutStageForPreflight(context.Context, uint64, uint32) (*PreflightRolloutStageContext, error) {
+func (f *fakePreflightRepo) LoadRolloutStageForPreflight(ctx context.Context, _ uint64, _ uint32) (*PreflightRolloutStageContext, error) {
+	if f.loadStageDelay > 0 {
+		select {
+		case <-time.After(f.loadStageDelay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	return f.rolloutCtx, nil
 }
 
@@ -328,5 +349,177 @@ func TestChangePreflightService_RolloutStageRollup(t *testing.T) {
 	}
 	if resp.Verdict != model.PreflightStatusGreen || len(resp.Targets) != 1 || resp.Targets[0].Verdict != model.PreflightStatusGreen {
 		t.Fatalf("unexpected stage rollup: %+v", resp)
+	}
+}
+
+func TestChangePreflightService_EndToEndBudgetAndFailedSave(t *testing.T) {
+	now := time.Date(2026, 12, 25, 3, 15, 0, 0, time.UTC)
+
+	t.Run("delayed parent context load times out within single budget", func(t *testing.T) {
+		repo, br := sampleCleanPreflightRepo(now)
+		repo.loadParentDelay = 400 * time.Millisecond
+		svc := NewChangePreflightService(repo, br, fixedPreflightClock{now: now}).WithTimeout(100 * time.Millisecond)
+		start := time.Now()
+		_, err := svc.Evaluate(context.Background(), 10)
+		elapsed := time.Since(start)
+		if !errors.Is(err, ErrQueryTimeout) {
+			t.Fatalf("delayed parent load err = %v, want ErrQueryTimeout", err)
+		}
+		if elapsed > 300*time.Millisecond {
+			t.Fatalf("delayed parent load took %v, expected bounded <= 100ms budget", elapsed)
+		}
+	})
+
+	t.Run("delayed rollout stage load times out within single budget", func(t *testing.T) {
+		repo, br := sampleCleanPreflightRepo(now)
+		repo.loadStageDelay = 400 * time.Millisecond
+		repo.rolloutCtx = &PreflightRolloutStageContext{RolloutRunID: 7, StageOrdinal: 1}
+		svc := NewChangePreflightService(repo, br, fixedPreflightClock{now: now}).WithTimeout(100 * time.Millisecond)
+		start := time.Now()
+		_, err := svc.EvaluateRolloutStage(context.Background(), 7, 1)
+		elapsed := time.Since(start)
+		if !errors.Is(err, ErrQueryTimeout) {
+			t.Fatalf("delayed stage load err = %v, want ErrQueryTimeout", err)
+		}
+		if elapsed > 300*time.Millisecond {
+			t.Fatalf("delayed stage load took %v, expected bounded <= 100ms budget", elapsed)
+		}
+	})
+
+	t.Run("failed save never claims success", func(t *testing.T) {
+		repo, br := sampleCleanPreflightRepo(now)
+		repo.saveErr = errors.New("disk full")
+		svc := NewChangePreflightService(repo, br, fixedPreflightClock{now: now})
+		_, err := svc.EvaluateAndPersist(context.Background(), AuthenticatedUser{ID: 1, Role: "admin"}, 10)
+		if err == nil || !strings.Contains(err.Error(), "disk full") {
+			t.Fatalf("EvaluateAndPersist failed save err = %v, want disk full error", err)
+		}
+	})
+}
+
+func TestChangePreflightService_TableWritePeakEdgeCases(t *testing.T) {
+	now := time.Date(2026, 12, 25, 3, 15, 0, 0, time.UTC)
+	interval := uint32(60)
+	peakDelta := uint64(50000)
+	zeroDelta := uint64(0)
+	staleTime := now.Add(-2 * time.Hour)
+	recentTime := now.Add(-5 * time.Minute)
+
+	t.Run("stale-only samples (>30m ago) return gray workload_telemetry_unavailable", func(t *testing.T) {
+		repo, br := sampleCleanPreflightRepo(now)
+		repo.workloadRows = []model.DBTableWorkloadSnapshotRow{
+			{CapturedAt: staleTime, IntervalSec: &interval, DatabaseName: "shop_demo", TableName: "orders", DeltaInsertRows: &peakDelta},
+		}
+		svc := NewChangePreflightService(repo, br, fixedPreflightClock{now: now})
+		res, err := svc.Evaluate(context.Background(), 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ck := res.Checks[6]
+		if ck.Status != model.PreflightStatusGray || ck.DetailCode != "workload_telemetry_unavailable" {
+			t.Fatalf("stale-only table_write_peak = %+v, want gray/workload_telemetry_unavailable", ck)
+		}
+	})
+
+	t.Run("disabled diagnostics returns gray workload_telemetry_unavailable", func(t *testing.T) {
+		repo, br := sampleCleanPreflightRepo(now)
+		repo.diagState.Enabled = false
+		svc := NewChangePreflightService(repo, br, fixedPreflightClock{now: now})
+		res, err := svc.Evaluate(context.Background(), 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ck := res.Checks[6]
+		if ck.Status != model.PreflightStatusGray || ck.DetailCode != "workload_telemetry_unavailable" {
+			t.Fatalf("disabled diag table_write_peak = %+v, want gray/workload_telemetry_unavailable", ck)
+		}
+	})
+
+	t.Run("drifted diagnostics returns gray diagnostics_target_drift", func(t *testing.T) {
+		repo, br := sampleCleanPreflightRepo(now)
+		repo.diagState.EndpointDrift = true
+		svc := NewChangePreflightService(repo, br, fixedPreflightClock{now: now})
+		res, err := svc.Evaluate(context.Background(), 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ck := res.Checks[6]
+		if ck.Status != model.PreflightStatusGray || ck.DetailCode != "diagnostics_target_drift" {
+			t.Fatalf("drifted diag table_write_peak = %+v, want gray/diagnostics_target_drift", ck)
+		}
+	})
+
+	t.Run("measured-zero recent interval returns green off_peak_window", func(t *testing.T) {
+		repo, br := sampleCleanPreflightRepo(now)
+		repo.workloadRows = []model.DBTableWorkloadSnapshotRow{
+			{CapturedAt: staleTime, IntervalSec: &interval, DatabaseName: "shop_demo", TableName: "orders", DeltaInsertRows: &peakDelta},
+			{CapturedAt: recentTime, IntervalSec: &interval, DatabaseName: "shop_demo", TableName: "orders", DeltaInsertRows: &zeroDelta},
+		}
+		svc := NewChangePreflightService(repo, br, fixedPreflightClock{now: now})
+		res, err := svc.Evaluate(context.Background(), 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ck := res.Checks[6]
+		if ck.Status != model.PreflightStatusGreen || ck.DetailCode != "off_peak_window" {
+			t.Fatalf("measured-zero table_write_peak = %+v, want green/off_peak_window", ck)
+		}
+	})
+}
+
+func TestChangePreflightService_MetadataRedactionHrefsAndPerTeamServices(t *testing.T) {
+	now := time.Date(2026, 12, 25, 3, 15, 0, 0, time.UTC)
+	repo, br := sampleCleanPreflightRepo(now)
+	repo.pctx.Change.Title = "Fix orders WHERE token='sk-secret-999' contact ops@corp.internal password=SuperSecret1"
+	dirtyTarget := "ProdDB 'db_secret_val' (dba@corp.internal)"
+	repo.pctx.TargetDisplayName = &dirtyTarget
+
+	t1, t2 := uint64(10), uint64(20)
+	br.resp = &model.BlastRadiusResponse{
+		RootResourceID: 42,
+		ImpactedServices: []model.BlastRadiusImpactedService{
+			{ID: 101, Name: "checkout-api", DisplayName: "Checkout API", EnvironmentTier: model.EnvironmentTierStaging, OwningTeamID: &t1},
+			{ID: 102, Name: "payments-api", DisplayName: "Payments API", EnvironmentTier: model.EnvironmentTierStaging, OwningTeamID: &t2},
+			{ID: 103, Name: "orphan-svc", DisplayName: "Orphan Service", EnvironmentTier: model.EnvironmentTierStaging, OwningTeamID: nil},
+		},
+		ImpactedTeams: []model.BlastRadiusImpactedTeam{
+			{ID: t1, Slug: "checkout", Name: "Checkout Team"},
+			{ID: t2, Slug: "payments", Name: "Payments Team"},
+		},
+	}
+
+	svc := NewChangePreflightService(repo, br, fixedPreflightClock{now: now})
+	res, err := svc.Evaluate(context.Background(), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// P2-04: Synthetic SQL literals, secret KVs, and emails redacted in TargetDisplayName & NotificationDraft.
+	for _, forbidden := range []string{"sk-secret-999", "ops@corp.internal", "SuperSecret1", "db_secret_val", "dba@corp.internal"} {
+		if res.TargetDisplayName != nil && strings.Contains(*res.TargetDisplayName, forbidden) {
+			t.Fatalf("TargetDisplayName leaked %q: %q", forbidden, *res.TargetDisplayName)
+		}
+		if strings.Contains(res.NotificationDraft, forbidden) {
+			t.Fatalf("NotificationDraft leaked %q: %q", forbidden, res.NotificationDraft)
+		}
+	}
+
+	// P2-07: Emitted internal links match Console SPA routes.
+	if res.Checks[2].Href == nil || *res.Checks[2].Href != "/changes?tab=windows" {
+		t.Fatalf("governance_windows href = %v, want /changes?tab=windows", res.Checks[2].Href)
+	}
+	if res.Checks[6].Href == nil || *res.Checks[6].Href != "/databases/42/diagnostics?tab=workload" {
+		t.Fatalf("table_write_peak href = %v, want /databases/42/diagnostics?tab=workload", res.Checks[6].Href)
+	}
+
+	// P2-07: Per-team verified serviceNames (never attributing unverified services).
+	if len(res.AffectedOwners) != 2 {
+		t.Fatalf("AffectedOwners len = %d, want 2", len(res.AffectedOwners))
+	}
+	if len(res.AffectedOwners[0].ServiceNames) != 1 || res.AffectedOwners[0].ServiceNames[0] != "Checkout API" {
+		t.Fatalf("team 10 ServiceNames = %v, want [Checkout API]", res.AffectedOwners[0].ServiceNames)
+	}
+	if len(res.AffectedOwners[1].ServiceNames) != 1 || res.AffectedOwners[1].ServiceNames[0] != "Payments API" {
+		t.Fatalf("team 20 ServiceNames = %v, want [Payments API]", res.AffectedOwners[1].ServiceNames)
 	}
 }

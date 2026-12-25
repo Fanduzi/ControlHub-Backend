@@ -63,7 +63,8 @@ CREATE TABLE IF NOT EXISTS approval_workflow_policies (
     CONSTRAINT chk_awp_auto_approve_safe CHECK (
         (auto_approve = 0)
         OR (
-            environment_tier IN ('staging','development','test')
+            environment_tier IS NOT NULL
+            AND environment_tier IN ('staging','development','test')
             AND require_critical_sql = 0
             AND require_pii = 0
             AND (min_risk_level IS NULL OR min_risk_level = 'low')
@@ -147,6 +148,12 @@ BEGIN
         WHERE schedule_status <> 'none'
            OR scheduled_execute_at IS NOT NULL
            OR scheduled_window_id IS NOT NULL
+           OR schedule_status_reason IS NOT NULL
+           OR scheduled_by_user_id IS NOT NULL
+           OR scheduled_step_up_proof_ref IS NOT NULL
+           OR scheduled_expected_plan_sha256 IS NOT NULL
+           OR scheduled_lease_token IS NOT NULL
+           OR scheduled_lease_expires_at IS NOT NULL
         LIMIT 1
     ) THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'cannot drop scheduled execution columns from change_requests while scheduled change rows exist';

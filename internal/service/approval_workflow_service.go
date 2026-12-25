@@ -19,6 +19,7 @@ var (
 
 type authenticatedActorContextKey struct{}
 type expectedApprovalStageOrderKey struct{}
+type expectedApprovalWorkflowRoundKey struct{}
 
 // WithExpectedApprovalStageOrder attaches an optional caller-supplied
 // expectedStageOrder (1..3) to ctx for anti-TOCTOU stage approval/rejection.
@@ -36,6 +37,25 @@ func ExpectedApprovalStageOrderFromContext(ctx context.Context) (int, bool) {
 		return 0, false
 	}
 	v, ok := ctx.Value(expectedApprovalStageOrderKey{}).(int)
+	return v, ok && v > 0
+}
+
+// WithExpectedApprovalWorkflowRound attaches an optional caller-supplied
+// expectedWorkflowRound (>= 1) to ctx for anti-TOCTOU round verification.
+func WithExpectedApprovalWorkflowRound(ctx context.Context, round int) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, expectedApprovalWorkflowRoundKey{}, round)
+}
+
+// ExpectedApprovalWorkflowRoundFromContext returns the optional
+// expectedWorkflowRound attached to ctx, if present and positive.
+func ExpectedApprovalWorkflowRoundFromContext(ctx context.Context) (int, bool) {
+	if ctx == nil {
+		return 0, false
+	}
+	v, ok := ctx.Value(expectedApprovalWorkflowRoundKey{}).(int)
 	return v, ok && v > 0
 }
 

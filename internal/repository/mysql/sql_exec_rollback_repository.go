@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
@@ -150,7 +149,7 @@ func (r *SQLExecRepository) BeginRollbackWithAudit(
 		return nil, err
 	}
 	touchesProd := isProdOrGlobalTier(curChange.EnvironmentTier) || isProdOrGlobalTier(&liveRes.EnvironmentTier)
-	if touchesProd && strings.TrimSpace(stepUpProofRef) == "" {
+	if touchesProd && !hasVerifiedStepUpProof(stepUpProofRef) {
 		return nil, service.ErrSQLExecStepUpRequired
 	}
 
