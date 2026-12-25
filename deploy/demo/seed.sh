@@ -364,6 +364,8 @@ GRANT SELECT ON shop_demo_staging.* TO 'ch_ro'@'%';
 CREATE USER IF NOT EXISTS 'ch_diag_ro'@'%' IDENTIFIED BY '${MYSQL_DIAG_PASS}';
 GRANT PROCESS, REPLICATION CLIENT ON *.* TO 'ch_diag_ro'@'%';
 GRANT SELECT ON performance_schema.* TO 'ch_diag_ro'@'%';
+GRANT SHOW VIEW ON shop_demo.* TO 'ch_diag_ro'@'%';
+GRANT SHOW VIEW ON shop_demo_staging.* TO 'ch_diag_ro'@'%';
 
 CREATE USER IF NOT EXISTS 'ch_exec'@'%' IDENTIFIED BY '${MYSQL_EXEC_PASS}';
 GRANT SELECT, INSERT, UPDATE, DELETE, ALTER, INDEX, CREATE, DROP, TRIGGER ON shop_demo_staging.* TO 'ch_exec'@'%';
@@ -440,6 +442,12 @@ INSERT IGNORE INTO customers (id, customer_code, full_name, email, phone, tier) 
   (1, 'CUST-1001', 'Alice Chen', 'alice.chen@staging.test', '+1-415-555-0199', 'enterprise');
 INSERT IGNORE INTO orders (id, order_no, customer_id, status, total_cents, legacy_coupon_code, currency) VALUES
   (101, 'ORD-STG-0001', 1, 'paid', 14900, 'LEGACY10', 'USD');
+SQL
+
+# Refresh InnoDB persistent table statistics so information_schema.TABLES reports
+# accurate DATA_LENGTH, INDEX_LENGTH, and TABLE_ROWS to both seed anchoring and live sweeps.
+compose exec -T demo-mysql mysql --default-character-set=utf8mb4 -uroot "-p${MYSQL_ROOT_PASS}" <<'SQL' >/dev/null
+ANALYZE TABLE shop_demo.customers, shop_demo.orders, shop_demo_staging.customers, shop_demo_staging.orders;
 SQL
 
 log "Seeding Engine 2/6: PostgreSQL 16 (analytics_demo with pg_stat_statements, >100k dead tuples / ~48% bloat, unused index & PII)..."
@@ -1630,65 +1638,195 @@ assert d.get("latest") is not None and d["latest"].get("captureStatus") == "succ
 '
 api_expect "200" GET "/incidents/${PG_INCIDENT_ID}/forensics"
 
-sanitize_uint() {
-  local val="${1:-}" fallback="$2"
+# BEGIN v1.22.1 Live Storage Measurement Helpers
+is_valid_uint() {
+  local val="${1:-}"
   val="${val//$'\r'/}"
   case "${val}" in
-    ''|*[!0-9]*) printf '%s' "${fallback}" ;;
-    *) printf '%s' "${val}" ;;
+    ''|*[!0-9]*) return 1 ;;
+    *) return 0 ;;
   esac
 }
 
+clean_uint() {
+  local val="${1:-}"
+  printf '%s' "${val//$'\r'/}"
+}
+
+parse_table_storage_measurement() {
+  local target_name="$1"
+  local table_label="$2"
+  local raw_line="$3"
+  local d="" i="" a1="" a2=""
+  read -r d i a1 a2 <<< "${raw_line}"
+  d="$(clean_uint "${d:-}")"
+  i="$(clean_uint "${i:-}")"
+  a1="$(clean_uint "${a1:-}")"
+  a2="$(clean_uint "${a2:-}")"
+  if ! is_valid_uint "${d}" || ! is_valid_uint "${i}" || ! is_valid_uint "${a1}" || ! is_valid_uint "${a2}"; then
+    echo "Error: invalid live table storage measurement for target '${target_name}' (${table_label}): raw='${raw_line}'." >&2
+    return 1
+  fi
+  if [ $((10#${d} + 10#${i})) -lt 1024 ]; then
+    echo "Error: live table storage measurement for target '${target_name}' (${table_label}) returned zero or undersized bytes (data=${d}, index=${i}); verify ch_diag_ro grants and seeded rows." >&2
+    return 1
+  fi
+  printf '%s %s %s %s' "$((10#${d}))" "$((10#${i}))" "$((10#${a1}))" "$((10#${a2}))"
+}
+
+measure_table_storage_with_retry() {
+  local target_name="$1"
+  local table_label="$2"
+  shift 2
+  local attempts="${DEMO_MEASURE_RETRIES:-3}"
+  local sleep_sec="${DEMO_MEASURE_RETRY_SLEEP:-1}"
+  local attempt=1
+  local out="" parsed="" last_err=""
+  while [ "${attempt}" -le "${attempts}" ]; do
+    if out="$("$@" 2>/dev/null)"; then
+      out="${out%%$'\n'*}"
+      out="${out//$'\r'/}"
+      if [ -n "${out}" ]; then
+        if parsed="$(parse_table_storage_measurement "${target_name}" "${table_label}" "${out}" 2>&1)"; then
+          printf '%s' "${parsed}"
+          return 0
+        fi
+        last_err="${parsed}"
+      else
+        last_err="empty query result"
+      fi
+    else
+      last_err="measurement command exited non-zero"
+    fi
+    if [ "${attempt}" -lt "${attempts}" ] && [ "${sleep_sec}" != "0" ]; then
+      sleep "${sleep_sec}"
+    fi
+    attempt=$((attempt + 1))
+  done
+  echo "Error: failed to measure live table storage for target '${target_name}' (${table_label}) after ${attempts} attempts (${last_err}); aborting before inserting synthetic health history." >&2
+  return 1
+}
+
+resolve_target_storage_total() {
+  local target_name="$1"
+  local raw_line="$2"
+  local fallback_data="$3"
+  local fallback_idx="$4"
+  local d="" i=""
+  if [ -n "${raw_line}" ]; then
+    read -r d i <<< "${raw_line}"
+    d="$(clean_uint "${d:-}")"
+    i="$(clean_uint "${i:-}")"
+    if is_valid_uint "${d}" && is_valid_uint "${i}" && [ $((10#${d} + 10#${i})) -ge $((10#${fallback_data} + 10#${fallback_idx})) ] && [ $((10#${d} + 10#${i})) -ge 1024 ]; then
+      printf '%s %s' "$((10#${d}))" "$((10#${i}))"
+      return 0
+    fi
+  fi
+  warn "Target-level storage aggregate unavailable or below table lower bound for '${target_name}'; using verified table measurement (data=${fallback_data}, index=${fallback_idx}) as conservative lower bound."
+  printf '%s %s' "$((10#${fallback_data}))" "$((10#${fallback_idx}))"
+}
+
+measure_target_storage_with_retry() {
+  local target_name="$1"
+  local fallback_data="$2"
+  local fallback_idx="$3"
+  shift 3
+  local attempts="${DEMO_MEASURE_RETRIES:-3}"
+  local sleep_sec="${DEMO_MEASURE_RETRY_SLEEP:-1}"
+  local attempt=1
+  local out="" d="" i=""
+  while [ "${attempt}" -le "${attempts}" ]; do
+    if out="$("$@" 2>/dev/null)"; then
+      out="${out%%$'\n'*}"
+      out="${out//$'\r'/}"
+      if [ -n "${out}" ]; then
+        read -r d i <<< "${out}"
+        d="$(clean_uint "${d:-}")"
+        i="$(clean_uint "${i:-}")"
+        if is_valid_uint "${d}" && is_valid_uint "${i}" && [ $((10#${d} + 10#${i})) -ge $((10#${fallback_data} + 10#${fallback_idx})) ] && [ $((10#${d} + 10#${i})) -ge 1024 ]; then
+          printf '%s %s' "$((10#${d}))" "$((10#${i}))"
+          return 0
+        fi
+      fi
+    fi
+    if [ "${attempt}" -lt "${attempts}" ] && [ "${sleep_sec}" != "0" ]; then
+      sleep "${sleep_sec}"
+    fi
+    attempt=$((attempt + 1))
+  done
+  resolve_target_storage_total "${target_name}" "" "${fallback_data}" "${fallback_idx}"
+}
+# END v1.22.1 Live Storage Measurement Helpers
+
 log "Seeding v1.22.1 Cross-Engine Health Profiles, Multi-Day Size Curves & 2-Version Canonical DDL Snapshots..."
-# Measure real live storage from demo-mysql & demo-postgres so seeded multi-day
-# curves scale smoothly (68% -> 76% -> 84% -> 91% -> 97%) up to 100% live bytes
-# without cliff-dropping when the 15-minute db_diagnostics_sweep runs later.
-MYSQL_ORDERS_RAW="$(compose exec -T demo-mysql mysql --default-character-set=utf8mb4 -uroot "-p${MYSQL_ROOT_PASS}" -N -B -e "SELECT COALESCE(DATA_LENGTH,0), COALESCE(INDEX_LENGTH,0), COALESCE(DATA_FREE,0), COALESCE(TABLE_ROWS,0) FROM information_schema.TABLES WHERE TABLE_TYPE='BASE TABLE' AND TABLE_SCHEMA='shop_demo' AND TABLE_NAME='orders' LIMIT 1" 2>/dev/null | head -n 1 || true)"
-read -r MYSQL_ORDERS_DATA_BYTES MYSQL_ORDERS_INDEX_BYTES MYSQL_ORDERS_FREE_BYTES MYSQL_ORDERS_ROWS <<< "${MYSQL_ORDERS_RAW:-}"
-MYSQL_ORDERS_DATA_BYTES="$(sanitize_uint "${MYSQL_ORDERS_DATA_BYTES:-}" 16384)"
-MYSQL_ORDERS_INDEX_BYTES="$(sanitize_uint "${MYSQL_ORDERS_INDEX_BYTES:-}" 49152)"
-MYSQL_ORDERS_FREE_BYTES="$(sanitize_uint "${MYSQL_ORDERS_FREE_BYTES:-}" 0)"
-MYSQL_ORDERS_ROWS="$(sanitize_uint "${MYSQL_ORDERS_ROWS:-}" 4)"
+# Track whether v1.22.1 health profile and table size fixtures are newly inserted in this run
+# vs preserved from a prior run (such as an idle demo with 120+ constant live sweeps).
+V1221_PREEXISTING="$(compose exec -T -e "MYSQL_PWD=${META_MYSQL_PASS}" controlhub-mysql mysql --default-character-set=utf8mb4 -N -B -ucontrolhub controlhub -e "
+  SET @mg := COALESCE((SELECT target_generation FROM db_diagnostic_targets WHERE resource_id = ${RES_MYSQL_SHOP} LIMIT 1), 1);
+  SET @pg := COALESCE((SELECT target_generation FROM db_diagnostic_targets WHERE resource_id = ${RES_PG_ANALYTICS} LIMIT 1), 1);
+  SELECT
+    (SELECT COUNT(*) FROM db_health_profile_snapshots WHERE resource_id = ${RES_MYSQL_SHOP} AND target_generation = @mg),
+    (SELECT COUNT(*) FROM db_health_profile_snapshots WHERE resource_id = ${RES_PG_ANALYTICS} AND target_generation = @pg),
+    (SELECT COUNT(*) FROM db_table_size_snapshots WHERE resource_id = ${RES_MYSQL_SHOP} AND target_generation = @mg AND database_name = 'shop_demo' AND table_name = 'orders'),
+    (SELECT COUNT(*) FROM db_table_size_snapshots WHERE resource_id = ${RES_PG_ANALYTICS} AND target_generation = @pg AND database_name = 'public' AND table_name = 'orders');
+")"
+V1221_PREEXISTING="${V1221_PREEXISTING//$'\r'/}"
+read -r MYSQL_HP_PREEXISTING PG_HP_PREEXISTING MYSQL_SZ_PREEXISTING PG_SZ_PREEXISTING <<< "${V1221_PREEXISTING}"
+MYSQL_HP_SEEDED_THIS_RUN=0
+if [ "$(clean_uint "${MYSQL_HP_PREEXISTING:-0}")" = "0" ]; then MYSQL_HP_SEEDED_THIS_RUN=1; fi
+PG_HP_SEEDED_THIS_RUN=0
+if [ "$(clean_uint "${PG_HP_PREEXISTING:-0}")" = "0" ]; then PG_HP_SEEDED_THIS_RUN=1; fi
+MYSQL_SZ_SEEDED_THIS_RUN=0
+if [ "$(clean_uint "${MYSQL_SZ_PREEXISTING:-0}")" = "0" ]; then MYSQL_SZ_SEEDED_THIS_RUN=1; fi
+PG_SZ_SEEDED_THIS_RUN=0
+if [ "$(clean_uint "${PG_SZ_PREEXISTING:-0}")" = "0" ]; then PG_SZ_SEEDED_THIS_RUN=1; fi
 
-MYSQL_TOTAL_RAW="$(compose exec -T demo-mysql mysql --default-character-set=utf8mb4 -uroot "-p${MYSQL_ROOT_PASS}" -N -B -e "SELECT CAST(COALESCE(SUM(COALESCE(DATA_LENGTH,0)),0) AS UNSIGNED), CAST(COALESCE(SUM(COALESCE(INDEX_LENGTH,0)),0) AS UNSIGNED) FROM information_schema.TABLES WHERE TABLE_TYPE='BASE TABLE' AND TABLE_SCHEMA NOT IN ('mysql','information_schema','performance_schema','sys','metrics_schema')" 2>/dev/null | head -n 1 || true)"
-read -r MYSQL_TOTAL_DATA_BYTES MYSQL_TOTAL_INDEX_BYTES <<< "${MYSQL_TOTAL_RAW:-}"
-MYSQL_TOTAL_DATA_BYTES="$(sanitize_uint "${MYSQL_TOTAL_DATA_BYTES:-}" 65536)"
-MYSQL_TOTAL_INDEX_BYTES="$(sanitize_uint "${MYSQL_TOTAL_INDEX_BYTES:-}" 114688)"
+# Measure real live storage via ch_diag_ro (the exact least-privilege account used by
+# db_diagnostics_sweep) from demo-mysql & demo-postgres so seeded multi-day curves scale
+# smoothly (68% -> 76% -> 84% -> 91% -> 97%) up to 100% live bytes without cliff-dropping
+# when the 15-minute db_diagnostics_sweep runs later.
+MYSQL_ORDERS_PARSED="$(measure_table_storage_with_retry "shop-demo-mysql" "shop_demo.orders" \
+  compose exec -T -e "MYSQL_PWD=${MYSQL_DIAG_PASS}" demo-mysql mysql --default-character-set=utf8mb4 -h 127.0.0.1 -uch_diag_ro -N -B -e \
+  "SELECT COALESCE(DATA_LENGTH,0), COALESCE(INDEX_LENGTH,0), COALESCE(DATA_FREE,0), COALESCE(TABLE_ROWS,0) FROM information_schema.TABLES WHERE TABLE_TYPE='BASE TABLE' AND TABLE_SCHEMA='shop_demo' AND TABLE_NAME='orders' LIMIT 1")"
+read -r MYSQL_ORDERS_DATA_BYTES MYSQL_ORDERS_INDEX_BYTES MYSQL_ORDERS_FREE_BYTES MYSQL_ORDERS_ROWS <<< "${MYSQL_ORDERS_PARSED}"
 
-PG_ORDERS_RAW="$(compose exec -T -e "PGPASSWORD=${PG_SUPER_PASS}" demo-postgres psql -At -F ' ' -v ON_ERROR_STOP=1 -U postgres -d analytics_demo -c "SELECT GREATEST(COALESCE(pg_catalog.pg_table_size(c.oid),0),0)::bigint, GREATEST(COALESCE(pg_catalog.pg_indexes_size(c.oid),0),0)::bigint, GREATEST(COALESCE(s.n_live_tup,0),0)::bigint, GREATEST(COALESCE(s.n_dead_tup,0),0)::bigint FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_catalog.pg_stat_user_tables s ON s.relid = c.oid WHERE c.relkind IN ('r','p') AND n.nspname = 'public' AND c.relname = 'orders' LIMIT 1" 2>/dev/null | head -n 1 || true)"
-read -r PG_ORDERS_DATA_BYTES PG_ORDERS_INDEX_BYTES PG_ORDERS_LIVE_ROWS PG_ORDERS_DEAD_ROWS <<< "${PG_ORDERS_RAW:-}"
-PG_ORDERS_DATA_BYTES="$(sanitize_uint "${PG_ORDERS_DATA_BYTES:-}" 104857600)"
-PG_ORDERS_INDEX_BYTES="$(sanitize_uint "${PG_ORDERS_INDEX_BYTES:-}" 58720256)"
-PG_ORDERS_LIVE_ROWS="$(sanitize_uint "${PG_ORDERS_LIVE_ROWS:-}" 120000)"
-PG_ORDERS_DEAD_ROWS="$(sanitize_uint "${PG_ORDERS_DEAD_ROWS:-}" 110000)"
+MYSQL_TOTAL_PARSED="$(measure_target_storage_with_retry "shop-demo-mysql" "${MYSQL_ORDERS_DATA_BYTES}" "${MYSQL_ORDERS_INDEX_BYTES}" \
+  compose exec -T -e "MYSQL_PWD=${MYSQL_DIAG_PASS}" demo-mysql mysql --default-character-set=utf8mb4 -h 127.0.0.1 -uch_diag_ro -N -B -e \
+  "SELECT CAST(COALESCE(SUM(COALESCE(DATA_LENGTH,0)),0) AS UNSIGNED), CAST(COALESCE(SUM(COALESCE(INDEX_LENGTH,0)),0) AS UNSIGNED) FROM information_schema.TABLES WHERE TABLE_TYPE='BASE TABLE' AND TABLE_SCHEMA NOT IN ('mysql','information_schema','performance_schema','sys','metrics_schema')")"
+read -r MYSQL_TOTAL_DATA_BYTES MYSQL_TOTAL_INDEX_BYTES <<< "${MYSQL_TOTAL_PARSED}"
 
-PG_TOTAL_RAW="$(compose exec -T -e "PGPASSWORD=${PG_SUPER_PASS}" demo-postgres psql -At -F ' ' -v ON_ERROR_STOP=1 -U postgres -d analytics_demo -c "SELECT GREATEST(COALESCE(SUM(GREATEST(COALESCE(pg_catalog.pg_table_size(c.oid),0),0)),0),0)::bigint, GREATEST(COALESCE(SUM(GREATEST(COALESCE(pg_catalog.pg_indexes_size(c.oid),0),0)),0),0)::bigint FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','m') AND n.nspname NOT IN ('pg_catalog','information_schema') AND NOT pg_catalog.starts_with(n.nspname,'pg_toast') AND NOT pg_catalog.starts_with(n.nspname,'pg_temp')" 2>/dev/null | head -n 1 || true)"
-read -r PG_TOTAL_DATA_BYTES PG_TOTAL_INDEX_BYTES <<< "${PG_TOTAL_RAW:-}"
-PG_TOTAL_DATA_BYTES="$(sanitize_uint "${PG_TOTAL_DATA_BYTES:-}" "${PG_ORDERS_DATA_BYTES}")"
-PG_TOTAL_INDEX_BYTES="$(sanitize_uint "${PG_TOTAL_INDEX_BYTES:-}" "${PG_ORDERS_INDEX_BYTES}")"
+PG_ORDERS_PARSED="$(measure_table_storage_with_retry "analytics-demo-pg16" "public.orders" \
+  compose exec -T -e "PGPASSWORD=${PG_DIAG_PASS}" demo-postgres psql -At -F ' ' -v ON_ERROR_STOP=1 -h 127.0.0.1 -U ch_diag_ro -d analytics_demo -c \
+  "SELECT GREATEST(COALESCE(pg_catalog.pg_table_size(c.oid),0),0)::bigint, GREATEST(COALESCE(pg_catalog.pg_indexes_size(c.oid),0),0)::bigint, GREATEST(COALESCE(s.n_live_tup,0),0)::bigint, GREATEST(COALESCE(s.n_dead_tup,0),0)::bigint FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_catalog.pg_stat_user_tables s ON s.relid = c.oid WHERE c.relkind IN ('r','p') AND n.nspname = 'public' AND c.relname = 'orders' LIMIT 1")"
+read -r PG_ORDERS_DATA_BYTES PG_ORDERS_INDEX_BYTES PG_ORDERS_LIVE_ROWS PG_ORDERS_DEAD_ROWS <<< "${PG_ORDERS_PARSED}"
+
+PG_TOTAL_PARSED="$(measure_target_storage_with_retry "analytics-demo-pg16" "${PG_ORDERS_DATA_BYTES}" "${PG_ORDERS_INDEX_BYTES}" \
+  compose exec -T -e "PGPASSWORD=${PG_DIAG_PASS}" demo-postgres psql -At -F ' ' -v ON_ERROR_STOP=1 -h 127.0.0.1 -U ch_diag_ro -d analytics_demo -c \
+  "SELECT GREATEST(COALESCE(SUM(GREATEST(COALESCE(pg_catalog.pg_table_size(c.oid),0),0)),0),0)::bigint, GREATEST(COALESCE(SUM(GREATEST(COALESCE(pg_catalog.pg_indexes_size(c.oid),0),0)),0),0)::bigint FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','m') AND n.nspname NOT IN ('pg_catalog','information_schema') AND NOT pg_catalog.starts_with(n.nspname,'pg_toast') AND NOT pg_catalog.starts_with(n.nspname,'pg_temp')")"
+read -r PG_TOTAL_DATA_BYTES PG_TOTAL_INDEX_BYTES <<< "${PG_TOTAL_PARSED}"
 
 # BEGIN v1.22.0 Health Profile & Table Lifecycle SQL
 compose exec -T controlhub-mysql mysql --default-character-set=utf8mb4 -ucontrolhub "-p${META_MYSQL_PASS}" controlhub <<SQL
 SET @mysql_gen := COALESCE((SELECT target_generation FROM db_diagnostic_targets WHERE resource_id = ${RES_MYSQL_SHOP} LIMIT 1), 1);
 SET @pg_gen := COALESCE((SELECT target_generation FROM db_diagnostic_targets WHERE resource_id = ${RES_PG_ANALYTICS} LIMIT 1), 1);
 
--- Dynamic live storage anchors (with safe minimum floors so even small tables yield clean positive growth)
-SET @mysql_ord_data := IF(${MYSQL_ORDERS_DATA_BYTES} >= 1024, ${MYSQL_ORDERS_DATA_BYTES}, 16384);
-SET @mysql_ord_idx  := IF((${MYSQL_ORDERS_DATA_BYTES} + ${MYSQL_ORDERS_INDEX_BYTES}) >= 1024, ${MYSQL_ORDERS_INDEX_BYTES}, 49152);
+-- Dynamic live storage anchors verified via ch_diag_ro before executing this block
+SET @mysql_ord_data := ${MYSQL_ORDERS_DATA_BYTES};
+SET @mysql_ord_idx  := ${MYSQL_ORDERS_INDEX_BYTES};
 SET @mysql_ord_free := ${MYSQL_ORDERS_FREE_BYTES};
 SET @mysql_ord_rows := GREATEST(${MYSQL_ORDERS_ROWS}, 1);
 
-SET @mysql_tot_data := IF(${MYSQL_TOTAL_DATA_BYTES} >= 1024, ${MYSQL_TOTAL_DATA_BYTES}, @mysql_ord_data);
-SET @mysql_tot_idx  := IF((${MYSQL_TOTAL_DATA_BYTES} + ${MYSQL_TOTAL_INDEX_BYTES}) >= 1024, ${MYSQL_TOTAL_INDEX_BYTES}, @mysql_ord_idx);
+SET @mysql_tot_data := IF((${MYSQL_TOTAL_DATA_BYTES} + ${MYSQL_TOTAL_INDEX_BYTES}) >= (@mysql_ord_data + @mysql_ord_idx), ${MYSQL_TOTAL_DATA_BYTES}, @mysql_ord_data);
+SET @mysql_tot_idx  := IF((${MYSQL_TOTAL_DATA_BYTES} + ${MYSQL_TOTAL_INDEX_BYTES}) >= (@mysql_ord_data + @mysql_ord_idx), ${MYSQL_TOTAL_INDEX_BYTES}, @mysql_ord_idx);
 
-SET @pg_ord_data := IF(${PG_ORDERS_DATA_BYTES} >= 1024, ${PG_ORDERS_DATA_BYTES}, 104857600);
-SET @pg_ord_idx  := IF((${PG_ORDERS_DATA_BYTES} + ${PG_ORDERS_INDEX_BYTES}) >= 1024, ${PG_ORDERS_INDEX_BYTES}, 58720256);
+SET @pg_ord_data := ${PG_ORDERS_DATA_BYTES};
+SET @pg_ord_idx  := ${PG_ORDERS_INDEX_BYTES};
 SET @pg_ord_live := GREATEST(${PG_ORDERS_LIVE_ROWS}, 1);
 SET @pg_ord_dead := ${PG_ORDERS_DEAD_ROWS};
 SET @pg_live_bloat_pct := IF((@pg_ord_live + @pg_ord_dead) > 0, ROUND(LEAST(100, (@pg_ord_dead / (@pg_ord_live + @pg_ord_dead)) * 100), 2), 0.00);
 
-SET @pg_tot_data := IF(${PG_TOTAL_DATA_BYTES} >= 1024, ${PG_TOTAL_DATA_BYTES}, @pg_ord_data);
-SET @pg_tot_idx  := IF((${PG_TOTAL_DATA_BYTES} + ${PG_TOTAL_INDEX_BYTES}) >= 1024, ${PG_TOTAL_INDEX_BYTES}, @pg_ord_idx);
+SET @pg_tot_data := IF((${PG_TOTAL_DATA_BYTES} + ${PG_TOTAL_INDEX_BYTES}) >= (@pg_ord_data + @pg_ord_idx), ${PG_TOTAL_DATA_BYTES}, @pg_ord_data);
+SET @pg_tot_idx  := IF((${PG_TOTAL_DATA_BYTES} + ${PG_TOTAL_INDEX_BYTES}) >= (@pg_ord_data + @pg_ord_idx), ${PG_TOTAL_INDEX_BYTES}, @pg_ord_idx);
 
 -- Monotonic 5-point table curves (68% -> 76% -> 84% -> 91% -> 97% of live bytes)
 SET @mo_d4 := CAST(ROUND(@mysql_ord_data * 0.68) AS UNSIGNED);
@@ -1732,7 +1870,6 @@ SET @po_d0 := CAST(ROUND(@pg_ord_data * 0.97) AS UNSIGNED);
 SET @po_i0 := CAST(ROUND(@pg_ord_idx  * 0.97) AS UNSIGNED);
 SET @po_b0 := ROUND(@pg_live_bloat_pct * 0.98, 2);
 SET @po_f0 := CAST(ROUND(@po_d0 * (@po_b0 / 100.0)) AS UNSIGNED);
-SET @po_tot0 := @po_d0 + @po_i0;
 
 -- Monotonic 5-point full-target storage series for capacity forecast (68% -> 76% -> 84% -> 91% -> 97% of live total)
 SET @mt_d4 := CAST(ROUND(@mysql_tot_data * 0.68) AS UNSIGNED);
@@ -1773,6 +1910,7 @@ SET @pt_t1 := @pt_d1 + @pt_i1;
 SET @pt_d0 := CAST(ROUND(@pg_tot_data * 0.97) AS UNSIGNED);
 SET @pt_i0 := CAST(ROUND(@pg_tot_idx  * 0.97) AS UNSIGNED);
 SET @pt_t0 := @pt_d0 + @pt_i0;
+SET @po_tot0 := LEAST(@po_d0 + @po_i0, @pt_t0);
 SET @pt_growth := CAST(GREATEST(1, ROUND((@pt_t0 - @pt_t4) / 4)) AS SIGNED);
 SET @pt_threshold := CAST(ROUND((@pg_tot_data + @pg_tot_idx) * 8.40) AS UNSIGNED);
 SET @pt_runway_d4 := CAST(GREATEST(1, FLOOR((@pt_threshold - @pt_t4) / @pt_growth)) AS UNSIGNED);
@@ -2149,7 +2287,7 @@ SELECT
         'objectName', NULL,
         'title', 'Table without primary key',
         'summary', 'shop_demo.audit_scratch lacks a PRIMARY KEY, risking replication row-lookup stalls and online DDL incompatibility.',
-        'metrics', JSON_OBJECT('estimatedRows', 420000, 'totalBytes', 134217728),
+        'metrics', JSON_OBJECT(),
         'actionHint', JSON_OBJECT(
           'kind', 'draft_ddl_change',
           'label', 'Draft Primary Key DDL',
@@ -2516,6 +2654,80 @@ WHERE NOT EXISTS (
 SQL
 # END v1.22.0 Health Profile & Table Lifecycle SQL
 
+# BEGIN v1.22.1 Health Lifecycle Verification Helpers
+verify_health_profile_payload() {
+  local label="$1"
+  local seeded_this_run="$2"
+  SEEDED_THIS_RUN="${seeded_this_run}" TARGET_LABEL="${label}" python3 -c '
+import json, os, sys
+d = json.load(sys.stdin)
+label = os.environ["TARGET_LABEL"]
+seeded = os.environ.get("SEEDED_THIS_RUN") == "1"
+assert "error" not in d, f"{label}: unexpected error payload: {d}"
+assert d.get("overallScore") is not None and d.get("grade") in ("A", "B", "C", "D", "F"), f"{label}: unexpected score/grade: {d}"
+dims = d.get("dimensions")
+assert isinstance(dims, list) and len(dims) == 5, f"{label}: expected 5 dimensions: {d}"
+cf = d.get("capacityForecast")
+assert isinstance(cf, dict), f"{label}: missing capacityForecast: {d}"
+series = cf.get("series")
+assert isinstance(series, list), f"{label}: malformed capacityForecast.series: {cf}"
+total_bytes = cf.get("totalStorageBytes")
+threshold_bytes = cf.get("thresholdBytes")
+growth = cf.get("estimatedDailyGrowthBytes")
+runway = cf.get("daysUntilThreshold")
+assert total_bytes is None or (isinstance(total_bytes, int) and not isinstance(total_bytes, bool) and total_bytes >= 0), f"{label}: invalid totalStorageBytes: {cf}"
+assert growth is None or (isinstance(growth, int) and not isinstance(growth, bool)), f"{label}: invalid estimatedDailyGrowthBytes: {cf}"
+assert runway is None or (isinstance(runway, int) and not isinstance(runway, bool) and runway >= 0), f"{label}: invalid daysUntilThreshold: {cf}"
+if total_bytes is not None:
+    for f in d.get("findings") or []:
+        fid = f.get("id")
+        metrics = f.get("metrics") or {}
+        tb = metrics.get("totalBytes")
+        if isinstance(tb, (int, float)) and not isinstance(tb, bool):
+            assert tb <= total_bytes, f"{label}: finding {fid} totalBytes ({tb}) exceeds capacityForecast.totalStorageBytes ({total_bytes})"
+if seeded:
+    assert total_bytes is not None and total_bytes > 0, f"{label}: expected positive totalStorageBytes on fresh seed: {cf}"
+    assert growth is not None and growth > 0, f"{label}: expected positive daily growth on fresh seed: {cf}"
+    assert runway is not None and runway > 0, f"{label}: expected positive daysUntilThreshold on fresh seed: {cf}"
+else:
+    if growth is None or growth <= 0:
+        assert runway is None, f"{label}: non-positive/missing growth must leave daysUntilThreshold null: {cf}"
+    elif total_bytes is not None and threshold_bytes is not None and total_bytes < threshold_bytes:
+        assert runway is not None and runway >= 0, f"{label}: positive growth below threshold must report daysUntilThreshold: {cf}"
+    elif total_bytes is not None and threshold_bytes is not None and total_bytes >= threshold_bytes:
+        assert runway is None, f"{label}: totalStorageBytes >= thresholdBytes must leave daysUntilThreshold null: {cf}"
+'
+}
+
+verify_table_lifecycle_payload() {
+  local label="$1"
+  local seeded_this_run="$2"
+  SEEDED_THIS_RUN="${seeded_this_run}" TARGET_LABEL="${label}" python3 -c '
+import json, os, sys
+d = json.load(sys.stdin)
+label = os.environ["TARGET_LABEL"]
+seeded = os.environ.get("SEEDED_THIS_RUN") == "1"
+assert "error" not in d, f"{label}: unexpected error payload: {d}"
+vers = d.get("schemaVersions")
+assert isinstance(vers, list) and len(vers) >= 2, f"{label}: expected >= 2 canonical DDL versions: {d}"
+if seeded:
+    assert vers[0].get("addedLines", 0) >= 1, f"{label}: expected non-empty adjacent DDL diff on latest version: {vers[0]}"
+ss = d.get("storageSummary")
+assert isinstance(ss, dict), f"{label}: missing storageSummary: {d}"
+series = ss.get("series")
+assert isinstance(series, list), f"{label}: malformed storageSummary.series: {ss}"
+growth = ss.get("estimatedDailyGrowthBytes")
+assert growth is None or (isinstance(growth, int) and not isinstance(growth, bool)), f"{label}: invalid table estimatedDailyGrowthBytes: {ss}"
+if seeded:
+    assert len(series) >= 3, f"{label}: expected multi-day size curve on fresh seed: {ss}"
+    assert growth is not None and growth > 0, f"{label}: expected positive table daily growth on fresh seed: {ss}"
+else:
+    if len(series) < 2:
+        assert growth is None, f"{label}: fewer than 2 size points must leave estimatedDailyGrowthBytes null: {ss}"
+'
+}
+# END v1.22.1 Health Lifecycle Verification Helpers
+
 # Verify live v1.22.1 Health Profile, Fleet Summary, Table Lifecycle & Digest APIs
 api_expect "200" GET "/databases/health-summary"
 printf '%s' "${API_RESP_BODY}" | python3 -c '
@@ -2525,44 +2737,13 @@ assert "error" not in d, "unexpected health-summary error: {}".format(d)
 assert d.get("counts", {}).get("total", 0) >= 2, "expected >= 2 targets in health-summary: {}".format(d)
 '
 api_expect "200" GET "/databases/${RES_MYSQL_SHOP}/health-profile"
-printf '%s' "${API_RESP_BODY}" | python3 -c '
-import json, sys
-d = json.load(sys.stdin)
-assert d.get("overallScore") is not None and d.get("grade") in ("A", "B", "C", "D", "F"), "unexpected MySQL health profile: {}".format(d)
-assert len(d.get("dimensions", [])) == 5, "expected 5 dimensions: {}".format(d)
-cf = d.get("capacityForecast", {})
-assert (cf.get("estimatedDailyGrowthBytes") or 0) > 0, "expected positive MySQL daily growth: {}".format(cf)
-assert cf.get("daysUntilThreshold") is not None and cf.get("daysUntilThreshold") > 0, "expected positive MySQL daysUntilThreshold: {}".format(cf)
-'
+printf '%s' "${API_RESP_BODY}" | verify_health_profile_payload "shop-demo-mysql" "${MYSQL_HP_SEEDED_THIS_RUN}"
 api_expect "200" GET "/databases/${RES_PG_ANALYTICS}/health-profile"
-printf '%s' "${API_RESP_BODY}" | python3 -c '
-import json, sys
-d = json.load(sys.stdin)
-assert d.get("overallScore") is not None and d.get("grade") in ("A", "B", "C", "D", "F"), "unexpected PG health profile: {}".format(d)
-cf = d.get("capacityForecast", {})
-assert (cf.get("estimatedDailyGrowthBytes") or 0) > 0, "expected positive PG daily growth: {}".format(cf)
-assert cf.get("daysUntilThreshold") is not None and cf.get("daysUntilThreshold") > 0, "expected positive PG daysUntilThreshold: {}".format(cf)
-'
+printf '%s' "${API_RESP_BODY}" | verify_health_profile_payload "analytics-demo-pg16" "${PG_HP_SEEDED_THIS_RUN}"
 api_expect "200" GET "/databases/${RES_MYSQL_SHOP}/tables/lifecycle?database=shop_demo&table=orders&days=30"
-printf '%s' "${API_RESP_BODY}" | python3 -c '
-import json, sys
-d = json.load(sys.stdin)
-vers = d.get("schemaVersions", [])
-assert len(vers) >= 2, "expected >= 2 MySQL canonical DDL versions: {}".format(d)
-assert vers[0].get("addedLines", 0) >= 1, "expected non-empty adjacent DDL diff on latest version: {}".format(vers[0])
-ss = d.get("storageSummary", {})
-assert len(ss.get("series", [])) >= 3, "expected multi-day size curve: {}".format(d)
-assert (ss.get("estimatedDailyGrowthBytes") or 0) > 0, "expected positive MySQL orders daily growth: {}".format(ss)
-'
+printf '%s' "${API_RESP_BODY}" | verify_table_lifecycle_payload "shop-demo-mysql(shop_demo.orders)" "${MYSQL_SZ_SEEDED_THIS_RUN}"
 api_expect "200" GET "/databases/${RES_PG_ANALYTICS}/tables/lifecycle?database=public&table=orders&days=30"
-printf '%s' "${API_RESP_BODY}" | python3 -c '
-import json, sys
-d = json.load(sys.stdin)
-assert len(d.get("schemaVersions", [])) >= 2, "expected >= 2 PG canonical DDL versions: {}".format(d)
-ss = d.get("storageSummary", {})
-assert len(ss.get("series", [])) >= 3, "expected multi-day PG size curve: {}".format(d)
-assert (ss.get("estimatedDailyGrowthBytes") or 0) > 0, "expected positive PG orders daily growth: {}".format(ss)
-'
+printf '%s' "${API_RESP_BODY}" | verify_table_lifecycle_payload "analytics-demo-pg16(public.orders)" "${PG_SZ_SEEDED_THIS_RUN}"
 api_expect "200" GET "/ops/db-health-digest/preview"
 printf '%s' "${API_RESP_BODY}" | python3 -c '
 import json, sys
