@@ -4,6 +4,14 @@ All notable changes to ControlHub Backend are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.22.1] - 2026-12-25
+
+### Fixed
+- **TiDB Stale Statistics Minimum Row Threshold (`internal/dbdiag/tidb_health_advisor.go`)**: Added `tidbStaleStatsMinRows = 1000` in both the SQL `mysql.stats_meta` predicate (`GREATEST(COALESCE(sm.count, 0), COALESCE(sm.modify_count, 0)) >= ?`) and Go scan loop so tiny seed/lookup tables with `< 1,000` rows are not noisily flagged as stale statistics while newly bulk-loaded un-analyzed tables (`count=0, modify_count>=1000`) are still caught.
+- **Engine-Aware Canonical DDL Change Summary (`internal/service/db_table_lifecycle_service.go`)**: Passed `engine` into `buildTableSchemaVersionsAndEvents` so PostgreSQL changed-version timeline events report `"Normalized DDL changed (volatile table options excluded)."` instead of mentioning MySQL-specific `AUTO_INCREMENT`, while MySQL/TiDB/MariaDB/Percona keep `"Normalized DDL changed (volatile AUTO_INCREMENT excluded)."`.
+- **Realistic Non-Cliff Demo Size & Capacity Curves (`deploy/demo/seed.sh`)**: Measured real live storage from `demo-mysql` (`shop_demo.orders` + total non-system user storage) and `demo-postgres` (`public.orders` + total non-system user storage) and scaled seeded multi-day `db_table_size_snapshots` and `db_health_profile_snapshots` monotonically upward (`68% -> 76% -> 84% -> 91% -> 97%`) so subsequent 15-minute `db_diagnostics_sweep` runs continue smoothly upward at `100%` without cliff-dropping into negative daily growth.
+- **Zero-Migration Release Packaging (`1.22.1`)**: Zero new SQL migrations (`schemaVersion` remains `74`); updated OpenAPI (`1.22.1`, zero new error codes; `215` total), Helm chart, Compose, demo playground, systemd, docs, and runtime pins (`ddl-runner`, `agentbridge`, `api` installer, `config`, `netprobe`, `opscli`, `ai_proxy`, `onboarding_summary`, `scheduler`, `webhook`) to `1.22.1` with zero new `go.mod` dependencies.
+
 ## [1.20.2] - 2026-12-23
 
 ### Added

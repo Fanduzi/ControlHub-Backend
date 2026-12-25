@@ -815,8 +815,25 @@ func TestV1220_DemoSeedSQL_FreshAndRepeatIdempotency(t *testing.T) {
 		t.Fatalf("could not extract <<SQL heredoc from v1.22.0 section")
 	}
 	sqlBlock := section[sqlStart+len("<<SQL\n") : sqlEnd]
-	sqlBlock = strings.ReplaceAll(sqlBlock, "${RES_MYSQL_SHOP}", strconv.FormatUint(mysqlRes.ID, 10))
-	sqlBlock = strings.ReplaceAll(sqlBlock, "${RES_PG_ANALYTICS}", strconv.FormatUint(pgRes.ID, 10))
+	replacements := map[string]string{
+		"${RES_MYSQL_SHOP}":           strconv.FormatUint(mysqlRes.ID, 10),
+		"${RES_PG_ANALYTICS}":         strconv.FormatUint(pgRes.ID, 10),
+		"${MYSQL_ORDERS_DATA_BYTES}":  "16384",
+		"${MYSQL_ORDERS_INDEX_BYTES}": "49152",
+		"${MYSQL_ORDERS_FREE_BYTES}":  "0",
+		"${MYSQL_ORDERS_ROWS}":        "4",
+		"${MYSQL_TOTAL_DATA_BYTES}":   "65536",
+		"${MYSQL_TOTAL_INDEX_BYTES}":  "114688",
+		"${PG_ORDERS_DATA_BYTES}":     "104857600",
+		"${PG_ORDERS_INDEX_BYTES}":    "58720256",
+		"${PG_ORDERS_LIVE_ROWS}":      "120000",
+		"${PG_ORDERS_DEAD_ROWS}":      "110000",
+		"${PG_TOTAL_DATA_BYTES}":      "104857600",
+		"${PG_TOTAL_INDEX_BYTES}":     "58720256",
+	}
+	for k, v := range replacements {
+		sqlBlock = strings.ReplaceAll(sqlBlock, k, v)
+	}
 	// Mirror bash unquoted heredoc expansion of \` -> `
 	sqlBlock = strings.ReplaceAll(sqlBlock, "\\`", "`")
 
@@ -845,11 +862,11 @@ func TestV1220_DemoSeedSQL_FreshAndRepeatIdempotency(t *testing.T) {
 	_ = db.QueryRow(`SELECT COUNT(*) FROM db_health_profile_snapshots`).Scan(&hpCnt)
 	_ = db.QueryRow(`SELECT COUNT(*) FROM db_table_size_snapshots`).Scan(&szCnt)
 	_ = db.QueryRow(`SELECT COUNT(*) FROM db_table_schema_snapshots`).Scan(&ddlCnt)
-	if hpCnt != 4 || szCnt != 8 || ddlCnt != 4 {
-		t.Fatalf("expected idempotent counts hp=4 sz=8 ddl=4 after 2 runs, got hp=%d sz=%d ddl=%d", hpCnt, szCnt, ddlCnt)
+	if hpCnt != 10 || szCnt != 10 || ddlCnt != 4 {
+		t.Fatalf("expected idempotent counts hp=10 sz=10 ddl=4 after 2 runs, got hp=%d sz=%d ddl=%d", hpCnt, szCnt, ddlCnt)
 	}
 
-	// Verify services read seeded data accurately (including 24h scoreDelta24h=-12 & 2-version diffs!).
+	// Verify services read seeded data accurately (including 24h scoreDelta24h=-12, positive growth/runway & 2-version diffs!).
 	diagRepo := mysql.NewDBDiagnosticsRepository(db)
 	diagSvc := service.NewDBDiagnosticsService(diagRepo, nil, nil, config.DBDiagnosticsConfig{}, nil).
 		WithTableWorkloadRepo(diagRepo).
@@ -864,13 +881,30 @@ func TestV1220_DemoSeedSQL_FreshAndRepeatIdempotency(t *testing.T) {
 	if hp.OverallScore == nil || *hp.OverallScore != 64 || hp.Grade != model.DBHealthGradeD || hp.ScoreDelta24h == nil || *hp.ScoreDelta24h != -12 {
 		t.Fatalf("unexpected seeded MySQL health profile: score=%v grade=%s delta=%v", hp.OverallScore, hp.Grade, hp.ScoreDelta24h)
 	}
-	// P2 #5: floor((2000000000 - 590000000) / 32500000) == 43 (never 42).
-	if hp.CapacityForecast.DaysUntilThreshold == nil || *hp.CapacityForecast.DaysUntilThreshold != 43 {
-		t.Fatalf("P2 #5: expected seeded MySQL runway 43 days, got %v", hp.CapacityForecast.DaysUntilThreshold)
+	if hp.CapacityForecast.EstimatedDailyGrowthBytes == nil || *hp.CapacityForecast.EstimatedDailyGrowthBytes <= 0 {
+		t.Fatalf("expected positive seeded MySQL daily growth, got %v", hp.CapacityForecast.EstimatedDailyGrowthBytes)
+	}
+	if hp.CapacityForecast.DaysUntilThreshold == nil || *hp.CapacityForecast.DaysUntilThreshold == 0 {
+		t.Fatalf("expected positive seeded MySQL runway days, got %v", hp.CapacityForecast.DaysUntilThreshold)
 	}
 	var seededRunway uint32
-	if err := db.QueryRow(`SELECT days_until_capacity_threshold FROM db_health_profile_snapshots WHERE resource_id = ? ORDER BY captured_at DESC LIMIT 1`, mysqlRes.ID).Scan(&seededRunway); err != nil || seededRunway != 43 {
-		t.Fatalf("P2 #5: expected persisted days_until_capacity_threshold=43, got %d (err=%v)", seededRunway, err)
+	if err := db.QueryRow(`SELECT days_until_capacity_threshold FROM db_health_profile_snapshots WHERE resource_id = ? ORDER BY captured_at DESC LIMIT 1`, mysqlRes.ID).Scan(&seededRunway); err != nil || seededRunway == 0 {
+		t.Fatalf("expected positive persisted days_until_capacity_threshold, got %d (err=%v)", seededRunway, err)
+	}
+	// Verify appending 100% live MySQL storage keeps OLS daily growth strictly positive (no cliff drop!).
+	series, err := diagRepo.ListTargetStorageSeries(ctx, mysqlRes.ID, 1, time.Now().UTC().Add(-30*24*time.Hour), 120)
+	if err != nil || len(series) != 5 {
+		t.Fatalf("expected 5 seeded MySQL target storage points, got len=%d err=%v", len(series), err)
+	}
+	seriesWithLive := append(series, model.DBHealthCapacityPoint{
+		CapturedAt: time.Now().UTC(),
+		TotalBytes: 65536 + 114688,
+		DataBytes:  65536,
+		IndexBytes: 114688,
+	})
+	liveForecast := service.ComputeLinearRegressionCapacityForecast(seriesWithLive, 100)
+	if liveForecast.EstimatedDailyGrowthBytes == nil || *liveForecast.EstimatedDailyGrowthBytes <= 0 {
+		t.Fatalf("appending 100%% live storage must not cliff-drop daily growth: %+v", liveForecast)
 	}
 
 	lc, err := diagSvc.GetTableLifecycle(ctx, &admin, mysqlRes.ID, model.DBTableLifecycleQuery{Database: "shop_demo", Table: "orders", Days: 30})
@@ -879,6 +913,9 @@ func TestV1220_DemoSeedSQL_FreshAndRepeatIdempotency(t *testing.T) {
 	}
 	if len(lc.SchemaVersions) != 2 || lc.SchemaVersions[0].AddedLines < 2 || len(lc.StorageSummary.Series) != 5 {
 		t.Fatalf("unexpected seeded MySQL lifecycle: vers=%d added=%d series=%d", len(lc.SchemaVersions), lc.SchemaVersions[0].AddedLines, len(lc.StorageSummary.Series))
+	}
+	if lc.StorageSummary.EstimatedDailyGrowthBytes == nil || *lc.StorageSummary.EstimatedDailyGrowthBytes <= 0 {
+		t.Fatalf("expected positive seeded MySQL table daily growth, got %v", lc.StorageSummary.EstimatedDailyGrowthBytes)
 	}
 
 	digestSvc := service.NewDBHealthDigestService(mysql.NewDBHealthDigestRepository(db), nil)

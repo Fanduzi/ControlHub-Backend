@@ -162,7 +162,7 @@ func TestBuildTableSchemaVersionsAndEvents_AdjacentDiffsAndChronology(t *testing
 	v1DDL := "CREATE TABLE `orders` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `status` varchar(32) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB"
 	v2DDL := "CREATE TABLE `orders` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `status` varchar(32) NOT NULL,\n  `discount_cents` bigint NOT NULL DEFAULT '0',\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB"
 
-	versions, events, truncated := buildTableSchemaVersionsAndEvents([]model.DBTableSchemaSnapshotRow{
+	versions, events, truncated := buildTableSchemaVersionsAndEvents(model.DBDiagEngineMySQL, []model.DBTableSchemaSnapshotRow{
 		{ID: 11, VersionNumber: 1, CapturedAt: t1, CanonicalDDLSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", CanonicalDDL: v1DDL},
 		{ID: 12, VersionNumber: 2, CapturedAt: t2, CanonicalDDLSHA256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", CanonicalDDL: v2DDL},
 	}, t1.Add(-time.Hour))
@@ -185,6 +185,38 @@ func TestBuildTableSchemaVersionsAndEvents_AdjacentDiffsAndChronology(t *testing
 	}
 }
 
+func TestBuildTableSchemaVersionsAndEvents_EngineAwareSummary(t *testing.T) {
+	t1 := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 12, 23, 8, 0, 0, 0, time.UTC)
+
+	pgRows := []model.DBTableSchemaSnapshotRow{
+		{ID: 21, VersionNumber: 1, CapturedAt: t1, CanonicalDDLSHA256: strings.Repeat("a", 64), CanonicalDDL: "CREATE TABLE \"public\".\"orders\" (\n  \"id\" bigint NOT NULL\n)"},
+		{ID: 22, VersionNumber: 2, CapturedAt: t2, CanonicalDDLSHA256: strings.Repeat("b", 64), CanonicalDDL: "CREATE TABLE \"public\".\"orders\" (\n  \"id\" bigint NOT NULL,\n  \"discount_cents\" bigint NOT NULL DEFAULT 0\n)"},
+	}
+	_, pgEvents, _ := buildTableSchemaVersionsAndEvents(model.DBDiagEnginePostgreSQL, pgRows, t1.Add(-time.Hour))
+	if len(pgEvents) != 2 {
+		t.Fatalf("expected 2 PG schema_change events, got %d", len(pgEvents))
+	}
+	const wantPGSummary = "Normalized DDL changed (volatile table options excluded)."
+	if pgEvents[1].Summary != wantPGSummary {
+		t.Fatalf("PostgreSQL changed-version summary = %q, want %q", pgEvents[1].Summary, wantPGSummary)
+	}
+	if strings.Contains(pgEvents[1].Summary, "AUTO_INCREMENT") {
+		t.Fatalf("PostgreSQL summary must not mention AUTO_INCREMENT: %q", pgEvents[1].Summary)
+	}
+
+	const wantMySQLSummary = "Normalized DDL changed (volatile AUTO_INCREMENT excluded)."
+	for _, eng := range []string{model.DBDiagEngineMySQL, model.DBDiagEngineTiDB} {
+		_, evs, _ := buildTableSchemaVersionsAndEvents(eng, pgRows, t1.Add(-time.Hour))
+		if len(evs) != 2 {
+			t.Fatalf("%s: expected 2 schema_change events, got %d", eng, len(evs))
+		}
+		if evs[1].Summary != wantMySQLSummary {
+			t.Fatalf("%s changed-version summary = %q, want %q", eng, evs[1].Summary, wantMySQLSummary)
+		}
+	}
+}
+
 func TestBuildTableSchemaVersionsAndEvents_V201WindowAnd512KiBPayloadCap(t *testing.T) {
 	// P1 #09: v201 against v200 with narrow time window (repo fetched v1..v201 -> 201 rows).
 	tBase := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -201,7 +233,7 @@ func TestBuildTableSchemaVersionsAndEvents_V201WindowAnd512KiBPayloadCap(t *test
 	}
 	// Narrow window covering ONLY v201.
 	since := rows[200].CapturedAt.Add(-time.Hour)
-	versions, events, truncated := buildTableSchemaVersionsAndEvents(rows, since)
+	versions, events, truncated := buildTableSchemaVersionsAndEvents(model.DBDiagEngineMySQL, rows, since)
 	if !truncated {
 		t.Fatal("201 versions must report bounded truncation")
 	}
@@ -231,7 +263,7 @@ func TestBuildTableSchemaVersionsAndEvents_V201WindowAnd512KiBPayloadCap(t *test
 			CanonicalDDL:       "CREATE TABLE `wide` (\n" + pad + "  PRIMARY KEY (`id`)\n)",
 		}
 	}
-	bigVers, _, bigTrunc := buildTableSchemaVersionsAndEvents(bigRows, tBase)
+	bigVers, _, bigTrunc := buildTableSchemaVersionsAndEvents(model.DBDiagEngineMySQL, bigRows, tBase)
 	if !bigTrunc {
 		t.Fatal("five ~220 KiB versions must trigger 512 KiB payload cap")
 	}
