@@ -228,7 +228,7 @@ func (s *DBDiagnosticsService) GetTableLifecycle(
 	storageSummary := buildTableStorageSummary(sizeRows)
 
 	// 3. Build bounded schema versions with adjacent unified line diffs (newest-first display order).
-	schemaVersions, schemaEvents, versionsTruncated := buildTableSchemaVersionsAndEvents(schemaRows, since)
+	schemaVersions, schemaEvents, versionsTruncated := buildTableSchemaVersionsAndEvents(engine, schemaRows, since)
 	if versionsTruncated && capReason == nil {
 		capReason = healthStrPtr(fmt.Sprintf(
 			"Showing the latest %d schema version(s) within the bounded lifecycle payload limit.",
@@ -482,6 +482,7 @@ func buildTableStorageSummary(rows []model.DBTableSizeSnapshotRow) model.DBTable
 }
 
 func buildTableSchemaVersionsAndEvents(
+	engine string,
 	rows []model.DBTableSchemaSnapshotRow,
 	since time.Time,
 ) ([]model.DBTableSchemaVersion, []model.DBTableLifecycleEvent, bool) {
@@ -533,7 +534,11 @@ func buildTableSchemaVersionsAndEvents(
 			summary := "Baseline canonical CREATE TABLE DDL captured (volatile options excluded)."
 			if ver.PreviousVersionNumber != nil {
 				title = fmt.Sprintf("Schema v%d (+%d / -%d lines)", row.VersionNumber, ver.AddedLines, ver.RemovedLines)
-				summary = "Normalized DDL changed (volatile AUTO_INCREMENT excluded)."
+				if strings.EqualFold(strings.TrimSpace(engine), model.DBDiagEnginePostgreSQL) {
+					summary = "Normalized DDL changed (volatile table options excluded)."
+				} else {
+					summary = "Normalized DDL changed (volatile AUTO_INCREMENT excluded)."
+				}
 			}
 			hrefCopy := schemaHref
 			events = append(events, model.DBTableLifecycleEvent{

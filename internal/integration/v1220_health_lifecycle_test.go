@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -29,6 +30,7 @@ import (
 	"github.com/fan/controlhub/internal/config"
 	"github.com/fan/controlhub/internal/dbdiag"
 	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/netprobe"
 	"github.com/fan/controlhub/internal/repository/mysql"
 	"github.com/fan/controlhub/internal/serverboot"
 	"github.com/fan/controlhub/internal/service"
@@ -815,10 +817,32 @@ func TestV1220_DemoSeedSQL_FreshAndRepeatIdempotency(t *testing.T) {
 		t.Fatalf("could not extract <<SQL heredoc from v1.22.0 section")
 	}
 	sqlBlock := section[sqlStart+len("<<SQL\n") : sqlEnd]
-	sqlBlock = strings.ReplaceAll(sqlBlock, "${RES_MYSQL_SHOP}", strconv.FormatUint(mysqlRes.ID, 10))
-	sqlBlock = strings.ReplaceAll(sqlBlock, "${RES_PG_ANALYTICS}", strconv.FormatUint(pgRes.ID, 10))
+	replacements := map[string]string{
+		"${RES_MYSQL_SHOP}":           strconv.FormatUint(mysqlRes.ID, 10),
+		"${RES_PG_ANALYTICS}":         strconv.FormatUint(pgRes.ID, 10),
+		"${MYSQL_ORDERS_DATA_BYTES}":  "16384",
+		"${MYSQL_ORDERS_INDEX_BYTES}": "49152",
+		"${MYSQL_ORDERS_FREE_BYTES}":  "0",
+		"${MYSQL_ORDERS_ROWS}":        "4",
+		"${MYSQL_TOTAL_DATA_BYTES}":   "65536",
+		"${MYSQL_TOTAL_INDEX_BYTES}":  "114688",
+		"${PG_ORDERS_DATA_BYTES}":     "34471936",
+		"${PG_ORDERS_INDEX_BYTES}":    "8364032",
+		"${PG_ORDERS_LIVE_ROWS}":      "120000",
+		"${PG_ORDERS_DEAD_ROWS}":      "110000",
+		"${PG_TOTAL_DATA_BYTES}":      "34471936",
+		"${PG_TOTAL_INDEX_BYTES}":     "8364032",
+	}
+	for k, v := range replacements {
+		sqlBlock = strings.ReplaceAll(sqlBlock, k, v)
+	}
 	// Mirror bash unquoted heredoc expansion of \` -> `
 	sqlBlock = strings.ReplaceAll(sqlBlock, "\\`", "`")
+
+	// P2 #3 static check: seed.sh must NOT contain silent oversized 158 MiB PG fallbacks.
+	if strings.Contains(seedText, "104857600") || strings.Contains(seedText, "58720256") {
+		t.Fatalf("P2 #3: %s must not contain hardcoded oversized PG byte fallbacks (104857600 / 58720256)", seedPath)
+	}
 
 	multiCfg, err := mysqldriver.ParseDSN(globalEnv.dsn)
 	if err != nil {
@@ -845,11 +869,11 @@ func TestV1220_DemoSeedSQL_FreshAndRepeatIdempotency(t *testing.T) {
 	_ = db.QueryRow(`SELECT COUNT(*) FROM db_health_profile_snapshots`).Scan(&hpCnt)
 	_ = db.QueryRow(`SELECT COUNT(*) FROM db_table_size_snapshots`).Scan(&szCnt)
 	_ = db.QueryRow(`SELECT COUNT(*) FROM db_table_schema_snapshots`).Scan(&ddlCnt)
-	if hpCnt != 4 || szCnt != 8 || ddlCnt != 4 {
-		t.Fatalf("expected idempotent counts hp=4 sz=8 ddl=4 after 2 runs, got hp=%d sz=%d ddl=%d", hpCnt, szCnt, ddlCnt)
+	if hpCnt != 10 || szCnt != 10 || ddlCnt != 4 {
+		t.Fatalf("expected idempotent counts hp=10 sz=10 ddl=4 after 2 runs, got hp=%d sz=%d ddl=%d", hpCnt, szCnt, ddlCnt)
 	}
 
-	// Verify services read seeded data accurately (including 24h scoreDelta24h=-12 & 2-version diffs!).
+	// Verify services read seeded data accurately (including 24h scoreDelta24h=-12, positive growth/runway & 2-version diffs!).
 	diagRepo := mysql.NewDBDiagnosticsRepository(db)
 	diagSvc := service.NewDBDiagnosticsService(diagRepo, nil, nil, config.DBDiagnosticsConfig{}, nil).
 		WithTableWorkloadRepo(diagRepo).
@@ -864,13 +888,67 @@ func TestV1220_DemoSeedSQL_FreshAndRepeatIdempotency(t *testing.T) {
 	if hp.OverallScore == nil || *hp.OverallScore != 64 || hp.Grade != model.DBHealthGradeD || hp.ScoreDelta24h == nil || *hp.ScoreDelta24h != -12 {
 		t.Fatalf("unexpected seeded MySQL health profile: score=%v grade=%s delta=%v", hp.OverallScore, hp.Grade, hp.ScoreDelta24h)
 	}
-	// P2 #5: floor((2000000000 - 590000000) / 32500000) == 43 (never 42).
-	if hp.CapacityForecast.DaysUntilThreshold == nil || *hp.CapacityForecast.DaysUntilThreshold != 43 {
-		t.Fatalf("P2 #5: expected seeded MySQL runway 43 days, got %v", hp.CapacityForecast.DaysUntilThreshold)
+	if hp.CapacityForecast.EstimatedDailyGrowthBytes == nil || *hp.CapacityForecast.EstimatedDailyGrowthBytes <= 0 {
+		t.Fatalf("expected positive seeded MySQL daily growth, got %v", hp.CapacityForecast.EstimatedDailyGrowthBytes)
 	}
+	if hp.CapacityForecast.DaysUntilThreshold == nil || *hp.CapacityForecast.DaysUntilThreshold == 0 {
+		t.Fatalf("expected positive seeded MySQL runway days, got %v", hp.CapacityForecast.DaysUntilThreshold)
+	}
+	// P2 #4: No finding in the seeded MySQL profile may report totalBytes > capacityForecast.totalStorageBytes!
+	assertNoFindingExceedsInstanceTotal(t, "seeded-mysql", &hp)
+	for _, f := range hp.Findings {
+		if f.ID == "missing_primary_key:shop_demo.audit_scratch" {
+			if _, hasTB := f.Metrics["totalBytes"]; hasTB {
+				t.Fatalf("P2 #4: unmeasured synthetic audit_scratch finding must not emit fabricated totalBytes: %+v", f.Metrics)
+			}
+		}
+	}
+
+	pgHP, err := diagSvc.GetHealthProfile(ctx, &admin, pgRes.ID, false)
+	if err != nil {
+		t.Fatalf("GetHealthProfile on seeded PG: %v", err)
+	}
+	if pgHP.CapacityForecast.EstimatedDailyGrowthBytes == nil || *pgHP.CapacityForecast.EstimatedDailyGrowthBytes <= 0 {
+		t.Fatalf("expected positive seeded PG daily growth, got %v", pgHP.CapacityForecast.EstimatedDailyGrowthBytes)
+	}
+	if pgHP.CapacityForecast.DaysUntilThreshold == nil || *pgHP.CapacityForecast.DaysUntilThreshold == 0 {
+		t.Fatalf("expected positive seeded PG runway days, got %v", pgHP.CapacityForecast.DaysUntilThreshold)
+	}
+	assertNoFindingExceedsInstanceTotal(t, "seeded-pg", &pgHP)
+
 	var seededRunway uint32
-	if err := db.QueryRow(`SELECT days_until_capacity_threshold FROM db_health_profile_snapshots WHERE resource_id = ? ORDER BY captured_at DESC LIMIT 1`, mysqlRes.ID).Scan(&seededRunway); err != nil || seededRunway != 43 {
-		t.Fatalf("P2 #5: expected persisted days_until_capacity_threshold=43, got %d (err=%v)", seededRunway, err)
+	if err := db.QueryRow(`SELECT days_until_capacity_threshold FROM db_health_profile_snapshots WHERE resource_id = ? ORDER BY captured_at DESC LIMIT 1`, mysqlRes.ID).Scan(&seededRunway); err != nil || seededRunway == 0 {
+		t.Fatalf("expected positive persisted days_until_capacity_threshold, got %d (err=%v)", seededRunway, err)
+	}
+	// Verify appending 100% live MySQL & PG storage keeps OLS daily growth strictly positive (no cliff drop!).
+	series, err := diagRepo.ListTargetStorageSeries(ctx, mysqlRes.ID, 1, time.Now().UTC().Add(-30*24*time.Hour), 120)
+	if err != nil || len(series) != 5 {
+		t.Fatalf("expected 5 seeded MySQL target storage points, got len=%d err=%v", len(series), err)
+	}
+	seriesWithLive := append(series, model.DBHealthCapacityPoint{
+		CapturedAt: time.Now().UTC(),
+		TotalBytes: 65536 + 114688,
+		DataBytes:  65536,
+		IndexBytes: 114688,
+	})
+	liveForecast := service.ComputeLinearRegressionCapacityForecast(seriesWithLive, 100)
+	if liveForecast.EstimatedDailyGrowthBytes == nil || *liveForecast.EstimatedDailyGrowthBytes <= 0 {
+		t.Fatalf("appending 100%% live storage must not cliff-drop daily growth: %+v", liveForecast)
+	}
+
+	pgSeries, err := diagRepo.ListTargetStorageSeries(ctx, pgRes.ID, 1, time.Now().UTC().Add(-30*24*time.Hour), 120)
+	if err != nil || len(pgSeries) != 5 {
+		t.Fatalf("expected 5 seeded PG target storage points, got len=%d err=%v", len(pgSeries), err)
+	}
+	pgSeriesWithLive := append(pgSeries, model.DBHealthCapacityPoint{
+		CapturedAt: time.Now().UTC(),
+		TotalBytes: 34471936 + 8364032,
+		DataBytes:  34471936,
+		IndexBytes: 8364032,
+	})
+	pgLiveForecast := service.ComputeLinearRegressionCapacityForecast(pgSeriesWithLive, 100)
+	if pgLiveForecast.EstimatedDailyGrowthBytes == nil || *pgLiveForecast.EstimatedDailyGrowthBytes <= 0 {
+		t.Fatalf("appending 100%% live PG storage must not cliff-drop daily growth: %+v", pgLiveForecast)
 	}
 
 	lc, err := diagSvc.GetTableLifecycle(ctx, &admin, mysqlRes.ID, model.DBTableLifecycleQuery{Database: "shop_demo", Table: "orders", Days: 30})
@@ -880,6 +958,17 @@ func TestV1220_DemoSeedSQL_FreshAndRepeatIdempotency(t *testing.T) {
 	if len(lc.SchemaVersions) != 2 || lc.SchemaVersions[0].AddedLines < 2 || len(lc.StorageSummary.Series) != 5 {
 		t.Fatalf("unexpected seeded MySQL lifecycle: vers=%d added=%d series=%d", len(lc.SchemaVersions), lc.SchemaVersions[0].AddedLines, len(lc.StorageSummary.Series))
 	}
+	if lc.StorageSummary.EstimatedDailyGrowthBytes == nil || *lc.StorageSummary.EstimatedDailyGrowthBytes <= 0 {
+		t.Fatalf("expected positive seeded MySQL table daily growth, got %v", lc.StorageSummary.EstimatedDailyGrowthBytes)
+	}
+
+	pgLC, err := diagSvc.GetTableLifecycle(ctx, &admin, pgRes.ID, model.DBTableLifecycleQuery{Database: "public", Table: "orders", Days: 30})
+	if err != nil {
+		t.Fatalf("GetTableLifecycle on seeded PG: %v", err)
+	}
+	if len(pgLC.SchemaVersions) != 2 || len(pgLC.StorageSummary.Series) != 5 || pgLC.StorageSummary.EstimatedDailyGrowthBytes == nil || *pgLC.StorageSummary.EstimatedDailyGrowthBytes <= 0 {
+		t.Fatalf("unexpected seeded PG lifecycle: vers=%d series=%d growth=%v", len(pgLC.SchemaVersions), len(pgLC.StorageSummary.Series), pgLC.StorageSummary.EstimatedDailyGrowthBytes)
+	}
 
 	digestSvc := service.NewDBHealthDigestService(mysql.NewDBHealthDigestRepository(db), nil)
 	dig, err := digestSvc.Preview(ctx, admin, 24)
@@ -888,6 +977,243 @@ func TestV1220_DemoSeedSQL_FreshAndRepeatIdempotency(t *testing.T) {
 	}
 	if dig.HealthProfileSummary.ScoredTargets != 2 || len(dig.TopScoreDrops) < 2 || len(dig.TopCapacityRisks) < 1 {
 		t.Fatalf("unexpected seeded digest profile sections: summary=%+v drops=%+v risks=%+v", dig.HealthProfileSummary, dig.TopScoreDrops, dig.TopCapacityRisks)
+	}
+
+	// P2 #2: Exercise the actual shipped deploy/demo/seed.sh verification helpers on:
+	//   (a) newly inserted fixture series (seeded=1),
+	//   (b) immediate repeat run (seeded=0),
+	//   (c) preserved flat history after 120 constant live sweeps displace the 5 seeded points (seeded=0 passes, seeded=1 fails),
+	//   (d) preserved declining history & invalid inconsistent payloads.
+	verifyHelpers := extractSeedSection(t, seedText, "# BEGIN v1.22.1 Health Lifecycle Verification Helpers", "# END v1.22.1 Health Lifecycle Verification Helpers")
+	runVerifyHelper := func(fnName, label, seededFlag string, payload []byte) (string, error) {
+		cmd := exec.Command("bash", "-euo", "pipefail", "-c", verifyHelpers+"\n"+fmt.Sprintf("%s %q %q", fnName, label, seededFlag))
+		cmd.Stdin = bytes.NewReader(payload)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	mysqlHPJSON, _ := json.Marshal(hp)
+	pgHPJSON, _ := json.Marshal(pgHP)
+	mysqlLCJSON, _ := json.Marshal(lc)
+	pgLCJSON, _ := json.Marshal(pgLC)
+
+	for _, tc := range []struct {
+		fn      string
+		label   string
+		seeded  string
+		payload []byte
+	}{
+		{"verify_health_profile_payload", "shop-demo-mysql", "1", mysqlHPJSON},
+		{"verify_health_profile_payload", "analytics-demo-pg16", "1", pgHPJSON},
+		{"verify_table_lifecycle_payload", "shop-demo-mysql(orders)", "1", mysqlLCJSON},
+		{"verify_table_lifecycle_payload", "analytics-demo-pg16(orders)", "1", pgLCJSON},
+		{"verify_health_profile_payload", "shop-demo-mysql-repeat", "0", mysqlHPJSON},
+		{"verify_health_profile_payload", "analytics-demo-pg16-repeat", "0", pgHPJSON},
+		{"verify_table_lifecycle_payload", "shop-demo-mysql-repeat", "0", mysqlLCJSON},
+		{"verify_table_lifecycle_payload", "analytics-demo-pg16-repeat", "0", pgLCJSON},
+	} {
+		if out, err := runVerifyHelper(tc.fn, tc.label, tc.seeded, tc.payload); err != nil {
+			t.Fatalf("P2 #2: %s(%s, seeded=%s) unexpectedly failed: %v\n%s", tc.fn, tc.label, tc.seeded, err, out)
+		}
+	}
+
+	// Simulate an idle demo 4 days after initial seed running 15-minute live sweeps:
+	// age the initial seeded rows back by 96h, then record 120 prior constant live target
+	// snapshots (displacing the 120-point lookback window) and 301 constant live table size
+	// snapshots (displacing the 300-point table window) chronologically after the seed.
+	if _, err := db.Exec(`UPDATE db_health_profile_snapshots SET captured_at = captured_at - INTERVAL 96 HOUR WHERE resource_id = ?`, mysqlRes.ID); err != nil {
+		t.Fatalf("age seeded health profile snapshots: %v", err)
+	}
+	if _, err := db.Exec(`UPDATE db_table_size_snapshots SET captured_at = captured_at - INTERVAL 96 HOUR WHERE resource_id = ?`, mysqlRes.ID); err != nil {
+		t.Fatalf("age seeded table size snapshots: %v", err)
+	}
+	const flatTargetBytes = uint64(65536 + 114688)
+	const flatOrdersData = uint64(16384)
+	const flatOrdersIdx = uint64(49152)
+	nowUTC := time.Now().UTC().Truncate(time.Second)
+	for i := 120; i >= 1; i-- {
+		ts := nowUTC.Add(-time.Duration(i) * 15 * time.Minute)
+		tb := flatTargetBytes
+		if _, err := diagRepo.RecordHealthProfileSnapshot(ctx, mysqlRes.ID, 1, model.DBHealthProfileSnapshotRow{
+			ResourceID:        mysqlRes.ID,
+			TargetGeneration:  1,
+			Engine:            model.DBDiagEngineMySQL,
+			CapturedAt:        ts,
+			CapabilityStatus:  model.DBHealthCapAvailable,
+			OverallScore:      hp.OverallScore,
+			Grade:             hp.Grade,
+			PolicyScopeKey:    model.DBHealthPolicyScopeDefault,
+			PolicyVersion:     1,
+			TotalStorageBytes: &tb,
+			Profile: model.DBHealthProfileStoredPayload{
+				Dimensions:       hp.Dimensions,
+				Checks:           hp.Checks,
+				Findings:         []model.DBHealthFinding{},
+				CapacityForecast: hp.CapacityForecast,
+				WorkloadProfile:  hp.WorkloadProfile,
+			},
+		}); err != nil {
+			t.Fatalf("seed constant live target snapshot %d: %v", i, err)
+		}
+	}
+	flatSeries, err := diagRepo.ListTargetStorageSeries(ctx, mysqlRes.ID, 1, nowUTC.Add(-30*24*time.Hour), 120)
+	if err != nil || len(flatSeries) != 120 {
+		t.Fatalf("expected 120 constant live target storage points, got len=%d err=%v", len(flatSeries), err)
+	}
+	flatSeries = append(flatSeries, model.DBHealthCapacityPoint{
+		CapturedAt: nowUTC,
+		TotalBytes: flatTargetBytes,
+		DataBytes:  65536,
+		IndexBytes: 114688,
+	})
+	flatForecast := service.ComputeLinearRegressionCapacityForecast(flatSeries, 100)
+	if flatForecast.EstimatedDailyGrowthBytes == nil || *flatForecast.EstimatedDailyGrowthBytes != 0 || flatForecast.DaysUntilThreshold != nil {
+		t.Fatalf("expected 0 growth and nil runway on 121 constant live sweeps, got %+v", flatForecast)
+	}
+	tbNow := flatTargetBytes
+	if _, err := diagRepo.RecordHealthProfileSnapshot(ctx, mysqlRes.ID, 1, model.DBHealthProfileSnapshotRow{
+		ResourceID:                 mysqlRes.ID,
+		TargetGeneration:           1,
+		Engine:                     model.DBDiagEngineMySQL,
+		CapturedAt:                 nowUTC,
+		CapabilityStatus:           model.DBHealthCapAvailable,
+		OverallScore:               hp.OverallScore,
+		Grade:                      hp.Grade,
+		PolicyScopeKey:             model.DBHealthPolicyScopeDefault,
+		PolicyVersion:              1,
+		TotalStorageBytes:          &tbNow,
+		EstimatedDailyGrowthBytes:  flatForecast.EstimatedDailyGrowthBytes,
+		DaysUntilCapacityThreshold: flatForecast.DaysUntilThreshold,
+		Profile: model.DBHealthProfileStoredPayload{
+			Dimensions:       hp.Dimensions,
+			Checks:           hp.Checks,
+			Findings:         []model.DBHealthFinding{},
+			CapacityForecast: flatForecast,
+			WorkloadProfile:  hp.WorkloadProfile,
+		},
+	}); err != nil {
+		t.Fatalf("persist latest flat health profile: %v", err)
+	}
+	for i := 300; i >= 0; i-- {
+		ts := nowUTC.Add(-time.Duration(i) * 15 * time.Minute)
+		if _, err := diagRepo.RecordTableSizeSnapshotBatch(ctx, mysqlRes.ID, 1, model.DBDiagEngineMySQL, ts, []dbdiag.RawTableSizeSample{
+			{DatabaseName: "shop_demo", TableName: "orders", DataBytes: flatOrdersData, IndexBytes: flatOrdersIdx, EstimatedRows: 4},
+		}); err != nil {
+			t.Fatalf("seed constant live table size %d: %v", i, err)
+		}
+	}
+
+	// Re-run seed SQL idempotently over the displaced flat history — rows must be preserved cleanly.
+	if _, err := multiDB.ExecContext(ctx, sqlBlock); err != nil {
+		t.Fatalf("repeat seed SQL over flat live history failed: %v", err)
+	}
+	flatHPResp, err := diagSvc.GetHealthProfile(ctx, &admin, mysqlRes.ID, false)
+	if err != nil {
+		t.Fatalf("GetHealthProfile on displaced flat history: %v", err)
+	}
+	if flatHPResp.CapacityForecast.EstimatedDailyGrowthBytes == nil || *flatHPResp.CapacityForecast.EstimatedDailyGrowthBytes != 0 || flatHPResp.CapacityForecast.DaysUntilThreshold != nil {
+		t.Fatalf("expected flat health profile growth=0 runway=nil, got %+v", flatHPResp.CapacityForecast)
+	}
+	flatLCResp, err := diagSvc.GetTableLifecycle(ctx, &admin, mysqlRes.ID, model.DBTableLifecycleQuery{Database: "shop_demo", Table: "orders", Days: 30})
+	if err != nil {
+		t.Fatalf("GetTableLifecycle on displaced flat history: %v", err)
+	}
+	if flatLCResp.StorageSummary.EstimatedDailyGrowthBytes == nil || *flatLCResp.StorageSummary.EstimatedDailyGrowthBytes != 0 {
+		t.Fatalf("expected flat table lifecycle growth=0, got %+v", flatLCResp.StorageSummary)
+	}
+
+	flatHPJSON, _ := json.Marshal(flatHPResp)
+	flatLCJSON, _ := json.Marshal(flatLCResp)
+	if out, err := runVerifyHelper("verify_health_profile_payload", "flat-mysql", "0", flatHPJSON); err != nil {
+		t.Fatalf("P2 #2: repeat-run verify_health_profile_payload must accept valid flat history: %v\n%s", err, out)
+	}
+	if _, err := runVerifyHelper("verify_health_profile_payload", "flat-mysql", "1", flatHPJSON); err == nil {
+		t.Fatal("P2 #2: fresh-run verify_health_profile_payload must reject flat (zero-growth) history")
+	}
+	if out, err := runVerifyHelper("verify_table_lifecycle_payload", "flat-mysql-orders", "0", flatLCJSON); err != nil {
+		t.Fatalf("P2 #2: repeat-run verify_table_lifecycle_payload must accept valid flat history: %v\n%s", err, out)
+	}
+	if _, err := runVerifyHelper("verify_table_lifecycle_payload", "flat-mysql-orders", "1", flatLCJSON); err == nil {
+		t.Fatal("P2 #2: fresh-run verify_table_lifecycle_payload must reject flat (zero-growth) table history")
+	}
+
+	// Verify repeat-run helper accepts valid negative growth with nil runway, and rejects inconsistent non-null runway when growth <= 0.
+	decliningHP := flatHPResp
+	negGrowth := int64(-2980071)
+	decliningHP.CapacityForecast.EstimatedDailyGrowthBytes = &negGrowth
+	decliningHP.CapacityForecast.DaysUntilThreshold = nil
+	decliningJSON, _ := json.Marshal(&decliningHP)
+	if out, err := runVerifyHelper("verify_health_profile_payload", "declining-pg", "0", decliningJSON); err != nil {
+		t.Fatalf("P2 #2: repeat-run verify_health_profile_payload must accept declining growth with null runway: %v\n%s", err, out)
+	}
+	badRunway := uint32(42)
+	inconsistentHP := flatHPResp
+	inconsistentHP.CapacityForecast.DaysUntilThreshold = &badRunway
+	inconsistentJSON, _ := json.Marshal(&inconsistentHP)
+	if _, err := runVerifyHelper("verify_health_profile_payload", "bad-flat", "0", inconsistentJSON); err == nil {
+		t.Fatal("P2 #2: repeat-run verify_health_profile_payload must reject non-null daysUntilThreshold when growth <= 0")
+	}
+	oversizedHP := hp
+	oversizedHP.Findings = []model.DBHealthFinding{
+		{ID: "oversized:test", Code: model.DBHealthFindingMissingPrimaryKey, Metrics: map[string]any{"totalBytes": uint64(134217728)}},
+	}
+	oversizedJSON, _ := json.Marshal(&oversizedHP)
+	if _, err := runVerifyHelper("verify_health_profile_payload", "oversized-finding", "1", oversizedJSON); err == nil {
+		t.Fatal("P2 #4: verify_health_profile_payload must reject finding totalBytes > capacityForecast.totalStorageBytes")
+	}
+
+	// P2 #3: Exercise the actual shipped deploy/demo/seed.sh live storage measurement helpers
+	// across retry-then-succeed, persistent failure, zero/invalid bytes, and conservative target fallback!
+	measureHelpers := extractSeedSection(t, seedText, "# BEGIN v1.22.1 Live Storage Measurement Helpers", "# END v1.22.1 Live Storage Measurement Helpers")
+	runMeasureBash := func(script string) (string, error) {
+		prelude := "warn() { printf '[warn] %s\\n' \"$*\" >&2; }\nexport DEMO_MEASURE_RETRIES=3 DEMO_MEASURE_RETRY_SLEEP=0\n"
+		cmd := exec.Command("bash", "-euo", "pipefail", "-c", prelude+measureHelpers+"\n"+script)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	// (a) Retry recovers from 2 transient failures (non-zero exit + zero bytes) and returns parsed ints on attempt 3.
+	stateFile := filepath.Join(t.TempDir(), "attempt_cnt")
+	out, err := runMeasureBash(fmt.Sprintf(`
+flaky() {
+  local c=0
+  if [ -f %q ]; then c="$(cat %q)"; fi
+  c=$((c + 1))
+  printf '%%s' "$c" > %q
+  if [ "$c" -eq 1 ]; then return 1; fi
+  if [ "$c" -eq 2 ]; then printf '0\t0\t0\t0\n'; return 0; fi
+  printf '34471936 8364032 120000 110000\r\n'
+}
+measure_table_storage_with_retry "analytics-demo-pg16" "public.orders" flaky
+`, stateFile, stateFile, stateFile))
+	if err != nil || strings.TrimSpace(out) != "34471936 8364032 120000 110000" {
+		t.Fatalf("P2 #3: transient retry must succeed on attempt 3 with exact parsed values, got out=%q err=%v", out, err)
+	}
+
+	// (b) Persistent command failure fails loudly naming the affected target (never falls back to 104857600).
+	for _, target := range []string{"shop-demo-mysql", "analytics-demo-pg16"} {
+		out, err = runMeasureBash(fmt.Sprintf(`fail_cmd() { return 1; }; measure_table_storage_with_retry %q "orders" fail_cmd`, target))
+		if err == nil || !strings.Contains(out, target) {
+			t.Fatalf("P2 #3: persistent command failure must exit non-zero naming %q, got out=%q err=%v", target, out, err)
+		}
+		out, err = runMeasureBash(fmt.Sprintf(`zero_cmd() { printf '0\t0\t0\t0\n'; }; measure_table_storage_with_retry %q "orders" zero_cmd`, target))
+		if err == nil || !strings.Contains(out, target) {
+			t.Fatalf("P2 #3: persistent zero bytes must exit non-zero naming %q, got out=%q err=%v", target, out, err)
+		}
+		out, err = runMeasureBash(fmt.Sprintf(`bad_cmd() { printf 'ERROR 1142 denied\n'; }; measure_table_storage_with_retry %q "orders" bad_cmd`, target))
+		if err == nil || !strings.Contains(out, target) {
+			t.Fatalf("P2 #3: invalid output must exit non-zero naming %q, got out=%q err=%v", target, out, err)
+		}
+	}
+
+	// (c) Target aggregate query fails while table measurement succeeded -> uses verified positive table bytes as conservative lower bound!
+	out, err = runMeasureBash(`fail_tot() { return 1; }; res="$(measure_target_storage_with_retry "analytics-demo-pg16" "34471936" "8364032" fail_tot 2>/dev/null)"; printf '%s' "$res"`)
+	if err != nil || strings.TrimSpace(out) != "34471936 8364032" {
+		t.Fatalf("P2 #3: target total failure must fall back conservatively to verified table bytes, got out=%q err=%v", out, err)
+	}
+	out, err = runMeasureBash(`small_tot() { printf '0 0\n'; }; res="$(measure_target_storage_with_retry "shop-demo-mysql" "16384" "49152" small_tot 2>/dev/null)"; printf '%s' "$res"`)
+	if err != nil || strings.TrimSpace(out) != "16384 49152" {
+		t.Fatalf("P2 #3: target total below table bytes must fall back conservatively to verified table bytes, got out=%q err=%v", out, err)
 	}
 }
 
@@ -1341,5 +1667,561 @@ func TestV1220_AstraRegressions_CapacityAutoIncAmbiguityHistoryAndGovernance(t *
 		kindCounts[model.DBLifecycleEventMaintenanceExecution] != 1 ||
 		kindCounts[model.DBLifecycleEventDisclosurePolicy] != 1 {
 		t.Fatalf("P1 #06: expected exactly 1 positive event per kind (zero negatives), got %+v (events=%s)", kindCounts, string(rawGovJSON))
+	}
+}
+
+func extractSeedSection(t *testing.T, seedText, beginMarker, endMarker string) string {
+	t.Helper()
+	bi := strings.Index(seedText, beginMarker)
+	ei := strings.Index(seedText, endMarker)
+	if bi < 0 || ei <= bi {
+		t.Fatalf("could not locate seed.sh markers %q .. %q", beginMarker, endMarker)
+	}
+	return seedText[bi : ei+len(endMarker)]
+}
+
+func assertNoFindingExceedsInstanceTotal(t *testing.T, label string, hp *model.DBHealthProfileResponse) {
+	t.Helper()
+	if hp == nil || hp.CapacityForecast.TotalStorageBytes == nil || *hp.CapacityForecast.TotalStorageBytes == 0 {
+		t.Fatalf("%s: expected non-zero capacityForecast.totalStorageBytes, got %+v", label, hp)
+	}
+	instTotal := *hp.CapacityForecast.TotalStorageBytes
+	for _, f := range hp.Findings {
+		raw, ok := f.Metrics["totalBytes"]
+		if !ok || raw == nil {
+			continue
+		}
+		var tb uint64
+		switch v := raw.(type) {
+		case float64:
+			if v < 0 {
+				t.Fatalf("%s: finding %s reported negative totalBytes=%v", label, f.ID, v)
+			}
+			tb = uint64(v)
+		case uint64:
+			tb = v
+		case int64:
+			if v < 0 {
+				t.Fatalf("%s: finding %s reported negative totalBytes=%v", label, f.ID, v)
+			}
+			tb = uint64(v)
+		case int:
+			if v < 0 {
+				t.Fatalf("%s: finding %s reported negative totalBytes=%v", label, f.ID, v)
+			}
+			tb = uint64(v)
+		default:
+			t.Fatalf("%s: finding %s unexpected totalBytes type %T (%v)", label, f.ID, raw, raw)
+		}
+		if tb > instTotal {
+			t.Fatalf("%s: finding %s totalBytes (%d) exceeds capacityForecast.totalStorageBytes (%d)", label, f.ID, tb, instTotal)
+		}
+	}
+}
+
+// TestV1220_ShippedChDiagRO_LeastPrivilege_AnchorMatchAndPositiveLiveSweep verifies P1 #1
+// end-to-end against real Docker MySQL 8.0 and PostgreSQL 16 using the exact shipped
+// least-privilege ch_diag_ro grants from deploy/demo/seed.sh:
+//   - Row SELECT on shop_demo.orders, shop_demo_staging.orders, and public.orders is strictly denied.
+//   - CollectHealthProfile measures exact non-zero total & orders bytes matching the ch_diag_ro seed anchor.
+//   - Appending a real live sweep point after running the extracted seed.sh SQL produces strictly
+//     positive daily growth and runway on both MySQL and PostgreSQL without cliff-dropping to zero.
+func TestV1220_ShippedChDiagRO_LeastPrivilege_AnchorMatchAndPositiveLiveSweep(t *testing.T) {
+	ctx := context.Background()
+	db := setupIsolatedV160DB(t, "ch_v1221_ch_diag_ro_it")
+
+	seedPath := filepath.Join("..", "..", "deploy", "demo", "seed.sh")
+	seedRaw, err := os.ReadFile(seedPath)
+	if err != nil {
+		t.Fatalf("read seed.sh: %v", err)
+	}
+	seedText := string(seedRaw)
+
+	// Static guard ensuring deploy/demo/seed.sh ships both SHOW VIEW grants and measures via ch_diag_ro.
+	for _, needle := range []string{
+		"GRANT SHOW VIEW ON shop_demo.* TO 'ch_diag_ro'@'%'",
+		"GRANT SHOW VIEW ON shop_demo_staging.* TO 'ch_diag_ro'@'%'",
+		"-uch_diag_ro",
+		"-U ch_diag_ro",
+	} {
+		if !strings.Contains(seedText, needle) {
+			t.Fatalf("P1 #1: expected %q in %s", needle, seedPath)
+		}
+	}
+
+	// 1. Provision exact shipped demo MySQL schemas (shop_demo + shop_demo_staging) and exact ch_diag_ro grants.
+	dsnCfg, err := mysqldriver.ParseDSN(globalEnv.dsn)
+	if err != nil {
+		t.Fatalf("parse global dsn: %v", err)
+	}
+	adminCfg := *dsnCfg
+	adminCfg.DBName = ""
+	adminCfg.MultiStatements = true
+	adminDB, err := sql.Open("mysql", adminCfg.FormatDSN())
+	if err != nil {
+		t.Fatalf("open admin mysql: %v", err)
+	}
+	defer adminDB.Close()
+
+	const roUser = "ch_diag_ro_v1221_shipped"
+	const roPass = "ch_diag_ro_v1221_pass"
+	mustExec(t, adminDB, `
+		DROP DATABASE IF EXISTS shop_demo;
+		DROP DATABASE IF EXISTS shop_demo_staging;
+		CREATE DATABASE shop_demo CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+		CREATE DATABASE shop_demo_staging CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+	`)
+	t.Cleanup(func() {
+		_, _ = adminDB.Exec("DROP DATABASE IF EXISTS shop_demo")
+		_, _ = adminDB.Exec("DROP DATABASE IF EXISTS shop_demo_staging")
+		_, _ = adminDB.Exec(fmt.Sprintf("DROP USER IF EXISTS '%s'@'%%'", roUser))
+	})
+
+	mustExec(t, adminDB, fmt.Sprintf(`
+		DROP USER IF EXISTS '%s'@'%%';
+		CREATE USER '%s'@'%%' IDENTIFIED BY '%s';
+		GRANT PROCESS, REPLICATION CLIENT ON *.* TO '%s'@'%%';
+		GRANT SELECT ON performance_schema.* TO '%s'@'%%';
+		GRANT SHOW VIEW ON shop_demo.* TO '%s'@'%%';
+		GRANT SHOW VIEW ON shop_demo_staging.* TO '%s'@'%%';
+		FLUSH PRIVILEGES;
+
+		USE shop_demo;
+		CREATE TABLE customers (
+			id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+			customer_code VARCHAR(32) NOT NULL UNIQUE,
+			full_name VARCHAR(120) NOT NULL,
+			email VARCHAR(191) NOT NULL,
+			phone VARCHAR(32) NOT NULL,
+			id_card_no VARCHAR(32) NOT NULL DEFAULT '',
+			ext_contact_1 VARCHAR(64) NOT NULL DEFAULT '',
+			tier ENUM('free','pro','enterprise') NOT NULL DEFAULT 'free',
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		) ENGINE=InnoDB;
+		CREATE TABLE orders (
+			id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+			order_no VARCHAR(32) NOT NULL UNIQUE,
+			customer_id BIGINT UNSIGNED NOT NULL,
+			status ENUM('pending','paid','shipped','refunded') NOT NULL DEFAULT 'pending',
+			total_cents BIGINT NOT NULL,
+			discount_cents BIGINT NOT NULL DEFAULT 0,
+			currency CHAR(3) NOT NULL DEFAULT 'USD',
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			KEY idx_orders_customer (customer_id),
+			KEY idx_orders_status_created (status, created_at),
+			CONSTRAINT fk_orders_customer FOREIGN KEY (customer_id) REFERENCES customers(id)
+		) ENGINE=InnoDB;
+		INSERT INTO customers (id, customer_code, full_name, email, phone, id_card_no, ext_contact_1, tier) VALUES
+			(1, 'CUST-1001', 'Alice Chen', 'alice.chen@acme.test', '+1-415-555-0101', '310101199001011234', '13800138001', 'enterprise'),
+			(2, 'CUST-1002', 'Bob Martinez', 'bob.martinez@acme.test', '+1-415-555-0102', '310101198805125678', '13800138002', 'pro'),
+			(3, 'CUST-1003', 'Carol Sato', 'carol.sato@acme.test', '+1-415-555-0103', '310101199311229012', '13800138003', 'free');
+		INSERT INTO orders (id, order_no, customer_id, status, total_cents, discount_cents, currency) VALUES
+			(101, 'ORD-2026-0001', 1, 'paid', 14900, 1500, 'USD'),
+			(102, 'ORD-2026-0002', 2, 'shipped', 8900, 0, 'USD'),
+			(103, 'ORD-2026-0003', 1, 'pending', 25900, 2000, 'USD'),
+			(104, 'ORD-2026-0004', 3, 'refunded', 4200, 500, 'USD');
+
+		USE shop_demo_staging;
+		CREATE TABLE customers (
+			id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+			customer_code VARCHAR(32) NOT NULL UNIQUE,
+			full_name VARCHAR(120) NOT NULL,
+			email VARCHAR(191) NOT NULL,
+			phone VARCHAR(32) NOT NULL,
+			tier ENUM('free','pro','enterprise') NOT NULL DEFAULT 'free',
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		) ENGINE=InnoDB;
+		CREATE TABLE orders (
+			id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+			order_no VARCHAR(32) NOT NULL UNIQUE,
+			customer_id BIGINT UNSIGNED NOT NULL,
+			status ENUM('pending','paid','shipped','refunded') NOT NULL DEFAULT 'pending',
+			total_cents BIGINT NOT NULL,
+			legacy_coupon_code VARCHAR(32) NULL,
+			currency CHAR(3) NOT NULL DEFAULT 'USD',
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			KEY idx_orders_customer (customer_id),
+			CONSTRAINT fk_stg_orders_customer FOREIGN KEY (customer_id) REFERENCES customers(id)
+		) ENGINE=InnoDB;
+		INSERT INTO customers (id, customer_code, full_name, email, phone, tier) VALUES
+			(1, 'CUST-1001', 'Alice Chen', 'alice.chen@staging.test', '+1-415-555-0199', 'enterprise');
+		INSERT INTO orders (id, order_no, customer_id, status, total_cents, legacy_coupon_code, currency) VALUES
+			(101, 'ORD-STG-0001', 1, 'paid', 14900, 'LEGACY10', 'USD');
+
+		ANALYZE TABLE shop_demo.customers, shop_demo.orders, shop_demo_staging.customers, shop_demo_staging.orders;
+	`, roUser, roUser, roPass, roUser, roUser, roUser, roUser))
+
+	dsnHost, dsnPortStr, err := net.SplitHostPort(dsnCfg.Addr)
+	if err != nil {
+		t.Fatalf("split mysql addr: %v", err)
+	}
+	dsnPort, _ := strconv.Atoi(dsnPortStr)
+	roCfg := *dsnCfg
+	roCfg.User = roUser
+	roCfg.Passwd = roPass
+	roCfg.DBName = "performance_schema"
+	roCfg.MultiStatements = false
+	mysqlRODSN := roCfg.FormatDSN()
+
+	roMySQLDB, err := sql.Open("mysql", mysqlRODSN)
+	if err != nil {
+		t.Fatalf("open mysql ch_diag_ro: %v", err)
+	}
+	defer roMySQLDB.Close()
+
+	// Least-privilege check: row SELECT on shop_demo.orders and shop_demo_staging.orders MUST be strictly denied!
+	for _, tbl := range []string{"shop_demo.orders", "shop_demo_staging.orders"} {
+		var dummy int
+		selErr := roMySQLDB.QueryRowContext(ctx, "SELECT id FROM "+tbl+" LIMIT 1").Scan(&dummy)
+		if selErr == nil {
+			t.Fatalf("P1 #1 least-privilege violation: ch_diag_ro must NOT be able to SELECT rows from %s", tbl)
+		}
+		if !strings.Contains(strings.ToLower(selErr.Error()), "select command denied") {
+			t.Fatalf("expected MySQL SELECT command denied on %s, got: %v", tbl, selErr)
+		}
+	}
+
+	// Run the exact deploy/demo/seed.sh anchor measurement queries via ch_diag_ro.
+	var mysqlOrdData, mysqlOrdIdx, mysqlOrdFree, mysqlOrdRows uint64
+	if err := roMySQLDB.QueryRowContext(ctx, `
+		SELECT COALESCE(DATA_LENGTH,0), COALESCE(INDEX_LENGTH,0), COALESCE(DATA_FREE,0), COALESCE(TABLE_ROWS,0)
+		FROM information_schema.TABLES
+		WHERE TABLE_TYPE='BASE TABLE' AND TABLE_SCHEMA='shop_demo' AND TABLE_NAME='orders'
+		LIMIT 1
+	`).Scan(&mysqlOrdData, &mysqlOrdIdx, &mysqlOrdFree, &mysqlOrdRows); err != nil {
+		t.Fatalf("ch_diag_ro orders anchor query failed: %v", err)
+	}
+	var mysqlTotData, mysqlTotIdx uint64
+	if err := roMySQLDB.QueryRowContext(ctx, `
+		SELECT CAST(COALESCE(SUM(COALESCE(DATA_LENGTH,0)),0) AS UNSIGNED),
+		       CAST(COALESCE(SUM(COALESCE(INDEX_LENGTH,0)),0) AS UNSIGNED)
+		FROM information_schema.TABLES
+		WHERE TABLE_TYPE='BASE TABLE'
+		  AND TABLE_SCHEMA NOT IN ('mysql','information_schema','performance_schema','sys','metrics_schema')
+	`).Scan(&mysqlTotData, &mysqlTotIdx); err != nil {
+		t.Fatalf("ch_diag_ro total anchor query failed: %v", err)
+	}
+	if mysqlOrdData+mysqlOrdIdx < 1024 || mysqlTotData+mysqlTotIdx < mysqlOrdData+mysqlOrdIdx {
+		t.Fatalf("invalid MySQL ch_diag_ro anchor bytes: orders=%d+%d total=%d+%d", mysqlOrdData, mysqlOrdIdx, mysqlTotData, mysqlTotIdx)
+	}
+
+	// Verify MySQLCollector.CollectHealthProfile using the exact shipped ch_diag_ro grants matches the anchor!
+	dsnPolicy := dbdiag.DSNPolicy{
+		IsProduction: false,
+		SSRF: netprobe.SSRFPolicy{
+			AllowPrivate:          true,
+			AllowLoopbackForTests: true,
+		},
+	}
+	mysqlRaw, err := dbdiag.NewMySQLCollector().CollectHealthProfile(ctx, mysqlRODSN, dsnPolicy, dbdiag.TargetPin{Host: dsnHost, Port: dsnPort})
+	if err != nil {
+		t.Fatalf("MySQLCollector.CollectHealthProfile as ch_diag_ro failed: %v", err)
+	}
+	if mysqlRaw.TotalUserStorage == nil ||
+		mysqlRaw.TotalUserStorage.DataBytes != mysqlTotData ||
+		mysqlRaw.TotalUserStorage.IndexBytes != mysqlTotIdx ||
+		mysqlRaw.TotalUserStorage.TotalBytes != mysqlTotData+mysqlTotIdx {
+		t.Fatalf("P1 #1: CollectHealthProfile TotalUserStorage (%+v) != ch_diag_ro anchor (%d + %d)", mysqlRaw.TotalUserStorage, mysqlTotData, mysqlTotIdx)
+	}
+	foundMySQLOrders := false
+	for _, ts := range mysqlRaw.TableSizes {
+		if ts.DatabaseName == "shop_demo" && ts.TableName == "orders" {
+			foundMySQLOrders = true
+			if ts.DataBytes != mysqlOrdData || ts.IndexBytes != mysqlOrdIdx {
+				t.Fatalf("P1 #1: CollectHealthProfile shop_demo.orders (%d+%d) != ch_diag_ro anchor (%d+%d)", ts.DataBytes, ts.IndexBytes, mysqlOrdData, mysqlOrdIdx)
+			}
+		}
+	}
+	if !foundMySQLOrders {
+		t.Fatalf("P1 #1: CollectHealthProfile as ch_diag_ro missed shop_demo.orders: %+v", mysqlRaw.TableSizes)
+	}
+	foundMySQLDDL := false
+	for _, sc := range mysqlRaw.SchemaCaptures {
+		if sc.DatabaseName == "shop_demo" && sc.TableName == "orders" && strings.Contains(sc.RawDDL, "CREATE TABLE") {
+			foundMySQLDDL = true
+		}
+	}
+	if !foundMySQLDDL {
+		t.Fatalf("P1 #1: SHOW VIEW grant should allow SHOW CREATE TABLE capture for shop_demo.orders, got %+v", mysqlRaw.SchemaCaptures)
+	}
+
+	// 2. Boot real PostgreSQL 16 Testcontainer with exact shipped ch_diag_ro grants (NO row SELECT on public.orders!).
+	pgStartCtx, pgStartCancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer pgStartCancel()
+	pgContainer, err := pgc.Run(pgStartCtx, "postgres:16-alpine",
+		pgc.WithDatabase("analytics_demo"),
+		pgc.WithUsername("postgres"),
+		pgc.WithPassword("pg_v1221_super"),
+		testcontainers.WithWaitStrategy(
+			wait.ForLog("database system is ready to accept connections").
+				WithOccurrence(2).WithStartupTimeout(90*time.Second),
+		),
+	)
+	if err != nil {
+		t.Fatalf("start postgres:16-alpine: %v", err)
+	}
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer stopCancel()
+		_ = pgContainer.Terminate(stopCtx)
+	})
+	pgHost, err := pgContainer.Host(pgStartCtx)
+	if err != nil {
+		t.Fatalf("pg host: %v", err)
+	}
+	pgMappedPort, err := pgContainer.MappedPort(pgStartCtx, "5432/tcp")
+	if err != nil {
+		t.Fatalf("pg port: %v", err)
+	}
+	pgPort, _ := strconv.Atoi(pgMappedPort.Port())
+	pgAdminDSN := fmt.Sprintf("postgres://postgres:pg_v1221_super@%s:%d/analytics_demo?sslmode=disable", pgHost, pgPort)
+	pgAdminConn, err := pgx.Connect(ctx, pgAdminDSN)
+	if err != nil {
+		t.Fatalf("connect pg admin: %v", err)
+	}
+	defer func() { _ = pgAdminConn.Close(context.Background()) }()
+
+	for _, stmt := range []string{
+		`CREATE ROLE ch_diag_ro LOGIN PASSWORD 'ch_diag_ro_v1221' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`,
+		`GRANT CONNECT ON DATABASE analytics_demo TO ch_diag_ro`,
+		`GRANT USAGE ON SCHEMA public TO ch_diag_ro`,
+		`GRANT pg_monitor TO ch_diag_ro`,
+		`CREATE TABLE public.orders (
+			id BIGSERIAL PRIMARY KEY,
+			order_no TEXT NOT NULL,
+			region TEXT NOT NULL,
+			status TEXT NOT NULL,
+			amount_cents BIGINT NOT NULL,
+			promo_code TEXT NOT NULL DEFAULT '',
+			created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+		)`,
+		`ALTER TABLE public.orders SET (autovacuum_enabled = false)`,
+		`CREATE INDEX idx_orders_region_status ON public.orders (region, status)`,
+		`CREATE INDEX idx_orders_unused_promo ON public.orders (promo_code)`,
+		`INSERT INTO public.orders (order_no, region, status, amount_cents, promo_code)
+		 SELECT 'PG-ORD-' || g::text, (ARRAY['us-east','eu-west','ap-sg'])[1 + (g % 3)], 'paid', 1000 + g, 'PROMO-' || (g % 25)
+		 FROM generate_series(1, 20000) AS g`,
+		`UPDATE public.orders SET status = 'settled', amount_cents = amount_cents + 100 WHERE id <= 18000`,
+		`ANALYZE public.orders`,
+	} {
+		if _, err := pgAdminConn.Exec(ctx, stmt); err != nil {
+			t.Fatalf("pg setup %q: %v", stmt, err)
+		}
+	}
+
+	pgRODSN := fmt.Sprintf("postgres://ch_diag_ro:ch_diag_ro_v1221@%s:%d/analytics_demo?sslmode=disable", pgHost, pgPort)
+	pgROConn, err := pgx.Connect(ctx, pgRODSN)
+	if err != nil {
+		t.Fatalf("connect pg ch_diag_ro: %v", err)
+	}
+	defer func() { _ = pgROConn.Close(context.Background()) }()
+
+	var pgDummy int64
+	if selErr := pgROConn.QueryRow(ctx, `SELECT id FROM public.orders LIMIT 1`).Scan(&pgDummy); selErr == nil {
+		t.Fatal("least-privilege violation: PG ch_diag_ro must NOT be able to SELECT rows from public.orders")
+	}
+
+	var pgOrdData, pgOrdIdx, pgOrdLive, pgOrdDead uint64
+	if err := pgROConn.QueryRow(ctx, `
+		SELECT GREATEST(COALESCE(pg_catalog.pg_table_size(c.oid),0),0)::bigint,
+		       GREATEST(COALESCE(pg_catalog.pg_indexes_size(c.oid),0),0)::bigint,
+		       GREATEST(COALESCE(s.n_live_tup,0),0)::bigint,
+		       GREATEST(COALESCE(s.n_dead_tup,0),0)::bigint
+		FROM pg_catalog.pg_class c
+		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+		LEFT JOIN pg_catalog.pg_stat_user_tables s ON s.relid = c.oid
+		WHERE c.relkind IN ('r','p') AND n.nspname = 'public' AND c.relname = 'orders'
+		LIMIT 1
+	`).Scan(&pgOrdData, &pgOrdIdx, &pgOrdLive, &pgOrdDead); err != nil {
+		t.Fatalf("pg ch_diag_ro orders anchor query failed: %v", err)
+	}
+	var pgTotData, pgTotIdx uint64
+	if err := pgROConn.QueryRow(ctx, `
+		SELECT GREATEST(COALESCE(SUM(GREATEST(COALESCE(pg_catalog.pg_table_size(c.oid),0),0)),0),0)::bigint,
+		       GREATEST(COALESCE(SUM(GREATEST(COALESCE(pg_catalog.pg_indexes_size(c.oid),0),0)),0),0)::bigint
+		FROM pg_catalog.pg_class c
+		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.relkind IN ('r','m')
+		  AND n.nspname NOT IN ('pg_catalog','information_schema')
+		  AND NOT pg_catalog.starts_with(n.nspname,'pg_toast')
+		  AND NOT pg_catalog.starts_with(n.nspname,'pg_temp')
+	`).Scan(&pgTotData, &pgTotIdx); err != nil {
+		t.Fatalf("pg ch_diag_ro total anchor query failed: %v", err)
+	}
+
+	pgRaw, err := dbdiag.NewPGCollector().CollectHealthProfile(ctx, pgRODSN, dsnPolicy, dbdiag.TargetPin{Host: pgHost, Port: pgPort})
+	if err != nil {
+		t.Fatalf("PGCollector.CollectHealthProfile as ch_diag_ro failed: %v", err)
+	}
+	if pgRaw.TotalUserStorage == nil ||
+		pgRaw.TotalUserStorage.DataBytes != pgTotData ||
+		pgRaw.TotalUserStorage.IndexBytes != pgTotIdx ||
+		pgRaw.TotalUserStorage.TotalBytes != pgTotData+pgTotIdx {
+		t.Fatalf("PG CollectHealthProfile TotalUserStorage (%+v) != ch_diag_ro anchor (%d + %d)", pgRaw.TotalUserStorage, pgTotData, pgTotIdx)
+	}
+
+	// 3. Boot ControlHub API router, bind both live targets via ch_diag_ro, run the exact seed.sh SQL
+	// with the measured ch_diag_ro anchors, and execute live refresh sweeps!
+	adminEmail := "v1221-shipped-admin@example.com"
+	_ = insertAuthzTestUser(t, db, adminEmail, "admin")
+
+	var envID, ownerID uint64
+	if err := db.QueryRow(`SELECT id FROM environments ORDER BY id ASC LIMIT 1`).Scan(&envID); err != nil {
+		t.Fatalf("select env: %v", err)
+	}
+	if err := db.QueryRow(`SELECT id FROM owners ORDER BY id ASC LIMIT 1`).Scan(&ownerID); err != nil {
+		t.Fatalf("select owner: %v", err)
+	}
+
+	resRepo := mysql.NewResourceRepository(db)
+	mysqlRes, err := resRepo.CreateResource(ctx, model.ResourceCreateInput{
+		Name: "shop-demo-mysql", DisplayName: "Shop Demo MySQL", ResourceType: "database_instance", EnvironmentID: envID, OwnerID: ownerID, LifecycleStatus: "active",
+	})
+	if err != nil {
+		t.Fatalf("create mysql res: %v", err)
+	}
+	if err := resRepo.UpsertDatabaseInstanceProfile(ctx, mysqlRes.ID, "mysql", "8.0.40", dsnHost, dsnPort, "primary"); err != nil {
+		t.Fatalf("upsert mysql profile: %v", err)
+	}
+	pgRes, err := resRepo.CreateResource(ctx, model.ResourceCreateInput{
+		Name: "analytics-demo-pg16", DisplayName: "Analytics Demo PG 16", ResourceType: "database_instance", EnvironmentID: envID, OwnerID: ownerID, LifecycleStatus: "active",
+	})
+	if err != nil {
+		t.Fatalf("create pg res: %v", err)
+	}
+	if err := resRepo.UpsertDatabaseInstanceProfile(ctx, pgRes.ID, "postgresql", "16", pgHost, pgPort, "primary"); err != nil {
+		t.Fatalf("upsert pg profile: %v", err)
+	}
+
+	deps, parts := serverboot.Build(db, config.Config{
+		JWTSecret:           authzIntegrationSecret,
+		PersonalQueryTokens: true,
+		DBDiagnostics: config.DBDiagnosticsConfig{
+			IsProduction:  false,
+			AllowPrivate:  true,
+			AllowLoopback: true,
+		},
+	})
+	defer parts.Close()
+	router := api.NewRouter(deps)
+	adminToken := mustLogin(t, router, adminEmail, "secret123")
+
+	createCredAndBind := func(name, engine, dsn string, resID uint64) {
+		t.Helper()
+		credRaw, _ := json.Marshal(map[string]any{"name": name, "engine": engine, "credentialKind": "diagnostic_ro", "dsn": dsn})
+		cReq := httptest.NewRequest(http.MethodPost, "/admin/db-diagnostic-credentials", bytes.NewReader(credRaw))
+		cReq.Header.Set("Authorization", "Bearer "+adminToken)
+		cReq.Header.Set("Content-Type", "application/json")
+		cRec := httptest.NewRecorder()
+		router.ServeHTTP(cRec, cReq)
+		if cRec.Code != http.StatusCreated {
+			t.Fatalf("create cred %s => %d %s", name, cRec.Code, cRec.Body.String())
+		}
+		var cred model.DBDiagCredential
+		_ = json.Unmarshal(cRec.Body.Bytes(), &cred)
+
+		tRaw, _ := json.Marshal(map[string]any{"resourceId": resID, "engine": engine, "diagCredentialId": cred.ID, "enabled": true})
+		tReq := httptest.NewRequest(http.MethodPost, "/admin/db-diagnostic-targets", bytes.NewReader(tRaw))
+		tReq.Header.Set("Authorization", "Bearer "+adminToken)
+		tReq.Header.Set("Content-Type", "application/json")
+		tRec := httptest.NewRecorder()
+		router.ServeHTTP(tRec, tReq)
+		if tRec.Code != http.StatusCreated {
+			t.Fatalf("bind target %d => %d %s", resID, tRec.Code, tRec.Body.String())
+		}
+	}
+	createCredAndBind("demo-mysql-diag-ro", "mysql", mysqlRODSN, mysqlRes.ID)
+	createCredAndBind("demo-pg-diag-ro", "postgresql", pgRODSN, pgRes.ID)
+
+	// Extract and run the exact deploy/demo/seed.sh v1.22.0/v1.22.1 SQL with our measured ch_diag_ro values.
+	section := extractSeedSection(t, seedText, "# BEGIN v1.22.0 Health Profile & Table Lifecycle SQL", "# END v1.22.0 Health Profile & Table Lifecycle SQL")
+	sqlStart := strings.Index(section, "<<SQL\n")
+	sqlEnd := strings.LastIndex(section, "\nSQL")
+	if sqlStart < 0 || sqlEnd <= sqlStart {
+		t.Fatalf("could not extract <<SQL heredoc from %s", seedPath)
+	}
+	sqlBlock := section[sqlStart+len("<<SQL\n") : sqlEnd]
+	for k, v := range map[string]string{
+		"${RES_MYSQL_SHOP}":           strconv.FormatUint(mysqlRes.ID, 10),
+		"${RES_PG_ANALYTICS}":         strconv.FormatUint(pgRes.ID, 10),
+		"${MYSQL_ORDERS_DATA_BYTES}":  strconv.FormatUint(mysqlOrdData, 10),
+		"${MYSQL_ORDERS_INDEX_BYTES}": strconv.FormatUint(mysqlOrdIdx, 10),
+		"${MYSQL_ORDERS_FREE_BYTES}":  strconv.FormatUint(mysqlOrdFree, 10),
+		"${MYSQL_ORDERS_ROWS}":        strconv.FormatUint(mysqlOrdRows, 10),
+		"${MYSQL_TOTAL_DATA_BYTES}":   strconv.FormatUint(mysqlTotData, 10),
+		"${MYSQL_TOTAL_INDEX_BYTES}":  strconv.FormatUint(mysqlTotIdx, 10),
+		"${PG_ORDERS_DATA_BYTES}":     strconv.FormatUint(pgOrdData, 10),
+		"${PG_ORDERS_INDEX_BYTES}":    strconv.FormatUint(pgOrdIdx, 10),
+		"${PG_ORDERS_LIVE_ROWS}":      strconv.FormatUint(pgOrdLive, 10),
+		"${PG_ORDERS_DEAD_ROWS}":      strconv.FormatUint(pgOrdDead, 10),
+		"${PG_TOTAL_DATA_BYTES}":      strconv.FormatUint(pgTotData, 10),
+		"${PG_TOTAL_INDEX_BYTES}":     strconv.FormatUint(pgTotIdx, 10),
+	} {
+		sqlBlock = strings.ReplaceAll(sqlBlock, k, v)
+	}
+	sqlBlock = strings.ReplaceAll(sqlBlock, "\\`", "`")
+
+	multiCfg := *dsnCfg
+	multiCfg.DBName = "ch_v1221_ch_diag_ro_it"
+	multiCfg.MultiStatements = true
+	multiDB, err := sql.Open("mysql", multiCfg.FormatDSN())
+	if err != nil {
+		t.Fatalf("open multiStatements db: %v", err)
+	}
+	defer multiDB.Close()
+	if _, err := multiDB.ExecContext(ctx, sqlBlock); err != nil {
+		t.Fatalf("seed.sh SQL with live ch_diag_ro anchors failed: %v", err)
+	}
+
+	// Trigger real live health-profile refresh sweeps using ch_diag_ro on BOTH MySQL & PG!
+	for _, tc := range []struct {
+		label         string
+		resID         uint64
+		database      string
+		table         string
+		expectedTotal uint64
+	}{
+		{"shop-demo-mysql", mysqlRes.ID, "shop_demo", "orders", mysqlTotData + mysqlTotIdx},
+		{"analytics-demo-pg16", pgRes.ID, "public", "orders", pgTotData + pgTotIdx},
+	} {
+		hpReq := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/databases/%d/health-profile?refresh=true", tc.resID), nil)
+		hpReq.Header.Set("Authorization", "Bearer "+adminToken)
+		hpRec := httptest.NewRecorder()
+		router.ServeHTTP(hpRec, hpReq)
+		if hpRec.Code != http.StatusOK {
+			t.Fatalf("%s live refresh GET health-profile => %d %s", tc.label, hpRec.Code, hpRec.Body.String())
+		}
+		var liveHP model.DBHealthProfileResponse
+		if err := json.Unmarshal(hpRec.Body.Bytes(), &liveHP); err != nil {
+			t.Fatalf("%s decode live health profile: %v", tc.label, err)
+		}
+		if liveHP.CapacityForecast.TotalStorageBytes == nil || *liveHP.CapacityForecast.TotalStorageBytes != tc.expectedTotal {
+			t.Fatalf("P1 #1 (%s): post-sweep totalStorageBytes=%v, expected live ch_diag_ro total=%d (never 0!)", tc.label, liveHP.CapacityForecast.TotalStorageBytes, tc.expectedTotal)
+		}
+		if liveHP.CapacityForecast.EstimatedDailyGrowthBytes == nil || *liveHP.CapacityForecast.EstimatedDailyGrowthBytes <= 0 {
+			t.Fatalf("P1 #1 (%s): post-sweep daily growth must stay strictly positive, got %+v", tc.label, liveHP.CapacityForecast)
+		}
+		if liveHP.CapacityForecast.DaysUntilThreshold == nil || *liveHP.CapacityForecast.DaysUntilThreshold == 0 {
+			t.Fatalf("P1 #1 (%s): post-sweep daysUntilThreshold must stay strictly positive, got %+v", tc.label, liveHP.CapacityForecast)
+		}
+		assertNoFindingExceedsInstanceTotal(t, tc.label+"-live-sweep", &liveHP)
+
+		lcReq := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/databases/%d/tables/lifecycle?database=%s&table=%s&days=30", tc.resID, tc.database, tc.table), nil)
+		lcReq.Header.Set("Authorization", "Bearer "+adminToken)
+		lcRec := httptest.NewRecorder()
+		router.ServeHTTP(lcRec, lcReq)
+		if lcRec.Code != http.StatusOK {
+			t.Fatalf("%s post-sweep GET lifecycle => %d %s", tc.label, lcRec.Code, lcRec.Body.String())
+		}
+		var liveLC model.DBTableLifecycleResponse
+		if err := json.Unmarshal(lcRec.Body.Bytes(), &liveLC); err != nil {
+			t.Fatalf("%s decode live lifecycle: %v", tc.label, err)
+		}
+		if len(liveLC.StorageSummary.Series) != 6 {
+			t.Fatalf("P1 #1 (%s): expected 6 table size points (5 seeded + 1 live ch_diag_ro sweep), got %d", tc.label, len(liveLC.StorageSummary.Series))
+		}
+		if liveLC.StorageSummary.EstimatedDailyGrowthBytes == nil || *liveLC.StorageSummary.EstimatedDailyGrowthBytes <= 0 {
+			t.Fatalf("P1 #1 (%s): post-sweep table daily growth must stay strictly positive, got %+v", tc.label, liveLC.StorageSummary)
+		}
 	}
 }

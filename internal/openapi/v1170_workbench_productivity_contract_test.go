@@ -15,8 +15,8 @@ func TestOpenAPIV1170WorkbenchProductivityContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse openapi.yaml: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.22.0" {
-		t.Fatalf("info.version = %v, want 1.22.0", doc.Info)
+	if doc.Info == nil || doc.Info.Version != "1.22.1" {
+		t.Fatalf("info.version = %v, want 1.22.1", doc.Info)
 	}
 
 	// 1. Verify QueryAccessRequestKind includes disclosure_reveal and duration enums include 15 and 30 minutes.

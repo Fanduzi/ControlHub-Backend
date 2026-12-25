@@ -9,6 +9,11 @@ import (
 	"github.com/fan/controlhub/internal/model"
 )
 
+// tidbStaleStatsMinRows skips tiny seed/lookup tables whose row and modification
+// counts are both below 1,000, while still flagging bulk-loaded un-analyzed
+// tables (count=0, modify_count>=1000).
+const tidbStaleStatsMinRows uint64 = 1000
+
 // CollectHealthProfile collects safe read-only schema, index, storage,
 // auto-increment saturation, TiDB stale stats, TiKV region skew, and bounded
 // SHOW CREATE TABLE telemetry from a TiDB v7.5+/v8.5+ diagnostic target.
@@ -174,10 +179,11 @@ func queryTiDBStaleStats(ctx context.Context, db *sql.DB) ([]RawTiDBStaleStats, 
 		WHERE t.TABLE_TYPE = 'BASE TABLE'
 		  AND t.TABLE_SCHEMA NOT IN ` + mysqlSystemSchemasSQL + `
 		  AND COALESCE(sm.modify_count, 0) > 0
+		  AND GREATEST(COALESCE(sm.count, 0), COALESCE(sm.modify_count, 0)) >= ?
 		ORDER BY (COALESCE(sm.modify_count, 0) / GREATEST(COALESCE(sm.count, 0), 1)) DESC,
 		         COALESCE(sm.modify_count, 0) DESC
 		LIMIT ?`
-	rows, err := db.QueryContext(ctx, query, healthMaxTiDBStaleStats)
+	rows, err := db.QueryContext(ctx, query, tidbStaleStatsMinRows, healthMaxTiDBStaleStats)
 	if err != nil {
 		if ctx.Err() != nil || isMySQLTransportOrTimeoutError(err) {
 			return nil, model.DBHealthCheckStatus{}, err
@@ -206,6 +212,9 @@ func queryTiDBStaleStats(ctx context.Context, db *sql.DB) ([]RawTiDBStaleStats, 
 		}
 		rc := nonNegUint64(rowCount)
 		mc := nonNegUint64(modCount)
+		if rc < tidbStaleStatsMinRows && mc < tidbStaleStatsMinRows {
+			continue
+		}
 		denom := float64(rc)
 		if denom < 1 {
 			denom = 1

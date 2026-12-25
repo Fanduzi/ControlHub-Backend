@@ -1,4 +1,4 @@
-# ControlHub v1.22.0 — 5-Minute 6-Engine Local Playground
+# ControlHub v1.22.1 — 5-Minute 6-Engine Local Playground
 
 > [!CAUTION]
 > **LOCAL PLAYGROUND / DEMO ONLY — NOT FOR PRODUCTION.**
@@ -6,7 +6,7 @@
 
 ## What Runs Out of the Box
 
-One script (`./seed.sh`) launches ControlHub (`ghcr.io/fanduzi/controlhub:v1.22.0`), its metadata MySQL 8.0, and **all 6 real database engines** pre-wired with Managed Vault credentials, DB-managed workbook configs, column disclosure policies, live diagnostics, Data Dictionary business notes, pending approvals, incidents, HA schedules, on-call rotation, and dependency topology:
+One script (`./seed.sh`) launches ControlHub (`ghcr.io/fanduzi/controlhub:v1.22.1`), its metadata MySQL 8.0, and **all 6 real database engines** pre-wired with Managed Vault credentials, DB-managed workbook configs, column disclosure policies, live diagnostics, Data Dictionary business notes, pending approvals, incidents, HA schedules, on-call rotation, and dependency topology:
 
 | # | Target Name | Engine & Image | Pre-Seeded Demo Scenario |
 | --- | --- | --- | --- |

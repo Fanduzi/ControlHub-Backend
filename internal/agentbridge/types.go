@@ -13,7 +13,7 @@ import (
 
 const (
 	ProtocolVersion        = "controlhub.agent-bridge/v1"
-	BridgeVersion          = "v1.22.0"
+	BridgeVersion          = "v1.22.1"
 	ContextSchemaV1        = "controlhub.agent-context/v1"
 	ControlHubMCPToolCount = 40
 

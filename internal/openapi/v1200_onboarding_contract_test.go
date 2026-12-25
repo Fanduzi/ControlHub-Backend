@@ -15,8 +15,8 @@ func TestOpenAPIV1200OnboardingSummaryContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse openapi.yaml: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.22.0" {
-		t.Fatalf("info.version = %v, want 1.22.0", doc.Info)
+	if doc.Info == nil || doc.Info.Version != "1.22.1" {
+		t.Fatalf("info.version = %v, want 1.22.1", doc.Info)
 	}
 
 	// Zero new controlled error codes (215 total).

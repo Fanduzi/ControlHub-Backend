@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# ControlHub v1.22.0 — 6-Engine Local Playground Bootstrap & Seeder
+# ControlHub v1.22.1 — 6-Engine Local Playground Bootstrap & Seeder
 #
 # WARNING: LOCAL PLAYGROUND / DEMO ONLY — NOT FOR PRODUCTION.
 # Generates ephemeral local TLS certificates and local demo secrets under
@@ -231,7 +231,7 @@ fi
 # 2. Boot all containers and wait for readiness
 # ------------------------------------------------------------------------------
 prepare_state
-log "Starting ControlHub v1.22.0 + all 6 database engines via Docker Compose..."
+log "Starting ControlHub v1.22.1 + all 6 database engines via Docker Compose..."
 compose up -d --wait
 
 wait_http() {
@@ -364,6 +364,8 @@ GRANT SELECT ON shop_demo_staging.* TO 'ch_ro'@'%';
 CREATE USER IF NOT EXISTS 'ch_diag_ro'@'%' IDENTIFIED BY '${MYSQL_DIAG_PASS}';
 GRANT PROCESS, REPLICATION CLIENT ON *.* TO 'ch_diag_ro'@'%';
 GRANT SELECT ON performance_schema.* TO 'ch_diag_ro'@'%';
+GRANT SHOW VIEW ON shop_demo.* TO 'ch_diag_ro'@'%';
+GRANT SHOW VIEW ON shop_demo_staging.* TO 'ch_diag_ro'@'%';
 
 CREATE USER IF NOT EXISTS 'ch_exec'@'%' IDENTIFIED BY '${MYSQL_EXEC_PASS}';
 GRANT SELECT, INSERT, UPDATE, DELETE, ALTER, INDEX, CREATE, DROP, TRIGGER ON shop_demo_staging.* TO 'ch_exec'@'%';
@@ -440,6 +442,12 @@ INSERT IGNORE INTO customers (id, customer_code, full_name, email, phone, tier) 
   (1, 'CUST-1001', 'Alice Chen', 'alice.chen@staging.test', '+1-415-555-0199', 'enterprise');
 INSERT IGNORE INTO orders (id, order_no, customer_id, status, total_cents, legacy_coupon_code, currency) VALUES
   (101, 'ORD-STG-0001', 1, 'paid', 14900, 'LEGACY10', 'USD');
+SQL
+
+# Refresh InnoDB persistent table statistics so information_schema.TABLES reports
+# accurate DATA_LENGTH, INDEX_LENGTH, and TABLE_ROWS to both seed anchoring and live sweeps.
+compose exec -T demo-mysql mysql --default-character-set=utf8mb4 -uroot "-p${MYSQL_ROOT_PASS}" <<'SQL' >/dev/null
+ANALYZE TABLE shop_demo.customers, shop_demo.orders, shop_demo_staging.customers, shop_demo_staging.orders;
 SQL
 
 log "Seeding Engine 2/6: PostgreSQL 16 (analytics_demo with pg_stat_statements, >100k dead tuples / ~48% bloat, unused index & PII)..."
@@ -1630,13 +1638,288 @@ assert d.get("latest") is not None and d["latest"].get("captureStatus") == "succ
 '
 api_expect "200" GET "/incidents/${PG_INCIDENT_ID}/forensics"
 
-log "Seeding v1.22.0 Cross-Engine Health Profiles, Multi-Day Size Curves & 2-Version Canonical DDL Snapshots..."
+# BEGIN v1.22.1 Live Storage Measurement Helpers
+is_valid_uint() {
+  local val="${1:-}"
+  val="${val//$'\r'/}"
+  case "${val}" in
+    ''|*[!0-9]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+clean_uint() {
+  local val="${1:-}"
+  printf '%s' "${val//$'\r'/}"
+}
+
+parse_table_storage_measurement() {
+  local target_name="$1"
+  local table_label="$2"
+  local raw_line="$3"
+  local d="" i="" a1="" a2=""
+  read -r d i a1 a2 <<< "${raw_line}"
+  d="$(clean_uint "${d:-}")"
+  i="$(clean_uint "${i:-}")"
+  a1="$(clean_uint "${a1:-}")"
+  a2="$(clean_uint "${a2:-}")"
+  if ! is_valid_uint "${d}" || ! is_valid_uint "${i}" || ! is_valid_uint "${a1}" || ! is_valid_uint "${a2}"; then
+    echo "Error: invalid live table storage measurement for target '${target_name}' (${table_label}): raw='${raw_line}'." >&2
+    return 1
+  fi
+  if [ $((10#${d} + 10#${i})) -lt 1024 ]; then
+    echo "Error: live table storage measurement for target '${target_name}' (${table_label}) returned zero or undersized bytes (data=${d}, index=${i}); verify ch_diag_ro grants and seeded rows." >&2
+    return 1
+  fi
+  printf '%s %s %s %s' "$((10#${d}))" "$((10#${i}))" "$((10#${a1}))" "$((10#${a2}))"
+}
+
+measure_table_storage_with_retry() {
+  local target_name="$1"
+  local table_label="$2"
+  shift 2
+  local attempts="${DEMO_MEASURE_RETRIES:-3}"
+  local sleep_sec="${DEMO_MEASURE_RETRY_SLEEP:-1}"
+  local attempt=1
+  local out="" parsed="" last_err=""
+  while [ "${attempt}" -le "${attempts}" ]; do
+    if out="$("$@" 2>/dev/null)"; then
+      out="${out%%$'\n'*}"
+      out="${out//$'\r'/}"
+      if [ -n "${out}" ]; then
+        if parsed="$(parse_table_storage_measurement "${target_name}" "${table_label}" "${out}" 2>&1)"; then
+          printf '%s' "${parsed}"
+          return 0
+        fi
+        last_err="${parsed}"
+      else
+        last_err="empty query result"
+      fi
+    else
+      last_err="measurement command exited non-zero"
+    fi
+    if [ "${attempt}" -lt "${attempts}" ] && [ "${sleep_sec}" != "0" ]; then
+      sleep "${sleep_sec}"
+    fi
+    attempt=$((attempt + 1))
+  done
+  echo "Error: failed to measure live table storage for target '${target_name}' (${table_label}) after ${attempts} attempts (${last_err}); aborting before inserting synthetic health history." >&2
+  return 1
+}
+
+resolve_target_storage_total() {
+  local target_name="$1"
+  local raw_line="$2"
+  local fallback_data="$3"
+  local fallback_idx="$4"
+  local d="" i=""
+  if [ -n "${raw_line}" ]; then
+    read -r d i <<< "${raw_line}"
+    d="$(clean_uint "${d:-}")"
+    i="$(clean_uint "${i:-}")"
+    if is_valid_uint "${d}" && is_valid_uint "${i}" && [ $((10#${d} + 10#${i})) -ge $((10#${fallback_data} + 10#${fallback_idx})) ] && [ $((10#${d} + 10#${i})) -ge 1024 ]; then
+      printf '%s %s' "$((10#${d}))" "$((10#${i}))"
+      return 0
+    fi
+  fi
+  warn "Target-level storage aggregate unavailable or below table lower bound for '${target_name}'; using verified table measurement (data=${fallback_data}, index=${fallback_idx}) as conservative lower bound."
+  printf '%s %s' "$((10#${fallback_data}))" "$((10#${fallback_idx}))"
+}
+
+measure_target_storage_with_retry() {
+  local target_name="$1"
+  local fallback_data="$2"
+  local fallback_idx="$3"
+  shift 3
+  local attempts="${DEMO_MEASURE_RETRIES:-3}"
+  local sleep_sec="${DEMO_MEASURE_RETRY_SLEEP:-1}"
+  local attempt=1
+  local out="" d="" i=""
+  while [ "${attempt}" -le "${attempts}" ]; do
+    if out="$("$@" 2>/dev/null)"; then
+      out="${out%%$'\n'*}"
+      out="${out//$'\r'/}"
+      if [ -n "${out}" ]; then
+        read -r d i <<< "${out}"
+        d="$(clean_uint "${d:-}")"
+        i="$(clean_uint "${i:-}")"
+        if is_valid_uint "${d}" && is_valid_uint "${i}" && [ $((10#${d} + 10#${i})) -ge $((10#${fallback_data} + 10#${fallback_idx})) ] && [ $((10#${d} + 10#${i})) -ge 1024 ]; then
+          printf '%s %s' "$((10#${d}))" "$((10#${i}))"
+          return 0
+        fi
+      fi
+    fi
+    if [ "${attempt}" -lt "${attempts}" ] && [ "${sleep_sec}" != "0" ]; then
+      sleep "${sleep_sec}"
+    fi
+    attempt=$((attempt + 1))
+  done
+  resolve_target_storage_total "${target_name}" "" "${fallback_data}" "${fallback_idx}"
+}
+# END v1.22.1 Live Storage Measurement Helpers
+
+log "Seeding v1.22.1 Cross-Engine Health Profiles, Multi-Day Size Curves & 2-Version Canonical DDL Snapshots..."
+# Track whether v1.22.1 health profile and table size fixtures are newly inserted in this run
+# vs preserved from a prior run (such as an idle demo with 120+ constant live sweeps).
+V1221_PREEXISTING="$(compose exec -T -e "MYSQL_PWD=${META_MYSQL_PASS}" controlhub-mysql mysql --default-character-set=utf8mb4 -N -B -ucontrolhub controlhub -e "
+  SET @mg := COALESCE((SELECT target_generation FROM db_diagnostic_targets WHERE resource_id = ${RES_MYSQL_SHOP} LIMIT 1), 1);
+  SET @pg := COALESCE((SELECT target_generation FROM db_diagnostic_targets WHERE resource_id = ${RES_PG_ANALYTICS} LIMIT 1), 1);
+  SELECT
+    (SELECT COUNT(*) FROM db_health_profile_snapshots WHERE resource_id = ${RES_MYSQL_SHOP} AND target_generation = @mg),
+    (SELECT COUNT(*) FROM db_health_profile_snapshots WHERE resource_id = ${RES_PG_ANALYTICS} AND target_generation = @pg),
+    (SELECT COUNT(*) FROM db_table_size_snapshots WHERE resource_id = ${RES_MYSQL_SHOP} AND target_generation = @mg AND database_name = 'shop_demo' AND table_name = 'orders'),
+    (SELECT COUNT(*) FROM db_table_size_snapshots WHERE resource_id = ${RES_PG_ANALYTICS} AND target_generation = @pg AND database_name = 'public' AND table_name = 'orders');
+")"
+V1221_PREEXISTING="${V1221_PREEXISTING//$'\r'/}"
+read -r MYSQL_HP_PREEXISTING PG_HP_PREEXISTING MYSQL_SZ_PREEXISTING PG_SZ_PREEXISTING <<< "${V1221_PREEXISTING}"
+MYSQL_HP_SEEDED_THIS_RUN=0
+if [ "$(clean_uint "${MYSQL_HP_PREEXISTING:-0}")" = "0" ]; then MYSQL_HP_SEEDED_THIS_RUN=1; fi
+PG_HP_SEEDED_THIS_RUN=0
+if [ "$(clean_uint "${PG_HP_PREEXISTING:-0}")" = "0" ]; then PG_HP_SEEDED_THIS_RUN=1; fi
+MYSQL_SZ_SEEDED_THIS_RUN=0
+if [ "$(clean_uint "${MYSQL_SZ_PREEXISTING:-0}")" = "0" ]; then MYSQL_SZ_SEEDED_THIS_RUN=1; fi
+PG_SZ_SEEDED_THIS_RUN=0
+if [ "$(clean_uint "${PG_SZ_PREEXISTING:-0}")" = "0" ]; then PG_SZ_SEEDED_THIS_RUN=1; fi
+
+# Measure real live storage via ch_diag_ro (the exact least-privilege account used by
+# db_diagnostics_sweep) from demo-mysql & demo-postgres so seeded multi-day curves scale
+# smoothly (68% -> 76% -> 84% -> 91% -> 97%) up to 100% live bytes without cliff-dropping
+# when the 15-minute db_diagnostics_sweep runs later.
+MYSQL_ORDERS_PARSED="$(measure_table_storage_with_retry "shop-demo-mysql" "shop_demo.orders" \
+  compose exec -T -e "MYSQL_PWD=${MYSQL_DIAG_PASS}" demo-mysql mysql --default-character-set=utf8mb4 -h 127.0.0.1 -uch_diag_ro -N -B -e \
+  "SELECT COALESCE(DATA_LENGTH,0), COALESCE(INDEX_LENGTH,0), COALESCE(DATA_FREE,0), COALESCE(TABLE_ROWS,0) FROM information_schema.TABLES WHERE TABLE_TYPE='BASE TABLE' AND TABLE_SCHEMA='shop_demo' AND TABLE_NAME='orders' LIMIT 1")"
+read -r MYSQL_ORDERS_DATA_BYTES MYSQL_ORDERS_INDEX_BYTES MYSQL_ORDERS_FREE_BYTES MYSQL_ORDERS_ROWS <<< "${MYSQL_ORDERS_PARSED}"
+
+MYSQL_TOTAL_PARSED="$(measure_target_storage_with_retry "shop-demo-mysql" "${MYSQL_ORDERS_DATA_BYTES}" "${MYSQL_ORDERS_INDEX_BYTES}" \
+  compose exec -T -e "MYSQL_PWD=${MYSQL_DIAG_PASS}" demo-mysql mysql --default-character-set=utf8mb4 -h 127.0.0.1 -uch_diag_ro -N -B -e \
+  "SELECT CAST(COALESCE(SUM(COALESCE(DATA_LENGTH,0)),0) AS UNSIGNED), CAST(COALESCE(SUM(COALESCE(INDEX_LENGTH,0)),0) AS UNSIGNED) FROM information_schema.TABLES WHERE TABLE_TYPE='BASE TABLE' AND TABLE_SCHEMA NOT IN ('mysql','information_schema','performance_schema','sys','metrics_schema')")"
+read -r MYSQL_TOTAL_DATA_BYTES MYSQL_TOTAL_INDEX_BYTES <<< "${MYSQL_TOTAL_PARSED}"
+
+PG_ORDERS_PARSED="$(measure_table_storage_with_retry "analytics-demo-pg16" "public.orders" \
+  compose exec -T -e "PGPASSWORD=${PG_DIAG_PASS}" demo-postgres psql -At -F ' ' -v ON_ERROR_STOP=1 -h 127.0.0.1 -U ch_diag_ro -d analytics_demo -c \
+  "SELECT GREATEST(COALESCE(pg_catalog.pg_table_size(c.oid),0),0)::bigint, GREATEST(COALESCE(pg_catalog.pg_indexes_size(c.oid),0),0)::bigint, GREATEST(COALESCE(s.n_live_tup,0),0)::bigint, GREATEST(COALESCE(s.n_dead_tup,0),0)::bigint FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_catalog.pg_stat_user_tables s ON s.relid = c.oid WHERE c.relkind IN ('r','p') AND n.nspname = 'public' AND c.relname = 'orders' LIMIT 1")"
+read -r PG_ORDERS_DATA_BYTES PG_ORDERS_INDEX_BYTES PG_ORDERS_LIVE_ROWS PG_ORDERS_DEAD_ROWS <<< "${PG_ORDERS_PARSED}"
+
+PG_TOTAL_PARSED="$(measure_target_storage_with_retry "analytics-demo-pg16" "${PG_ORDERS_DATA_BYTES}" "${PG_ORDERS_INDEX_BYTES}" \
+  compose exec -T -e "PGPASSWORD=${PG_DIAG_PASS}" demo-postgres psql -At -F ' ' -v ON_ERROR_STOP=1 -h 127.0.0.1 -U ch_diag_ro -d analytics_demo -c \
+  "SELECT GREATEST(COALESCE(SUM(GREATEST(COALESCE(pg_catalog.pg_table_size(c.oid),0),0)),0),0)::bigint, GREATEST(COALESCE(SUM(GREATEST(COALESCE(pg_catalog.pg_indexes_size(c.oid),0),0)),0),0)::bigint FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','m') AND n.nspname NOT IN ('pg_catalog','information_schema') AND NOT pg_catalog.starts_with(n.nspname,'pg_toast') AND NOT pg_catalog.starts_with(n.nspname,'pg_temp')")"
+read -r PG_TOTAL_DATA_BYTES PG_TOTAL_INDEX_BYTES <<< "${PG_TOTAL_PARSED}"
+
 # BEGIN v1.22.0 Health Profile & Table Lifecycle SQL
 compose exec -T controlhub-mysql mysql --default-character-set=utf8mb4 -ucontrolhub "-p${META_MYSQL_PASS}" controlhub <<SQL
 SET @mysql_gen := COALESCE((SELECT target_generation FROM db_diagnostic_targets WHERE resource_id = ${RES_MYSQL_SHOP} LIMIT 1), 1);
 SET @pg_gen := COALESCE((SELECT target_generation FROM db_diagnostic_targets WHERE resource_id = ${RES_PG_ANALYTICS} LIMIT 1), 1);
 
--- 1. Multi-day table size curves (MySQL shop_demo.orders & PG public.orders) for capacity runway & lifecycle charts (idempotent)
+-- Dynamic live storage anchors verified via ch_diag_ro before executing this block
+SET @mysql_ord_data := ${MYSQL_ORDERS_DATA_BYTES};
+SET @mysql_ord_idx  := ${MYSQL_ORDERS_INDEX_BYTES};
+SET @mysql_ord_free := ${MYSQL_ORDERS_FREE_BYTES};
+SET @mysql_ord_rows := GREATEST(${MYSQL_ORDERS_ROWS}, 1);
+
+SET @mysql_tot_data := IF((${MYSQL_TOTAL_DATA_BYTES} + ${MYSQL_TOTAL_INDEX_BYTES}) >= (@mysql_ord_data + @mysql_ord_idx), ${MYSQL_TOTAL_DATA_BYTES}, @mysql_ord_data);
+SET @mysql_tot_idx  := IF((${MYSQL_TOTAL_DATA_BYTES} + ${MYSQL_TOTAL_INDEX_BYTES}) >= (@mysql_ord_data + @mysql_ord_idx), ${MYSQL_TOTAL_INDEX_BYTES}, @mysql_ord_idx);
+
+SET @pg_ord_data := ${PG_ORDERS_DATA_BYTES};
+SET @pg_ord_idx  := ${PG_ORDERS_INDEX_BYTES};
+SET @pg_ord_live := GREATEST(${PG_ORDERS_LIVE_ROWS}, 1);
+SET @pg_ord_dead := ${PG_ORDERS_DEAD_ROWS};
+SET @pg_live_bloat_pct := IF((@pg_ord_live + @pg_ord_dead) > 0, ROUND(LEAST(100, (@pg_ord_dead / (@pg_ord_live + @pg_ord_dead)) * 100), 2), 0.00);
+
+SET @pg_tot_data := IF((${PG_TOTAL_DATA_BYTES} + ${PG_TOTAL_INDEX_BYTES}) >= (@pg_ord_data + @pg_ord_idx), ${PG_TOTAL_DATA_BYTES}, @pg_ord_data);
+SET @pg_tot_idx  := IF((${PG_TOTAL_DATA_BYTES} + ${PG_TOTAL_INDEX_BYTES}) >= (@pg_ord_data + @pg_ord_idx), ${PG_TOTAL_INDEX_BYTES}, @pg_ord_idx);
+
+-- Monotonic 5-point table curves (68% -> 76% -> 84% -> 91% -> 97% of live bytes)
+SET @mo_d4 := CAST(ROUND(@mysql_ord_data * 0.68) AS UNSIGNED);
+SET @mo_i4 := CAST(ROUND(@mysql_ord_idx  * 0.68) AS UNSIGNED);
+SET @mo_f4 := CAST(ROUND(@mysql_ord_free * 0.68) AS UNSIGNED);
+SET @mo_b4 := ROUND(LEAST(100, (@mo_f4 / GREATEST(@mo_d4 + @mo_i4, 1)) * 100), 2);
+SET @mo_d3 := CAST(ROUND(@mysql_ord_data * 0.76) AS UNSIGNED);
+SET @mo_i3 := CAST(ROUND(@mysql_ord_idx  * 0.76) AS UNSIGNED);
+SET @mo_f3 := CAST(ROUND(@mysql_ord_free * 0.76) AS UNSIGNED);
+SET @mo_b3 := ROUND(LEAST(100, (@mo_f3 / GREATEST(@mo_d3 + @mo_i3, 1)) * 100), 2);
+SET @mo_d2 := CAST(ROUND(@mysql_ord_data * 0.84) AS UNSIGNED);
+SET @mo_i2 := CAST(ROUND(@mysql_ord_idx  * 0.84) AS UNSIGNED);
+SET @mo_f2 := CAST(ROUND(@mysql_ord_free * 0.84) AS UNSIGNED);
+SET @mo_b2 := ROUND(LEAST(100, (@mo_f2 / GREATEST(@mo_d2 + @mo_i2, 1)) * 100), 2);
+SET @mo_d1 := CAST(ROUND(@mysql_ord_data * 0.91) AS UNSIGNED);
+SET @mo_i1 := CAST(ROUND(@mysql_ord_idx  * 0.91) AS UNSIGNED);
+SET @mo_f1 := CAST(ROUND(@mysql_ord_free * 0.91) AS UNSIGNED);
+SET @mo_b1 := ROUND(LEAST(100, (@mo_f1 / GREATEST(@mo_d1 + @mo_i1, 1)) * 100), 2);
+SET @mo_d0 := CAST(ROUND(@mysql_ord_data * 0.97) AS UNSIGNED);
+SET @mo_i0 := CAST(ROUND(@mysql_ord_idx  * 0.97) AS UNSIGNED);
+SET @mo_f0 := CAST(ROUND(@mysql_ord_free * 0.97) AS UNSIGNED);
+SET @mo_b0 := ROUND(LEAST(100, (@mo_f0 / GREATEST(@mo_d0 + @mo_i0, 1)) * 100), 2);
+
+SET @po_d4 := CAST(ROUND(@pg_ord_data * 0.68) AS UNSIGNED);
+SET @po_i4 := CAST(ROUND(@pg_ord_idx  * 0.68) AS UNSIGNED);
+SET @po_b4 := ROUND(@pg_live_bloat_pct * 0.78, 2);
+SET @po_f4 := CAST(ROUND(@po_d4 * (@po_b4 / 100.0)) AS UNSIGNED);
+SET @po_d3 := CAST(ROUND(@pg_ord_data * 0.76) AS UNSIGNED);
+SET @po_i3 := CAST(ROUND(@pg_ord_idx  * 0.76) AS UNSIGNED);
+SET @po_b3 := ROUND(@pg_live_bloat_pct * 0.84, 2);
+SET @po_f3 := CAST(ROUND(@po_d3 * (@po_b3 / 100.0)) AS UNSIGNED);
+SET @po_d2 := CAST(ROUND(@pg_ord_data * 0.84) AS UNSIGNED);
+SET @po_i2 := CAST(ROUND(@pg_ord_idx  * 0.84) AS UNSIGNED);
+SET @po_b2 := ROUND(@pg_live_bloat_pct * 0.90, 2);
+SET @po_f2 := CAST(ROUND(@po_d2 * (@po_b2 / 100.0)) AS UNSIGNED);
+SET @po_d1 := CAST(ROUND(@pg_ord_data * 0.91) AS UNSIGNED);
+SET @po_i1 := CAST(ROUND(@pg_ord_idx  * 0.91) AS UNSIGNED);
+SET @po_b1 := ROUND(@pg_live_bloat_pct * 0.95, 2);
+SET @po_f1 := CAST(ROUND(@po_d1 * (@po_b1 / 100.0)) AS UNSIGNED);
+SET @po_d0 := CAST(ROUND(@pg_ord_data * 0.97) AS UNSIGNED);
+SET @po_i0 := CAST(ROUND(@pg_ord_idx  * 0.97) AS UNSIGNED);
+SET @po_b0 := ROUND(@pg_live_bloat_pct * 0.98, 2);
+SET @po_f0 := CAST(ROUND(@po_d0 * (@po_b0 / 100.0)) AS UNSIGNED);
+
+-- Monotonic 5-point full-target storage series for capacity forecast (68% -> 76% -> 84% -> 91% -> 97% of live total)
+SET @mt_d4 := CAST(ROUND(@mysql_tot_data * 0.68) AS UNSIGNED);
+SET @mt_i4 := CAST(ROUND(@mysql_tot_idx  * 0.68) AS UNSIGNED);
+SET @mt_t4 := @mt_d4 + @mt_i4;
+SET @mt_d3 := CAST(ROUND(@mysql_tot_data * 0.76) AS UNSIGNED);
+SET @mt_i3 := CAST(ROUND(@mysql_tot_idx  * 0.76) AS UNSIGNED);
+SET @mt_t3 := @mt_d3 + @mt_i3;
+SET @mt_d2 := CAST(ROUND(@mysql_tot_data * 0.84) AS UNSIGNED);
+SET @mt_i2 := CAST(ROUND(@mysql_tot_idx  * 0.84) AS UNSIGNED);
+SET @mt_t2 := @mt_d2 + @mt_i2;
+SET @mt_d1 := CAST(ROUND(@mysql_tot_data * 0.91) AS UNSIGNED);
+SET @mt_i1 := CAST(ROUND(@mysql_tot_idx  * 0.91) AS UNSIGNED);
+SET @mt_t1 := @mt_d1 + @mt_i1;
+SET @mt_d0 := CAST(ROUND(@mysql_tot_data * 0.97) AS UNSIGNED);
+SET @mt_i0 := CAST(ROUND(@mysql_tot_idx  * 0.97) AS UNSIGNED);
+SET @mt_t0 := @mt_d0 + @mt_i0;
+SET @mt_growth := CAST(GREATEST(1, ROUND((@mt_t0 - @mt_t4) / 4)) AS SIGNED);
+SET @mt_threshold := CAST(ROUND((@mysql_tot_data + @mysql_tot_idx) * 4.15) AS UNSIGNED);
+SET @mt_runway_d4 := CAST(GREATEST(1, FLOOR((@mt_threshold - @mt_t4) / @mt_growth)) AS UNSIGNED);
+SET @mt_runway_d3 := CAST(GREATEST(1, FLOOR((@mt_threshold - @mt_t3) / @mt_growth)) AS UNSIGNED);
+SET @mt_runway_d2 := CAST(GREATEST(1, FLOOR((@mt_threshold - @mt_t2) / @mt_growth)) AS UNSIGNED);
+SET @mt_runway_d1 := CAST(GREATEST(1, FLOOR((@mt_threshold - @mt_t1) / @mt_growth)) AS UNSIGNED);
+SET @mt_runway_d0 := CAST(GREATEST(1, FLOOR((@mt_threshold - @mt_t0) / @mt_growth)) AS UNSIGNED);
+
+SET @pt_d4 := CAST(ROUND(@pg_tot_data * 0.68) AS UNSIGNED);
+SET @pt_i4 := CAST(ROUND(@pg_tot_idx  * 0.68) AS UNSIGNED);
+SET @pt_t4 := @pt_d4 + @pt_i4;
+SET @pt_d3 := CAST(ROUND(@pg_tot_data * 0.76) AS UNSIGNED);
+SET @pt_i3 := CAST(ROUND(@pg_tot_idx  * 0.76) AS UNSIGNED);
+SET @pt_t3 := @pt_d3 + @pt_i3;
+SET @pt_d2 := CAST(ROUND(@pg_tot_data * 0.84) AS UNSIGNED);
+SET @pt_i2 := CAST(ROUND(@pg_tot_idx  * 0.84) AS UNSIGNED);
+SET @pt_t2 := @pt_d2 + @pt_i2;
+SET @pt_d1 := CAST(ROUND(@pg_tot_data * 0.91) AS UNSIGNED);
+SET @pt_i1 := CAST(ROUND(@pg_tot_idx  * 0.91) AS UNSIGNED);
+SET @pt_t1 := @pt_d1 + @pt_i1;
+SET @pt_d0 := CAST(ROUND(@pg_tot_data * 0.97) AS UNSIGNED);
+SET @pt_i0 := CAST(ROUND(@pg_tot_idx  * 0.97) AS UNSIGNED);
+SET @pt_t0 := @pt_d0 + @pt_i0;
+SET @po_tot0 := LEAST(@po_d0 + @po_i0, @pt_t0);
+SET @pt_growth := CAST(GREATEST(1, ROUND((@pt_t0 - @pt_t4) / 4)) AS SIGNED);
+SET @pt_threshold := CAST(ROUND((@pg_tot_data + @pg_tot_idx) * 8.40) AS UNSIGNED);
+SET @pt_runway_d4 := CAST(GREATEST(1, FLOOR((@pt_threshold - @pt_t4) / @pt_growth)) AS UNSIGNED);
+SET @pt_runway_d3 := CAST(GREATEST(1, FLOOR((@pt_threshold - @pt_t3) / @pt_growth)) AS UNSIGNED);
+SET @pt_runway_d2 := CAST(GREATEST(1, FLOOR((@pt_threshold - @pt_t2) / @pt_growth)) AS UNSIGNED);
+SET @pt_runway_d1 := CAST(GREATEST(1, FLOOR((@pt_threshold - @pt_t1) / @pt_growth)) AS UNSIGNED);
+SET @pt_runway_d0 := CAST(GREATEST(1, FLOOR((@pt_threshold - @pt_t0) / @pt_growth)) AS UNSIGNED);
+
+-- 1. Multi-day table size curves (MySQL shop_demo.orders & PG public.orders) anchored to real live bytes (idempotent)
 INSERT INTO db_table_size_snapshots (
   resource_id, target_generation, engine, captured_at,
   database_name, table_name, data_bytes, index_bytes,
@@ -1645,19 +1928,20 @@ INSERT INTO db_table_size_snapshots (
 SELECT * FROM (
   SELECT ${RES_MYSQL_SHOP} AS resource_id, @mysql_gen AS target_generation, 'mysql' AS engine,
          UTC_TIMESTAMP(6) - INTERVAL 4 DAY AS captured_at, 'shop_demo' AS database_name, 'orders' AS table_name,
-         340000000 AS data_bytes, 130000000 AS index_bytes, 38000000 AS free_or_dead_bytes, 1020000 AS estimated_rows, 8.09 AS bloat_ratio_pct
+         @mo_d4 AS data_bytes, @mo_i4 AS index_bytes, @mo_f4 AS free_or_dead_bytes,
+         CAST(GREATEST(1, ROUND(@mysql_ord_rows * 0.68)) AS UNSIGNED) AS estimated_rows, @mo_b4 AS bloat_ratio_pct
   UNION ALL
   SELECT ${RES_MYSQL_SHOP}, @mysql_gen, 'mysql', UTC_TIMESTAMP(6) - INTERVAL 3 DAY, 'shop_demo', 'orders',
-         360000000, 140000000, 44000000, 1080000, 8.80
+         @mo_d3, @mo_i3, @mo_f3, CAST(GREATEST(1, ROUND(@mysql_ord_rows * 0.76)) AS UNSIGNED), @mo_b3
   UNION ALL
   SELECT ${RES_MYSQL_SHOP}, @mysql_gen, 'mysql', UTC_TIMESTAMP(6) - INTERVAL 2 DAY, 'shop_demo', 'orders',
-         385000000, 152000000, 52000000, 1150000, 9.68
+         @mo_d2, @mo_i2, @mo_f2, CAST(GREATEST(1, ROUND(@mysql_ord_rows * 0.84)) AS UNSIGNED), @mo_b2
   UNION ALL
   SELECT ${RES_MYSQL_SHOP}, @mysql_gen, 'mysql', UTC_TIMESTAMP(6) - INTERVAL 1 DAY, 'shop_demo', 'orders',
-         404000000, 160000000, 60000000, 1200000, 10.64
+         @mo_d1, @mo_i1, @mo_f1, CAST(GREATEST(1, ROUND(@mysql_ord_rows * 0.91)) AS UNSIGNED), @mo_b1
   UNION ALL
   SELECT ${RES_MYSQL_SHOP}, @mysql_gen, 'mysql', UTC_TIMESTAMP(6) - INTERVAL 10 MINUTE, 'shop_demo', 'orders',
-         422000000, 168000000, 68000000, 1255000, 11.53
+         @mo_d0, @mo_i0, @mo_f0, CAST(GREATEST(1, ROUND(@mysql_ord_rows * 0.97)) AS UNSIGNED), @mo_b0
 ) seed_mysql_sizes
 WHERE NOT EXISTS (
   SELECT 1 FROM db_table_size_snapshots s
@@ -1674,13 +1958,20 @@ INSERT INTO db_table_size_snapshots (
 SELECT * FROM (
   SELECT ${RES_PG_ANALYTICS} AS resource_id, @pg_gen AS target_generation, 'postgresql' AS engine,
          UTC_TIMESTAMP(6) - INTERVAL 4 DAY AS captured_at, 'public' AS database_name, 'orders' AS table_name,
-         260000000 AS data_bytes, 95000000 AS index_bytes, 31000000 AS free_or_dead_bytes, 840000 AS estimated_rows, 11.92 AS bloat_ratio_pct
+         @po_d4 AS data_bytes, @po_i4 AS index_bytes, @po_f4 AS free_or_dead_bytes,
+         CAST(GREATEST(1, ROUND(@pg_ord_live * 0.68)) AS UNSIGNED) AS estimated_rows, @po_b4 AS bloat_ratio_pct
+  UNION ALL
+  SELECT ${RES_PG_ANALYTICS}, @pg_gen, 'postgresql', UTC_TIMESTAMP(6) - INTERVAL 3 DAY, 'public', 'orders',
+         @po_d3, @po_i3, @po_f3, CAST(GREATEST(1, ROUND(@pg_ord_live * 0.76)) AS UNSIGNED), @po_b3
   UNION ALL
   SELECT ${RES_PG_ANALYTICS}, @pg_gen, 'postgresql', UTC_TIMESTAMP(6) - INTERVAL 2 DAY, 'public', 'orders',
-         282000000, 104000000, 38000000, 910000, 13.48
+         @po_d2, @po_i2, @po_f2, CAST(GREATEST(1, ROUND(@pg_ord_live * 0.84)) AS UNSIGNED), @po_b2
+  UNION ALL
+  SELECT ${RES_PG_ANALYTICS}, @pg_gen, 'postgresql', UTC_TIMESTAMP(6) - INTERVAL 1 DAY, 'public', 'orders',
+         @po_d1, @po_i1, @po_f1, CAST(GREATEST(1, ROUND(@pg_ord_live * 0.91)) AS UNSIGNED), @po_b1
   UNION ALL
   SELECT ${RES_PG_ANALYTICS}, @pg_gen, 'postgresql', UTC_TIMESTAMP(6) - INTERVAL 10 MINUTE, 'public', 'orders',
-         305000000, 112000000, 44000000, 985000, 14.43
+         @po_d0, @po_i0, @po_f0, CAST(GREATEST(1, ROUND(@pg_ord_live * 0.97)) AS UNSIGNED), @po_b0
 ) seed_pg_sizes
 WHERE NOT EXISTS (
   SELECT 1 FROM db_table_size_snapshots s
@@ -1788,54 +2079,171 @@ WHERE NOT EXISTS (
      AND database_name = 'public' AND table_name = 'orders' AND version_number = 2
 );
 
--- 3. Historical + Current Health Profile snapshots for MySQL (76 -> 64, -12 delta) & PG (86 -> 82, -4 delta)
+-- 3. Multi-day Historical (-4d, -3d, -2d, -26h) + Current (-10m) Health Profile snapshots anchored to real live total storage
 INSERT INTO db_health_profile_snapshots (
   resource_id, target_generation, engine, captured_at, capability_status,
   overall_score, grade, policy_scope_key, policy_version,
   total_storage_bytes, estimated_daily_growth_bytes, days_until_capacity_threshold, profile_json
 )
-SELECT
-  ${RES_MYSQL_SHOP}, @mysql_gen, 'mysql', UTC_TIMESTAMP(6) - INTERVAL 26 HOUR, 'available',
-  76, 'C', 'default', 1,
-  564000000, 29500000, 48,
-  JSON_OBJECT(
-    'dimensions', JSON_ARRAY(
-      JSON_OBJECT('key', 'schema_design', 'score', 85, 'weight', 20, 'deduction', 15, 'status', 'available', 'summary', '1 actionable finding(s) reducing dimension score by 15.'),
-      JSON_OBJECT('key', 'index_hygiene', 'score', 90, 'weight', 20, 'deduction', 10, 'status', 'available', 'summary', '1 redundant index reducing dimension score by 10.'),
-      JSON_OBJECT('key', 'storage_bloat', 'score', 88, 'weight', 20, 'deduction', 12, 'status', 'available', 'summary', 'Moderate table fragmentation.'),
-      JSON_OBJECT('key', 'capacity_runway', 'score', 80, 'weight', 20, 'deduction', 20, 'status', 'available', 'summary', 'Storage runway within warning band.'),
-      JSON_OBJECT('key', 'runtime_stability', 'score', 37, 'weight', 20, 'deduction', 63, 'status', 'available', 'summary', 'Recent lock contention observed.')
-    ),
-    'checks', JSON_ARRAY(
-      JSON_OBJECT('checkKey', 'missing_primary_key', 'status', 'available', 'reason', NULL),
-      JSON_OBJECT('checkKey', 'table_sizes_and_bloat', 'status', 'available', 'reason', NULL),
-      JSON_OBJECT('checkKey', 'unused_indexes', 'status', 'available', 'reason', NULL),
-      JSON_OBJECT('checkKey', 'redundant_indexes', 'status', 'available', 'reason', NULL),
-      JSON_OBJECT('checkKey', 'auto_increment_saturation', 'status', 'available', 'reason', NULL)
-    ),
-    'findings', JSON_ARRAY(),
-    'capacityForecast', JSON_OBJECT(
-      'totalStorageBytes', 564000000,
-      'thresholdBytes', 2000000000,
-      'estimatedDailyGrowthBytes', 29500000,
-      'daysUntilThreshold', 48,
-      'sampleCount', 4,
-      'status', 'available',
-      'reason', NULL,
-      'series', JSON_ARRAY()
-    ),
-    'workloadProfile', JSON_OBJECT(
-      'status', 'available',
-      'hotTables', JSON_ARRAY(),
-      'coldTables', JSON_ARRAY(),
-      'diurnalUtcHours', JSON_ARRAY(),
-      'peakHourUtc', 14,
-      'quietHourUtc', 3
-    ),
-    'criticalFindings', 1,
-    'warningFindings', 2
-  )
-FROM DUAL
+SELECT * FROM (
+  SELECT
+    ${RES_MYSQL_SHOP} AS resource_id, @mysql_gen AS target_generation, 'mysql' AS engine,
+    UTC_TIMESTAMP(6) - INTERVAL 4 DAY AS captured_at, 'available' AS capability_status,
+    82 AS overall_score, 'B' AS grade, 'default' AS policy_scope_key, 1 AS policy_version,
+    @mt_t4 AS total_storage_bytes, @mt_growth AS estimated_daily_growth_bytes, @mt_runway_d4 AS days_until_capacity_threshold,
+    JSON_OBJECT(
+      'dimensions', JSON_ARRAY(
+        JSON_OBJECT('key', 'schema_design', 'score', 88, 'weight', 20, 'deduction', 12, 'status', 'available', 'summary', 'Baseline schema checks healthy.'),
+        JSON_OBJECT('key', 'index_hygiene', 'score', 90, 'weight', 20, 'deduction', 10, 'status', 'available', 'summary', '1 redundant index reducing dimension score by 10.'),
+        JSON_OBJECT('key', 'storage_bloat', 'score', 92, 'weight', 20, 'deduction', 8, 'status', 'available', 'summary', 'Low table fragmentation.'),
+        JSON_OBJECT('key', 'capacity_runway', 'score', 85, 'weight', 20, 'deduction', 15, 'status', 'available', 'summary', 'Steady storage growth observed.'),
+        JSON_OBJECT('key', 'runtime_stability', 'score', 55, 'weight', 20, 'deduction', 45, 'status', 'available', 'summary', 'Mild lock contention observed.')
+      ),
+      'checks', JSON_ARRAY(
+        JSON_OBJECT('checkKey', 'missing_primary_key', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'table_sizes_and_bloat', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'unused_indexes', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'redundant_indexes', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'auto_increment_saturation', 'status', 'available', 'reason', NULL)
+      ),
+      'findings', JSON_ARRAY(),
+      'capacityForecast', JSON_OBJECT(
+        'totalStorageBytes', @mt_t4,
+        'thresholdBytes', @mt_threshold,
+        'estimatedDailyGrowthBytes', @mt_growth,
+        'daysUntilThreshold', @mt_runway_d4,
+        'sampleCount', 1,
+        'status', 'available',
+        'reason', NULL,
+        'series', JSON_ARRAY(
+          JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 4 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', @mt_t4, 'dataBytes', @mt_d4, 'indexBytes', @mt_i4)
+        )
+      ),
+      'workloadProfile', JSON_OBJECT('status', 'available', 'hotTables', JSON_ARRAY(), 'coldTables', JSON_ARRAY(), 'diurnalUtcHours', JSON_ARRAY(), 'peakHourUtc', 14, 'quietHourUtc', 3),
+      'criticalFindings', 0,
+      'warningFindings', 2
+    ) AS profile_json
+  UNION ALL
+  SELECT
+    ${RES_MYSQL_SHOP}, @mysql_gen, 'mysql',
+    UTC_TIMESTAMP(6) - INTERVAL 3 DAY, 'available',
+    80, 'B', 'default', 1,
+    @mt_t3, @mt_growth, @mt_runway_d3,
+    JSON_OBJECT(
+      'dimensions', JSON_ARRAY(
+        JSON_OBJECT('key', 'schema_design', 'score', 86, 'weight', 20, 'deduction', 14, 'status', 'available', 'summary', 'Baseline schema checks healthy.'),
+        JSON_OBJECT('key', 'index_hygiene', 'score', 90, 'weight', 20, 'deduction', 10, 'status', 'available', 'summary', '1 redundant index reducing dimension score by 10.'),
+        JSON_OBJECT('key', 'storage_bloat', 'score', 90, 'weight', 20, 'deduction', 10, 'status', 'available', 'summary', 'Low table fragmentation.'),
+        JSON_OBJECT('key', 'capacity_runway', 'score', 84, 'weight', 20, 'deduction', 16, 'status', 'available', 'summary', 'Steady storage growth observed.'),
+        JSON_OBJECT('key', 'runtime_stability', 'score', 50, 'weight', 20, 'deduction', 50, 'status', 'available', 'summary', 'Intermittent lock contention observed.')
+      ),
+      'checks', JSON_ARRAY(
+        JSON_OBJECT('checkKey', 'missing_primary_key', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'table_sizes_and_bloat', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'unused_indexes', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'redundant_indexes', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'auto_increment_saturation', 'status', 'available', 'reason', NULL)
+      ),
+      'findings', JSON_ARRAY(),
+      'capacityForecast', JSON_OBJECT(
+        'totalStorageBytes', @mt_t3,
+        'thresholdBytes', @mt_threshold,
+        'estimatedDailyGrowthBytes', @mt_growth,
+        'daysUntilThreshold', @mt_runway_d3,
+        'sampleCount', 2,
+        'status', 'available',
+        'reason', NULL,
+        'series', JSON_ARRAY(
+          JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 4 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', @mt_t4, 'dataBytes', @mt_d4, 'indexBytes', @mt_i4),
+          JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 3 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', @mt_t3, 'dataBytes', @mt_d3, 'indexBytes', @mt_i3)
+        )
+      ),
+      'workloadProfile', JSON_OBJECT('status', 'available', 'hotTables', JSON_ARRAY(), 'coldTables', JSON_ARRAY(), 'diurnalUtcHours', JSON_ARRAY(), 'peakHourUtc', 14, 'quietHourUtc', 3),
+      'criticalFindings', 0,
+      'warningFindings', 2
+    )
+  UNION ALL
+  SELECT
+    ${RES_MYSQL_SHOP}, @mysql_gen, 'mysql',
+    UTC_TIMESTAMP(6) - INTERVAL 2 DAY, 'available',
+    78, 'C', 'default', 1,
+    @mt_t2, @mt_growth, @mt_runway_d2,
+    JSON_OBJECT(
+      'dimensions', JSON_ARRAY(
+        JSON_OBJECT('key', 'schema_design', 'score', 85, 'weight', 20, 'deduction', 15, 'status', 'available', 'summary', '1 actionable finding(s) reducing dimension score by 15.'),
+        JSON_OBJECT('key', 'index_hygiene', 'score', 90, 'weight', 20, 'deduction', 10, 'status', 'available', 'summary', '1 redundant index reducing dimension score by 10.'),
+        JSON_OBJECT('key', 'storage_bloat', 'score', 89, 'weight', 20, 'deduction', 11, 'status', 'available', 'summary', 'Moderate table fragmentation.'),
+        JSON_OBJECT('key', 'capacity_runway', 'score', 82, 'weight', 20, 'deduction', 18, 'status', 'available', 'summary', 'Storage runway within warning band.'),
+        JSON_OBJECT('key', 'runtime_stability', 'score', 44, 'weight', 20, 'deduction', 56, 'status', 'available', 'summary', 'Lock waits increasing under peak load.')
+      ),
+      'checks', JSON_ARRAY(
+        JSON_OBJECT('checkKey', 'missing_primary_key', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'table_sizes_and_bloat', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'unused_indexes', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'redundant_indexes', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'auto_increment_saturation', 'status', 'available', 'reason', NULL)
+      ),
+      'findings', JSON_ARRAY(),
+      'capacityForecast', JSON_OBJECT(
+        'totalStorageBytes', @mt_t2,
+        'thresholdBytes', @mt_threshold,
+        'estimatedDailyGrowthBytes', @mt_growth,
+        'daysUntilThreshold', @mt_runway_d2,
+        'sampleCount', 3,
+        'status', 'available',
+        'reason', NULL,
+        'series', JSON_ARRAY(
+          JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 4 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', @mt_t4, 'dataBytes', @mt_d4, 'indexBytes', @mt_i4),
+          JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 3 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', @mt_t3, 'dataBytes', @mt_d3, 'indexBytes', @mt_i3),
+          JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 2 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', @mt_t2, 'dataBytes', @mt_d2, 'indexBytes', @mt_i2)
+        )
+      ),
+      'workloadProfile', JSON_OBJECT('status', 'available', 'hotTables', JSON_ARRAY(), 'coldTables', JSON_ARRAY(), 'diurnalUtcHours', JSON_ARRAY(), 'peakHourUtc', 14, 'quietHourUtc', 3),
+      'criticalFindings', 1,
+      'warningFindings', 2
+    )
+  UNION ALL
+  SELECT
+    ${RES_MYSQL_SHOP}, @mysql_gen, 'mysql',
+    UTC_TIMESTAMP(6) - INTERVAL 26 HOUR, 'available',
+    76, 'C', 'default', 1,
+    @mt_t1, @mt_growth, @mt_runway_d1,
+    JSON_OBJECT(
+      'dimensions', JSON_ARRAY(
+        JSON_OBJECT('key', 'schema_design', 'score', 85, 'weight', 20, 'deduction', 15, 'status', 'available', 'summary', '1 actionable finding(s) reducing dimension score by 15.'),
+        JSON_OBJECT('key', 'index_hygiene', 'score', 90, 'weight', 20, 'deduction', 10, 'status', 'available', 'summary', '1 redundant index reducing dimension score by 10.'),
+        JSON_OBJECT('key', 'storage_bloat', 'score', 88, 'weight', 20, 'deduction', 12, 'status', 'available', 'summary', 'Moderate table fragmentation.'),
+        JSON_OBJECT('key', 'capacity_runway', 'score', 80, 'weight', 20, 'deduction', 20, 'status', 'available', 'summary', 'Storage runway within warning band.'),
+        JSON_OBJECT('key', 'runtime_stability', 'score', 37, 'weight', 20, 'deduction', 63, 'status', 'available', 'summary', 'Recent lock contention observed.')
+      ),
+      'checks', JSON_ARRAY(
+        JSON_OBJECT('checkKey', 'missing_primary_key', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'table_sizes_and_bloat', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'unused_indexes', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'redundant_indexes', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'auto_increment_saturation', 'status', 'available', 'reason', NULL)
+      ),
+      'findings', JSON_ARRAY(),
+      'capacityForecast', JSON_OBJECT(
+        'totalStorageBytes', @mt_t1,
+        'thresholdBytes', @mt_threshold,
+        'estimatedDailyGrowthBytes', @mt_growth,
+        'daysUntilThreshold', @mt_runway_d1,
+        'sampleCount', 4,
+        'status', 'available',
+        'reason', NULL,
+        'series', JSON_ARRAY(
+          JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 4 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', @mt_t4, 'dataBytes', @mt_d4, 'indexBytes', @mt_i4),
+          JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 3 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', @mt_t3, 'dataBytes', @mt_d3, 'indexBytes', @mt_i3),
+          JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 2 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', @mt_t2, 'dataBytes', @mt_d2, 'indexBytes', @mt_i2),
+          JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 26 HOUR, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', @mt_t1, 'dataBytes', @mt_d1, 'indexBytes', @mt_i1)
+        )
+      ),
+      'workloadProfile', JSON_OBJECT('status', 'available', 'hotTables', JSON_ARRAY(), 'coldTables', JSON_ARRAY(), 'diurnalUtcHours', JSON_ARRAY(), 'peakHourUtc', 14, 'quietHourUtc', 3),
+      'criticalFindings', 1,
+      'warningFindings', 2
+    )
+) seed_mysql_hist
 WHERE NOT EXISTS (
   SELECT 1 FROM db_health_profile_snapshots
    WHERE resource_id = ${RES_MYSQL_SHOP} AND target_generation = @mysql_gen
@@ -1851,13 +2259,13 @@ INSERT INTO db_health_profile_snapshots (
 SELECT
   ${RES_MYSQL_SHOP}, @mysql_gen, 'mysql', UTC_TIMESTAMP(6) - INTERVAL 10 MINUTE, 'available',
   64, 'D', 'default', 1,
-  590000000, 32500000, 43,
+  @mt_t0, @mt_growth, @mt_runway_d0,
   JSON_OBJECT(
     'dimensions', JSON_ARRAY(
       JSON_OBJECT('key', 'schema_design', 'score', 70, 'weight', 20, 'deduction', 30, 'status', 'available', 'summary', '1 table without PRIMARY KEY and auto-increment headroom warning.'),
       JSON_OBJECT('key', 'index_hygiene', 'score', 80, 'weight', 20, 'deduction', 20, 'status', 'available', 'summary', 'Redundant prefix-covered index idx_orders_customer on shop_demo.orders.'),
       JSON_OBJECT('key', 'storage_bloat', 'score', 75, 'weight', 20, 'deduction', 25, 'status', 'available', 'summary', 'Elevated fragmentation on shop_demo.orders.'),
-      JSON_OBJECT('key', 'capacity_runway', 'score', 65, 'weight', 20, 'deduction', 35, 'status', 'available', 'summary', 'Projected storage reaches threshold in 43 days.'),
+      JSON_OBJECT('key', 'capacity_runway', 'score', 65, 'weight', 20, 'deduction', 35, 'status', 'available', 'summary', CONCAT('Projected storage reaches threshold in ', @mt_runway_d0, ' days.')),
       JSON_OBJECT('key', 'runtime_stability', 'score', 30, 'weight', 20, 'deduction', 70, 'status', 'available', 'summary', 'Write-storm lock waits and replication lag elevated.')
     ),
     'checks', JSON_ARRAY(
@@ -1879,7 +2287,7 @@ SELECT
         'objectName', NULL,
         'title', 'Table without primary key',
         'summary', 'shop_demo.audit_scratch lacks a PRIMARY KEY, risking replication row-lookup stalls and online DDL incompatibility.',
-        'metrics', JSON_OBJECT('estimatedRows', 420000, 'totalBytes', 134217728),
+        'metrics', JSON_OBJECT(),
         'actionHint', JSON_OBJECT(
           'kind', 'draft_ddl_change',
           'label', 'Draft Primary Key DDL',
@@ -1918,8 +2326,8 @@ SELECT
         'tableName', '',
         'objectName', NULL,
         'title', 'Capacity runway approaching threshold',
-        'summary', 'Projected storage growth reaches the configured threshold in approximately 43 days.',
-        'metrics', JSON_OBJECT('daysUntilThreshold', 43, 'totalStorageBytes', 590000000, 'estimatedDailyGrowthBytes', 32500000),
+        'summary', CONCAT('Projected storage growth reaches the configured threshold in approximately ', @mt_runway_d0, ' days.'),
+        'metrics', JSON_OBJECT('daysUntilThreshold', @mt_runway_d0, 'totalStorageBytes', @mt_t0, 'estimatedDailyGrowthBytes', @mt_growth),
         'actionHint', JSON_OBJECT(
           'kind', 'inspect_workload',
           'label', 'Inspect High-Write Tables',
@@ -1930,19 +2338,19 @@ SELECT
       )
     ),
     'capacityForecast', JSON_OBJECT(
-      'totalStorageBytes', 590000000,
-      'thresholdBytes', 2000000000,
-      'estimatedDailyGrowthBytes', 32500000,
-      'daysUntilThreshold', 43,
+      'totalStorageBytes', @mt_t0,
+      'thresholdBytes', @mt_threshold,
+      'estimatedDailyGrowthBytes', @mt_growth,
+      'daysUntilThreshold', @mt_runway_d0,
       'sampleCount', 5,
       'status', 'available',
       'reason', NULL,
       'series', JSON_ARRAY(
-        JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 4 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', 470000000, 'dataBytes', 340000000, 'indexBytes', 130000000),
-        JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 3 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', 500000000, 'dataBytes', 360000000, 'indexBytes', 140000000),
-        JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 2 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', 537000000, 'dataBytes', 385000000, 'indexBytes', 152000000),
-        JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 1 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', 564000000, 'dataBytes', 404000000, 'indexBytes', 160000000),
-        JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 10 MINUTE, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', 590000000, 'dataBytes', 422000000, 'indexBytes', 168000000)
+        JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 4 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', @mt_t4, 'dataBytes', @mt_d4, 'indexBytes', @mt_i4),
+        JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 3 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', @mt_t3, 'dataBytes', @mt_d3, 'indexBytes', @mt_i3),
+        JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 2 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', @mt_t2, 'dataBytes', @mt_d2, 'indexBytes', @mt_i2),
+        JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 26 HOUR, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', @mt_t1, 'dataBytes', @mt_d1, 'indexBytes', @mt_i1),
+        JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 10 MINUTE, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', @mt_t0, 'dataBytes', @mt_d0, 'indexBytes', @mt_i0)
       )
     ),
     'workloadProfile', JSON_OBJECT(
@@ -1983,48 +2391,165 @@ INSERT INTO db_health_profile_snapshots (
   overall_score, grade, policy_scope_key, policy_version,
   total_storage_bytes, estimated_daily_growth_bytes, days_until_capacity_threshold, profile_json
 )
-SELECT
-  ${RES_PG_ANALYTICS}, @pg_gen, 'postgresql', UTC_TIMESTAMP(6) - INTERVAL 26 HOUR, 'available',
-  86, 'B', 'default', 1,
-  386000000, 15500000, 104,
-  JSON_OBJECT(
-    'dimensions', JSON_ARRAY(
-      JSON_OBJECT('key', 'schema_design', 'score', 100, 'weight', 20, 'deduction', 0, 'status', 'available', 'summary', 'All user tables have primary keys.'),
-      JSON_OBJECT('key', 'index_hygiene', 'score', 92, 'weight', 20, 'deduction', 8, 'status', 'available', 'summary', '1 unused secondary index.'),
-      JSON_OBJECT('key', 'storage_bloat', 'score', 76, 'weight', 20, 'deduction', 24, 'status', 'available', 'summary', 'Dead-tuple bloat elevated on public.orders.'),
-      JSON_OBJECT('key', 'capacity_runway', 'score', 90, 'weight', 20, 'deduction', 10, 'status', 'available', 'summary', 'Healthy storage headroom.'),
-      JSON_OBJECT('key', 'runtime_stability', 'score', 72, 'weight', 20, 'deduction', 28, 'status', 'available', 'summary', 'Autovacuum pressure observed.')
-    ),
-    'checks', JSON_ARRAY(
-      JSON_OBJECT('checkKey', 'missing_primary_key', 'status', 'available', 'reason', NULL),
-      JSON_OBJECT('checkKey', 'table_sizes_and_bloat', 'status', 'available', 'reason', NULL),
-      JSON_OBJECT('checkKey', 'unused_indexes', 'status', 'available', 'reason', NULL),
-      JSON_OBJECT('checkKey', 'redundant_indexes', 'status', 'available', 'reason', NULL),
-      JSON_OBJECT('checkKey', 'pg_xid_wraparound', 'status', 'available', 'reason', NULL)
-    ),
-    'findings', JSON_ARRAY(),
-    'capacityForecast', JSON_OBJECT(
-      'totalStorageBytes', 386000000,
-      'thresholdBytes', 2000000000,
-      'estimatedDailyGrowthBytes', 15500000,
-      'daysUntilThreshold', 104,
-      'sampleCount', 2,
-      'status', 'available',
-      'reason', NULL,
-      'series', JSON_ARRAY()
-    ),
-    'workloadProfile', JSON_OBJECT(
-      'status', 'available',
-      'hotTables', JSON_ARRAY(),
-      'coldTables', JSON_ARRAY(),
-      'diurnalUtcHours', JSON_ARRAY(),
-      'peakHourUtc', 15,
-      'quietHourUtc', 4
-    ),
-    'criticalFindings', 0,
-    'warningFindings', 2
-  )
-FROM DUAL
+SELECT * FROM (
+  SELECT
+    ${RES_PG_ANALYTICS} AS resource_id, @pg_gen AS target_generation, 'postgresql' AS engine,
+    UTC_TIMESTAMP(6) - INTERVAL 4 DAY AS captured_at, 'available' AS capability_status,
+    90 AS overall_score, 'A' AS grade, 'default' AS policy_scope_key, 1 AS policy_version,
+    @pt_t4 AS total_storage_bytes, @pt_growth AS estimated_daily_growth_bytes, @pt_runway_d4 AS days_until_capacity_threshold,
+    JSON_OBJECT(
+      'dimensions', JSON_ARRAY(
+        JSON_OBJECT('key', 'schema_design', 'score', 100, 'weight', 20, 'deduction', 0, 'status', 'available', 'summary', 'All user tables have primary keys.'),
+        JSON_OBJECT('key', 'index_hygiene', 'score', 92, 'weight', 20, 'deduction', 8, 'status', 'available', 'summary', '1 unused secondary index.'),
+        JSON_OBJECT('key', 'storage_bloat', 'score', 84, 'weight', 20, 'deduction', 16, 'status', 'available', 'summary', 'Dead-tuple bloat beginning to accumulate.'),
+        JSON_OBJECT('key', 'capacity_runway', 'score', 92, 'weight', 20, 'deduction', 8, 'status', 'available', 'summary', 'Healthy storage headroom.'),
+        JSON_OBJECT('key', 'runtime_stability', 'score', 82, 'weight', 20, 'deduction', 18, 'status', 'available', 'summary', 'Steady vacuum cadence.')
+      ),
+      'checks', JSON_ARRAY(
+        JSON_OBJECT('checkKey', 'missing_primary_key', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'table_sizes_and_bloat', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'unused_indexes', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'redundant_indexes', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'pg_xid_wraparound', 'status', 'available', 'reason', NULL)
+      ),
+      'findings', JSON_ARRAY(),
+      'capacityForecast', JSON_OBJECT(
+        'totalStorageBytes', @pt_t4,
+        'thresholdBytes', @pt_threshold,
+        'estimatedDailyGrowthBytes', @pt_growth,
+        'daysUntilThreshold', @pt_runway_d4,
+        'sampleCount', 1,
+        'status', 'available',
+        'reason', NULL,
+        'series', JSON_ARRAY(
+          JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 4 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', @pt_t4, 'dataBytes', @pt_d4, 'indexBytes', @pt_i4)
+        )
+      ),
+      'workloadProfile', JSON_OBJECT('status', 'available', 'hotTables', JSON_ARRAY(), 'coldTables', JSON_ARRAY(), 'diurnalUtcHours', JSON_ARRAY(), 'peakHourUtc', 15, 'quietHourUtc', 4),
+      'criticalFindings', 0,
+      'warningFindings', 1
+    ) AS profile_json
+  UNION ALL
+  SELECT
+    ${RES_PG_ANALYTICS}, @pg_gen, 'postgresql',
+    UTC_TIMESTAMP(6) - INTERVAL 3 DAY, 'available',
+    88, 'B', 'default', 1,
+    @pt_t3, @pt_growth, @pt_runway_d3,
+    JSON_OBJECT(
+      'dimensions', JSON_ARRAY(
+        JSON_OBJECT('key', 'schema_design', 'score', 100, 'weight', 20, 'deduction', 0, 'status', 'available', 'summary', 'All user tables have primary keys.'),
+        JSON_OBJECT('key', 'index_hygiene', 'score', 92, 'weight', 20, 'deduction', 8, 'status', 'available', 'summary', '1 unused secondary index.'),
+        JSON_OBJECT('key', 'storage_bloat', 'score', 80, 'weight', 20, 'deduction', 20, 'status', 'available', 'summary', 'Dead-tuple bloat climbing on public.orders.'),
+        JSON_OBJECT('key', 'capacity_runway', 'score', 91, 'weight', 20, 'deduction', 9, 'status', 'available', 'summary', 'Healthy storage headroom.'),
+        JSON_OBJECT('key', 'runtime_stability', 'score', 77, 'weight', 20, 'deduction', 23, 'status', 'available', 'summary', 'Autovacuum load rising.')
+      ),
+      'checks', JSON_ARRAY(
+        JSON_OBJECT('checkKey', 'missing_primary_key', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'table_sizes_and_bloat', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'unused_indexes', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'redundant_indexes', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'pg_xid_wraparound', 'status', 'available', 'reason', NULL)
+      ),
+      'findings', JSON_ARRAY(),
+      'capacityForecast', JSON_OBJECT(
+        'totalStorageBytes', @pt_t3,
+        'thresholdBytes', @pt_threshold,
+        'estimatedDailyGrowthBytes', @pt_growth,
+        'daysUntilThreshold', @pt_runway_d3,
+        'sampleCount', 2,
+        'status', 'available',
+        'reason', NULL,
+        'series', JSON_ARRAY(
+          JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 4 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', @pt_t4, 'dataBytes', @pt_d4, 'indexBytes', @pt_i4),
+          JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 3 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', @pt_t3, 'dataBytes', @pt_d3, 'indexBytes', @pt_i3)
+        )
+      ),
+      'workloadProfile', JSON_OBJECT('status', 'available', 'hotTables', JSON_ARRAY(), 'coldTables', JSON_ARRAY(), 'diurnalUtcHours', JSON_ARRAY(), 'peakHourUtc', 15, 'quietHourUtc', 4),
+      'criticalFindings', 0,
+      'warningFindings', 1
+    )
+  UNION ALL
+  SELECT
+    ${RES_PG_ANALYTICS}, @pg_gen, 'postgresql',
+    UTC_TIMESTAMP(6) - INTERVAL 2 DAY, 'available',
+    87, 'B', 'default', 1,
+    @pt_t2, @pt_growth, @pt_runway_d2,
+    JSON_OBJECT(
+      'dimensions', JSON_ARRAY(
+        JSON_OBJECT('key', 'schema_design', 'score', 100, 'weight', 20, 'deduction', 0, 'status', 'available', 'summary', 'All user tables have primary keys.'),
+        JSON_OBJECT('key', 'index_hygiene', 'score', 92, 'weight', 20, 'deduction', 8, 'status', 'available', 'summary', '1 unused secondary index.'),
+        JSON_OBJECT('key', 'storage_bloat', 'score', 78, 'weight', 20, 'deduction', 22, 'status', 'available', 'summary', 'Dead-tuple bloat elevated on public.orders.'),
+        JSON_OBJECT('key', 'capacity_runway', 'score', 90, 'weight', 20, 'deduction', 10, 'status', 'available', 'summary', 'Healthy storage headroom.'),
+        JSON_OBJECT('key', 'runtime_stability', 'score', 75, 'weight', 20, 'deduction', 25, 'status', 'available', 'summary', 'Autovacuum pressure observed.')
+      ),
+      'checks', JSON_ARRAY(
+        JSON_OBJECT('checkKey', 'missing_primary_key', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'table_sizes_and_bloat', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'unused_indexes', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'redundant_indexes', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'pg_xid_wraparound', 'status', 'available', 'reason', NULL)
+      ),
+      'findings', JSON_ARRAY(),
+      'capacityForecast', JSON_OBJECT(
+        'totalStorageBytes', @pt_t2,
+        'thresholdBytes', @pt_threshold,
+        'estimatedDailyGrowthBytes', @pt_growth,
+        'daysUntilThreshold', @pt_runway_d2,
+        'sampleCount', 3,
+        'status', 'available',
+        'reason', NULL,
+        'series', JSON_ARRAY(
+          JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 4 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', @pt_t4, 'dataBytes', @pt_d4, 'indexBytes', @pt_i4),
+          JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 3 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', @pt_t3, 'dataBytes', @pt_d3, 'indexBytes', @pt_i3),
+          JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 2 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', @pt_t2, 'dataBytes', @pt_d2, 'indexBytes', @pt_i2)
+        )
+      ),
+      'workloadProfile', JSON_OBJECT('status', 'available', 'hotTables', JSON_ARRAY(), 'coldTables', JSON_ARRAY(), 'diurnalUtcHours', JSON_ARRAY(), 'peakHourUtc', 15, 'quietHourUtc', 4),
+      'criticalFindings', 0,
+      'warningFindings', 2
+    )
+  UNION ALL
+  SELECT
+    ${RES_PG_ANALYTICS}, @pg_gen, 'postgresql',
+    UTC_TIMESTAMP(6) - INTERVAL 26 HOUR, 'available',
+    86, 'B', 'default', 1,
+    @pt_t1, @pt_growth, @pt_runway_d1,
+    JSON_OBJECT(
+      'dimensions', JSON_ARRAY(
+        JSON_OBJECT('key', 'schema_design', 'score', 100, 'weight', 20, 'deduction', 0, 'status', 'available', 'summary', 'All user tables have primary keys.'),
+        JSON_OBJECT('key', 'index_hygiene', 'score', 92, 'weight', 20, 'deduction', 8, 'status', 'available', 'summary', '1 unused secondary index.'),
+        JSON_OBJECT('key', 'storage_bloat', 'score', 76, 'weight', 20, 'deduction', 24, 'status', 'available', 'summary', 'Dead-tuple bloat elevated on public.orders.'),
+        JSON_OBJECT('key', 'capacity_runway', 'score', 90, 'weight', 20, 'deduction', 10, 'status', 'available', 'summary', 'Healthy storage headroom.'),
+        JSON_OBJECT('key', 'runtime_stability', 'score', 72, 'weight', 20, 'deduction', 28, 'status', 'available', 'summary', 'Autovacuum pressure observed.')
+      ),
+      'checks', JSON_ARRAY(
+        JSON_OBJECT('checkKey', 'missing_primary_key', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'table_sizes_and_bloat', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'unused_indexes', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'redundant_indexes', 'status', 'available', 'reason', NULL),
+        JSON_OBJECT('checkKey', 'pg_xid_wraparound', 'status', 'available', 'reason', NULL)
+      ),
+      'findings', JSON_ARRAY(),
+      'capacityForecast', JSON_OBJECT(
+        'totalStorageBytes', @pt_t1,
+        'thresholdBytes', @pt_threshold,
+        'estimatedDailyGrowthBytes', @pt_growth,
+        'daysUntilThreshold', @pt_runway_d1,
+        'sampleCount', 4,
+        'status', 'available',
+        'reason', NULL,
+        'series', JSON_ARRAY(
+          JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 4 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', @pt_t4, 'dataBytes', @pt_d4, 'indexBytes', @pt_i4),
+          JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 3 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', @pt_t3, 'dataBytes', @pt_d3, 'indexBytes', @pt_i3),
+          JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 2 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', @pt_t2, 'dataBytes', @pt_d2, 'indexBytes', @pt_i2),
+          JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 26 HOUR, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', @pt_t1, 'dataBytes', @pt_d1, 'indexBytes', @pt_i1)
+        )
+      ),
+      'workloadProfile', JSON_OBJECT('status', 'available', 'hotTables', JSON_ARRAY(), 'coldTables', JSON_ARRAY(), 'diurnalUtcHours', JSON_ARRAY(), 'peakHourUtc', 15, 'quietHourUtc', 4),
+      'criticalFindings', 0,
+      'warningFindings', 2
+    )
+) seed_pg_hist
 WHERE NOT EXISTS (
   SELECT 1 FROM db_health_profile_snapshots
    WHERE resource_id = ${RES_PG_ANALYTICS} AND target_generation = @pg_gen
@@ -2040,13 +2565,13 @@ INSERT INTO db_health_profile_snapshots (
 SELECT
   ${RES_PG_ANALYTICS}, @pg_gen, 'postgresql', UTC_TIMESTAMP(6) - INTERVAL 10 MINUTE, 'available',
   82, 'B', 'default', 1,
-  417000000, 15500000, 102,
+  @pt_t0, @pt_growth, @pt_runway_d0,
   JSON_OBJECT(
     'dimensions', JSON_ARRAY(
       JSON_OBJECT('key', 'schema_design', 'score', 100, 'weight', 20, 'deduction', 0, 'status', 'available', 'summary', 'All user tables have primary keys.'),
       JSON_OBJECT('key', 'index_hygiene', 'score', 92, 'weight', 20, 'deduction', 8, 'status', 'available', 'summary', '1 unused secondary index.'),
       JSON_OBJECT('key', 'storage_bloat', 'score', 75, 'weight', 20, 'deduction', 25, 'status', 'available', 'summary', 'Dead-tuple bloat elevated on public.orders.'),
-      JSON_OBJECT('key', 'capacity_runway', 'score', 85, 'weight', 20, 'deduction', 15, 'status', 'available', 'summary', 'Projected runway 102 days.'),
+      JSON_OBJECT('key', 'capacity_runway', 'score', 85, 'weight', 20, 'deduction', 15, 'status', 'available', 'summary', CONCAT('Projected runway ', @pt_runway_d0, ' days.')),
       JSON_OBJECT('key', 'runtime_stability', 'score', 58, 'weight', 20, 'deduction', 42, 'status', 'available', 'summary', 'Autovacuum lag observed on high-churn tables.')
     ),
     'checks', JSON_ARRAY(
@@ -2067,8 +2592,8 @@ SELECT
         'tableName', 'orders',
         'objectName', NULL,
         'title', 'High table bloat / fragmentation',
-        'summary', 'public.orders shows 14.43% dead-tuple bloat; inspect PG Maintenance Advisor for VACUUM/pg_repack.',
-        'metrics', JSON_OBJECT('bloatRatioPct', 14.43, 'totalBytes', 417000000),
+        'summary', CONCAT('public.orders shows ', @po_b0, '% dead-tuple bloat; inspect PG Maintenance Advisor for VACUUM/pg_repack.'),
+        'metrics', JSON_OBJECT('bloatRatioPct', @po_b0, 'totalBytes', @po_tot0),
         'actionHint', JSON_OBJECT(
           'kind', 'open_pg_advisor',
           'label', 'Open PG Maintenance Advisor',
@@ -2079,17 +2604,19 @@ SELECT
       )
     ),
     'capacityForecast', JSON_OBJECT(
-      'totalStorageBytes', 417000000,
-      'thresholdBytes', 2000000000,
-      'estimatedDailyGrowthBytes', 15500000,
-      'daysUntilThreshold', 102,
-      'sampleCount', 3,
+      'totalStorageBytes', @pt_t0,
+      'thresholdBytes', @pt_threshold,
+      'estimatedDailyGrowthBytes', @pt_growth,
+      'daysUntilThreshold', @pt_runway_d0,
+      'sampleCount', 5,
       'status', 'available',
       'reason', NULL,
       'series', JSON_ARRAY(
-        JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 4 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', 355000000, 'dataBytes', 260000000, 'indexBytes', 95000000),
-        JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 2 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', 386000000, 'dataBytes', 282000000, 'indexBytes', 104000000),
-        JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 10 MINUTE, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', 417000000, 'dataBytes', 305000000, 'indexBytes', 112000000)
+        JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 4 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', @pt_t4, 'dataBytes', @pt_d4, 'indexBytes', @pt_i4),
+        JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 3 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', @pt_t3, 'dataBytes', @pt_d3, 'indexBytes', @pt_i3),
+        JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 2 DAY, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', @pt_t2, 'dataBytes', @pt_d2, 'indexBytes', @pt_i2),
+        JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 26 HOUR, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', @pt_t1, 'dataBytes', @pt_d1, 'indexBytes', @pt_i1),
+        JSON_OBJECT('capturedAt', DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 10 MINUTE, '%Y-%m-%dT%H:%i:%sZ'), 'totalBytes', @pt_t0, 'dataBytes', @pt_d0, 'indexBytes', @pt_i0)
       )
     ),
     'workloadProfile', JSON_OBJECT(
@@ -2127,7 +2654,81 @@ WHERE NOT EXISTS (
 SQL
 # END v1.22.0 Health Profile & Table Lifecycle SQL
 
-# Verify live v1.22.0 Health Profile, Fleet Summary, Table Lifecycle & Digest APIs
+# BEGIN v1.22.1 Health Lifecycle Verification Helpers
+verify_health_profile_payload() {
+  local label="$1"
+  local seeded_this_run="$2"
+  SEEDED_THIS_RUN="${seeded_this_run}" TARGET_LABEL="${label}" python3 -c '
+import json, os, sys
+d = json.load(sys.stdin)
+label = os.environ["TARGET_LABEL"]
+seeded = os.environ.get("SEEDED_THIS_RUN") == "1"
+assert "error" not in d, f"{label}: unexpected error payload: {d}"
+assert d.get("overallScore") is not None and d.get("grade") in ("A", "B", "C", "D", "F"), f"{label}: unexpected score/grade: {d}"
+dims = d.get("dimensions")
+assert isinstance(dims, list) and len(dims) == 5, f"{label}: expected 5 dimensions: {d}"
+cf = d.get("capacityForecast")
+assert isinstance(cf, dict), f"{label}: missing capacityForecast: {d}"
+series = cf.get("series")
+assert isinstance(series, list), f"{label}: malformed capacityForecast.series: {cf}"
+total_bytes = cf.get("totalStorageBytes")
+threshold_bytes = cf.get("thresholdBytes")
+growth = cf.get("estimatedDailyGrowthBytes")
+runway = cf.get("daysUntilThreshold")
+assert total_bytes is None or (isinstance(total_bytes, int) and not isinstance(total_bytes, bool) and total_bytes >= 0), f"{label}: invalid totalStorageBytes: {cf}"
+assert growth is None or (isinstance(growth, int) and not isinstance(growth, bool)), f"{label}: invalid estimatedDailyGrowthBytes: {cf}"
+assert runway is None or (isinstance(runway, int) and not isinstance(runway, bool) and runway >= 0), f"{label}: invalid daysUntilThreshold: {cf}"
+if total_bytes is not None:
+    for f in d.get("findings") or []:
+        fid = f.get("id")
+        metrics = f.get("metrics") or {}
+        tb = metrics.get("totalBytes")
+        if isinstance(tb, (int, float)) and not isinstance(tb, bool):
+            assert tb <= total_bytes, f"{label}: finding {fid} totalBytes ({tb}) exceeds capacityForecast.totalStorageBytes ({total_bytes})"
+if seeded:
+    assert total_bytes is not None and total_bytes > 0, f"{label}: expected positive totalStorageBytes on fresh seed: {cf}"
+    assert growth is not None and growth > 0, f"{label}: expected positive daily growth on fresh seed: {cf}"
+    assert runway is not None and runway > 0, f"{label}: expected positive daysUntilThreshold on fresh seed: {cf}"
+else:
+    if growth is None or growth <= 0:
+        assert runway is None, f"{label}: non-positive/missing growth must leave daysUntilThreshold null: {cf}"
+    elif total_bytes is not None and threshold_bytes is not None and total_bytes < threshold_bytes:
+        assert runway is not None and runway >= 0, f"{label}: positive growth below threshold must report daysUntilThreshold: {cf}"
+    elif total_bytes is not None and threshold_bytes is not None and total_bytes >= threshold_bytes:
+        assert runway is None, f"{label}: totalStorageBytes >= thresholdBytes must leave daysUntilThreshold null: {cf}"
+'
+}
+
+verify_table_lifecycle_payload() {
+  local label="$1"
+  local seeded_this_run="$2"
+  SEEDED_THIS_RUN="${seeded_this_run}" TARGET_LABEL="${label}" python3 -c '
+import json, os, sys
+d = json.load(sys.stdin)
+label = os.environ["TARGET_LABEL"]
+seeded = os.environ.get("SEEDED_THIS_RUN") == "1"
+assert "error" not in d, f"{label}: unexpected error payload: {d}"
+vers = d.get("schemaVersions")
+assert isinstance(vers, list) and len(vers) >= 2, f"{label}: expected >= 2 canonical DDL versions: {d}"
+if seeded:
+    assert vers[0].get("addedLines", 0) >= 1, f"{label}: expected non-empty adjacent DDL diff on latest version: {vers[0]}"
+ss = d.get("storageSummary")
+assert isinstance(ss, dict), f"{label}: missing storageSummary: {d}"
+series = ss.get("series")
+assert isinstance(series, list), f"{label}: malformed storageSummary.series: {ss}"
+growth = ss.get("estimatedDailyGrowthBytes")
+assert growth is None or (isinstance(growth, int) and not isinstance(growth, bool)), f"{label}: invalid table estimatedDailyGrowthBytes: {ss}"
+if seeded:
+    assert len(series) >= 3, f"{label}: expected multi-day size curve on fresh seed: {ss}"
+    assert growth is not None and growth > 0, f"{label}: expected positive table daily growth on fresh seed: {ss}"
+else:
+    if len(series) < 2:
+        assert growth is None, f"{label}: fewer than 2 size points must leave estimatedDailyGrowthBytes null: {ss}"
+'
+}
+# END v1.22.1 Health Lifecycle Verification Helpers
+
+# Verify live v1.22.1 Health Profile, Fleet Summary, Table Lifecycle & Digest APIs
 api_expect "200" GET "/databases/health-summary"
 printf '%s' "${API_RESP_BODY}" | python3 -c '
 import json, sys
@@ -2136,34 +2737,13 @@ assert "error" not in d, "unexpected health-summary error: {}".format(d)
 assert d.get("counts", {}).get("total", 0) >= 2, "expected >= 2 targets in health-summary: {}".format(d)
 '
 api_expect "200" GET "/databases/${RES_MYSQL_SHOP}/health-profile"
-printf '%s' "${API_RESP_BODY}" | python3 -c '
-import json, sys
-d = json.load(sys.stdin)
-assert d.get("overallScore") is not None and d.get("grade") in ("A", "B", "C", "D", "F"), "unexpected MySQL health profile: {}".format(d)
-assert len(d.get("dimensions", [])) == 5, "expected 5 dimensions: {}".format(d)
-assert d.get("capacityForecast", {}).get("daysUntilThreshold") == 43, "expected 43 days runway: {}".format(d.get("capacityForecast"))
-'
+printf '%s' "${API_RESP_BODY}" | verify_health_profile_payload "shop-demo-mysql" "${MYSQL_HP_SEEDED_THIS_RUN}"
 api_expect "200" GET "/databases/${RES_PG_ANALYTICS}/health-profile"
-printf '%s' "${API_RESP_BODY}" | python3 -c '
-import json, sys
-d = json.load(sys.stdin)
-assert d.get("overallScore") is not None and d.get("grade") in ("A", "B", "C", "D", "F"), "unexpected PG health profile: {}".format(d)
-'
+printf '%s' "${API_RESP_BODY}" | verify_health_profile_payload "analytics-demo-pg16" "${PG_HP_SEEDED_THIS_RUN}"
 api_expect "200" GET "/databases/${RES_MYSQL_SHOP}/tables/lifecycle?database=shop_demo&table=orders&days=30"
-printf '%s' "${API_RESP_BODY}" | python3 -c '
-import json, sys
-d = json.load(sys.stdin)
-vers = d.get("schemaVersions", [])
-assert len(vers) >= 2, "expected >= 2 MySQL canonical DDL versions: {}".format(d)
-assert vers[0].get("addedLines", 0) >= 1, "expected non-empty adjacent DDL diff on latest version: {}".format(vers[0])
-assert len(d.get("storageSummary", {}).get("series", [])) >= 3, "expected multi-day size curve: {}".format(d)
-'
+printf '%s' "${API_RESP_BODY}" | verify_table_lifecycle_payload "shop-demo-mysql(shop_demo.orders)" "${MYSQL_SZ_SEEDED_THIS_RUN}"
 api_expect "200" GET "/databases/${RES_PG_ANALYTICS}/tables/lifecycle?database=public&table=orders&days=30"
-printf '%s' "${API_RESP_BODY}" | python3 -c '
-import json, sys
-d = json.load(sys.stdin)
-assert len(d.get("schemaVersions", [])) >= 2, "expected >= 2 PG canonical DDL versions: {}".format(d)
-'
+printf '%s' "${API_RESP_BODY}" | verify_table_lifecycle_payload "analytics-demo-pg16(public.orders)" "${PG_SZ_SEEDED_THIS_RUN}"
 api_expect "200" GET "/ops/db-health-digest/preview"
 printf '%s' "${API_RESP_BODY}" | python3 -c '
 import json, sys
@@ -2247,7 +2827,7 @@ if not any(s.get("name") == "Platform Primary On-Call" for s in items):
 cat <<SUMMARY
 
 ================================================================================
- ControlHub v1.22.0 — 6-Engine Local Playground Ready! (DEMO ONLY)
+ ControlHub v1.22.1 — 6-Engine Local Playground Ready! (DEMO ONLY)
 ================================================================================
  Console URL:   http://localhost:${CONTROLHUB_PORT}
  Admin login:   ${ADMIN_EMAIL}  /  ${ADMIN_PASSWORD}
