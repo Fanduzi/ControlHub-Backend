@@ -189,6 +189,8 @@ Notes:
 | `make migrate-up` | Apply all pending migrations |
 | `make migrate-status` | Show current migration state |
 | `make migrate-down-one` | Roll back one migration |
+| `make migrate-audit` | Audit changed Goose `Up` migrations via DeltaScope `v1.2.0+` with numeric ordered predecessor replay (`GIT_DIFF=origin/main...HEAD` by default; use `GIT_DIFF=HEAD` for staged/working-tree edits) |
+| `make migrate-audit-all` | Audit the full ordered Goose `Up` migration chain under `migrations/` (exits 1 when historical unsupported statements or threshold findings exist) |
 | `CONFIRM=yes make cutover-local` | Preserve old `controlhub` as `controlhub_v1`, rebuild bigint `controlhub`, import historical data |
 | `CONFIRM=yes make migrate-reset-dev` | Drop + recreate DB + apply all (destructive, no historical import) |
 

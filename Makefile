@@ -1,8 +1,16 @@
-.PHONY: test test-integration test-ingestion-integration test-openapi-fuzz run run-query-dev build-single-binary docker-build-single-binary openapi-validate migrate-up migrate-status migrate-down-one migrate-reset-dev cutover-local seed-query-dev-credential seed-query-dev-target query-e2e-mysql-up query-e2e-mysql-down query-e2e-mysql-status argon2id-budget release-local-gates release-docker-gates release-readiness-gates
+.PHONY: test test-integration test-ingestion-integration test-openapi-fuzz run run-query-dev build-single-binary docker-build-single-binary openapi-validate migrate-up migrate-status migrate-down-one migrate-audit migrate-audit-all migrate-reset-dev cutover-local seed-query-dev-credential seed-query-dev-target query-e2e-mysql-up query-e2e-mysql-down query-e2e-mysql-status argon2id-budget release-local-gates release-docker-gates release-readiness-gates
 
 GOOSE := $(shell go env GOPATH)/bin/goose
 GOOSE_DRIVER := mysql
 GOOSE_MIGRATION_DIR := migrations
+
+DELTASCOPE ?= $(shell for candidate in "$$(command -v deltascope 2>/dev/null)" ../DeltaScope/bin/deltascope; do [ -n "$$candidate" ] && [ -x "$$candidate" ] && "$$candidate" audit --help 2>/dev/null | grep -q -- '--migration-format' && { printf '%s' "$$candidate"; break; }; done)
+DELTASCOPE_DIALECT ?= mysql
+DELTASCOPE_TARGET_VERSION ?= 8.0.40
+DELTASCOPE_PRESET ?= safety
+DELTASCOPE_FAIL_ON ?= blocker
+DELTASCOPE_FORMAT ?= markdown
+DELTASCOPE_GIT_DIFF ?= $(or $(GIT_DIFF),origin/main...HEAD)
 
 # Load .env if present
 ifneq (,$(wildcard .env))
@@ -87,6 +95,39 @@ migrate-status: ## Show migration status
 migrate-down-one: ## Roll back one migration
 	@if [ -z "$(GOOSE_DBSTRING)" ]; then echo "Error: DATABASE_DSN not set. Export it or add to .env"; exit 1; fi
 	GOOSE_DRIVER=$(GOOSE_DRIVER) GOOSE_DBSTRING="$(GOOSE_DBSTRING)" GOOSE_MIGRATION_DIR=$(GOOSE_MIGRATION_DIR) $(GOOSE) down
+
+migrate-audit: ## Audit changed Goose Up SQL migrations with ordered predecessor baseline replay (override range via GIT_DIFF=HEAD or DELTASCOPE_GIT_DIFF=...)
+	@if [ -z "$(DELTASCOPE)" ] || ! "$(DELTASCOPE)" audit --help 2>/dev/null | grep -q -- '--migration-format'; then \
+		echo "Error: deltascope CLI (>= v1.2.0 with --migration-format/--sort/--git-diff) not found. Upgrade Fanduzi/DeltaScope to v1.2.0+ or set DELTASCOPE=/path/to/deltascope" >&2; \
+		exit 1; \
+	fi
+	"$(DELTASCOPE)" audit \
+		--dialect $(DELTASCOPE_DIALECT) \
+		--target-version $(DELTASCOPE_TARGET_VERSION) \
+		--preset $(DELTASCOPE_PRESET) \
+		--migration-format goose \
+		--dir $(GOOSE_MIGRATION_DIR) \
+		--sort numeric \
+		--order ordered \
+		--git-diff "$(DELTASCOPE_GIT_DIFF)" \
+		--format $(DELTASCOPE_FORMAT) \
+		--fail-on $(DELTASCOPE_FAIL_ON)
+
+migrate-audit-all: ## Audit the full ordered Goose Up SQL migration chain under migrations/ (exits 1 when historical unsupported statements or threshold findings exist)
+	@if [ -z "$(DELTASCOPE)" ] || ! "$(DELTASCOPE)" audit --help 2>/dev/null | grep -q -- '--migration-format'; then \
+		echo "Error: deltascope CLI (>= v1.2.0 with --migration-format/--sort/--git-diff) not found. Upgrade Fanduzi/DeltaScope to v1.2.0+ or set DELTASCOPE=/path/to/deltascope" >&2; \
+		exit 1; \
+	fi
+	"$(DELTASCOPE)" audit \
+		--dialect $(DELTASCOPE_DIALECT) \
+		--target-version $(DELTASCOPE_TARGET_VERSION) \
+		--preset $(DELTASCOPE_PRESET) \
+		--migration-format goose \
+		--dir $(GOOSE_MIGRATION_DIR) \
+		--sort numeric \
+		--order ordered \
+		--format $(DELTASCOPE_FORMAT) \
+		--fail-on $(DELTASCOPE_FAIL_ON)
 
 argon2id-budget: ## Run the Argon2id verification-budget gate at the password-verification seam; writes raw output to .argon2id-budget/ (no Docker)
 	@mkdir -p .argon2id-budget

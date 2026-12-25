@@ -18,3 +18,16 @@
 L3 file headers (`input:`, `output:`, `pos:`, `note:`) are retired in this
 repository. Do not add them to source files. Module `README.md` files (L2) and
 the root architecture map (L1) remain in use.
+
+## SQL migration audit
+
+When adding or modifying `migrations/*.sql`, run `make migrate-audit` (or
+`make migrate-audit GIT_DIFF=HEAD` after `git add` before committing) so
+DeltaScope `v1.2.0+` replays predecessor migrations in numeric order as a
+prospective schema baseline and audits only the `-- +goose Up` section of
+changed files with original line numbers preserved (`--dialect mysql`,
+`--preset safety`, `--target-version 8.0.40`, `--migration-format goose`,
+`--sort numeric`, `--order ordered`). When using the DeltaScope MCP `audit_sql`
+tool directly on a Goose migration file, pass `migration_format: "goose"` (along
+with `dialect: "mysql"`, `preset: "safety"`, `target_version: "8.0.40"`) so the
+`-- +goose Down` section and Goose directives are masked in place.

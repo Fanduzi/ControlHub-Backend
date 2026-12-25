@@ -1,0 +1,94 @@
+name: SQL Migration Audit
+
+on:
+  pull_request:
+    paths:
+      - 'migrations/**/*.sql'
+      - '.github/workflows/sql-migration-audit.yml'
+  workflow_dispatch:
+    inputs:
+      git_diff:
+        description: "Optional Git revision range for baseline-aware incremental audit (e.g. HEAD~1...HEAD). Overrides default diff when set."
+        required: false
+        default: ""
+        type: string
+      files:
+        description: "Optional space-separated migration file globs under migrations/ (defaults to migrations/**/*.sql)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  sql-migration-audit:
+    name: DeltaScope SQL Migration Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Resolve DeltaScope audit scope
+        id: scope
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          INPUT_GIT_DIFF: ${{ inputs.git_diff }}
+          INPUT_FILES: ${{ inputs.files }}
+        run: |
+          set -euo pipefail
+          files="migrations/**/*.sql"
+          git_diff=""
+
+          trimmed_diff="$(printf '%s' "$INPUT_GIT_DIFF" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          trimmed_files="$(printf '%s' "$INPUT_FILES" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+
+          if [[ "$trimmed_diff" == -* ]] || [[ "$trimmed_diff" == *$'\n'* ]] || [[ "$trimmed_diff" == *$'\r'* ]]; then
+            echo "Invalid git_diff input: unexpected leading dash or control character." >&2
+            exit 2
+          fi
+          if [[ "$trimmed_files" == *$'\n'* ]] || [[ "$trimmed_files" == *$'\r'* ]]; then
+            echo "Invalid files input: multiline values are not supported." >&2
+            exit 2
+          fi
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            git_diff="${BASE_SHA}...${HEAD_SHA}"
+          elif [ -n "$trimmed_diff" ]; then
+            git_diff="$trimmed_diff"
+            if [ -n "$trimmed_files" ]; then
+              files="$trimmed_files"
+            fi
+          elif [ -n "$trimmed_files" ]; then
+            files="$trimmed_files"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            git_diff="HEAD~1...HEAD"
+          fi
+
+          printf 'files=%s\n' "$files" >> "$GITHUB_OUTPUT"
+          printf 'git_diff=%s\n' "$git_diff" >> "$GITHUB_OUTPUT"
+          echo "Resolved DeltaScope audit scope: files='${files}' git_diff='${git_diff:-<none>}'"
+
+      - name: Audit Goose migrations with DeltaScope
+        uses: Fanduzi/DeltaScope@v1.2.0
+        with:
+          version: 'v1.2.0'
+          dialect: mysql
+          preset: safety
+          target-version: '8.0.40'
+          migration-format: goose
+          order: ordered
+          sort: numeric
+          files: ${{ steps.scope.outputs.files }}
+          git-diff: ${{ steps.scope.outputs.git_diff }}
+          fail-on: blocker
