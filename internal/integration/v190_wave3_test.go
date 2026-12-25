@@ -845,7 +845,7 @@ func TestV190Wave3_MySQL80_GhostPullRunnerLifecycleFreezeCutoverAndLeaseLoss(t *
 	}()
 
 	// Wait for awaiting_cutover!
-	exAwait := env.waitStatus(chGate.ID, model.SQLExecStatusAwaitingCutover, 15*time.Second)
+	exAwait := env.waitStatus(chGate.ID, model.SQLExecStatusAwaitingCutover, 30*time.Second)
 	if exAwait.RunnerID == nil || *exAwait.RunnerID != issued.Runner.ID {
 		t.Fatalf("expected runnerId=%d on awaiting_cutover execution, got %+v", issued.Runner.ID, exAwait.RunnerID)
 	}

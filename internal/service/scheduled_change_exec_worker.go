@@ -188,8 +188,13 @@ func (w *ScheduledChangeExecWorker) loop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if _, err := w.ProcessOnce(ctx); err != nil && ctx.Err() == nil {
-				w.logger.Warn("scheduled change execution worker tick failed", "err", err)
+			if _, err := w.ProcessOnce(ctx); err != nil {
+				if isClosedLeaseDBError(err) {
+					return
+				}
+				if ctx.Err() == nil {
+					w.logger.Warn("scheduled change execution worker tick failed", "err", err)
+				}
 			}
 		}
 	}

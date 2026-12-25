@@ -115,7 +115,8 @@ func TestRedisWorksheetLimitsHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	deps, _ := serverboot.Build(db, config.Config{JWTSecret: authzIntegrationSecret, RedisWorksheetPath: cfg.RedisWorksheetPath})
+	deps, parts := serverboot.Build(db, config.Config{JWTSecret: authzIntegrationSecret, RedisWorksheetPath: cfg.RedisWorksheetPath})
+	t.Cleanup(parts.Close)
 	h := api.NewRouter(deps)
 	bearer := mustLogin(t, h, email, "secret123")
 	otherBearer := mustLogin(t, h, otherEmail, "secret123")

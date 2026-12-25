@@ -857,6 +857,9 @@ func (w *DataExportWorker) loop(ctx context.Context) {
 			for ctx.Err() == nil {
 				claimed, err := w.RunOnce(ctx)
 				if err != nil {
+					if isClosedLeaseDBError(err) {
+						return
+					}
 					if ctx.Err() == nil {
 						w.logger.Warn("data export worker tick failed", "worker_id", w.workerID, "err", err)
 					}
@@ -881,8 +884,13 @@ func (w *DataExportWorker) sweepLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-sweepTicker.C:
-			if _, err := w.SweepOnce(ctx); err != nil && ctx.Err() == nil {
-				w.logger.Warn("data export sweep failed", "worker_id", w.workerID, "err", err)
+			if _, err := w.SweepOnce(ctx); err != nil {
+				if isClosedLeaseDBError(err) {
+					return
+				}
+				if ctx.Err() == nil {
+					w.logger.Warn("data export sweep failed", "worker_id", w.workerID, "err", err)
+				}
 			}
 		}
 	}
