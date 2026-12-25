@@ -15,6 +15,8 @@ const (
 	// FreshAnyRole: anonymous 401; any authenticated role with a fresh token 2xx.
 	// No role-only 403 (policy 403s like guard/disclosure blocks are not role 403s).
 	FreshAnyRole Class = "fresh-any-role"
+	// FreshNonViewer: anonymous 401; viewer 403; fresh editor or admin 2xx.
+	FreshNonViewer Class = "fresh-non-viewer"
 	// FreshTargetApproval: anonymous 401, fresh User without target approval 403.
 	// Access control tests use the disabled assembly. The feature's own
 	// integration test covers success with a real target approval.
@@ -45,7 +47,7 @@ type Operation struct {
 // saved-statement mutations. The result is a fresh slice.
 func (c Class) RequiredOpenAPIResponses() []string {
 	switch c {
-	case RouterAdmin, HandlerAdmin, FreshTargetApproval, ConditionalApprovalDecision:
+	case RouterAdmin, HandlerAdmin, FreshNonViewer, FreshTargetApproval, ConditionalApprovalDecision:
 		return []string{"401", "403"}
 	case ConditionalSavedStatementMutation:
 		return []string{"401", "403", "404"}
@@ -323,7 +325,7 @@ func All() []Operation {
 		{FreshAnyRole, "POST", "/databases/{id}/remediations", "/databases/22/remediations"},
 		// Phase 4 (v1.24.0): Cluster-wide maintenance lock, throttled archive estimate & gh-ost orphan scan.
 		{FreshAnyRole, "GET", "/databases/{id}/maintenance-lock", "/databases/22/maintenance-lock"},
-		{FreshAnyRole, "POST", "/databases/{id}/maintenance/archive-estimate", "/databases/22/maintenance/archive-estimate"},
+		{FreshNonViewer, "POST", "/databases/{id}/maintenance/archive-estimate", "/databases/22/maintenance/archive-estimate"},
 		{FreshAnyRole, "GET", "/databases/{id}/maintenance/ghost-orphans", "/databases/22/maintenance/ghost-orphans"},
 		// Phase 5 (v1.9.0 Wave 1): Controlled SQL Change Execution Engine Foundation (operator session only).
 		{FreshAnyRole, "GET", "/db-execution-credentials", "/db-execution-credentials"},

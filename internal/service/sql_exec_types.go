@@ -322,6 +322,7 @@ type SQLExecRepository interface {
 	PollExecutionControlAndFreeze(ctx context.Context, execID uint64, leaseToken string, attemptEpoch uint64) (SQLExecControlPollResult, error)
 	UpdateExecutionProgress(ctx context.Context, in SQLExecProgressInput) error
 	UpdateStepStatus(ctx context.Context, in SQLExecStepUpdateInput) error
+	ListActiveGhostExecutionsForTarget(ctx context.Context, targetResourceID uint64) ([]ActiveGhostExecutionRef, error)
 	FinalizeExecutionWithAudit(ctx context.Context, in SQLExecFinalizeInput) error
 	SweepExpiredRunningExecutions(ctx context.Context) (int, error)
 }

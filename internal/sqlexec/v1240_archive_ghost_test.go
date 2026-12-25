@@ -1,10 +1,14 @@
 package sqlexec
 
 import (
+	"context"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/DATA-DOG/go-sqlmock"
 
 	"github.com/fan/controlhub/internal/model"
 )
@@ -292,4 +296,555 @@ func TestGhostOrphanEvaluation3LayersSiblingPropagationAndRegexGuard(t *testing.
 	if bounds.TotalReclaimableBytes != 150*1024*1024 || !bounds.DrainLargeTables || len(bounds.Tables) != 1 || !bounds.Tables[0].RequiresPreDrain {
 		t.Fatalf("unexpected compiled bounds: %+v", bounds)
 	}
+}
+
+func int64Ptr(v int64) *int64 { return &v }
+
+func TestP001_CompileArchivePlanEmitsStrictInsert(t *testing.T) {
+	for _, tc := range []struct {
+		engine string
+		schema string
+		isPG   bool
+	}{
+		{model.DBExecEngineMySQL, "", false},
+		{model.DBExecEngineTiDB, "", false},
+		{model.DBExecEnginePostgreSQL, "public", true},
+	} {
+		val := ArchiveValidationResult{
+			Estimate: model.DBArchiveEstimateResponse{
+				Engine:             tc.engine,
+				DatabaseName:       "shop",
+				SchemaName:         tc.schema,
+				TableName:          "orders",
+				ArchiveAction:      model.ArchiveActionCopyThenDelete,
+				ArchiveTargetTable: "orders_archive",
+				Safe:               true,
+			},
+			SourceMeta: TableSafetyMetadata{
+				Engine:             tc.engine,
+				DatabaseName:       "shop",
+				SchemaName:         tc.schema,
+				TableName:          "orders",
+				StorageEngine:      "InnoDB",
+				PrimaryKeyColumns:  []string{"id"},
+				PrimaryKeyDataType: "int64",
+			},
+			RenderedWhere: "created_at < '2024-06-01'",
+			CopyColumns:   []string{"id", "created_at", "note"},
+		}
+		steps, err := CompileArchivePlan(val)
+		if err != nil || len(steps) != 1 {
+			t.Fatalf("%s CompileArchivePlan = (%+v, %v)", tc.engine, steps, err)
+		}
+		tmpl := steps[0].CopySQLTemplate
+		upper := strings.ToUpper(tmpl)
+		if strings.Contains(upper, "INSERT IGNORE") || strings.Contains(upper, "ON CONFLICT") {
+			t.Fatalf("%s CopySQLTemplate must be strict INSERT without conflict skipping, got %q", tc.engine, tmpl)
+		}
+		cols, ok := extractArchiveCopyColumnsFromTemplate(tmpl, tc.isPG)
+		if !ok || len(cols) != 3 || cols[0] != "id" || cols[1] != "created_at" || cols[2] != "note" {
+			t.Fatalf("%s extractArchiveCopyColumnsFromTemplate = (%v, %v)", tc.engine, cols, ok)
+		}
+		// Legacy non-strict templates must be rejected.
+		if _, ok := extractArchiveCopyColumnsFromTemplate("INSERT IGNORE INTO `shop`.`orders_archive` (`id`) SELECT `id` FROM `shop`.`orders` WHERE `id` IN ({{LOCKED_PK_LIST}})", false); ok {
+			t.Fatal("INSERT IGNORE template must be rejected")
+		}
+		if _, ok := extractArchiveCopyColumnsFromTemplate(`INSERT INTO "public"."orders_archive" ("id") SELECT "id" FROM "public"."orders" WHERE "id" IN ({{LOCKED_PK_LIST}}) ON CONFLICT ("id") DO NOTHING`, true); ok {
+			t.Fatal("ON CONFLICT DO NOTHING template must be rejected")
+		}
+	}
+}
+
+func TestP002_DefaultGeneratedSeparationAndLosslessSchemaCompatibility(t *testing.T) {
+	// 1. DEFAULT_GENERATED is NEVER classified as a generated column.
+	if isMySQLTrueGeneratedColumn("DEFAULT_GENERATED", "") {
+		t.Fatal("DEFAULT_GENERATED must not be classified as generated")
+	}
+	if isMySQLTrueGeneratedColumn("DEFAULT_GENERATED on update CURRENT_TIMESTAMP", "") {
+		t.Fatal("DEFAULT_GENERATED on update CURRENT_TIMESTAMP must not be classified as generated")
+	}
+	if !isMySQLTrueGeneratedColumn("VIRTUAL GENERATED", "") {
+		t.Fatal("VIRTUAL GENERATED must be classified as generated")
+	}
+	if !isMySQLTrueGeneratedColumn("STORED GENERATED", "") {
+		t.Fatal("STORED GENERATED must be classified as generated")
+	}
+	if !isMySQLTrueGeneratedColumn("", "(`a` + `b`)") {
+		t.Fatal("non-empty GENERATION_EXPRESSION must be classified as generated")
+	}
+
+	makeMeta := func(cols ...ColumnMeta) TableSafetyMetadata {
+		m := TableSafetyMetadata{
+			PrimaryKeyColumns: []string{"id"},
+			Columns:           make(map[string]ColumnMeta, len(cols)+1),
+			ColumnOrder:       []string{"id"},
+		}
+		m.Columns["id"] = ColumnMeta{Name: "id", DataType: "bigint", ColumnType: "bigint"}
+		for _, c := range cols {
+			m.Columns[c.Name] = c
+			m.ColumnOrder = append(m.ColumnOrder, c.Name)
+		}
+		return m
+	}
+
+	// 2. Source column with DEFAULT_GENERATED (Generated=false, HasDefault=true) MUST be included in copyCols;
+	//    true VIRTUAL GENERATED column MUST be skipped on source.
+	srcDefaultGen := makeMeta(
+		ColumnMeta{Name: "created_at", DataType: "timestamp", ColumnType: "timestamp", HasDefault: true, DatetimePrecision: int64Ptr(0)},
+		ColumnMeta{Name: "computed", DataType: "int", ColumnType: "int", Generated: true, GenerationExpr: "(`id` + 1)"},
+	)
+	dstDefaultGen := makeMeta(
+		ColumnMeta{Name: "created_at", DataType: "timestamp", ColumnType: "timestamp", HasDefault: true, DatetimePrecision: int64Ptr(0)},
+		ColumnMeta{Name: "computed", DataType: "int", ColumnType: "int", Generated: true, GenerationExpr: "(`id` + 1)"},
+	)
+	cols, ok := checkArchiveTargetSchemaCompatible(srcDefaultGen, dstDefaultGen, true)
+	if !ok || len(cols) != 2 || cols[0] != "id" || cols[1] != "created_at" {
+		t.Fatalf("expected [id created_at] copied (preserving DEFAULT_GENERATED, skipping VIRTUAL GENERATED), got (%v, %v)", cols, ok)
+	}
+
+	// 3. Lossless type/dimension matrix.
+	cases := []struct {
+		name    string
+		src     ColumnMeta
+		dst     ColumnMeta
+		isMySQL bool
+		wantOK  bool
+	}{
+		{
+			name:    "varchar_narrower_rejected",
+			src:     ColumnMeta{Name: "note", DataType: "varchar", CharMaxLength: int64Ptr(64), CharacterSetName: "utf8mb4"},
+			dst:     ColumnMeta{Name: "note", DataType: "varchar", CharMaxLength: int64Ptr(32), CharacterSetName: "utf8mb4"},
+			isMySQL: true, wantOK: false,
+		},
+		{
+			name:    "varchar_wider_accepted",
+			src:     ColumnMeta{Name: "note", DataType: "varchar", CharMaxLength: int64Ptr(64), CharacterSetName: "utf8mb4"},
+			dst:     ColumnMeta{Name: "note", DataType: "varchar", CharMaxLength: int64Ptr(128), CharacterSetName: "utf8mb4"},
+			isMySQL: true, wantOK: true,
+		},
+		{
+			name:    "varchar_to_char_rejected",
+			src:     ColumnMeta{Name: "note", DataType: "varchar", CharMaxLength: int64Ptr(64)},
+			dst:     ColumnMeta{Name: "note", DataType: "char", CharMaxLength: int64Ptr(64)},
+			isMySQL: true, wantOK: false,
+		},
+		{
+			name:    "charset_narrowing_utf8mb4_to_latin1_rejected",
+			src:     ColumnMeta{Name: "note", DataType: "varchar", CharMaxLength: int64Ptr(64), CharacterSetName: "utf8mb4"},
+			dst:     ColumnMeta{Name: "note", DataType: "varchar", CharMaxLength: int64Ptr(64), CharacterSetName: "latin1"},
+			isMySQL: true, wantOK: false,
+		},
+		{
+			name:    "decimal_smaller_scale_rejected",
+			src:     ColumnMeta{Name: "amt", DataType: "decimal", NumericPrecision: int64Ptr(10), NumericScale: int64Ptr(4)},
+			dst:     ColumnMeta{Name: "amt", DataType: "decimal", NumericPrecision: int64Ptr(10), NumericScale: int64Ptr(2)},
+			isMySQL: true, wantOK: false,
+		},
+		{
+			name:    "decimal_smaller_integer_digits_rejected",
+			src:     ColumnMeta{Name: "amt", DataType: "decimal", NumericPrecision: int64Ptr(10), NumericScale: int64Ptr(2)},
+			dst:     ColumnMeta{Name: "amt", DataType: "decimal", NumericPrecision: int64Ptr(10), NumericScale: int64Ptr(4)},
+			isMySQL: true, wantOK: false,
+		},
+		{
+			name:    "decimal_wider_precision_and_scale_accepted",
+			src:     ColumnMeta{Name: "amt", DataType: "decimal", NumericPrecision: int64Ptr(10), NumericScale: int64Ptr(2)},
+			dst:     ColumnMeta{Name: "amt", DataType: "decimal", NumericPrecision: int64Ptr(12), NumericScale: int64Ptr(4)},
+			isMySQL: true, wantOK: true,
+		},
+		{
+			name:    "decimal_to_double_rejected",
+			src:     ColumnMeta{Name: "amt", DataType: "decimal", NumericPrecision: int64Ptr(10), NumericScale: int64Ptr(2)},
+			dst:     ColumnMeta{Name: "amt", DataType: "double"},
+			isMySQL: true, wantOK: false,
+		},
+		{
+			name:    "signed_int_to_unsigned_int_rejected",
+			src:     ColumnMeta{Name: "cnt", DataType: "int", Unsigned: false},
+			dst:     ColumnMeta{Name: "cnt", DataType: "int", Unsigned: true},
+			isMySQL: true, wantOK: false,
+		},
+		{
+			name:    "unsigned_int_to_signed_int_rejected",
+			src:     ColumnMeta{Name: "cnt", DataType: "int", Unsigned: true},
+			dst:     ColumnMeta{Name: "cnt", DataType: "int", Unsigned: false},
+			isMySQL: true, wantOK: false,
+		},
+		{
+			name:    "unsigned_int_to_signed_bigint_accepted",
+			src:     ColumnMeta{Name: "cnt", DataType: "int", Unsigned: true},
+			dst:     ColumnMeta{Name: "cnt", DataType: "bigint", Unsigned: false},
+			isMySQL: true, wantOK: true,
+		},
+		{
+			name:    "nullable_to_not_null_rejected",
+			src:     ColumnMeta{Name: "note", DataType: "varchar", CharMaxLength: int64Ptr(64), Nullable: true},
+			dst:     ColumnMeta{Name: "note", DataType: "varchar", CharMaxLength: int64Ptr(64), Nullable: false},
+			isMySQL: true, wantOK: false,
+		},
+		{
+			name:    "datetime_to_timestamp_rejected",
+			src:     ColumnMeta{Name: "ts", DataType: "datetime", DatetimePrecision: int64Ptr(0)},
+			dst:     ColumnMeta{Name: "ts", DataType: "timestamp", DatetimePrecision: int64Ptr(0)},
+			isMySQL: true, wantOK: false,
+		},
+		{
+			name:    "datetime_precision_narrowed_rejected",
+			src:     ColumnMeta{Name: "ts", DataType: "datetime", DatetimePrecision: int64Ptr(6)},
+			dst:     ColumnMeta{Name: "ts", DataType: "datetime", DatetimePrecision: int64Ptr(0)},
+			isMySQL: true, wantOK: false,
+		},
+		{
+			name:    "pg_text_to_bounded_varchar_rejected",
+			src:     ColumnMeta{Name: "note", DataType: "text"},
+			dst:     ColumnMeta{Name: "note", DataType: "varchar", CharMaxLength: int64Ptr(255)},
+			isMySQL: false, wantOK: false,
+		},
+		{
+			name:    "pg_bounded_varchar_to_text_accepted",
+			src:     ColumnMeta{Name: "note", DataType: "varchar", CharMaxLength: int64Ptr(64)},
+			dst:     ColumnMeta{Name: "note", DataType: "text"},
+			isMySQL: false, wantOK: true,
+		},
+		{
+			name:    "generated_destination_rejected",
+			src:     ColumnMeta{Name: "note", DataType: "varchar", CharMaxLength: int64Ptr(64)},
+			dst:     ColumnMeta{Name: "note", DataType: "varchar", CharMaxLength: int64Ptr(64), Generated: true},
+			isMySQL: true, wantOK: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, got := checkArchiveTargetSchemaCompatible(makeMeta(tc.src), makeMeta(tc.dst), tc.isMySQL)
+			if got != tc.wantOK {
+				t.Fatalf("checkArchiveTargetSchemaCompatible(%s) = %v, want %v", tc.name, got, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestP102_VerifyArchiveAndGhostPrecheckSQLBinding(t *testing.T) {
+	// MySQL archive predicate matching
+	mysqlAST := ValidateArchiveWhereAST(model.DBExecEngineMySQL, "shop", "", "orders", "created_at < '2024-06-01 00:00:00'")
+	if mysqlAST.rejectCode != "" {
+		t.Fatalf("unexpected rejectCode: %q", mysqlAST.rejectCode)
+	}
+	if err := VerifyArchiveDeleteSQLMatches(model.DBExecEngineMySQL, "shop", "", "orders", mysqlAST.renderedWhere, "DELETE FROM `shop`.`orders` WHERE created_at < '2024-06-01 00:00:00'"); err != nil {
+		t.Fatalf("matching MySQL DELETE should pass: %v", err)
+	}
+	if err := VerifyArchiveDeleteSQLMatches(model.DBExecEngineMySQL, "shop", "", "orders", mysqlAST.renderedWhere, "DELETE FROM `shop`.`orders` WHERE created_at < '2025-12-31 00:00:00'"); !errors.Is(err, ErrPlanRejected) {
+		t.Fatalf("same-table different WHERE predicate must be rejected, got %v", err)
+	}
+	if err := VerifyArchiveDeleteSQLMatches(model.DBExecEngineMySQL, "shop", "", "orders", mysqlAST.renderedWhere, "DELETE FROM `other_db`.`orders` WHERE created_at < '2024-06-01 00:00:00'"); !errors.Is(err, ErrPlanRejected) {
+		t.Fatalf("different DB qualifier must be rejected, got %v", err)
+	}
+
+	// PG archive predicate matching
+	pgAST := ValidateArchiveWhereAST(model.DBExecEnginePostgreSQL, "archpg", "public", "events", "created_at < '2024-06-01T00:00:00Z'")
+	if err := VerifyArchiveDeleteSQLMatches(model.DBExecEnginePostgreSQL, "archpg", "public", "events", pgAST.renderedWhere, `DELETE FROM "public"."events" WHERE created_at < '2024-06-01T00:00:00Z'`); err != nil {
+		t.Fatalf("matching PG DELETE should pass: %v", err)
+	}
+	if err := VerifyArchiveDeleteSQLMatches(model.DBExecEnginePostgreSQL, "archpg", "public", "events", pgAST.renderedWhere, `DELETE FROM "public"."events" WHERE created_at < '2026-01-01T00:00:00Z'`); !errors.Is(err, ErrPlanRejected) {
+		t.Fatalf("PG same-table different WHERE must be rejected, got %v", err)
+	}
+
+	// Ghost cleanup precheck table set matching
+	steps := []model.SQLExecPlanStep{
+		{Ordinal: 1, DatabaseName: "shop", TableName: "_orders_gho"},
+		{Ordinal: 2, DatabaseName: "shop", TableName: "_orders_del"},
+	}
+	if err := VerifyGhostCleanupPrecheckSQLMatches(steps, "shop", "DROP TABLE IF EXISTS `shop`.`_orders_gho`;\nDROP TABLE IF EXISTS `shop`.`_orders_del`;"); err != nil {
+		t.Fatalf("matching ghost cleanup SQL should pass: %v", err)
+	}
+	if err := VerifyGhostCleanupPrecheckSQLMatches(steps, "shop", "DROP TABLE IF EXISTS `shop`.`_orders_gho`;"); !errors.Is(err, ErrPlanRejected) {
+		t.Fatalf("subset ghost cleanup SQL must be rejected, got %v", err)
+	}
+	if err := VerifyGhostCleanupPrecheckSQLMatches(steps, "shop", "DROP TABLE IF EXISTS `shop`.`_payments_gho`;\nDROP TABLE IF EXISTS `shop`.`_orders_del`;"); !errors.Is(err, ErrPlanRejected) {
+		t.Fatalf("mismatched ghost cleanup table set must be rejected, got %v", err)
+	}
+}
+
+func TestP104_CaseSensitiveGhostOrphanIdentityAndAmbiguity(t *testing.T) {
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	oldTime := now.Add(-48 * time.Hour)
+
+	live := []model.DBGhostOrphanItem{
+		{
+			DatabaseName: "shop", TableName: "_orders_gho", BaseTableName: "orders",
+			Suffix: model.GhostOrphanSuffixGHO, EstimatedRows: 10, SizeBytes: 4096,
+			CreatedAt: &oldTime, UpdatedAt: &oldTime, CooldownSatisfied: true, EligibleForCleanup: true,
+		},
+		{
+			DatabaseName: "shop", TableName: "_Orders_gho", BaseTableName: "Orders",
+			Suffix: model.GhostOrphanSuffixGHO, EstimatedRows: 20, SizeBytes: 8192,
+			CreatedAt: &oldTime, UpdatedAt: &oldTime, CooldownSatisfied: true, EligibleForCleanup: true,
+		},
+	}
+
+	// Exact selection picks ONLY _Orders_gho (does NOT get overwritten by _orders_gho!).
+	steps, _, err := CompileGhostOrphanCleanupPlan(
+		[]model.SQLExecGhostOrphanTableRef{{DatabaseName: "shop", TableName: "_Orders_gho"}},
+		[]string{"shop"},
+		live, 24, true, 1000, 0,
+	)
+	if err != nil || len(steps) != 1 || steps[0].TableName != "_Orders_gho" || steps[0].SizeBytes != 8192 {
+		t.Fatalf("exact case match failed: steps=%+v err=%v", steps, err)
+	}
+
+	// Ambiguous case-variant selection (_ORDERS_gho) MUST be rejected!
+	if _, _, err := CompileGhostOrphanCleanupPlan(
+		[]model.SQLExecGhostOrphanTableRef{{DatabaseName: "shop", TableName: "_ORDERS_gho"}},
+		[]string{"shop"},
+		live, 24, true, 1000, 0,
+	); !errors.Is(err, ErrPlanRejected) || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("expected ambiguous ErrPlanRejected, got %v", err)
+	}
+
+	// Live re-scan identity resolution: selects exact _Orders_gho even when _orders_gho appears first!
+	matched, err := resolveLiveGhostOrphanExact(live, "shop", "_Orders_gho")
+	if err != nil || matched == nil || matched.TableName != "_Orders_gho" {
+		t.Fatalf("resolveLiveGhostOrphanExact = (%+v, %v), want _Orders_gho", matched, err)
+	}
+	// If _Orders_gho vanished and only _orders_gho remains, refuse live identity change!
+	onlyLower := live[:1]
+	if _, err := resolveLiveGhostOrphanExact(onlyLower, "shop", "_Orders_gho"); err == nil {
+		t.Fatal("expected error refusing live case-only identity change from _Orders_gho to _orders_gho")
+	}
+}
+
+func TestP103_FailHonestGhostActivityProbes_SQLMock(t *testing.T) {
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	oldTime := now.Add(-48 * time.Hour)
+
+	t.Run("session_probe_error_marks_activity_probe_failed", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		conn, err := db.Conn(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+
+		mock.ExpectQuery(`FROM information_schema\.TABLES`).WillReturnRows(
+			sqlmock.NewRows([]string{"TABLE_SCHEMA", "TABLE_NAME", "rows", "sz", "CREATE_TIME", "UPDATE_TIME"}).
+				AddRow("shop", "_orders_gho", 10, 4096, oldTime, oldTime),
+		)
+		mock.ExpectQuery(`FROM information_schema\.PROCESSLIST`).WillReturnError(errors.New("PROCESS privilege denied"))
+		mock.ExpectQuery(`FROM performance_schema\.metadata_locks`).WillReturnRows(
+			sqlmock.NewRows([]string{"OBJECT_SCHEMA", "OBJECT_NAME"}),
+		)
+
+		items, summary, scanErr := ScanMySQLGhostOrphansDetailedOnConn(context.Background(), conn, GhostOrphanScanOptions{
+			MinCooldownHours: 24,
+			Now:              now,
+		})
+		if scanErr != nil {
+			t.Fatalf("unexpected fatal scanErr: %v", scanErr)
+		}
+		if summary.SessionProbeErr == nil {
+			t.Fatal("expected SessionProbeErr != nil")
+		}
+		if len(items) != 1 || items[0].EligibleForCleanup || items[0].IneligibleReason == nil || *items[0].IneligibleReason != model.GhostReasonActivityProbeFailed {
+			t.Fatalf("expected activity_probe_failed item, got %+v", items)
+		}
+	})
+
+	t.Run("mdl_midstream_row_error_marks_activity_probe_failed", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		conn, err := db.Conn(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+
+		mock.ExpectQuery(`FROM information_schema\.TABLES`).WillReturnRows(
+			sqlmock.NewRows([]string{"TABLE_SCHEMA", "TABLE_NAME", "rows", "sz", "CREATE_TIME", "UPDATE_TIME"}).
+				AddRow("shop", "_orders_gho", 10, 4096, oldTime, oldTime),
+		)
+		mock.ExpectQuery(`FROM information_schema\.PROCESSLIST`).WillReturnRows(
+			sqlmock.NewRows([]string{"DB", "STATE", "INFO"}),
+		)
+		mdlRows := sqlmock.NewRows([]string{"OBJECT_SCHEMA", "OBJECT_NAME"}).
+			AddRow("shop", "_other_gho").
+			RowError(0, errors.New("mid-stream network reset"))
+		mock.ExpectQuery(`FROM performance_schema\.metadata_locks`).WillReturnRows(mdlRows)
+
+		items, summary, scanErr := ScanMySQLGhostOrphansDetailedOnConn(context.Background(), conn, GhostOrphanScanOptions{
+			MinCooldownHours: 24,
+			Now:              now,
+		})
+		if scanErr != nil {
+			t.Fatalf("unexpected fatal scanErr: %v", scanErr)
+		}
+		if summary.MDLProbeErr == nil {
+			t.Fatal("expected MDLProbeErr != nil on mid-stream row error")
+		}
+		if len(items) != 1 || items[0].EligibleForCleanup || items[0].IneligibleReason == nil || *items[0].IneligibleReason != model.GhostReasonActivityProbeFailed {
+			t.Fatalf("expected activity_probe_failed item, got %+v", items)
+		}
+	})
+
+	t.Run("ghc_heartbeat_read_error_marks_all_siblings_activity_probe_failed", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		conn, err := db.Conn(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+
+		mock.ExpectQuery(`FROM information_schema\.TABLES`).WillReturnRows(
+			sqlmock.NewRows([]string{"TABLE_SCHEMA", "TABLE_NAME", "rows", "sz", "CREATE_TIME", "UPDATE_TIME"}).
+				AddRow("shop", "_orders_gho", 10, 4096, oldTime, oldTime).
+				AddRow("shop", "_orders_ghc", 10, 4096, oldTime, oldTime).
+				AddRow("shop", "_orders_del", 10, 4096, oldTime, oldTime),
+		)
+		mock.ExpectQuery(`FROM information_schema\.PROCESSLIST`).WillReturnRows(
+			sqlmock.NewRows([]string{"DB", "STATE", "INFO"}),
+		)
+		mock.ExpectQuery(`FROM performance_schema\.metadata_locks`).WillReturnRows(
+			sqlmock.NewRows([]string{"OBJECT_SCHEMA", "OBJECT_NAME"}),
+		)
+		mock.ExpectQuery(`FROM information_schema\.COLUMNS`).WillReturnRows(
+			sqlmock.NewRows([]string{"TABLE_SCHEMA", "TABLE_NAME", "COLUMN_NAME"}).
+				AddRow("shop", "_orders_ghc", "last_update"),
+		)
+		mock.ExpectQuery(`SELECT MAX\(last_update\) FROM`).WillReturnError(errors.New("SELECT denied on _orders_ghc"))
+
+		items, summary, scanErr := ScanMySQLGhostOrphansDetailedOnConn(context.Background(), conn, GhostOrphanScanOptions{
+			MinCooldownHours: 24,
+			Now:              now,
+		})
+		if scanErr != nil {
+			t.Fatalf("unexpected fatal scanErr: %v", scanErr)
+		}
+		if len(summary.GHCProbeErrs) != 1 {
+			t.Fatalf("expected 1 GHCProbeErr, got %+v", summary.GHCProbeErrs)
+		}
+		if len(items) != 3 {
+			t.Fatalf("expected 3 items, got %d", len(items))
+		}
+		for _, it := range items {
+			if it.EligibleForCleanup || it.IneligibleReason == nil || *it.IneligibleReason != model.GhostReasonActivityProbeFailed {
+				t.Fatalf("sibling %s must be ineligible(activity_probe_failed), got %+v", it.TableName, it)
+			}
+		}
+	})
+}
+
+func TestP106_GhostPreDrainExplicitTx_AmbiguousCommitVsProvenRollback(t *testing.T) {
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	oldTime := now.Add(-48 * time.Hour)
+
+	steps := []model.SQLExecPlanStep{{
+		Ordinal:          1,
+		Kind:             model.SQLExecModeGhostOrphanCleanup,
+		DatabaseName:     "shop",
+		TableName:        "_orders_gho",
+		BaseTableName:    "orders",
+		OrphanSuffix:     model.GhostOrphanSuffixGHO,
+		RequiresPreDrain: true,
+		RenderedSQL:      "DROP TABLE IF EXISTS `shop`.`_orders_gho`",
+	}}
+	bounds := model.SQLExecPlanBounds{
+		LagCheckMode: model.SQLExecLagCheckOff,
+		GhostOrphanCleanupOptions: &model.SQLExecGhostOrphanCleanupBounds{
+			MinCooldownHours: 24,
+			DrainLargeTables: true,
+			DrainBatchSize:   100,
+			DrainSleepMs:     0,
+		},
+	}
+
+	setupPreScan := func(mock sqlmock.Sqlmock) {
+		mock.ExpectQuery(`SELECT VERSION\(\)`).WillReturnRows(sqlmock.NewRows([]string{"v"}).AddRow("8.0.40"))
+		mock.ExpectQuery(`SELECT @@version_comment`).WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow("MySQL Community Server"))
+		mock.ExpectQuery(`SHOW CREATE TABLE`).WillReturnRows(sqlmock.NewRows([]string{"Table", "Create Table"}).AddRow("_orders_gho", "CREATE TABLE _orders_gho (id BIGINT PRIMARY KEY)"))
+		mock.ExpectQuery(`SELECT @@global\.binlog_format, @@global\.binlog_row_image`).WillReturnRows(sqlmock.NewRows([]string{"bf", "bri"}).AddRow("ROW", "FULL"))
+		mock.ExpectQuery(`SELECT @@global\.gtid_executed`).WillReturnRows(sqlmock.NewRows([]string{"g"}).AddRow("uuid:1"))
+		mock.ExpectQuery(`SHOW MASTER STATUS`).WillReturnRows(sqlmock.NewRows([]string{"File", "Position", "Binlog_Do_DB", "Binlog_Ignore_DB", "Executed_Gtid_Set"}).AddRow("bin.000001", "120", "", "", "uuid:1"))
+		mock.ExpectQuery(`FROM information_schema\.TABLES`).WillReturnRows(
+			sqlmock.NewRows([]string{"TABLE_SCHEMA", "TABLE_NAME", "rows", "sz", "CREATE_TIME", "UPDATE_TIME"}).
+				AddRow("shop", "_orders_gho", 200, 1024*1024, oldTime, oldTime),
+		)
+		mock.ExpectQuery(`FROM information_schema\.PROCESSLIST`).WillReturnRows(sqlmock.NewRows([]string{"DB", "STATE", "INFO"}))
+		mock.ExpectQuery(`FROM performance_schema\.metadata_locks`).WillReturnRows(sqlmock.NewRows([]string{"OBJECT_SCHEMA", "OBJECT_NAME"}))
+	}
+
+	t.Run("lost_commit_ack_classifies_unknown", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		conn, err := db.Conn(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+
+		setupPreScan(mock)
+		mock.ExpectBegin()
+		mock.ExpectExec("DELETE FROM `shop`.`_orders_gho` LIMIT 100").WillReturnResult(sqlmock.NewResult(0, 100))
+		mock.ExpectCommit().WillReturnError(io.EOF)
+		mock.ExpectQuery(`SELECT @@global\.gtid_executed`).WillReturnError(errors.New("closed"))
+		mock.ExpectQuery(`SHOW MASTER STATUS`).WillReturnError(errors.New("closed"))
+		mock.ExpectQuery(`SHOW BINARY LOG STATUS`).WillReturnError(errors.New("closed"))
+
+		exec := NewExecutor()
+		st := &batchedRuntimeState{curBatchSize: 100}
+		res := exec.executeGhostOrphanCleanupOnConn(context.Background(), conn, steps, bounds, nil, now, BatchedExecCallbacks{}, st, 24, 100, 0, 5*time.Second, 50)
+		if res.Outcome != ExecOutcomeUnknown || res.ErrorCode != model.SQLExecErrCommitAmbiguous || !strings.Contains(res.ErrorSummary, "pre-drain commit outcome uncertain") {
+			t.Fatalf("lost commit ack = (outcome=%q, code=%q, summary=%q), want (unknown, sql_exec_commit_ambiguous)", res.Outcome, res.ErrorCode, res.ErrorSummary)
+		}
+		if len(res.StepResults) != 1 || res.StepResults[0].Status != model.SQLExecStepUnknown {
+			t.Fatalf("expected step status unknown, got %+v", res.StepResults)
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Fatalf("sqlmock expectations unmet: %v", err)
+		}
+	})
+
+	t.Run("proven_pre_commit_rollback_classifies_failed", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		conn, err := db.Conn(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+
+		setupPreScan(mock)
+		mock.ExpectBegin()
+		mock.ExpectExec("DELETE FROM `shop`.`_orders_gho` LIMIT 100").WillReturnError(errors.New("Error 1213: Deadlock found when trying to get lock"))
+		mock.ExpectRollback()
+		mock.ExpectQuery(`SELECT @@global\.gtid_executed`).WillReturnRows(sqlmock.NewRows([]string{"g"}).AddRow("uuid:1"))
+		mock.ExpectQuery(`SHOW MASTER STATUS`).WillReturnRows(sqlmock.NewRows([]string{"File", "Position", "Binlog_Do_DB", "Binlog_Ignore_DB", "Executed_Gtid_Set"}).AddRow("bin.000001", "120", "", "", "uuid:1"))
+
+		exec := NewExecutor()
+		st := &batchedRuntimeState{curBatchSize: 100}
+		res := exec.executeGhostOrphanCleanupOnConn(context.Background(), conn, steps, bounds, nil, now, BatchedExecCallbacks{}, st, 24, 100, 0, 5*time.Second, 50)
+		if res.Outcome != ExecOutcomeFailed || res.ErrorCode != model.SQLExecErrTargetError || !strings.Contains(res.ErrorSummary, "pre-drain failed") {
+			t.Fatalf("proven rollback = (outcome=%q, code=%q, summary=%q), want (failed, sql_exec_target_error)", res.Outcome, res.ErrorCode, res.ErrorSummary)
+		}
+		if len(res.StepResults) != 1 || res.StepResults[0].Status != model.SQLExecStepFailed {
+			t.Fatalf("expected step status failed, got %+v", res.StepResults)
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Fatalf("sqlmock expectations unmet: %v", err)
+		}
+	})
 }

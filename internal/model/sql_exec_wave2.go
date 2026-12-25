@@ -31,10 +31,62 @@ const (
 	SQLExecLagCheckRequired = "required"
 	SQLExecLagCheckOff      = "off"
 
+	// Closed control, freeze, and lag-gate throttleReason values completing the
+	// 13-value SQLExecThrottleReason enum alongside db_maintenance.go AIMD reasons.
+	ThrottleReasonChangeFreezeActive     = "change_freeze_active"
+	ThrottleReasonControlPlanePollFailed = "control_plane_poll_failed"
+	ThrottleReasonPausedByOperator       = "paused_by_operator"
+	ThrottleReasonCancelledByOperator    = "cancelled_by_operator"
+	ThrottleReasonReplicaLagUnavailable  = "replica_lag_unavailable"
+	ThrottleReasonReplicaLagUnmeasured   = "replica_lag_unmeasured"
+	ThrottleReasonReplicaLagExceeded     = "replica_lag_exceeded"
+
 	PGRollbackSchemaName         = "_controlhub_rollback"
 	MinSQLExecRollbackReasonRune = 5
 	MaxSQLExecRollbackReasonRune = 500
 )
+
+// ValidSQLExecThrottleReasons returns the exact closed 13-value throttleReason enum.
+func ValidSQLExecThrottleReasons() []string {
+	return []string{
+		ThrottleReasonReplicaLag,
+		ThrottleReasonThreadsRunning,
+		ThrottleReasonBatchLatency,
+		ThrottleReasonLagHold,
+		ThrottleReasonManualOverride,
+		ThrottleReasonHealthyRecovery,
+		ThrottleReasonChangeFreezeActive,
+		ThrottleReasonControlPlanePollFailed,
+		ThrottleReasonPausedByOperator,
+		ThrottleReasonCancelledByOperator,
+		ThrottleReasonReplicaLagUnavailable,
+		ThrottleReasonReplicaLagUnmeasured,
+		ThrottleReasonReplicaLagExceeded,
+	}
+}
+
+// IsValidSQLExecThrottleReason reports whether reason belongs to the closed
+// 13-value SQLExecThrottleReason enum.
+func IsValidSQLExecThrottleReason(reason string) bool {
+	switch reason {
+	case ThrottleReasonReplicaLag,
+		ThrottleReasonThreadsRunning,
+		ThrottleReasonBatchLatency,
+		ThrottleReasonLagHold,
+		ThrottleReasonManualOverride,
+		ThrottleReasonHealthyRecovery,
+		ThrottleReasonChangeFreezeActive,
+		ThrottleReasonControlPlanePollFailed,
+		ThrottleReasonPausedByOperator,
+		ThrottleReasonCancelledByOperator,
+		ThrottleReasonReplicaLagUnavailable,
+		ThrottleReasonReplicaLagUnmeasured,
+		ThrottleReasonReplicaLagExceeded:
+		return true
+	default:
+		return false
+	}
+}
 
 var pgRollbackTableNameRE = regexp.MustCompile(`^rb_[a-z0-9_]{1,60}$`)
 

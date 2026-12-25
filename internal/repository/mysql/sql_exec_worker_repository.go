@@ -188,6 +188,20 @@ func (r *SQLExecRepository) LoadDispatchContext(ctx context.Context, execID uint
 	}, nil
 }
 
+// ListActiveGhostExecutionsForTarget re-resolves the live cluster component
+// and queries active/unknown ControlHub mysql_ghost executions fresh from MySQL.
+func (r *SQLExecRepository) ListActiveGhostExecutionsForTarget(
+	ctx context.Context,
+	targetResourceID uint64,
+) ([]service.ActiveGhostExecutionRef, error) {
+	maintRepo := NewDBMaintenanceRepository(r.db)
+	_, memberIDs, err := maintRepo.ResolveClusterMaintenanceScope(ctx, targetResourceID)
+	if err != nil {
+		return nil, err
+	}
+	return maintRepo.ListActiveGhostExecutionsOnCluster(ctx, memberIDs)
+}
+
 func (r *SQLExecRepository) RenewExecutionLease(
 	ctx context.Context,
 	execID uint64,

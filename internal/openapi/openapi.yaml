@@ -38400,6 +38400,22 @@ components:
           $ref: "#/components/schemas/SQLExecOrphanTableGuidance"
         capturedAtUtc:
           type: string
+    SQLExecThrottleReason:
+      type: string
+      enum:
+        - replica_lag
+        - threads_running
+        - batch_latency
+        - lag_hold
+        - manual_override
+        - healthy_recovery
+        - change_freeze_active
+        - control_plane_poll_failed
+        - paused_by_operator
+        - cancelled_by_operator
+        - replica_lag_unavailable
+        - replica_lag_unmeasured
+        - replica_lag_exceeded
     SQLExecThrottleState:
       type: object
       additionalProperties: false
@@ -38430,7 +38446,7 @@ components:
         throttled:
           type: boolean
         throttleReason:
-          type: string
+          $ref: "#/components/schemas/SQLExecThrottleReason"
         updatedAtUtc:
           type: string
         batchDurationMs:
@@ -43489,6 +43505,7 @@ components:
         - cooldown_not_elapsed
         - unknown_update_time
         - paired_table_active
+        - activity_probe_failed
     DBGhostOrphanItem:
       type: object
       additionalProperties: false

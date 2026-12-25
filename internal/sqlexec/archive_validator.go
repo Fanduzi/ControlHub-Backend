@@ -1358,10 +1358,7 @@ func checkArchiveTargetSchemaCompatible(src, dst TableSafetyMetadata, caseInsens
 		if !exists || dc.Generated {
 			return nil, false
 		}
-		if !archiveColumnTypesCompatible(sc.DataType, dc.DataType) {
-			return nil, false
-		}
-		if sc.Nullable && !dc.Nullable {
+		if !archiveColumnMetaCompatible(sc, dc, caseInsensitive) {
 			return nil, false
 		}
 		copyCols = append(copyCols, sc.Name)
@@ -1394,62 +1391,506 @@ func checkArchiveTargetSchemaCompatible(src, dst TableSafetyMetadata, caseInsens
 	return copyCols, true
 }
 
-func archiveColumnTypesCompatible(srcType, dstType string) bool {
-	s := strings.ToLower(strings.TrimSpace(srcType))
-	d := strings.ToLower(strings.TrimSpace(dstType))
-	if s == d {
-		return true
+func archiveColumnMetaCompatible(sc, dc ColumnMeta, isMySQL bool) bool {
+	if sc.Nullable && !dc.Nullable {
+		return false
 	}
-	intRank := func(t string) int {
-		switch t {
-		case "tinyint":
-			return 1
-		case "smallint", "int2":
-			return 2
-		case "mediumint":
-			return 3
-		case "int", "integer", "int4":
-			return 4
-		case "bigint", "int8":
-			return 5
-		default:
-			return 0
-		}
-	}
-	if sr, dr := intRank(s), intRank(d); sr > 0 && dr > 0 {
-		return dr >= sr
-	}
-	isStr := func(t string) bool {
-		switch t {
-		case "char", "varchar", "tinytext", "text", "mediumtext", "longtext", "bpchar":
-			return true
-		default:
+	s := normalizeArchiveBaseType(sc.DataType)
+	d := normalizeArchiveBaseType(dc.DataType)
+
+	// 1. Integers: preserve sign and range strictly.
+	sIntBits := archiveIntBitWidth(s)
+	dIntBits := archiveIntBitWidth(d)
+	if sIntBits > 0 || dIntBits > 0 {
+		if sIntBits == 0 || dIntBits == 0 {
 			return false
 		}
-	}
-	if isStr(s) && isStr(d) {
-		return true
-	}
-	isTS := func(t string) bool {
-		switch t {
-		case "datetime", "timestamp", "timestamptz":
-			return true
-		default:
+		if !sc.Unsigned && dc.Unsigned {
 			return false
 		}
+		if sc.Unsigned && !dc.Unsigned {
+			return dIntBits > sIntBits
+		}
+		return dIntBits >= sIntBits
 	}
-	if isTS(s) && isTS(d) {
-		return true
-	}
-	isDec := func(t string) bool {
-		switch t {
-		case "decimal", "numeric", "float", "double", "float4", "float8":
-			return true
-		default:
+
+	// 2. Exact decimals: reject float/double coercions and verify both integer digits & scale.
+	sIsDec := s == "decimal" || s == "numeric"
+	dIsDec := d == "decimal" || d == "numeric"
+	if sIsDec || dIsDec {
+		if !sIsDec || !dIsDec {
 			return false
 		}
+		if !sc.Unsigned && dc.Unsigned {
+			return false
+		}
+		if sc.NumericPrecision == nil || sc.NumericScale == nil {
+			// Unbounded PG numeric requires unbounded destination numeric.
+			return dc.NumericPrecision == nil && dc.NumericScale == nil
+		}
+		if dc.NumericPrecision == nil || dc.NumericScale == nil {
+			// Bounded decimal/numeric into unbounded PG numeric is lossless.
+			return !isMySQL
+		}
+		srcPrec, srcScale := *sc.NumericPrecision, *sc.NumericScale
+		dstPrec, dstScale := *dc.NumericPrecision, *dc.NumericScale
+		return dstScale >= srcScale && (dstPrec-dstScale) >= (srcPrec-srcScale)
 	}
-	return isDec(s) && isDec(d)
+
+	// 3. Binary floating-point types: preserve precision and sign.
+	sFloatBits := archiveFloatBitWidth(s)
+	dFloatBits := archiveFloatBitWidth(d)
+	if sFloatBits > 0 || dFloatBits > 0 {
+		if sFloatBits == 0 || dFloatBits == 0 {
+			return false
+		}
+		if !sc.Unsigned && dc.Unsigned {
+			return false
+		}
+		return dFloatBits >= sFloatBits
+	}
+
+	// 4. Character string types: enforce length, padding semantics, and charset width.
+	sIsStr := isArchiveStringType(s)
+	dIsStr := isArchiveStringType(d)
+	if sIsStr || dIsStr {
+		if !sIsStr || !dIsStr {
+			return false
+		}
+		// Reject copying variable-length strings into fixed-width CHAR/BPCHAR
+		// (padding or trailing-space stripping can alter stored values).
+		if (d == "char" || d == "bpchar") && (s != "char" && s != "bpchar") {
+			return false
+		}
+		if isMySQL && !archiveMySQLCharsetCompatible(sc.CharacterSetName, dc.CharacterSetName) {
+			return false
+		}
+		sLen, sUnbounded, sOK := archiveStringMaxLength(sc, s, isMySQL)
+		dLen, dUnbounded, dOK := archiveStringMaxLength(dc, d, isMySQL)
+		if !sOK || !dOK {
+			return false
+		}
+		if sUnbounded {
+			return dUnbounded
+		}
+		if dUnbounded {
+			return true
+		}
+		return dLen >= sLen
+	}
+
+	// 5. Binary / BLOB types: enforce byte length and reject varbinary/blob -> fixed binary.
+	sIsBin := isArchiveBinaryType(s)
+	dIsBin := isArchiveBinaryType(d)
+	if sIsBin || dIsBin {
+		if !sIsBin || !dIsBin {
+			return false
+		}
+		if d == "binary" && s != "binary" {
+			return false
+		}
+		sLen, sUnbounded, sOK := archiveBinaryMaxLength(sc, s, isMySQL)
+		dLen, dUnbounded, dOK := archiveBinaryMaxLength(dc, d, isMySQL)
+		if !sOK || !dOK {
+			return false
+		}
+		if sUnbounded {
+			return dUnbounded
+		}
+		if dUnbounded {
+			return true
+		}
+		return dLen >= sLen
+	}
+
+	// 6. Temporal types: exact kind match + fractional-second precision >= source.
+	if isArchiveTemporalType(s) || isArchiveTemporalType(d) {
+		if s != d {
+			return false
+		}
+		switch s {
+		case "date", "year":
+			return true
+		default:
+			defPrec := int64(0)
+			if !isMySQL {
+				defPrec = 6
+			}
+			sPrec := defPrec
+			if sc.DatetimePrecision != nil {
+				sPrec = *sc.DatetimePrecision
+			}
+			dPrec := defPrec
+			if dc.DatetimePrecision != nil {
+				dPrec = *dc.DatetimePrecision
+			}
+			return dPrec >= sPrec
+		}
+	}
+
+	// 7. Boolean, UUID, JSON, JSONB.
+	if s == "bool" || s == "boolean" || d == "bool" || d == "boolean" {
+		return (s == "bool" || s == "boolean") && (d == "bool" || d == "boolean")
+	}
+	if s == "uuid" || d == "uuid" {
+		return s == "uuid" && d == "uuid"
+	}
+	if s == "json" || d == "json" {
+		return s == "json" && d == "json"
+	}
+	if s == "jsonb" || d == "jsonb" {
+		return s == "jsonb" && d == "jsonb"
+	}
+
+	// 8. Bit strings.
+	if s == "bit" || s == "varbit" || d == "bit" || d == "varbit" {
+		if (s != "bit" && s != "varbit") || (d != "bit" && d != "varbit") {
+			return false
+		}
+		if d == "bit" && s != "bit" {
+			return false
+		}
+		sBits := archiveBitLength(sc)
+		dBits := archiveBitLength(dc)
+		if sBits != nil && dBits != nil {
+			return *dBits >= *sBits
+		}
+		if sBits == nil && dBits == nil {
+			return true
+		}
+		return dBits == nil && d == "varbit"
+	}
+
+	// 9. Any other type (enum, set, domain, custom): require exact data type AND exact column type.
+	if s != d {
+		return false
+	}
+	if sc.ColumnType != "" || dc.ColumnType != "" {
+		return strings.EqualFold(strings.TrimSpace(sc.ColumnType), strings.TrimSpace(dc.ColumnType))
+	}
+	return true
+}
+
+func normalizeArchiveBaseType(t string) string {
+	switch strings.ToLower(strings.TrimSpace(t)) {
+	case "timestamp without time zone":
+		return "timestamp"
+	case "timestamp with time zone":
+		return "timestamptz"
+	case "time without time zone":
+		return "time"
+	case "time with time zone":
+		return "timetz"
+	case "character varying":
+		return "varchar"
+	case "character":
+		return "bpchar"
+	default:
+		return strings.ToLower(strings.TrimSpace(t))
+	}
+}
+
+func archiveIntBitWidth(t string) int {
+	switch t {
+	case "tinyint":
+		return 8
+	case "smallint", "int2":
+		return 16
+	case "mediumint":
+		return 24
+	case "int", "integer", "int4":
+		return 32
+	case "bigint", "int8":
+		return 64
+	default:
+		return 0
+	}
+}
+
+func archiveFloatBitWidth(t string) int {
+	switch t {
+	case "float", "float4", "real":
+		return 32
+	case "double", "float8", "double precision":
+		return 64
+	default:
+		return 0
+	}
+}
+
+func isArchiveStringType(t string) bool {
+	switch t {
+	case "char", "bpchar", "varchar", "tinytext", "text", "mediumtext", "longtext":
+		return true
+	default:
+		return false
+	}
+}
+
+func archiveMySQLCharsetCompatible(srcCS, dstCS string) bool {
+	s := strings.ToLower(strings.TrimSpace(srcCS))
+	d := strings.ToLower(strings.TrimSpace(dstCS))
+	if s == "" || d == "" || s == d {
+		return true
+	}
+	if d == "utf8mb4" {
+		return true
+	}
+	if s == "ascii" && (d == "latin1" || d == "utf8" || d == "utf8mb3") {
+		return true
+	}
+	return false
+}
+
+func archiveStringMaxLength(c ColumnMeta, normType string, isMySQL bool) (int64, bool, bool) {
+	if c.CharMaxLength != nil && *c.CharMaxLength > 0 {
+		return *c.CharMaxLength, false, true
+	}
+	if !isMySQL {
+		if normType == "text" || normType == "varchar" {
+			return 0, true, true
+		}
+		return 0, false, false
+	}
+	switch normType {
+	case "tinytext":
+		return 255, false, true
+	case "text":
+		return 65535, false, true
+	case "mediumtext":
+		return 16777215, false, true
+	case "longtext":
+		return 4294967295, false, true
+	default:
+		return 0, false, false
+	}
+}
+
+func isArchiveBinaryType(t string) bool {
+	switch t {
+	case "binary", "varbinary", "tinyblob", "blob", "mediumblob", "longblob", "bytea":
+		return true
+	default:
+		return false
+	}
+}
+
+func archiveBinaryMaxLength(c ColumnMeta, normType string, isMySQL bool) (int64, bool, bool) {
+	if !isMySQL && normType == "bytea" {
+		return 0, true, true
+	}
+	if c.OctetMaxLength != nil && *c.OctetMaxLength > 0 {
+		return *c.OctetMaxLength, false, true
+	}
+	if c.CharMaxLength != nil && *c.CharMaxLength > 0 {
+		return *c.CharMaxLength, false, true
+	}
+	if isMySQL {
+		switch normType {
+		case "tinyblob":
+			return 255, false, true
+		case "blob":
+			return 65535, false, true
+		case "mediumblob":
+			return 16777215, false, true
+		case "longblob":
+			return 4294967295, false, true
+		}
+	}
+	return 0, false, false
+}
+
+func isArchiveTemporalType(t string) bool {
+	switch t {
+	case "date", "year", "time", "timetz", "datetime", "timestamp", "timestamptz":
+		return true
+	default:
+		return false
+	}
+}
+
+func archiveBitLength(c ColumnMeta) *int64 {
+	if c.NumericPrecision != nil && *c.NumericPrecision > 0 {
+		return c.NumericPrecision
+	}
+	if c.CharMaxLength != nil && *c.CharMaxLength > 0 {
+		return c.CharMaxLength
+	}
+	return nil
+}
+
+// extractArchiveCopyColumnsFromTemplate parses the exact column list from a
+// strict compiled archive CopySQLTemplate and rejects non-strict templates
+// (such as legacy INSERT IGNORE or ON CONFLICT DO NOTHING).
+func extractArchiveCopyColumnsFromTemplate(copyTmpl string, isPG bool) ([]string, bool) {
+	trimmed := strings.TrimSpace(copyTmpl)
+	upper := strings.ToUpper(trimmed)
+	if !strings.HasPrefix(upper, "INSERT INTO ") ||
+		strings.Contains(upper, "INSERT IGNORE") ||
+		strings.Contains(upper, "ON CONFLICT") {
+		return nil, false
+	}
+	openIdx := strings.IndexByte(trimmed, '(')
+	if openIdx < 0 {
+		return nil, false
+	}
+	selectMarker := ") SELECT "
+	closeIdx := strings.Index(trimmed[openIdx+1:], selectMarker)
+	if closeIdx < 0 {
+		return nil, false
+	}
+	rawCols := trimmed[openIdx+1 : openIdx+1+closeIdx]
+	quote := byte('`')
+	if isPG {
+		quote = '"'
+	}
+	cols, ok := parseQuotedIdentList(rawCols, quote)
+	if !ok || len(cols) == 0 {
+		return nil, false
+	}
+	// Verify SELECT list matches INSERT target column list identically.
+	afterSelect := trimmed[openIdx+1+closeIdx+len(selectMarker):]
+	fromIdx := strings.Index(afterSelect, " FROM ")
+	if fromIdx < 0 || strings.TrimSpace(afterSelect[:fromIdx]) != strings.TrimSpace(rawCols) {
+		return nil, false
+	}
+	return cols, true
+}
+
+func parseQuotedIdentList(raw string, quote byte) ([]string, bool) {
+	var cols []string
+	i := 0
+	n := len(raw)
+	for i < n {
+		for i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\n' || raw[i] == '\r') {
+			i++
+		}
+		if i >= n || raw[i] != quote {
+			return nil, false
+		}
+		i++
+		var b strings.Builder
+		closed := false
+		for i < n {
+			if raw[i] == quote {
+				if i+1 < n && raw[i+1] == quote {
+					b.WriteByte(quote)
+					i += 2
+					continue
+				}
+				i++
+				closed = true
+				break
+			}
+			b.WriteByte(raw[i])
+			i++
+		}
+		if !closed || b.Len() == 0 {
+			return nil, false
+		}
+		cols = append(cols, b.String())
+		for i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\n' || raw[i] == '\r') {
+			i++
+		}
+		if i < n {
+			if raw[i] != ',' {
+				return nil, false
+			}
+			i++
+		}
+	}
+	return cols, len(cols) > 0
+}
+
+// VerifyArchiveDeleteSQLMatches parses candidateSQL with the dialect AST parser
+// and verifies it is a single-table DELETE matching the exact qualified table
+// and AST-normalized WHERE predicate of a validated throttled_archive operation.
+func VerifyArchiveDeleteSQLMatches(
+	engine, databaseName, schemaName, expectedTable, expectedRenderedWhere, candidateSQL string,
+) error {
+	eng := strings.ToLower(strings.TrimSpace(engine))
+	cleaned, err := preValidateSQLText(eng, candidateSQL)
+	if err != nil {
+		return fmt.Errorf("%w: archive SQL failed pre-validation: %v", ErrPlanRejected, err)
+	}
+	switch eng {
+	case model.DBExecEngineMySQL, model.DBExecEngineTiDB:
+		parser, err := getMySQLParser()
+		if err != nil {
+			return fmt.Errorf("%w: mysql parser unavailable", ErrPlanRejected)
+		}
+		stmt, err := parser.Parse(cleaned)
+		if err != nil || stmt == nil {
+			return fmt.Errorf("%w: archive SQL must be a single valid DELETE statement", ErrPlanRejected)
+		}
+		del, ok := stmt.(*sqlparser.Delete)
+		if !ok || del == nil {
+			return fmt.Errorf("%w: archive SQL must be a DELETE statement", ErrPlanRejected)
+		}
+		if del.With != nil || len(del.Targets) > 0 || len(del.OrderBy) > 0 || del.Limit != nil || del.Where == nil || del.Where.Expr == nil {
+			return fmt.Errorf("%w: archive DELETE SQL must not contain CTE, multi-table targets, ORDER BY, LIMIT, or missing WHERE", ErrPlanRejected)
+		}
+		explicitDB, parsedTbl, tErr := extractMySQLSingleTable(del.TableExprs, databaseName)
+		if tErr != nil {
+			return fmt.Errorf("%w: %v", ErrPlanRejected, tErr)
+		}
+		if explicitDB != "" && !strings.EqualFold(explicitDB, databaseName) {
+			return fmt.Errorf("%w: archive SQL database %q does not match plan database %q", ErrPlanRejected, explicitDB, databaseName)
+		}
+		if !strings.EqualFold(parsedTbl, expectedTable) {
+			return fmt.Errorf("%w: archive SQL table %q does not match archiveOptions.tableName %q", ErrPlanRejected, parsedTbl, expectedTable)
+		}
+		var refCols []string
+		rendered, tv, hasConstOnly, rejCode := evalAndRenderMySQLArchiveExpr(del.Where.Expr, expectedTable, &refCols)
+		if rejCode != "" || tv == triTrue || hasConstOnly || len(refCols) == 0 {
+			return fmt.Errorf("%w: archive SQL WHERE predicate is unsafe or tautological", ErrPlanRejected)
+		}
+		if rendered != expectedRenderedWhere {
+			return fmt.Errorf("%w: archive SQL WHERE predicate does not match archiveOptions.wherePredicate", ErrPlanRejected)
+		}
+		return nil
+
+	case model.DBExecEnginePostgreSQL:
+		if err := pgsql.EnsureInitialized(); err != nil {
+			return fmt.Errorf("%w: postgres parser unavailable", ErrPlanRejected)
+		}
+		if schemaName == "" {
+			schemaName = "public"
+		}
+		tree, err := pgquery.Parse(cleaned)
+		if err != nil || tree == nil || len(tree.Stmts) != 1 || tree.Stmts[0].GetStmt() == nil {
+			return fmt.Errorf("%w: archive SQL must be a single valid PostgreSQL DELETE statement", ErrPlanRejected)
+		}
+		del := tree.Stmts[0].GetStmt().GetDeleteStmt()
+		if del == nil {
+			return fmt.Errorf("%w: archive SQL must be a DELETE statement", ErrPlanRejected)
+		}
+		if del.GetWithClause() != nil || len(del.GetUsingClause()) > 0 || len(del.GetReturningList()) > 0 || del.GetWhereClause() == nil {
+			return fmt.Errorf("%w: archive DELETE SQL must not contain CTE, USING, RETURNING, or missing WHERE", ErrPlanRejected)
+		}
+		rv := del.GetRelation()
+		if rv == nil {
+			return fmt.Errorf("%w: archive DELETE missing target relation", ErrPlanRejected)
+		}
+		if rv.GetSchemaname() != "" && rv.GetSchemaname() != schemaName {
+			return fmt.Errorf("%w: archive SQL schema %q does not match plan schema %q", ErrPlanRejected, rv.GetSchemaname(), schemaName)
+		}
+		if rv.GetRelname() != expectedTable {
+			return fmt.Errorf("%w: archive SQL table %q does not match archiveOptions.tableName %q", ErrPlanRejected, rv.GetRelname(), expectedTable)
+		}
+		var refCols []string
+		rendered, tv, hasConstOnly, rejCode := evalAndRenderPGArchiveExpr(del.GetWhereClause(), expectedTable, &refCols)
+		if rejCode != "" || tv == triTrue || hasConstOnly || len(refCols) == 0 {
+			return fmt.Errorf("%w: archive SQL WHERE predicate is unsafe or tautological", ErrPlanRejected)
+		}
+		if rendered != expectedRenderedWhere {
+			return fmt.Errorf("%w: archive SQL WHERE predicate does not match archiveOptions.wherePredicate", ErrPlanRejected)
+		}
+		return nil
+
+	default:
+		return ErrUnsupportedEngine
+	}
 }
 
 // CompileArchivePlan builds the single immutable compiled throttled_archive step
@@ -1489,8 +1930,8 @@ func CompileArchivePlan(val ArchiveValidationResult) ([]model.SQLExecPlanStep, e
 			}
 			colList := strings.Join(cols, ", ")
 			copyTmpl = fmt.Sprintf(
-				"INSERT INTO %s (%s) SELECT %s FROM %s WHERE %s IN (%s) AND (%s) ON CONFLICT (%s) DO NOTHING",
-				qDst, colList, colList, qSrc, qPK, pkListPlaceholder, whereSQL, qPK,
+				"INSERT INTO %s (%s) SELECT %s FROM %s WHERE %s IN (%s) AND (%s)",
+				qDst, colList, colList, qSrc, qPK, pkListPlaceholder, whereSQL,
 			)
 			rendered = fmt.Sprintf("ARCHIVE COPY %s -> %s THEN DELETE WHERE (%s)", qSrc, qDst, whereSQL)
 		}
@@ -1511,7 +1952,7 @@ func CompileArchivePlan(val ArchiveValidationResult) ([]model.SQLExecPlanStep, e
 			}
 			colList := strings.Join(cols, ", ")
 			copyTmpl = fmt.Sprintf(
-				"INSERT IGNORE INTO %s (%s) SELECT %s FROM %s WHERE %s IN (%s) AND (%s)",
+				"INSERT INTO %s (%s) SELECT %s FROM %s WHERE %s IN (%s) AND (%s)",
 				qDst, colList, colList, qSrc, qPK, pkListPlaceholder, whereSQL,
 			)
 			rendered = fmt.Sprintf("ARCHIVE COPY %s -> %s THEN DELETE WHERE (%s)", qSrc, qDst, whereSQL)

@@ -1133,23 +1133,23 @@ func (s *SQLExecPlanService) compileThrottledArchivePlan(
 		if parent.Precheck.TargetResourceID != nil && *parent.Precheck.TargetResourceID != cred.ResourceID {
 			return model.ChangeSQLExecutionPlan{}, ErrSQLExecPlanMismatch
 		}
+		if strings.TrimSpace(parent.Precheck.DatabaseName) != "" && !strings.EqualFold(strings.TrimSpace(parent.Precheck.DatabaseName), dbName) {
+			return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: precheck database %q does not match plan database %q", ErrSQLExecPlanRejected, parent.Precheck.DatabaseName, dbName)
+		}
+		if err := sqlexec.VerifyArchiveDeleteSQLMatches(cred.Engine, dbName, val.Estimate.SchemaName, val.Estimate.TableName, val.RenderedWhere, parent.Precheck.SQLText); err != nil {
+			return model.ChangeSQLExecutionPlan{}, mapSQLExecCompileError(err)
+		}
 		precheckID = parent.Precheck.ID
 		originalSQLSHA = parent.Precheck.SQLSHA256
 	} else {
-		effectiveSQL := strings.TrimSpace(req.SQL)
-		if effectiveSQL == "" {
-			effectiveSQL = val.Estimate.SuggestedSQL
-		} else {
-			// Verify explicit SQL targets the exact same table as archiveOptions.tableName.
-			parsed, pErr := sqlexec.ParseDMLTarget(cred.Engine, dbName, schemaName, effectiveSQL)
-			if pErr != nil || parsed.DMLKind != "delete" {
-				return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: sql supplied for throttled_archive must be a matching single-table DELETE", ErrSQLExecPlanRejected)
-			}
-			if (cred.Engine == model.DBExecEnginePostgreSQL && parsed.TableName != val.Estimate.TableName) ||
-				(cred.Engine != model.DBExecEnginePostgreSQL && !strings.EqualFold(parsed.TableName, val.Estimate.TableName)) {
-				return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: sql target table does not match archiveOptions.tableName", ErrSQLExecPlanRejected)
+		if strings.TrimSpace(req.SQL) != "" {
+			if err := sqlexec.VerifyArchiveDeleteSQLMatches(cred.Engine, dbName, val.Estimate.SchemaName, val.Estimate.TableName, val.RenderedWhere, req.SQL); err != nil {
+				return model.ChangeSQLExecutionPlan{}, mapSQLExecCompileError(err)
 			}
 		}
+		// Always derive the canonical precheck SQL from the validated archiveOptions
+		// so precheck text, lint findings, audit, and compiled steps bind to ONE operation.
+		effectiveSQL := val.Estimate.SuggestedSQL
 
 		var (
 			lintRes sqllint.Result
@@ -1322,9 +1322,17 @@ func (s *SQLExecPlanService) compileGhostOrphanCleanupPlan(
 		if parent.Precheck.TargetResourceID != nil && *parent.Precheck.TargetResourceID != cred.ResourceID {
 			return model.ChangeSQLExecutionPlan{}, ErrSQLExecPlanMismatch
 		}
+		if err := sqlexec.VerifyGhostCleanupPrecheckSQLMatches(steps, dbName, parent.Precheck.SQLText); err != nil {
+			return model.ChangeSQLExecutionPlan{}, mapSQLExecCompileError(err)
+		}
 		precheckID = parent.Precheck.ID
 		originalSQLSHA = parent.Precheck.SQLSHA256
 	} else {
+		if strings.TrimSpace(req.SQL) != "" {
+			if err := sqlexec.VerifyGhostCleanupPrecheckSQLMatches(steps, dbName, req.SQL); err != nil {
+				return model.ChangeSQLExecutionPlan{}, mapSQLExecCompileError(err)
+			}
+		}
 		sum := sha256.Sum256([]byte(effectiveSQL))
 		shaHex := hex.EncodeToString(sum[:])
 		resID := cred.ResourceID

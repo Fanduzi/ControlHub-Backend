@@ -513,7 +513,7 @@ func RunGhostJob(ctx context.Context, job model.DDLRunnerClaimedJob, opts GhostR
 			UpdatedAtUTC:  time.Now().UTC().Format(time.RFC3339),
 		}
 		if st.Throttled {
-			th.ThrottleReason = sanitizeRunnerError(st.State)
+			th.ThrottleReason = mapGhostThrottleReason(st.State)
 		}
 		lastThrottle = th
 		if opts.LeaseState != nil {
@@ -612,4 +612,18 @@ done:
 	res.ErrorSummary = formatControlledExitError("gh-ost", "copy phase before cut-over", waitErr)
 	res.OrphanGuidance = BuildGhostOrphanGuidance(tableName)
 	return res
+}
+
+func mapGhostThrottleReason(rawState string) string {
+	s := strings.ToLower(strings.TrimSpace(rawState))
+	switch {
+	case strings.Contains(s, "lag"):
+		return model.ThrottleReasonReplicaLag
+	case strings.Contains(s, "thread") || strings.Contains(s, "load"):
+		return model.ThrottleReasonThreadsRunning
+	case strings.Contains(s, "pause") || strings.Contains(s, "flag") || strings.Contains(s, "command") || strings.Contains(s, "operator"):
+		return model.ThrottleReasonPausedByOperator
+	default:
+		return model.ThrottleReasonLagHold
+	}
 }

@@ -23,10 +23,28 @@ type ActiveGhostExecution struct {
 // GhostOrphanScanOptions controls MySQL gh-ost orphan discovery and 3-layer
 // active migration exclusion.
 type GhostOrphanScanOptions struct {
-	MinCooldownHours      int
-	Now                   time.Time
-	ActiveGhostExecutions []ActiveGhostExecution
-	DatabaseFilter        []string // optional case-insensitive database allowlist filter
+	MinCooldownHours          int
+	Now                       time.Time
+	ActiveGhostExecutions     []ActiveGhostExecution
+	DatabaseFilter            []string // optional case-insensitive database allowlist filter
+	PreDrainRowThreshold      uint64   // 0 => production default model.GhostOrphanPreDrainRows (100000)
+	IgnoreOwnCooldownForTable string   // exact ghostExactTableKey(db, tbl) whose own UPDATE_TIME was bumped by pre-drain
+	PreDrainGHCHeartbeatFloor *time.Time
+}
+
+// GhostOrphanProbeSummary reports non-silent probe outcomes from a live scan
+// so destructive callers can fail closed when any required probe fails.
+type GhostOrphanProbeSummary struct {
+	SessionProbeErr error
+	MDLProbeErr     error
+	GHCProbeErrs    map[string]error     // keyed by exact ghostExactTableKey(db, baseTable)
+	GHCHeartbeats   map[string]time.Time // keyed by exact ghostExactTableKey(db, ghcTable)
+}
+
+// HasAnyProbeError reports whether the session, MDL, or any _ghc heartbeat
+// probe failed during the scan.
+func (s GhostOrphanProbeSummary) HasAnyProbeError() bool {
+	return s.SessionProbeErr != nil || s.MDLProbeErr != nil || len(s.GHCProbeErrs) > 0
 }
 
 type rawGhostOrphanRow struct {
@@ -77,6 +95,20 @@ func ScanMySQLGhostOrphansOnConn(
 	conn *sql.Conn,
 	opts GhostOrphanScanOptions,
 ) ([]model.DBGhostOrphanItem, error) {
+	items, _, err := ScanMySQLGhostOrphansDetailedOnConn(ctx, conn, opts)
+	return items, err
+}
+
+// ScanMySQLGhostOrphansDetailedOnConn runs the fail-honest 3-layer gh-ost
+// orphan scan and also returns detailed probe errors and observed _ghc
+// heartbeats so destructive pre-drop checks can fail closed on indeterminate
+// activity evidence.
+func ScanMySQLGhostOrphansDetailedOnConn(
+	ctx context.Context,
+	conn *sql.Conn,
+	opts GhostOrphanScanOptions,
+) ([]model.DBGhostOrphanItem, GhostOrphanProbeSummary, error) {
+	var summary GhostOrphanProbeSummary
 	minCooldown := opts.MinCooldownHours
 	if minCooldown < model.MinGhostOrphanCooldownHours {
 		minCooldown = model.MinGhostOrphanCooldownHours
@@ -114,7 +146,7 @@ func ScanMySQLGhostOrphansOnConn(
 		ORDER BY TABLE_SCHEMA ASC, TABLE_NAME ASC
 	`)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
+		return nil, summary, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
 	}
 
 	rawItems := make([]rawGhostOrphanRow, 0)
@@ -126,7 +158,7 @@ func ScanMySQLGhostOrphansOnConn(
 		)
 		if sErr := rows.Scan(&dbName, &tblName, &estRows, &sz, &createT, &updT); sErr != nil {
 			_ = rows.Close()
-			return nil, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(sErr))
+			return nil, summary, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(sErr))
 		}
 		baseName, suffix, ok := model.ParseGhostOrphanTableName(tblName)
 		if !ok {
@@ -157,30 +189,59 @@ func ScanMySQLGhostOrphansOnConn(
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
-		return nil, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
+		return nil, summary, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
 	}
 	_ = rows.Close()
 
 	if len(rawItems) == 0 {
-		return []model.DBGhostOrphanItem{}, nil
+		return []model.DBGhostOrphanItem{}, summary, nil
 	}
 
 	// Layer 2: Live MySQL PROCESSLIST and performance_schema.metadata_locks probes.
-	activeSessions := probeMySQLActiveGhostSessions(ctx, conn)
-	activeMDLs := probeMySQLActiveMetadataLocks(ctx, conn)
+	// Fail-honest: NEVER swallow probe query/scan/iteration failures into empty results!
+	activeSessions, sessErr := probeMySQLActiveGhostSessions(ctx, conn)
+	summary.SessionProbeErr = sessErr
+	activeMDLs, mdlErr := probeMySQLActiveMetadataLocks(ctx, conn)
+	summary.MDLProbeErr = mdlErr
 
 	// Layer 3: Read-only heartbeat recency check on discovered _<base>_ghc changelog tables.
 	ghcHeartbeatTimes := make(map[string]time.Time)
+	ghcProbeFailedGroups := make(map[string]bool)
 	for _, raw := range rawItems {
 		if raw.suffix != model.GhostOrphanSuffixGHC {
 			continue
 		}
-		if hbTime, ok := probeMySQLGHCHeartbeatTime(ctx, conn, raw.databaseName, raw.tableName); ok {
-			ghcHeartbeatTimes[ghostTableMapKey(raw.databaseName, raw.tableName)] = hbTime
+		hbTime, hasHB, hbErr := probeMySQLGHCHeartbeatTime(ctx, conn, raw.databaseName, raw.tableName)
+		if hbErr != nil {
+			groupKey := ghostExactTableKey(raw.databaseName, raw.baseTableName)
+			ghcProbeFailedGroups[groupKey] = true
+			if summary.GHCProbeErrs == nil {
+				summary.GHCProbeErrs = make(map[string]error)
+			}
+			summary.GHCProbeErrs[groupKey] = hbErr
+			continue
+		}
+		if hasHB {
+			ghcHeartbeatTimes[ghostExactTableKey(raw.databaseName, raw.tableName)] = hbTime
 		}
 	}
+	summary.GHCHeartbeats = ghcHeartbeatTimes
 
-	return EvaluateGhostOrphanItems(rawItems, activeSessions, activeMDLs, ghcHeartbeatTimes, opts.ActiveGhostExecutions, minCooldown, now), nil
+	items := EvaluateGhostOrphanItemsWithOptions(GhostOrphanEvalInput{
+		RawItems:                  rawItems,
+		ActiveSessions:            activeSessions,
+		ActiveMDLs:                activeMDLs,
+		GHCHeartbeatTimes:         ghcHeartbeatTimes,
+		ActiveControlHub:          opts.ActiveGhostExecutions,
+		MinCooldownHours:          minCooldown,
+		Now:                       now,
+		GlobalProbeFailed:         sessErr != nil || mdlErr != nil,
+		GHCProbeFailedGroups:      ghcProbeFailedGroups,
+		PreDrainRowThreshold:      opts.PreDrainRowThreshold,
+		IgnoreOwnCooldownForTable: opts.IgnoreOwnCooldownForTable,
+		PreDrainGHCHeartbeatFloor: opts.PreDrainGHCHeartbeatFloor,
+	})
+	return items, summary, nil
 }
 
 type mysqlProcessSnapshot struct {
@@ -189,7 +250,7 @@ type mysqlProcessSnapshot struct {
 	info  string
 }
 
-func probeMySQLActiveGhostSessions(ctx context.Context, conn *sql.Conn) []mysqlProcessSnapshot {
+func probeMySQLActiveGhostSessions(ctx context.Context, conn *sql.Conn) ([]mysqlProcessSnapshot, error) {
 	pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	rows, err := conn.QueryContext(pCtx, `
@@ -198,21 +259,25 @@ func probeMySQLActiveGhostSessions(ctx context.Context, conn *sql.Conn) []mysqlP
 		WHERE ID <> CONNECTION_ID()
 	`)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("processlist activity probe failed: %w", err)
 	}
 	defer rows.Close()
 
 	out := make([]mysqlProcessSnapshot, 0)
 	for rows.Next() {
 		var s mysqlProcessSnapshot
-		if rows.Scan(&s.db, &s.state, &s.info) == nil {
-			out = append(out, s)
+		if sErr := rows.Scan(&s.db, &s.state, &s.info); sErr != nil {
+			return nil, fmt.Errorf("processlist activity probe scan failed: %w", sErr)
 		}
+		out = append(out, s)
 	}
-	return out
+	if rErr := rows.Err(); rErr != nil {
+		return nil, fmt.Errorf("processlist activity probe iteration failed: %w", rErr)
+	}
+	return out, nil
 }
 
-func probeMySQLActiveMetadataLocks(ctx context.Context, conn *sql.Conn) map[string]struct{} {
+func probeMySQLActiveMetadataLocks(ctx context.Context, conn *sql.Conn) (map[string]struct{}, error) {
 	pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	rows, err := conn.QueryContext(pCtx, `
@@ -228,42 +293,101 @@ func probeMySQLActiveMetadataLocks(ctx context.Context, conn *sql.Conn) map[stri
 		  )
 	`)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("metadata_locks activity probe failed: %w", err)
 	}
 	defer rows.Close()
 
 	out := make(map[string]struct{})
 	for rows.Next() {
 		var schema, name string
-		if rows.Scan(&schema, &name) == nil && schema != "" && name != "" {
-			out[ghostTableMapKey(schema, name)] = struct{}{}
+		if sErr := rows.Scan(&schema, &name); sErr != nil {
+			return nil, fmt.Errorf("metadata_locks activity probe scan failed: %w", sErr)
+		}
+		if schema != "" && name != "" {
+			out[ghostExactTableKey(schema, name)] = struct{}{}
 		}
 	}
-	return out
+	if rErr := rows.Err(); rErr != nil {
+		return nil, fmt.Errorf("metadata_locks activity probe iteration failed: %w", rErr)
+	}
+	return out, nil
 }
 
-func probeMySQLGHCHeartbeatTime(ctx context.Context, conn *sql.Conn, dbName, ghcTable string) (time.Time, bool) {
+func probeMySQLGHCHeartbeatTime(ctx context.Context, conn *sql.Conn, dbName, ghcTable string) (time.Time, bool, error) {
 	pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	// Check whether the standard gh-ost changelog column `last_update` exists.
-	var colCount int
-	if err := conn.QueryRowContext(pCtx, `
-		SELECT COUNT(*)
+	// Check whether the standard gh-ost changelog column `last_update` exists
+	// on the exact case-sensitive (dbName, ghcTable) relation.
+	rows, err := conn.QueryContext(pCtx, `
+		SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME
 		FROM information_schema.COLUMNS
-		WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND LOWER(COLUMN_NAME) = 'last_update'
-	`, dbName, ghcTable).Scan(&colCount); err != nil || colCount == 0 {
-		return time.Time{}, false
+		WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
+	`, dbName, ghcTable)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("inspect _ghc columns for %s.%s failed: %w", dbName, ghcTable, err)
 	}
+	hasLastUpdate := false
+	for rows.Next() {
+		var sch, tbl, col string
+		if sErr := rows.Scan(&sch, &tbl, &col); sErr != nil {
+			_ = rows.Close()
+			return time.Time{}, false, fmt.Errorf("scan _ghc columns for %s.%s failed: %w", dbName, ghcTable, sErr)
+		}
+		if sch == dbName && tbl == ghcTable && strings.EqualFold(col, "last_update") {
+			hasLastUpdate = true
+		}
+	}
+	if rErr := rows.Err(); rErr != nil {
+		_ = rows.Close()
+		return time.Time{}, false, fmt.Errorf("iterate _ghc columns for %s.%s failed: %w", dbName, ghcTable, rErr)
+	}
+	_ = rows.Close()
+	if !hasLastUpdate {
+		return time.Time{}, false, nil
+	}
+
 	qTbl := quoteMySQLIdent(dbName) + "." + quoteMySQLIdent(ghcTable)
 	var maxTS sql.NullTime
-	if err := conn.QueryRowContext(pCtx, `SELECT MAX(last_update) FROM `+qTbl).Scan(&maxTS); err != nil || !maxTS.Valid {
-		return time.Time{}, false
+	if err := conn.QueryRowContext(pCtx, `SELECT MAX(last_update) FROM `+qTbl).Scan(&maxTS); err != nil {
+		return time.Time{}, false, fmt.Errorf("read _ghc heartbeat for %s.%s failed: %w", dbName, ghcTable, err)
 	}
-	return maxTS.Time.UTC(), true
+	if !maxTS.Valid {
+		return time.Time{}, false, nil
+	}
+	return maxTS.Time.UTC(), true, nil
 }
 
-func ghostTableMapKey(dbName, tableName string) string {
+// ghostExactTableKey preserves exact case-sensitive (databaseName, tableName)
+// identity on case-sensitive MySQL installations (lower_case_table_names=0).
+func ghostExactTableKey(dbName, tableName string) string {
+	return strings.TrimSpace(dbName) + "\x00" + strings.TrimSpace(tableName)
+}
+
+// ghostFoldedTableKey is used strictly for ambiguity/case-variant detection,
+// never as an overwriting map key for live objects.
+func ghostFoldedTableKey(dbName, tableName string) string {
 	return strings.ToLower(strings.TrimSpace(dbName)) + "\x00" + strings.ToLower(strings.TrimSpace(tableName))
+}
+
+// ghostTableMapKey aliases ghostExactTableKey for exact identity lookups.
+func ghostTableMapKey(dbName, tableName string) string {
+	return ghostExactTableKey(dbName, tableName)
+}
+
+// GhostOrphanEvalInput carries all inputs for deterministic gh-ost orphan evaluation.
+type GhostOrphanEvalInput struct {
+	RawItems                  []rawGhostOrphanRow
+	ActiveSessions            []mysqlProcessSnapshot
+	ActiveMDLs                map[string]struct{}
+	GHCHeartbeatTimes         map[string]time.Time
+	ActiveControlHub          []ActiveGhostExecution
+	MinCooldownHours          int
+	Now                       time.Time
+	GlobalProbeFailed         bool
+	GHCProbeFailedGroups      map[string]bool
+	PreDrainRowThreshold      uint64
+	IgnoreOwnCooldownForTable string
+	PreDrainGHCHeartbeatFloor *time.Time
 }
 
 // EvaluateGhostOrphanItems deterministically evaluates all 3 active-migration
@@ -278,15 +402,39 @@ func EvaluateGhostOrphanItems(
 	minCooldownHours int,
 	now time.Time,
 ) []model.DBGhostOrphanItem {
+	return EvaluateGhostOrphanItemsWithOptions(GhostOrphanEvalInput{
+		RawItems:          rawItems,
+		ActiveSessions:    activeSessions,
+		ActiveMDLs:        activeMDLs,
+		GHCHeartbeatTimes: ghcHeartbeatTimes,
+		ActiveControlHub:  activeControlHub,
+		MinCooldownHours:  minCooldownHours,
+		Now:               now,
+	})
+}
+
+// EvaluateGhostOrphanItemsWithOptions evaluates 3-layer active migration
+// exclusion, fail-honest probe failures, sibling propagation, cooldown, and
+// pre-drain classification with exact case-sensitive identity preservation.
+func EvaluateGhostOrphanItemsWithOptions(in GhostOrphanEvalInput) []model.DBGhostOrphanItem {
+	minCooldownHours := in.MinCooldownHours
 	if minCooldownHours < model.MinGhostOrphanCooldownHours {
 		minCooldownHours = model.MinGhostOrphanCooldownHours
 	}
 	cooldownDur := time.Duration(minCooldownHours) * time.Hour
+	rowThreshold := in.PreDrainRowThreshold
+	if rowThreshold == 0 {
+		rowThreshold = model.GhostOrphanPreDrainRows
+	}
 
-	items := make([]model.DBGhostOrphanItem, len(rawItems))
+	items := make([]model.DBGhostOrphanItem, len(in.RawItems))
 	activeBaseGroups := make(map[string]bool)
 
-	for i, raw := range rawItems {
+	for i, raw := range in.RawItems {
+		exactTblKey := ghostExactTableKey(raw.databaseName, raw.tableName)
+		groupKey := ghostExactTableKey(raw.databaseName, raw.baseTableName)
+		isOwnDrainedTable := in.IgnoreOwnCooldownForTable != "" && exactTblKey == in.IgnoreOwnCooldownForTable
+
 		item := model.DBGhostOrphanItem{
 			DatabaseName:     raw.databaseName,
 			TableName:        raw.tableName,
@@ -296,7 +444,7 @@ func EvaluateGhostOrphanItems(
 			SizeBytes:        raw.sizeBytes,
 			CreatedAt:        raw.createdAt,
 			UpdatedAt:        raw.updatedAt,
-			RequiresPreDrain: raw.sizeBytes >= model.GhostOrphanPreDrainSizeBytes || raw.estimatedRows >= model.GhostOrphanPreDrainRows,
+			RequiresPreDrain: raw.sizeBytes >= model.GhostOrphanPreDrainSizeBytes || raw.estimatedRows >= rowThreshold,
 		}
 
 		// Determine effective last-activity timestamp.
@@ -308,8 +456,11 @@ func EvaluateGhostOrphanItems(
 			t := *raw.createdAt
 			lastActivity = &t
 		}
+		var observedGHCHB *time.Time
 		if raw.suffix == model.GhostOrphanSuffixGHC {
-			if hb, ok := ghcHeartbeatTimes[ghostTableMapKey(raw.databaseName, raw.tableName)]; ok {
+			if hb, ok := in.GHCHeartbeatTimes[exactTblKey]; ok {
+				hbCopy := hb
+				observedGHCHB = &hbCopy
 				if lastActivity == nil || hb.After(*lastActivity) {
 					t := hb
 					lastActivity = &t
@@ -319,7 +470,7 @@ func EvaluateGhostOrphanItems(
 		}
 
 		if lastActivity != nil {
-			idle := now.Sub(*lastActivity)
+			idle := in.Now.Sub(*lastActivity)
 			if idle < 0 {
 				idle = 0
 			}
@@ -330,15 +481,22 @@ func EvaluateGhostOrphanItems(
 			item.CooldownSatisfied = false
 		}
 
+		// When evaluating post-drain pre-DROP safety for the drained table itself,
+		// our own DELETE bumped UPDATE_TIME; cooldown was already verified before
+		// draining, while active migration & sibling checks remain 100% enforced!
+		if isOwnDrainedTable {
+			item.CooldownSatisfied = true
+		}
+
 		// Layer 1: Active ControlHub mysql_ghost execution across cluster component.
-		if matchesActiveControlHubGhost(activeControlHub, raw.databaseName, raw.baseTableName) {
+		if matchesActiveControlHubGhost(in.ActiveControlHub, raw.databaseName, raw.baseTableName) {
 			reason := model.GhostReasonActiveControlHubExec
 			item.ActiveMigrationDetected = true
 			item.ActiveMigrationReason = &reason
 		}
 
 		// Layer 2: Live MySQL PROCESSLIST or metadata_locks referencing the shadow table / gh-ost.
-		if !item.ActiveMigrationDetected && matchesActiveMySQLSessionOrMDL(activeSessions, activeMDLs, raw.databaseName, raw.tableName, raw.baseTableName) {
+		if !item.ActiveMigrationDetected && matchesActiveMySQLSessionOrMDL(in.ActiveSessions, in.ActiveMDLs, raw.databaseName, raw.tableName, raw.baseTableName) {
 			reason := model.GhostReasonActiveDBSessionOrMDL
 			item.ActiveMigrationDetected = true
 			item.ActiveMigrationReason = &reason
@@ -346,28 +504,46 @@ func EvaluateGhostOrphanItems(
 
 		// Layer 3: Paired _<base>_ghc changelog freshness within cooldown window.
 		if !item.ActiveMigrationDetected && raw.suffix == model.GhostOrphanSuffixGHC {
-			if lastActivity != nil && now.Sub(*lastActivity) < cooldownDur {
+			if isOwnDrainedTable {
+				// If draining _ghc itself, fail closed if a new heartbeat arrived past the pre-drain floor.
+				if observedGHCHB != nil && (in.PreDrainGHCHeartbeatFloor == nil || observedGHCHB.After(*in.PreDrainGHCHeartbeatFloor)) {
+					if in.Now.Sub(*observedGHCHB) < cooldownDur {
+						reason := model.GhostReasonRecentGHCHeartbeat
+						item.ActiveMigrationDetected = true
+						item.ActiveMigrationReason = &reason
+					}
+				}
+			} else if lastActivity != nil && in.Now.Sub(*lastActivity) < cooldownDur {
 				reason := model.GhostReasonRecentGHCHeartbeat
 				item.ActiveMigrationDetected = true
 				item.ActiveMigrationReason = &reason
 			}
 		}
 
+		// During post-drain re-check, any OTHER sibling (e.g. a newly created _gho/_del)
+		// written inside the cooldown window signals a fresh migration on the same base table!
+		if !item.ActiveMigrationDetected && in.IgnoreOwnCooldownForTable != "" && !isOwnDrainedTable && !item.CooldownSatisfied {
+			reason := model.GhostReasonPairedTableActive
+			item.ActiveMigrationDetected = true
+			item.ActiveMigrationReason = &reason
+		}
+
 		if item.ActiveMigrationDetected {
-			activeBaseGroups[ghostTableMapKey(raw.databaseName, raw.baseTableName)] = true
+			activeBaseGroups[groupKey] = true
 		}
 		items[i] = item
 	}
 
-	// Propagate active status across all sibling _{base}_{gho,ghc,del} tables.
+	// Propagate active status and _ghc heartbeat probe failures across exact sibling groups.
 	for i := range items {
-		groupKey := ghostTableMapKey(items[i].DatabaseName, items[i].BaseTableName)
+		groupKey := ghostExactTableKey(items[i].DatabaseName, items[i].BaseTableName)
 		if !items[i].ActiveMigrationDetected && activeBaseGroups[groupKey] {
 			reason := model.GhostReasonPairedTableActive
 			items[i].ActiveMigrationDetected = true
 			items[i].ActiveMigrationReason = &reason
 		}
 
+		probeFailed := in.GlobalProbeFailed || in.GHCProbeFailedGroups[groupKey]
 		switch {
 		case items[i].ActiveMigrationDetected:
 			items[i].EligibleForCleanup = false
@@ -375,6 +551,10 @@ func EvaluateGhostOrphanItems(
 				r := *items[i].ActiveMigrationReason
 				items[i].IneligibleReason = &r
 			}
+		case probeFailed:
+			items[i].EligibleForCleanup = false
+			r := model.GhostReasonActivityProbeFailed
+			items[i].IneligibleReason = &r
 		case items[i].UpdatedAt == nil && items[i].CreatedAt == nil:
 			items[i].EligibleForCleanup = false
 			r := model.GhostReasonUnknownUpdateTime
@@ -418,7 +598,7 @@ func matchesActiveMySQLSessionOrMDL(
 	mdls map[string]struct{},
 	dbName, shadowTable, baseTable string,
 ) bool {
-	if _, held := mdls[ghostTableMapKey(dbName, shadowTable)]; held {
+	if _, held := mdls[ghostExactTableKey(dbName, shadowTable)]; held {
 		return true
 	}
 	lowerShadow := strings.ToLower(shadowTable)

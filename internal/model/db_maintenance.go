@@ -93,6 +93,7 @@ const (
 	GhostReasonCooldownNotElapsed   = "cooldown_not_elapsed"
 	GhostReasonUnknownUpdateTime    = "unknown_update_time"
 	GhostReasonPairedTableActive    = "paired_table_active"
+	GhostReasonActivityProbeFailed  = "activity_probe_failed"
 )
 
 var ghostOrphanTableNameRE = regexp.MustCompile(`^_(.+)_(gho|ghc|del)$`)

@@ -260,11 +260,21 @@ func (e *Executor) ExecuteThrottledArchive(
 			ErrorSummary: "compiled throttled_archive step is malformed",
 		}
 	}
-	if step.ArchiveAction == model.ArchiveActionCopyThenDelete && !strings.Contains(step.CopySQLTemplate, pkListPlaceholder) {
-		return ExecResult{
-			Outcome:      ExecOutcomeFailed,
-			ErrorCode:    model.SQLExecErrPlanMismatch,
-			ErrorSummary: "compiled copy_then_delete archive step is missing copy template",
+	if step.ArchiveAction == model.ArchiveActionCopyThenDelete {
+		isPG := strings.EqualFold(engine, model.DBExecEnginePostgreSQL)
+		if !strings.Contains(step.CopySQLTemplate, pkListPlaceholder) {
+			return ExecResult{
+				Outcome:      ExecOutcomeFailed,
+				ErrorCode:    model.SQLExecErrPlanMismatch,
+				ErrorSummary: "compiled copy_then_delete archive step is missing copy template",
+			}
+		}
+		if _, strictOK := extractArchiveCopyColumnsFromTemplate(step.CopySQLTemplate, isPG); !strictOK {
+			return ExecResult{
+				Outcome:      ExecOutcomeFailed,
+				ErrorCode:    model.SQLExecErrPlanMismatch,
+				ErrorSummary: "compiled copy_then_delete archive template must use strict INSERT without conflict skipping",
+			}
 		}
 	}
 	if resume.HasCursor {
@@ -356,6 +366,9 @@ func (e *Executor) executeMySQLArchive(
 		}
 		if !dstMeta.Exists || !dstMeta.IsBaseTable || !strings.EqualFold(dstMeta.StorageEngine, "InnoDB") {
 			return archiveFailure(st, model.SQLExecErrPlanMismatch, "archive target table is missing or no longer InnoDB base table")
+		}
+		if err := verifyLiveArchiveCopyProjection(liveMeta, dstMeta, step.CopySQLTemplate, false); err != nil {
+			return archiveFailure(st, model.SQLExecErrPlanMismatch, sanitizeBoundedText(err.Error(), 300))
 		}
 	}
 
@@ -456,7 +469,9 @@ func (e *Executor) executeMySQLArchive(
 		var applyErr error
 		for start := 0; start < len(pks); start += maxPKInClauseChunk {
 			end := min(start+maxPKInClauseChunk, len(pks))
-			pkList := strings.Join(pks[start:end], ", ")
+			chunkPKs := pks[start:end]
+			expectedChunk := int64(len(chunkPKs))
+			pkList := strings.Join(chunkPKs, ", ")
 
 			if step.ArchiveAction == model.ArchiveActionCopyThenDelete {
 				copySQL := strings.Replace(step.CopySQLTemplate, pkListPlaceholder, pkList, 1)
@@ -465,9 +480,16 @@ func (e *Executor) executeMySQLArchive(
 					applyErr = cErr
 					break
 				}
-				if aff, rErr := cRes.RowsAffected(); rErr == nil && aff > 0 {
-					batchArchived += uint64(aff)
+				aff, rErr := cRes.RowsAffected()
+				if rErr != nil {
+					applyErr = fmt.Errorf("indeterminate archive insert row count: %w", rErr)
+					break
 				}
+				if aff != expectedChunk {
+					applyErr = fmt.Errorf("archive copy row count mismatch: inserted %d rows, expected %d locked rows", aff, expectedChunk)
+					break
+				}
+				batchArchived += uint64(aff)
 			}
 
 			delSQL := strings.Replace(step.ApplySQLTemplate, pkListPlaceholder, pkList, 1)
@@ -478,12 +500,14 @@ func (e *Executor) executeMySQLArchive(
 			}
 			aff, rErr := dRes.RowsAffected()
 			if rErr != nil {
-				applyErr = rErr
+				applyErr = fmt.Errorf("indeterminate archive delete row count: %w", rErr)
 				break
 			}
-			if aff > 0 {
-				batchDeleted += uint64(aff)
+			if aff != expectedChunk {
+				applyErr = fmt.Errorf("archive delete row count mismatch: deleted %d rows, expected %d locked rows", aff, expectedChunk)
+				break
 			}
+			batchDeleted += uint64(aff)
 		}
 		if applyErr != nil {
 			_ = tx.Rollback()
@@ -491,11 +515,17 @@ func (e *Executor) executeMySQLArchive(
 			st.coords = enrichMySQLPostExecCoords(conn, ident, st.coords)
 			return archiveFailure(st, model.SQLExecErrTargetError, sanitizeDriverError(applyErr))
 		}
-		if batchDeleted > uint64(len(pks)) {
+		if step.ArchiveAction == model.ArchiveActionCopyThenDelete && batchArchived != uint64(len(pks)) {
 			_ = tx.Rollback()
 			batchCancel()
 			st.coords = enrichMySQLPostExecCoords(conn, ident, st.coords)
-			return archiveFailure(st, model.SQLExecErrRowCapExceeded, fmt.Sprintf("archive batch deleted rows (%d) exceeded locked PK count (%d); rolled back", batchDeleted, len(pks)))
+			return archiveFailure(st, model.SQLExecErrTargetError, fmt.Sprintf("archive batch copied rows (%d) did not equal locked PK count (%d); rolled back", batchArchived, len(pks)))
+		}
+		if batchDeleted != uint64(len(pks)) {
+			_ = tx.Rollback()
+			batchCancel()
+			st.coords = enrichMySQLPostExecCoords(conn, ident, st.coords)
+			return archiveFailure(st, model.SQLExecErrTargetError, fmt.Sprintf("archive batch deleted rows (%d) did not equal locked PK count (%d); rolled back", batchDeleted, len(pks)))
 		}
 
 		if e != nil && e.BeforeCommit != nil {
@@ -598,6 +628,9 @@ func (e *Executor) executePGArchive(
 		}
 		if !dstMeta.Exists || !dstMeta.IsBaseTable || dstMeta.StorageEngine != "permanent" {
 			return archiveFailure(st, model.SQLExecErrPlanMismatch, "archive target table is missing or no longer a permanent base table")
+		}
+		if err := verifyLiveArchiveCopyProjection(liveMeta, dstMeta, step.CopySQLTemplate, true); err != nil {
+			return archiveFailure(st, model.SQLExecErrPlanMismatch, sanitizeBoundedText(err.Error(), 300))
 		}
 	}
 
@@ -706,7 +739,9 @@ func (e *Executor) executePGArchive(
 		var applyErr error
 		for start := 0; start < len(pks); start += maxPKInClauseChunk {
 			end := min(start+maxPKInClauseChunk, len(pks))
-			pkList := strings.Join(pks[start:end], ", ")
+			chunkPKs := pks[start:end]
+			expectedChunk := int64(len(chunkPKs))
+			pkList := strings.Join(chunkPKs, ", ")
 
 			if step.ArchiveAction == model.ArchiveActionCopyThenDelete {
 				copySQL := strings.Replace(step.CopySQLTemplate, pkListPlaceholder, pkList, 1)
@@ -715,9 +750,12 @@ func (e *Executor) executePGArchive(
 					applyErr = cErr
 					break
 				}
-				if cTag.RowsAffected() > 0 {
-					batchArchived += uint64(cTag.RowsAffected())
+				aff := cTag.RowsAffected()
+				if aff != expectedChunk {
+					applyErr = fmt.Errorf("archive copy row count mismatch: inserted %d rows, expected %d locked rows", aff, expectedChunk)
+					break
 				}
+				batchArchived += uint64(aff)
 			}
 
 			delSQL := strings.Replace(step.ApplySQLTemplate, pkListPlaceholder, pkList, 1)
@@ -726,9 +764,12 @@ func (e *Executor) executePGArchive(
 				applyErr = dErr
 				break
 			}
-			if dTag.RowsAffected() > 0 {
-				batchDeleted += uint64(dTag.RowsAffected())
+			aff := dTag.RowsAffected()
+			if aff != expectedChunk {
+				applyErr = fmt.Errorf("archive delete row count mismatch: deleted %d rows, expected %d locked rows", aff, expectedChunk)
+				break
 			}
+			batchDeleted += uint64(aff)
 		}
 		if applyErr != nil {
 			rollbackPGTx(tx)
@@ -736,11 +777,17 @@ func (e *Executor) executePGArchive(
 			st.coords = enrichPGPostExecCoords(conn, st.coords)
 			return archiveFailure(st, model.SQLExecErrTargetError, sanitizeDriverError(applyErr))
 		}
-		if batchDeleted > uint64(len(pks)) {
+		if step.ArchiveAction == model.ArchiveActionCopyThenDelete && batchArchived != uint64(len(pks)) {
 			rollbackPGTx(tx)
 			batchCancel()
 			st.coords = enrichPGPostExecCoords(conn, st.coords)
-			return archiveFailure(st, model.SQLExecErrRowCapExceeded, fmt.Sprintf("archive batch deleted rows (%d) exceeded locked PK count (%d); rolled back", batchDeleted, len(pks)))
+			return archiveFailure(st, model.SQLExecErrTargetError, fmt.Sprintf("archive batch copied rows (%d) did not equal locked PK count (%d); rolled back", batchArchived, len(pks)))
+		}
+		if batchDeleted != uint64(len(pks)) {
+			rollbackPGTx(tx)
+			batchCancel()
+			st.coords = enrichPGPostExecCoords(conn, st.coords)
+			return archiveFailure(st, model.SQLExecErrTargetError, fmt.Sprintf("archive batch deleted rows (%d) did not equal locked PK count (%d); rolled back", batchDeleted, len(pks)))
 		}
 
 		if e != nil && e.BeforeCommit != nil {
@@ -1048,6 +1095,26 @@ func probePGActiveBackends(ctx context.Context, conn *pgx.Conn) (*int64, error) 
 	return &n, nil
 }
 
+func verifyLiveArchiveCopyProjection(srcMeta, dstMeta TableSafetyMetadata, copySQLTemplate string, isPG bool) error {
+	liveCopyCols, compatible := checkArchiveTargetSchemaCompatible(srcMeta, dstMeta, !isPG)
+	if !compatible {
+		return fmt.Errorf("archive target table schema drifted or is no longer losslessly compatible with source table")
+	}
+	compiledCols, ok := extractArchiveCopyColumnsFromTemplate(copySQLTemplate, isPG)
+	if !ok {
+		return fmt.Errorf("compiled archive copy template is invalid or non-strict")
+	}
+	if len(liveCopyCols) != len(compiledCols) {
+		return fmt.Errorf("archive copied column set drifted since compilation (compiled %d columns, live %d columns)", len(compiledCols), len(liveCopyCols))
+	}
+	for i := range liveCopyCols {
+		if (!isPG && !strings.EqualFold(liveCopyCols[i], compiledCols[i])) || (isPG && liveCopyCols[i] != compiledCols[i]) {
+			return fmt.Errorf("archive copied column %q drifted since compilation (live %q)", compiledCols[i], liveCopyCols[i])
+		}
+	}
+	return nil
+}
+
 func archiveFailure(st *archiveAIMDState, errCode, summary string) ExecResult {
 	return ExecResult{
 		Outcome:        ExecOutcomeFailed,
@@ -1058,7 +1125,7 @@ func archiveFailure(st *archiveAIMDState, errCode, summary string) ExecResult {
 		HasCursor:      st.hasCursor,
 		LastCursorPK:   st.lastCursorPK,
 		RecoveryCoords: st.coords,
-		ThrottleState:  st.throttleSnapshot(false, errCode),
+		ThrottleState:  st.throttleSnapshot(false, ""),
 		ErrorCode:      errCode,
 		ErrorSummary:   summary,
 	}
@@ -1074,7 +1141,7 @@ func archiveUnknown(st *archiveAIMDState, attempted uint64, summary string) Exec
 		HasCursor:      st.hasCursor,
 		LastCursorPK:   st.lastCursorPK,
 		RecoveryCoords: st.coords,
-		ThrottleState:  st.throttleSnapshot(false, model.SQLExecErrCommitAmbiguous),
+		ThrottleState:  st.throttleSnapshot(false, ""),
 		Telemetry: map[string]any{
 			"uncertainBatch":              st.batchNo + 1,
 			"uncertainBatchAttemptedRows": attempted,

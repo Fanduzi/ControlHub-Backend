@@ -705,6 +705,21 @@ func (r *SQLExecRepository) AdmitScheduledExecutionWithAudit(
 	cand service.ScheduledChangeCandidate,
 	now time.Time,
 ) (model.ChangeSQLExecution, error) {
+	for attempt := 0; attempt < maxClusterScopeLockRetries; attempt++ {
+		res, err := r.admitScheduledExecutionWithAuditOnce(ctx, cand, now)
+		if errors.Is(err, errClusterScopeChanged) {
+			continue
+		}
+		return res, err
+	}
+	return model.ChangeSQLExecution{}, service.ErrSQLExecTargetBusy
+}
+
+func (r *SQLExecRepository) admitScheduledExecutionWithAuditOnce(
+	ctx context.Context,
+	cand service.ScheduledChangeCandidate,
+	now time.Time,
+) (model.ChangeSQLExecution, error) {
 	unscopedCtx := model.WithAccessScope(ctx, model.UnrestrictedAccessScope())
 	tx, err := r.db.BeginTx(unscopedCtx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
@@ -779,16 +794,16 @@ func (r *SQLExecRepository) AdmitScheduledExecutionWithAudit(
 		return model.ChangeSQLExecution{}, service.ErrSQLExecPlanRejected
 	}
 
-	// Discover target + full connected cluster component and lock all resource
-	// rows in deterministic ascending ID order BEFORE reading live target state
-	// or checking cluster maintenance locks (prevents S->X lock upgrade deadlocks
-	// and serializes concurrent manual/scheduled admissions across the cluster).
-	clusterScope, err := ResolveClusterMaintenanceScopeTx(unscopedCtx, tx, plan.TargetResourceID)
+	// Discover target + full connected cluster component, lock all resource
+	// rows in deterministic ascending ID order, and re-verify component
+	// stability under those locks before reading live target state or checking
+	// cluster maintenance locks.
+	clusterScope, err := resolveAndLockClusterScopeTx(unscopedCtx, tx, plan.TargetResourceID)
 	if err != nil {
+		if errors.Is(err, errClusterScopeChanged) {
+			return model.ChangeSQLExecution{}, err
+		}
 		return model.ChangeSQLExecution{}, fmt.Errorf("resolve cluster maintenance scope in scheduled admission tx: %w", err)
-	}
-	if err := lockResourcesAscendingForUpdateTx(unscopedCtx, tx, clusterScope.AllNodeIDs); err != nil {
-		return model.ChangeSQLExecution{}, err
 	}
 
 	// Sample fresh DB UTC clock AFTER acquiring FOR UPDATE locks on

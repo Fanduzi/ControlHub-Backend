@@ -25,7 +25,9 @@ import (
 	"github.com/fan/controlhub/internal/config"
 	"github.com/fan/controlhub/internal/mcpserver"
 	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/repository/mysql"
 	"github.com/fan/controlhub/internal/serverboot"
+	"github.com/fan/controlhub/internal/service"
 	"github.com/fan/controlhub/migrations"
 )
 
@@ -773,8 +775,29 @@ func TestV1230_ScheduledExecution_ArmCancelManualSupersedeAndWorkerHolds(t *test
 	}
 
 	// 6. Manual Execute Now supersedes an armed schedule cleanly!
-	// Complete chg1's execution so target DB lock is released for chg2.
-	mustExec(t, db, `UPDATE change_sql_executions SET status = 'succeeded' WHERE change_request_id = ?`, chg1)
+	// Complete chg1's execution through the real terminal worker path and verify
+	// its cluster maintenance lock is cleanly released before admitting chg2.
+	execRepo := mysql.NewSQLExecRepository(db)
+	claimed1, err := execRepo.ClaimNextQueuedExecution(t.Context(), "v1230-test-worker", 60*time.Second)
+	if err != nil || claimed1 == nil || claimed1.ChangeRequestID != chg1 {
+		t.Fatalf("ClaimNextQueuedExecution for chg1 = (%+v, %v)", claimed1, err)
+	}
+	if err := execRepo.FinalizeExecutionWithAudit(t.Context(), service.SQLExecFinalizeInput{
+		ExecutionID:     claimed1.ExecutionID,
+		ChangeRequestID: claimed1.ChangeRequestID,
+		LeaseToken:      claimed1.LeaseToken,
+		AttemptEpoch:    claimed1.AttemptEpoch,
+		Outcome:         model.SQLExecStatusSucceeded,
+		RowsMatched:     1,
+		RowsAffected:    1,
+		Now:             time.Now().UTC().Truncate(time.Microsecond),
+	}); err != nil {
+		t.Fatalf("FinalizeExecutionWithAudit for chg1: %v", err)
+	}
+	var remainingLocks int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM db_cluster_maintenance_locks WHERE holder_execution_id = ?`, claimed1.ExecutionID).Scan(&remainingLocks); err != nil || remainingLocks != 0 {
+		t.Fatalf("expected cluster lock released after chg1 terminal finalization, got count=%d err=%v", remainingLocks, err)
+	}
 	planSHA2 := strings.Repeat("2", 64)
 	chg2 := seedApprovedManagedChange("Manual Supersede Scheduled Change", planSHA2)
 	if rec := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/execution/schedule", chg2), edTok, fmt.Sprintf(`{

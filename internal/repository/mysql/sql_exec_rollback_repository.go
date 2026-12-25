@@ -81,6 +81,23 @@ func (r *SQLExecRepository) BeginRollbackWithAudit(
 	reason, stepUpProofRef string,
 	leaseTTL time.Duration,
 ) (*service.SQLExecRollbackLock, error) {
+	for attempt := 0; attempt < maxClusterScopeLockRetries; attempt++ {
+		res, err := r.beginRollbackWithAuditOnce(ctx, actor, changeID, reason, stepUpProofRef, leaseTTL)
+		if errors.Is(err, errClusterScopeChanged) {
+			continue
+		}
+		return res, err
+	}
+	return nil, service.ErrSQLExecTargetBusy
+}
+
+func (r *SQLExecRepository) beginRollbackWithAuditOnce(
+	ctx context.Context,
+	actor service.AuthenticatedUser,
+	changeID uint64,
+	reason, stepUpProofRef string,
+	leaseTTL time.Duration,
+) (*service.SQLExecRollbackLock, error) {
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return nil, fmt.Errorf("begin rollback lock tx: %w", err)
@@ -110,12 +127,12 @@ func (r *SQLExecRepository) BeginRollbackWithAudit(
 		}
 		return nil, err
 	}
-	clusterScope, err := ResolveClusterMaintenanceScopeTx(ctx, tx, peekTargetResID)
+	clusterScope, err := resolveAndLockClusterScopeTx(ctx, tx, peekTargetResID)
 	if err != nil {
+		if errors.Is(err, errClusterScopeChanged) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("resolve cluster maintenance scope for rollback: %w", err)
-	}
-	if err := lockResourcesAscendingForUpdateTx(ctx, tx, clusterScope.AllNodeIDs); err != nil {
-		return nil, err
 	}
 	if err := checkClusterMaintenanceLockConflictTx(ctx, tx, clusterScope, 0, curChange.ID); err != nil {
 		return nil, err

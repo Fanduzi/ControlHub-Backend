@@ -114,6 +114,22 @@ func TestOpenAPIV1240ClusterLockArchiveAndGhostCleanupContract(t *testing.T) {
 			"cooldown_not_elapsed",
 			"unknown_update_time",
 			"paired_table_active",
+			"activity_probe_failed",
+		},
+		"SQLExecThrottleReason": {
+			"replica_lag",
+			"threads_running",
+			"batch_latency",
+			"lag_hold",
+			"manual_override",
+			"healthy_recovery",
+			"change_freeze_active",
+			"control_plane_poll_failed",
+			"paused_by_operator",
+			"cancelled_by_operator",
+			"replica_lag_unavailable",
+			"replica_lag_unmeasured",
+			"replica_lag_exceeded",
 		},
 	}
 	for name, want := range wantEnums {
@@ -181,6 +197,19 @@ func TestOpenAPIV1240ClusterLockArchiveAndGhostCleanupContract(t *testing.T) {
 	wantAIMD := []any{"increase", "decrease", "hold"}
 	if !slices.Equal(aimdEnum, wantAIMD) {
 		t.Fatalf("SQLExecThrottleState.aimdAction enum = %v, want %v", aimdEnum, wantAIMD)
+	}
+	reasonProp := throttle.Properties["throttleReason"]
+	if reasonProp == nil || reasonProp.Ref != "#/components/schemas/SQLExecThrottleReason" || reasonProp.Value == nil {
+		t.Fatalf("SQLExecThrottleState.throttleReason must reference #/components/schemas/SQLExecThrottleReason, got %+v", reasonProp)
+	}
+	wantReasons := model.ValidSQLExecThrottleReasons()
+	if len(reasonProp.Value.Enum) != len(wantReasons) {
+		t.Fatalf("SQLExecThrottleState.throttleReason enum len = %d, want %d", len(reasonProp.Value.Enum), len(wantReasons))
+	}
+	for _, r := range wantReasons {
+		if !slices.Contains(reasonProp.Value.Enum, any(r)) {
+			t.Fatalf("SQLExecThrottleState.throttleReason enum %v missing %q", reasonProp.Value.Enum, r)
+		}
 	}
 
 	// 7. Verify explicit JSON null serialization on nullable Go model fields matching OpenAPI required arrays.

@@ -653,9 +653,9 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 		})
 	}
 
-	// Viewer must also be rejected with 403 on every RouterAdmin, HandlerAdmin, and ConditionalApprovalDecision operation.
+	// Viewer must also be rejected with 403 on every RouterAdmin, HandlerAdmin, FreshNonViewer, and ConditionalApprovalDecision operation.
 	for _, op := range operatoraccess.All() {
-		if op.Class != operatoraccess.RouterAdmin && op.Class != operatoraccess.HandlerAdmin && op.Class != operatoraccess.ConditionalApprovalDecision {
+		if op.Class != operatoraccess.RouterAdmin && op.Class != operatoraccess.HandlerAdmin && op.Class != operatoraccess.FreshNonViewer && op.Class != operatoraccess.ConditionalApprovalDecision {
 			continue
 		}
 		op := op

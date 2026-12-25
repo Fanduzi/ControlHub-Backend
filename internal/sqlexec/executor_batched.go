@@ -633,7 +633,7 @@ func batchedFailure(st *batchedRuntimeState, errCode, summary string) ExecResult
 		HasCursor:      st.hasCursor,
 		LastCursorPK:   st.lastCursorPK,
 		RecoveryCoords: st.coords,
-		ThrottleState:  st.throttleSnapshot(false, errCode),
+		ThrottleState:  st.throttleSnapshot(false, ""),
 		ErrorCode:      errCode,
 		ErrorSummary:   summary,
 	}
@@ -649,7 +649,7 @@ func batchedUnknown(st *batchedRuntimeState, attempted uint64, summary string) E
 		HasCursor:      st.hasCursor,
 		LastCursorPK:   st.lastCursorPK,
 		RecoveryCoords: st.coords,
-		ThrottleState:  st.throttleSnapshot(false, model.SQLExecErrCommitAmbiguous),
+		ThrottleState:  st.throttleSnapshot(false, ""),
 		Telemetry: map[string]any{
 			"uncertainBatch":              st.batchNo + 1,
 			"uncertainBatchAttemptedRows": attempted,

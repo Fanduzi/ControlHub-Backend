@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 
@@ -13,7 +14,44 @@ import (
 	"github.com/fan/controlhub/internal/service"
 )
 
-const maxClusterMaintenanceBFSNodes = 256
+const (
+	maxClusterMaintenanceBFSNodes = 256
+	maxClusterScopeLockRetries    = 3
+)
+
+var errClusterScopeChanged = errors.New("cluster maintenance scope changed while acquiring resource locks")
+
+func clusterMaintenanceScopesEqual(a, b ClusterMaintenanceScope) bool {
+	return a.ClusterLockKey == b.ClusterLockKey &&
+		a.ClusterKeySource == b.ClusterKeySource &&
+		slices.Equal(a.MemberResourceIDs, b.MemberResourceIDs) &&
+		slices.Equal(a.AllNodeIDs, b.AllNodeIDs)
+}
+
+// resolveAndLockClusterScopeTx resolves the connected cluster component, locks
+// every discovered resource row in deterministic ascending ID order, and
+// re-resolves the component inside the same READ COMMITTED transaction under
+// those locks. If topology changed while waiting on resource locks, it returns
+// errClusterScopeChanged so the caller cleanly restarts the transaction and
+// re-acquires locks strictly in ascending order (preventing stale membership
+// and lock-order inversion deadlocks).
+func resolveAndLockClusterScopeTx(ctx context.Context, tx *sql.Tx, targetResourceID uint64) (ClusterMaintenanceScope, error) {
+	scope1, err := ResolveClusterMaintenanceScopeTx(ctx, tx, targetResourceID)
+	if err != nil {
+		return ClusterMaintenanceScope{}, err
+	}
+	if err := lockResourcesAscendingForUpdateTx(ctx, tx, scope1.AllNodeIDs); err != nil {
+		return ClusterMaintenanceScope{}, err
+	}
+	scope2, err := ResolveClusterMaintenanceScopeTx(ctx, tx, targetResourceID)
+	if err != nil {
+		return ClusterMaintenanceScope{}, err
+	}
+	if !clusterMaintenanceScopesEqual(scope1, scope2) {
+		return ClusterMaintenanceScope{}, errClusterScopeChanged
+	}
+	return scope2, nil
+}
 
 // ClusterMaintenanceScope captures the deterministic connected component and
 // canonical cluster lock key for a target database resource.
@@ -375,7 +413,7 @@ func checkClusterMaintenanceLockConflictTx(
 		}
 	}
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id
+		SELECT id, holder_execution_id, cluster_lock_key, lock_state
 		FROM db_cluster_maintenance_locks
 		WHERE holder_execution_id <> ?
 		  AND (
@@ -388,14 +426,95 @@ func checkClusterMaintenanceLockConflictTx(
 	if err != nil {
 		return fmt.Errorf("check cluster maintenance lock conflict: %w", err)
 	}
-	conflict := rows.Next()
+	type lockedLockRow struct {
+		id           uint64
+		holderExecID uint64
+		lockKey      string
+		lockState    string
+	}
+	var lockedLocks []lockedLockRow
+	for rows.Next() {
+		var row lockedLockRow
+		if scanErr := rows.Scan(&row.id, &row.holderExecID, &row.lockKey, &row.lockState); scanErr != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan cluster maintenance lock conflict: %w", scanErr)
+		}
+		lockedLocks = append(lockedLocks, row)
+	}
 	rowsErr := rows.Err()
 	_ = rows.Close()
 	if rowsErr != nil {
 		return rowsErr
 	}
-	if conflict {
-		return service.ErrSQLExecTargetBusy
+
+	if len(lockedLocks) > 0 {
+		// P1-08: Lock holder executions in canonical order (db_cluster_maintenance_locks
+		// -> change_sql_executions ORDER BY id ASC FOR UPDATE) and safely reconcile ONLY
+		// lock rows whose holder execution is ALREADY in a proven terminal status
+		// (succeeded | failed | cancelled | rolled_back — e.g. finalized by an N-1 v1.23
+		// worker during rolling upgrade). NEVER reconcile active or unknown holders!
+		holderIDs := make([]uint64, 0, len(lockedLocks))
+		for _, row := range lockedLocks {
+			holderIDs = append(holderIDs, row.holderExecID)
+		}
+		slices.Sort(holderIDs)
+		holderIDs = slices.Compact(holderIDs)
+
+		holderArgs := make([]any, 0, len(holderIDs))
+		for _, id := range holderIDs {
+			holderArgs = append(holderArgs, id)
+		}
+		holderRows, hErr := tx.QueryContext(ctx, `
+			SELECT id, status
+			FROM change_sql_executions
+			WHERE id IN (`+buildInClause(len(holderIDs))+`)
+			ORDER BY id ASC
+			FOR UPDATE
+		`, holderArgs...)
+		if hErr != nil {
+			return fmt.Errorf("inspect cluster maintenance lock holder executions: %w", hErr)
+		}
+		holderStatus := make(map[uint64]string, len(holderIDs))
+		for holderRows.Next() {
+			var hid uint64
+			var hstat string
+			if scanErr := holderRows.Scan(&hid, &hstat); scanErr != nil {
+				_ = holderRows.Close()
+				return fmt.Errorf("scan cluster maintenance lock holder status: %w", scanErr)
+			}
+			holderStatus[hid] = hstat
+		}
+		hRowsErr := holderRows.Err()
+		_ = holderRows.Close()
+		if hRowsErr != nil {
+			return hRowsErr
+		}
+
+		var hasActiveOrUnknown bool
+		var staleRows []lockedLockRow
+		for _, row := range lockedLocks {
+			st, found := holderStatus[row.holderExecID]
+			if found && isProvenTerminalSQLExecStatus(st) {
+				staleRows = append(staleRows, row)
+			} else {
+				hasActiveOrUnknown = true
+			}
+		}
+		if hasActiveOrUnknown {
+			return service.ErrSQLExecTargetBusy
+		}
+		for _, row := range staleRows {
+			if _, delErr := tx.ExecContext(ctx, `DELETE FROM db_cluster_maintenance_locks WHERE id = ? AND holder_execution_id = ?`, row.id, row.holderExecID); delErr != nil {
+				return fmt.Errorf("reconcile stale terminal cluster maintenance lock %d: %w", row.id, delErr)
+			}
+			slog.Warn("reconciled stale terminal cluster maintenance lock row",
+				"lock_id", row.id,
+				"cluster_lock_key", row.lockKey,
+				"holder_execution_id", row.holderExecID,
+				"holder_status", holderStatus[row.holderExecID],
+				"previous_lock_state", row.lockState,
+			)
+		}
 	}
 
 	if len(scope.MemberResourceIDs) > 0 {
@@ -650,9 +769,69 @@ func NewDBMaintenanceRepository(db *sql.DB) *DBMaintenanceRepository {
 	return &DBMaintenanceRepository{db: db}
 }
 
-// GetScopedDatabaseResourceInfo resolves resourceID under live AccessScope.
+// GetScopedDatabaseResourceInfo resolves resourceID strictly under the
+// caller's live AccessScope, returning (nil, nil) when absent or out of scope.
 func (r *DBMaintenanceRepository) GetScopedDatabaseResourceInfo(ctx context.Context, resourceID uint64) (*service.DBExecLiveResourceInfo, error) {
-	return queryLiveDBExecResourceInfo(ctx, r.db, resourceID, true)
+	query := `
+		select r.id, r.name, r.resource_type, r.archived_at,
+		       r.environment_id, e.name, e.tier, r.owner_id,
+		       (select t.id from teams t where t.owner_id = r.owner_id and t.archived_at is null order by t.id asc limit 1),
+		       p.engine, p.host, p.port
+		from resources r
+		join environments e on e.id = r.environment_id
+		left join resource_profiles_database_instance p on p.resource_id = r.id
+		where r.id = ?
+	`
+	args := []any{resourceID}
+	if scopeSQL, scopeArgs, applied := accessScopePredicate(ctx, "r"); applied {
+		query += " and " + scopeSQL
+		args = append(args, scopeArgs...)
+	}
+	var (
+		info       service.DBExecLiveResourceInfo
+		archivedAt sql.NullTime
+		ownerID    sql.Null[uint64]
+		teamID     sql.Null[uint64]
+		profEngine sql.NullString
+		profHost   sql.NullString
+		profPort   sql.NullInt64
+	)
+	err := r.db.QueryRowContext(ctx, query, args...).Scan(
+		&info.ResourceID, &info.ResourceName, &info.ResourceType, &archivedAt,
+		&info.EnvironmentID, &info.EnvironmentName, &info.EnvironmentTier, &ownerID, &teamID,
+		&profEngine, &profHost, &profPort,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("get scoped database maintenance resource info: %w", err)
+	}
+	info.Archived = archivedAt.Valid
+	info.OwnerID = nullUint64ToPtr(ownerID)
+	info.OwningTeamID = nullUint64ToPtr(teamID)
+	if profEngine.Valid {
+		info.ProfileEngine = profEngine.String
+	}
+	if profHost.Valid {
+		info.ProfileHost = profHost.String
+	}
+	if profPort.Valid {
+		info.ProfilePort = int(profPort.Int64)
+	}
+	return &info, nil
+}
+
+func isProvenTerminalSQLExecStatus(status string) bool {
+	switch status {
+	case model.SQLExecStatusSucceeded,
+		model.SQLExecStatusFailed,
+		model.SQLExecStatusCancelled,
+		model.SQLExecStatusRolledBack:
+		return true
+	default:
+		return false
+	}
 }
 
 // GetClusterMaintenanceLockStatus returns the resolved cluster lock key, member

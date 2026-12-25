@@ -61,11 +61,20 @@ type TargetPin struct {
 
 // ColumnMeta describes one base-table column observed read-only at compile time.
 type ColumnMeta struct {
-	Name       string
-	DataType   string
-	Generated  bool
-	Nullable   bool
-	HasDefault bool
+	Name              string
+	DataType          string
+	ColumnType        string
+	GenerationExpr    string
+	Generated         bool
+	Nullable          bool
+	HasDefault        bool
+	CharMaxLength     *int64
+	OctetMaxLength    *int64
+	NumericPrecision  *int64
+	NumericScale      *int64
+	DatetimePrecision *int64
+	Unsigned          bool
+	CharacterSetName  string
 }
 
 // UniqueKeyMeta describes one PRIMARY or non-prefix UNIQUE index whose columns
@@ -282,12 +291,14 @@ type StepStatusUpdate struct {
 
 // BatchedExecCallbacks decouples internal/sqlexec from control-plane persistence.
 type BatchedExecCallbacks struct {
-	PollControl          func(ctx context.Context) (BatchedControlSnapshot, error)
-	ReportProgress       func(ctx context.Context, upd BatchedProgressUpdate) error
-	UpdateStep           func(ctx context.Context, upd StepStatusUpdate) error
-	BeforeBatch          func(ctx context.Context, batchNo uint32) error
-	LagProbeOverride     func(ctx context.Context) (ReplicaLagProbe, error)
-	ThreadsProbeOverride func(ctx context.Context) (int64, bool, error)
+	PollControl               func(ctx context.Context) (BatchedControlSnapshot, error)
+	ReportProgress            func(ctx context.Context, upd BatchedProgressUpdate) error
+	UpdateStep                func(ctx context.Context, upd StepStatusUpdate) error
+	BeforeBatch               func(ctx context.Context, batchNo uint32) error
+	LagProbeOverride          func(ctx context.Context) (ReplicaLagProbe, error)
+	ThreadsProbeOverride      func(ctx context.Context) (int64, bool, error)
+	LoadActiveGhostExecutions func(ctx context.Context) ([]ActiveGhostExecution, error)
+	Now                       func() time.Time
 }
 
 // TiDBDDLResumeState restores correlation and paused external job identity when

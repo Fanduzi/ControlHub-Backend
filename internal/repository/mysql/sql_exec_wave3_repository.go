@@ -339,6 +339,22 @@ func (r *SQLExecRepository) BeginMySQLFlashbackRollbackWithAudit(
 	changeID uint64,
 	expectedPlanSHA, reason, stepUpProofRef string,
 ) (model.ChangeSQLExecution, error) {
+	for attempt := 0; attempt < maxClusterScopeLockRetries; attempt++ {
+		res, err := r.beginMySQLFlashbackRollbackWithAuditOnce(ctx, actor, changeID, expectedPlanSHA, reason, stepUpProofRef)
+		if errors.Is(err, errClusterScopeChanged) {
+			continue
+		}
+		return res, err
+	}
+	return model.ChangeSQLExecution{}, service.ErrSQLExecTargetBusy
+}
+
+func (r *SQLExecRepository) beginMySQLFlashbackRollbackWithAuditOnce(
+	ctx context.Context,
+	actor service.AuthenticatedUser,
+	changeID uint64,
+	expectedPlanSHA, reason, stepUpProofRef string,
+) (model.ChangeSQLExecution, error) {
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return model.ChangeSQLExecution{}, err
@@ -368,12 +384,12 @@ func (r *SQLExecRepository) BeginMySQLFlashbackRollbackWithAudit(
 		}
 		return model.ChangeSQLExecution{}, err
 	}
-	clusterScope, err := ResolveClusterMaintenanceScopeTx(ctx, tx, peekTargetResID)
+	clusterScope, err := resolveAndLockClusterScopeTx(ctx, tx, peekTargetResID)
 	if err != nil {
+		if errors.Is(err, errClusterScopeChanged) {
+			return model.ChangeSQLExecution{}, err
+		}
 		return model.ChangeSQLExecution{}, fmt.Errorf("resolve cluster maintenance scope for flashback rollback: %w", err)
-	}
-	if err := lockResourcesAscendingForUpdateTx(ctx, tx, clusterScope.AllNodeIDs); err != nil {
-		return model.ChangeSQLExecution{}, err
 	}
 	if err := checkClusterMaintenanceLockConflictTx(ctx, tx, clusterScope, 0, curChange.ID); err != nil {
 		return model.ChangeSQLExecution{}, err

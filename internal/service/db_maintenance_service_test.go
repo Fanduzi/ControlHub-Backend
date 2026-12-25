@@ -334,3 +334,220 @@ func TestChangePreflightService_ClusterLockCheck6AndRedaction(t *testing.T) {
 		t.Fatalf("restricted holder leaked visibleExecutionKeys: %v", vis)
 	}
 }
+
+type countingMaintCredRepo struct {
+	DBExecCredentialRepository
+	getCalls int
+}
+
+func (c *countingMaintCredRepo) GetCredentialByID(context.Context, uint64) (*model.DBExecCredentialRecord, error) {
+	c.getCalls++
+	return nil, errors.New("should not be called for out-of-scope target")
+}
+
+func TestP101_EstimateArchiveStopsBeforeCredentialOrTargetWhenOutOfScope(t *testing.T) {
+	kr, err := credvault.NewDerivedKeyring("v1240-p101-secret", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	maintRepo := &fakeMaintRepo{liveInfo: nil} // out of scope -> nil, nil
+	credRepo := &countingMaintCredRepo{}
+	validatorCalled := false
+	svc := NewDBMaintenanceService(
+		maintRepo, credRepo, &fakeMaintDiagRepo{}, kr,
+		config.SQLExecConfig{AllowPrivate: true}, config.DBDiagnosticsConfig{AllowPrivate: true},
+		fixedMaintClock{now: time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)},
+	).WithArchiveValidator(func(context.Context, sqlexec.ArchiveValidateInput) (sqlexec.ArchiveValidationResult, error) {
+		validatorCalled = true
+		return sqlexec.ArchiveValidationResult{}, nil
+	})
+
+	_, err = svc.EstimateArchive(context.Background(), AuthenticatedUser{ID: 7, Role: "editor"}, 22, model.DBArchiveEstimateRequest{
+		ExecCredentialID: 1, DatabaseName: "shop_demo", TableName: "orders",
+		WherePredicate: "created_at < '2025-01-01'", ArchiveAction: model.ArchiveActionPurge,
+	})
+	if !errors.Is(err, ErrResourceNotFound) {
+		t.Fatalf("out-of-scope EstimateArchive err = %v, want ErrResourceNotFound", err)
+	}
+	if credRepo.getCalls != 0 || validatorCalled {
+		t.Fatalf("out-of-scope EstimateArchive must stop before credential/target work (credCalls=%d validatorCalled=%v)", credRepo.getCalls, validatorCalled)
+	}
+}
+
+func TestP102_SQLExecPlanService_BindsArchiveAndGhostPrecheckSQL(t *testing.T) {
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	oldTime := now.Add(-48 * time.Hour)
+	kr := newTestExecKeyring(t)
+	ct, _, err := kr.EncryptContext(context.Background(), DBExecCredentialAAD("ref-p102"), "u:p@tcp(10.0.0.10:3306)/shop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tier := model.EnvironmentTierStaging
+	specSHA := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	credRepo := &stubDBExecCredRepo{
+		creds: map[uint64]model.DBExecCredentialRecord{
+			1: {
+				DBExecCredential: model.DBExecCredential{
+					ID: 1, ResourceID: 22, Engine: model.DBExecEngineMySQL, Enabled: true,
+					BoundHost: "10.0.0.10", BoundPort: 3306, PolicyVersion: 1,
+					AllowedDatabases:    []string{"shop"},
+					AllowedModes:        []string{model.SQLExecModeThrottledArchive, model.SQLExecModeGhostOrphanCleanup},
+					MaxDMLRowsPerChange: 10000,
+				},
+				SecretRef:     "ref-p102",
+				DSNCiphertext: ct,
+			},
+		},
+		liveRes: map[uint64]DBExecLiveResourceInfo{
+			22: {
+				ResourceID: 22, ResourceType: "database_instance",
+				EnvironmentID: 1, EnvironmentTier: model.EnvironmentTierStaging,
+				ProfileHost: "10.0.0.10", ProfilePort: 3306,
+			},
+		},
+	}
+
+	planRepo := &stubSQLExecPlanRepo{
+		parent: SQLExecPlanCompileParent{
+			ChangeID:         100,
+			ChangeType:       model.ChangeTypeDatabaseDML,
+			ChangeStatus:     model.ChangeStatusDraft,
+			ChangeSpecSHA256: specSHA,
+			EnvironmentTier:  &tier,
+			Precheck: &model.ChangeSQLPrecheck{
+				ID:               55,
+				ChangeSpecSHA256: specSHA,
+				Engine:           sqllint.EngineMySQL,
+				DatabaseName:     "shop",
+				SQLText:          "DELETE FROM `shop`.`orders` WHERE created_at < '2026-12-31 00:00:00'",
+				SQLSHA256:        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+			},
+		},
+	}
+
+	svc := NewSQLExecPlanService(planRepo, credRepo, kr, config.SQLExecConfig{AllowPrivate: true}, nil, fixedMaintClock{now: now}).
+		WithArchiveValidator(func(_ context.Context, in sqlexec.ArchiveValidateInput) (sqlexec.ArchiveValidationResult, error) {
+			return sqlexec.ArchiveValidationResult{
+				Estimate: model.DBArchiveEstimateResponse{
+					ResourceID:    in.ResourceID,
+					Engine:        in.Engine,
+					DatabaseName:  in.DatabaseName,
+					TableName:     in.TableName,
+					PKColumn:      "id",
+					PKType:        "bigint",
+					ArchiveAction: in.ArchiveAction,
+					Safe:          true,
+					EstimatedRows: 100,
+					IndexUsed:     "idx_created_at",
+					SuggestedSQL:  "DELETE FROM `shop`.`orders` WHERE `created_at` < '2024-06-01 00:00:00'",
+				},
+				SourceMeta: sqlexec.TableSafetyMetadata{
+					Engine:             in.Engine,
+					DatabaseName:       in.DatabaseName,
+					TableName:          in.TableName,
+					StorageEngine:      "InnoDB",
+					PrimaryKeyColumns:  []string{"id"},
+					PrimaryKeyDataType: "int64",
+				},
+				RenderedWhere: "`created_at` < '2024-06-01 00:00:00'",
+			}, nil
+		}).
+		WithGhostOrphanScanner(func(context.Context, string, sqlexec.DSNPolicy, sqlexec.TargetPin, sqlexec.GhostOrphanScanOptions) ([]model.DBGhostOrphanItem, error) {
+			return []model.DBGhostOrphanItem{
+				{
+					DatabaseName: "shop", TableName: "_orders_gho", BaseTableName: "orders",
+					Suffix: model.GhostOrphanSuffixGHO, EstimatedRows: 10, SizeBytes: 4096,
+					CreatedAt: &oldTime, UpdatedAt: &oldTime, CooldownSatisfied: true, EligibleForCleanup: true,
+				},
+			}, nil
+		})
+
+	editor := AuthenticatedUser{ID: 7, Role: "editor"}
+	maxRows := uint32(1000)
+
+	// 1. Archive with explicit sql having same table but different WHERE predicate -> 422 sql_exec_plan_rejected!
+	_, err = svc.CompileAndAttach(context.Background(), editor, 100, model.ChangeSQLExecutionPlanCreateRequest{
+		SQL:              "DELETE FROM `shop`.`orders` WHERE created_at < '2025-12-31 00:00:00'",
+		ExecCredentialID: 1,
+		DatabaseName:     "shop",
+		ExecutionMode:    model.SQLExecModeThrottledArchive,
+		MaxAffectedRows:  &maxRows,
+		ArchiveOptions: &model.SQLExecArchiveOptions{
+			ArchiveAction:  model.ArchiveActionPurge,
+			TableName:      "orders",
+			WherePredicate: "created_at < '2024-06-01 00:00:00'",
+		},
+	})
+	if !errors.Is(err, ErrSQLExecPlanRejected) {
+		t.Fatalf("archive mismatched explicit SQL expected ErrSQLExecPlanRejected, got %v", err)
+	}
+
+	// 2. Archive reusing precheckId with different WHERE cutoff date on same table -> 422 sql_exec_plan_rejected!
+	preID := uint64(55)
+	_, err = svc.CompileAndAttach(context.Background(), editor, 100, model.ChangeSQLExecutionPlanCreateRequest{
+		PrecheckID:       &preID,
+		ExecCredentialID: 1,
+		DatabaseName:     "shop",
+		ExecutionMode:    model.SQLExecModeThrottledArchive,
+		MaxAffectedRows:  &maxRows,
+		ArchiveOptions: &model.SQLExecArchiveOptions{
+			ArchiveAction:  model.ArchiveActionPurge,
+			TableName:      "orders",
+			WherePredicate: "created_at < '2024-06-01 00:00:00'",
+		},
+	})
+	if !errors.Is(err, ErrSQLExecPlanRejected) {
+		t.Fatalf("archive mismatched precheckId expected ErrSQLExecPlanRejected, got %v", err)
+	}
+
+	// 3. Archive without precheckId derives canonical SuggestedSQL into AutoPrecheck!
+	_, err = svc.CompileAndAttach(context.Background(), editor, 100, model.ChangeSQLExecutionPlanCreateRequest{
+		ExecCredentialID: 1,
+		DatabaseName:     "shop",
+		ExecutionMode:    model.SQLExecModeThrottledArchive,
+		MaxAffectedRows:  &maxRows,
+		ArchiveOptions: &model.SQLExecArchiveOptions{
+			ArchiveAction:  model.ArchiveActionPurge,
+			TableName:      "orders",
+			WherePredicate: "created_at < '2024-06-01 00:00:00'",
+		},
+	})
+	if err != nil {
+		t.Fatalf("archive canonical auto-precheck compile failed: %v", err)
+	}
+	if planRepo.savedIn == nil || planRepo.savedIn.AutoPrecheck == nil ||
+		planRepo.savedIn.AutoPrecheck.SQLText != "DELETE FROM `shop`.`orders` WHERE `created_at` < '2024-06-01 00:00:00'" {
+		t.Fatalf("expected canonical SuggestedSQL in AutoPrecheck, got %+v", planRepo.savedIn)
+	}
+
+	// 4. Ghost cleanup reusing precheckId targeting a different orphan table -> 422 sql_exec_plan_rejected!
+	planRepo.parent.ChangeType = model.ChangeTypeDatabaseDDL
+	planRepo.parent.Precheck.SQLText = "DROP TABLE IF EXISTS `shop`.`_other_gho`;"
+	_, err = svc.CompileAndAttach(context.Background(), editor, 100, model.ChangeSQLExecutionPlanCreateRequest{
+		PrecheckID:       &preID,
+		ExecCredentialID: 1,
+		DatabaseName:     "shop",
+		ExecutionMode:    model.SQLExecModeGhostOrphanCleanup,
+		GhostOrphanCleanupOptions: &model.SQLExecGhostOrphanCleanupOptions{
+			Tables: []model.SQLExecGhostOrphanTableRef{{DatabaseName: "shop", TableName: "_orders_gho"}},
+		},
+	})
+	if !errors.Is(err, ErrSQLExecPlanRejected) {
+		t.Fatalf("ghost cleanup mismatched precheckId expected ErrSQLExecPlanRejected, got %v", err)
+	}
+
+	// 5. Ghost cleanup reusing precheckId with matching exact table set -> succeeds!
+	planRepo.parent.Precheck.SQLText = "DROP TABLE IF EXISTS `shop`.`_orders_gho`;"
+	_, err = svc.CompileAndAttach(context.Background(), editor, 100, model.ChangeSQLExecutionPlanCreateRequest{
+		PrecheckID:       &preID,
+		ExecCredentialID: 1,
+		DatabaseName:     "shop",
+		ExecutionMode:    model.SQLExecModeGhostOrphanCleanup,
+		GhostOrphanCleanupOptions: &model.SQLExecGhostOrphanCleanupOptions{
+			Tables: []model.SQLExecGhostOrphanTableRef{{DatabaseName: "shop", TableName: "_orders_gho"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ghost cleanup matching precheckId failed: %v", err)
+	}
+}

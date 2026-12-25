@@ -167,6 +167,23 @@ func (r *SQLExecRepository) AdmitExecutionWithAudit(
 	req model.ChangeSQLExecutionAdmitRequest,
 	stepUpProofRef string,
 ) (model.ChangeSQLExecution, error) {
+	for attempt := 0; attempt < maxClusterScopeLockRetries; attempt++ {
+		res, err := r.admitExecutionWithAuditOnce(ctx, actor, changeID, req, stepUpProofRef)
+		if errors.Is(err, errClusterScopeChanged) {
+			continue
+		}
+		return res, err
+	}
+	return model.ChangeSQLExecution{}, service.ErrSQLExecTargetBusy
+}
+
+func (r *SQLExecRepository) admitExecutionWithAuditOnce(
+	ctx context.Context,
+	actor service.AuthenticatedUser,
+	changeID uint64,
+	req model.ChangeSQLExecutionAdmitRequest,
+	stepUpProofRef string,
+) (model.ChangeSQLExecution, error) {
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return model.ChangeSQLExecution{}, fmt.Errorf("begin admit sql execution tx: %w", err)
@@ -254,16 +271,15 @@ func (r *SQLExecRepository) AdmitExecutionWithAudit(
 		return model.ChangeSQLExecution{}, service.ErrSQLExecPlanMismatch
 	}
 
-	// Resolve full connected cluster component and acquire canonical InnoDB
-	// locks in deterministic ascending resource ID order BEFORE FOR SHARE reads
-	// on resources (prevents S->X upgrade deadlocks and serializes concurrent
-	// admissions across primary, sibling replicas, and all DBs on the cluster).
-	clusterScope, err := ResolveClusterMaintenanceScopeTx(ctx, tx, plan.TargetResourceID)
+	// Resolve full connected cluster component, acquire canonical InnoDB locks
+	// in deterministic ascending resource ID order BEFORE FOR SHARE reads on
+	// resources, and re-verify component stability under those locks.
+	clusterScope, err := resolveAndLockClusterScopeTx(ctx, tx, plan.TargetResourceID)
 	if err != nil {
+		if errors.Is(err, errClusterScopeChanged) {
+			return model.ChangeSQLExecution{}, err
+		}
 		return model.ChangeSQLExecution{}, fmt.Errorf("resolve cluster maintenance scope: %w", err)
-	}
-	if err := lockResourcesAscendingForUpdateTx(ctx, tx, clusterScope.AllNodeIDs); err != nil {
-		return model.ChangeSQLExecution{}, err
 	}
 
 	// Verify live scoped target CI and pinned execution credential under AccessScope + FOR SHARE.

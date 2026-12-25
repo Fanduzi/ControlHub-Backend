@@ -453,6 +453,24 @@ func (w *SQLExecWorker) buildWorkerCallbacks(claimed SQLExecClaimedRun) sqlexec.
 				ErrorSummary:  upd.ErrorSummary,
 			})
 		},
+		LoadActiveGhostExecutions: func(ctx context.Context) ([]sqlexec.ActiveGhostExecution, error) {
+			refs, err := w.repo.ListActiveGhostExecutionsForTarget(ctx, claimed.TargetResourceID)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]sqlexec.ActiveGhostExecution, 0, len(refs))
+			for _, a := range refs {
+				out = append(out, sqlexec.ActiveGhostExecution{
+					ExecutionKey: a.ExecutionKey,
+					DatabaseName: a.DatabaseName,
+					TableName:    a.TableName,
+				})
+			}
+			return out, nil
+		},
+		Now: func() time.Time {
+			return w.clock.Now().UTC()
+		},
 	}
 }
 
