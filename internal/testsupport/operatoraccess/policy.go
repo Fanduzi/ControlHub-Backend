@@ -321,6 +321,10 @@ func All() []Operation {
 		{FreshAnyRole, "GET", "/databases/{id}/pg-maintenance-advisor", "/databases/22/pg-maintenance-advisor"},
 		{FreshAnyRole, "GET", "/databases/{id}/remediations", "/databases/22/remediations"},
 		{FreshAnyRole, "POST", "/databases/{id}/remediations", "/databases/22/remediations"},
+		// Phase 4 (v1.24.0): Cluster-wide maintenance lock, throttled archive estimate & gh-ost orphan scan.
+		{FreshAnyRole, "GET", "/databases/{id}/maintenance-lock", "/databases/22/maintenance-lock"},
+		{FreshAnyRole, "POST", "/databases/{id}/maintenance/archive-estimate", "/databases/22/maintenance/archive-estimate"},
+		{FreshAnyRole, "GET", "/databases/{id}/maintenance/ghost-orphans", "/databases/22/maintenance/ghost-orphans"},
 		// Phase 5 (v1.9.0 Wave 1): Controlled SQL Change Execution Engine Foundation (operator session only).
 		{FreshAnyRole, "GET", "/db-execution-credentials", "/db-execution-credentials"},
 		{RouterAdmin, "GET", "/admin/db-execution-credentials", "/admin/db-execution-credentials"},

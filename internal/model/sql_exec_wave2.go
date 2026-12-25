@@ -59,6 +59,11 @@ func IsSQLExecDDLMode(mode string) bool {
 	}
 }
 
+// IsSQLExecMaintenanceMode reports whether mode is a governed database maintenance mode.
+func IsSQLExecMaintenanceMode(mode string) bool {
+	return mode == SQLExecModeThrottledArchive || mode == SQLExecModeGhostOrphanCleanup
+}
+
 // ValidateSQLExecLagCheckMode validates the closed lagCheckMode enum.
 func ValidateSQLExecLagCheckMode(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
@@ -104,15 +109,23 @@ type SQLExecControlParams struct {
 // change_sql_executions.throttle_state_json. Zero raw business PK values are
 // ever stored or returned here.
 type SQLExecThrottleState struct {
-	BatchNo        uint32 `json:"batchNo"`
-	RowsProcessed  uint64 `json:"rowsProcessed"`
-	BatchSize      uint32 `json:"batchSize"`
-	SleepMs        uint32 `json:"sleepMs"`
-	MaxLagMs       uint32 `json:"maxLagMs"`
-	ObservedLagMs  *int64 `json:"observedLagMs,omitempty"`
-	Throttled      bool   `json:"throttled"`
-	ThrottleReason string `json:"throttleReason,omitempty"`
-	UpdatedAtUTC   string `json:"updatedAtUtc,omitempty"`
+	BatchNo            uint32  `json:"batchNo"`
+	RowsProcessed      uint64  `json:"rowsProcessed"`
+	BatchSize          uint32  `json:"batchSize"`
+	SleepMs            uint32  `json:"sleepMs"`
+	MaxLagMs           uint32  `json:"maxLagMs"`
+	ObservedLagMs      *int64  `json:"observedLagMs,omitempty"`
+	Throttled          bool    `json:"throttled"`
+	ThrottleReason     string  `json:"throttleReason,omitempty"`
+	UpdatedAtUTC       string  `json:"updatedAtUtc,omitempty"`
+	BatchDurationMs    *int64  `json:"batchDurationMs,omitempty"`
+	ThreadsRunning     *int64  `json:"threadsRunning,omitempty"`
+	MaxThreadsRunning  *uint32 `json:"maxThreadsRunning,omitempty"`
+	AIMDAction         string  `json:"aimdAction,omitempty"`
+	RowsArchived       *uint64 `json:"rowsArchived,omitempty"`
+	RowsDeleted        *uint64 `json:"rowsDeleted,omitempty"`
+	EstimatedTotalRows *uint64 `json:"estimatedTotalRows,omitempty"`
+	ETASeconds         *int64  `json:"etaSeconds,omitempty"`
 }
 
 // ChangeSQLExecutionControlRequest is the payload for POST /changes/{id}/execution/control.

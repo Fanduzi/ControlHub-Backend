@@ -183,14 +183,15 @@ type SQLExecClaimedRun struct {
 // SQLExecDispatchContext holds all live control-plane facts loaded by the
 // worker immediately prior to opening the isolated target write connection.
 type SQLExecDispatchContext struct {
-	Execution       model.ChangeSQLExecution
-	Change          model.ChangeRequest
-	ChangeSpecValid bool
-	Plan            model.ChangeSQLExecutionPlan
-	Credential      model.DBExecCredentialRecord
-	LiveResource    DBExecLiveResourceInfo
-	BlockingFreezes []model.GovernanceWindow
-	OpaqueCursor    string
+	Execution             model.ChangeSQLExecution
+	Change                model.ChangeRequest
+	ChangeSpecValid       bool
+	Plan                  model.ChangeSQLExecutionPlan
+	Credential            model.DBExecCredentialRecord
+	LiveResource          DBExecLiveResourceInfo
+	BlockingFreezes       []model.GovernanceWindow
+	OpaqueCursor          string
+	ActiveGhostExecutions []ActiveGhostExecutionRef
 }
 
 // SQLExecControlPollResult holds live operator control signal, freeze posture,

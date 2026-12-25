@@ -88,6 +88,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		DataDictionaryService:        &boundaryDataDictionaryStub{},
 		TeamSQLSnippetService:        &boundaryTeamSnippetStub{},
 		DBDiagnosticsService:         &boundaryDBDiagnosticsStub{},
+		DBMaintenanceService:         &boundaryDBMaintenanceStub{},
 		IncidentForensicsService:     &boundaryIncidentForensicsStub{},
 		DBExecCredentialService:      &boundaryDBExecCredentialStub{},
 		DBDDLRunnerService:           &boundaryDBDDLRunnerStub{},
@@ -748,6 +749,8 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"actionKind":"mysql_kill_query","observationHandle":"opaque-handle","reason":"clear runaway reporting lock","idempotencyKey":"idem-boundary-1"}`
 	case "POST /databases/{id}/slow-queries/draft-index-change":
 		return `{"databaseName":"orders","sql":"ALTER TABLE orders ADD INDEX idx_boundary (customer_id)"}`
+	case "POST /databases/{id}/maintenance/archive-estimate":
+		return `{"execCredentialId":1,"databaseName":"orders","tableName":"order_events","wherePredicate":"created_at < '2025-01-01'","archiveAction":"purge"}`
 	case "POST /admin/db-execution-credentials":
 		return `{"name":"boundary-orders-rw","resourceId":22,"engine":"mysql","allowedDatabases":["appdb"],"allowedModes":["dml_single_tx"],"dsn":"exec_rw:pw@tcp(10.0.0.10:3306)/appdb?tls=true"}`
 	case "PUT /admin/db-execution-credentials/{id}":
@@ -1134,7 +1137,7 @@ type boundaryOnboardingSummaryStub struct{}
 
 func (*boundaryOnboardingSummaryStub) GetSummary(context.Context) (model.OnboardingSummaryResponse, error) {
 	return model.OnboardingSummaryResponse{
-		ServerVersion:   "v1.23.0",
+		ServerVersion:   "v1.24.0",
 		EnvironmentMode: model.EnvironmentModeProduction,
 	}, nil
 }
@@ -2621,5 +2624,48 @@ func (*boundaryDataDictionaryStub) GetERGraph(_ context.Context, _ service.Authe
 		TotalTables: 0,
 		Nodes:       []model.ERGraphNode{},
 		Edges:       []model.ERGraphEdge{},
+	}, nil
+}
+
+type boundaryDBMaintenanceStub struct{}
+
+func (*boundaryDBMaintenanceStub) GetMaintenanceLockStatus(_ context.Context, resourceID uint64) (model.DBClusterMaintenanceLockResponse, error) {
+	return model.DBClusterMaintenanceLockResponse{
+		ResourceID:        resourceID,
+		ClusterLockKey:    fmt.Sprintf("instance:%d", resourceID),
+		ClusterKeySource:  model.ClusterKeySourceStandaloneInstance,
+		MemberResourceIDs: []uint64{resourceID},
+		Locked:            false,
+	}, nil
+}
+
+func (*boundaryDBMaintenanceStub) EstimateArchive(_ context.Context, _ service.AuthenticatedUser, resourceID uint64, req model.DBArchiveEstimateRequest) (model.DBArchiveEstimateResponse, error) {
+	return model.DBArchiveEstimateResponse{
+		ResourceID:           resourceID,
+		Engine:               model.DBDiagEngineMySQL,
+		DatabaseName:         req.DatabaseName,
+		TableName:            req.TableName,
+		PKColumn:             "id",
+		PKType:               "bigint",
+		ArchiveAction:        req.ArchiveAction,
+		Safe:                 true,
+		IndexUsed:            "idx_created_at",
+		AccessType:           "range",
+		EstimatedRows:        120,
+		RecommendedBatchSize: 500,
+		RecommendedSleepMs:   100,
+		RejectionReasons:     []string{},
+		Warnings:             []string{},
+	}, nil
+}
+
+func (*boundaryDBMaintenanceStub) ScanGhostOrphans(_ context.Context, _ service.AuthenticatedUser, resourceID uint64, cooldownHours int) (model.DBGhostOrphanScanResponse, error) {
+	return model.DBGhostOrphanScanResponse{
+		ResourceID:       resourceID,
+		Engine:           model.DBDiagEngineMySQL,
+		ClusterLockKey:   fmt.Sprintf("instance:%d", resourceID),
+		MinCooldownHours: cooldownHours,
+		ScannedAt:        time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC),
+		Items:            []model.DBGhostOrphanItem{},
 	}, nil
 }

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ControlHub API
-  version: 1.23.0
+  version: 1.24.0
   description: >
     The Operator Access Boundary requires a Backend Bearer Credential for all
     operational APIs. Authenticated editors can read Inventory and use governed
@@ -18769,6 +18769,255 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /databases/{id}/maintenance-lock:
+    get:
+      operationId: getDatabaseMaintenanceLock
+      summary: Read cluster-wide maintenance mutex lock status for a database instance
+      description: >
+        Read-only endpoint returning the deterministic cluster lock key
+        (cluster:<id>, topo:<id>, or instance:<id>), connected member database
+        instance IDs, and active or fail-safe unknown_held lock holder metadata
+        for one scoped database_instance resource. Accepts a fresh Operator
+        Session (admin, editor, or viewer) or a personally owned ops:read
+        Machine Credential under the owner's personal budget. Enforces live
+        AccessScope 404 isolation on {id}, fail-closed production MFA, and
+        redacts holder details (holderRestricted: true with explicit null holder
+        fields) whenever the lock-holding change request or target instance is
+        outside the caller's live AccessScope.
+      tags: [Database Diagnostics]
+      x-machine-scope: ops:read
+      security:
+        - bearerAuth: []
+        - machineCredential: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Cluster-wide maintenance lock status for the target database instance
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBClusterMaintenanceLockResponse"
+        "400":
+          description: Invalid database id or unsupported query parameter (validation_failed)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid Bearer credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Production MFA enrollment required (mfa_enrollment_required) or machine scope denied (machine_scope_denied)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Target database instance not found or outside caller live AccessScope (resource_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Personal query budget exhausted (query_rate_limited)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Personal query budget or audit backing store unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /databases/{id}/maintenance/archive-estimate:
+    post:
+      operationId: estimateDatabaseArchive
+      summary: Validate and estimate a controlled AIMD throttled data archive predicate
+      description: >
+        Fresh non-viewer operator-session-only (admin or editor; viewers and
+        machine credentials receive 403) read-only pre-plan archive safety
+        estimator. Parses the WHERE predicate with a real dialect AST parser
+        (Vitess for MySQL/TiDB, pg_query for PostgreSQL), rejects empty WHERE
+        clauses, tautologies/boolean constants, unsafe SQL syntax, triggers,
+        foreign-key children, missing single-column PKs, missing or schema-
+        mismatched archive target tables, and full table scans via live
+        read-only EXPLAIN. Enforces live AccessScope 404 isolation, fail-closed
+        production MFA, and live CMDB endpoint pinning.
+      tags: [Database Diagnostics]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DBArchiveEstimateRequest"
+      responses:
+        "200":
+          description: Archive safety validation and EXPLAIN row/index estimate (check safe and rejectionReasons)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBArchiveEstimateResponse"
+        "400":
+          description: Invalid payload, malformed JSON, or unsupported engine (validation_failed, malformed_json, db_diag_target_unsupported)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Viewer role forbidden, machine credential denied, or production MFA enrollment required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Database resource or execution credential not found or outside caller live AccessScope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Credential resource mismatch or live CMDB endpoint drift (db_diag_target_drift, sql_exec_plan_mismatch)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request body exceeds maximum size limit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "415":
+          description: Unsupported Content-Type or compressed body
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          description: Execution credential is disabled or rejected by safety policy (sql_exec_plan_rejected)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Target database is unreachable (db_diag_unreachable, db_exec_credential_unreachable)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /databases/{id}/maintenance/ghost-orphans:
+    get:
+      operationId: scanDatabaseGhostOrphans
+      summary: Discover MySQL gh-ost orphan shadow tables with 3-layer active migration exclusion
+      description: >
+        Fresh operator-session-only read-only MySQL gh-ost orphan shadow table
+        scanner (machine credentials return 403 machine_scope_denied). Scans
+        information_schema.TABLES for ^_(.+)_(gho|ghc|del)$ base tables across
+        non-system schemas, enforces 3-layer active migration exclusion (active
+        ControlHub mysql_ghost executions across the cluster component, live
+        MySQL PROCESSLIST / performance_schema.metadata_locks, and paired
+        _<base>_ghc changelog freshness with sibling propagation), enforces a
+        mandatory >= 24h cooldown, and flags large orphans (>= 100 MiB or >=
+        100,000 rows) for throttled pre-drain prior to DROP TABLE. Enforces live
+        AccessScope 404 isolation, fail-closed production MFA, live CMDB drift
+        refusal (409 db_diag_target_drift), and MySQL-only engine validation
+        (400 db_diag_target_unsupported on PostgreSQL/TiDB).
+      tags: [Database Diagnostics]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - name: cooldownHours
+          in: query
+          required: false
+          description: Minimum idle cooldown hours required before cleanup eligibility (24-720; defaults to 24)
+          schema:
+            type: integer
+            minimum: 24
+            maximum: 720
+            default: 24
+      responses:
+        "200":
+          description: Discovered MySQL gh-ost orphan tables and eligibility assessment
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBGhostOrphanScanResponse"
+        "400":
+          description: Invalid database id, invalid cooldownHours, or non-MySQL engine (validation_failed, db_diag_target_unsupported)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Production MFA enrollment required (mfa_enrollment_required) or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Target unbound, disabled, or outside caller live AccessScope (db_diag_target_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Target endpoint drifted from live CMDB profile (db_diag_target_drift)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Concurrent diagnostics limit reached (query_rate_limited)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Target MySQL database is unreachable (db_diag_unreachable)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /databases/{id}/remediations:
     get:
       operationId: listDatabaseRemediations
@@ -37458,7 +37707,7 @@ components:
       enum: [mysql, tidb, postgresql]
     SQLExecMode:
       type: string
-      enum: [dml_single_tx, dml_batched, mysql_instant, mysql_inplace, mysql_ghost, tidb_native_ddl, pg_safe_ddl, pg_repack]
+      enum: [dml_single_tx, dml_batched, mysql_instant, mysql_inplace, mysql_ghost, tidb_native_ddl, pg_safe_ddl, pg_repack, throttled_archive, ghost_orphan_cleanup]
     SQLExecStatus:
       type: string
       enum: [queued, running, paused, awaiting_cutover, succeeded, failed, cancelled, unknown, rolled_back]
@@ -37706,7 +37955,7 @@ components:
         batchSize:
           type: integer
           minimum: 0
-          maximum: 5000
+          maximum: 10000
         maxLagMs:
           type: integer
           minimum: 0
@@ -37745,6 +37994,10 @@ components:
           maximum: 168
         pgRepackOptions:
           $ref: "#/components/schemas/SQLExecPGRepackBounds"
+        archiveOptions:
+          $ref: "#/components/schemas/SQLExecArchiveBounds"
+        ghostOrphanCleanupOptions:
+          $ref: "#/components/schemas/SQLExecGhostOrphanCleanupBounds"
     SQLExecPGRepackOptions:
       type: object
       additionalProperties: false
@@ -37834,8 +38087,28 @@ components:
           type: string
         lockSelectSql:
           type: string
+        copySqlTemplate:
+          type: string
         applySqlTemplate:
           type: string
+        archiveAction:
+          $ref: "#/components/schemas/ArchiveAction"
+        archiveTargetTable:
+          type: string
+        baseTableName:
+          type: string
+        orphanSuffix:
+          $ref: "#/components/schemas/GhostOrphanSuffix"
+        estimatedRows:
+          type: integer
+          format: int64
+          minimum: 0
+        sizeBytes:
+          type: integer
+          format: int64
+          minimum: 0
+        requiresPreDrain:
+          type: boolean
         renderedSql:
           type: string
     SQLExecExternalAuditSummary:
@@ -37999,8 +38272,8 @@ components:
           maximum: 300
         batchSize:
           type: integer
-          minimum: 100
-          maximum: 5000
+          minimum: 10
+          maximum: 10000
         sleepMs:
           type: integer
           minimum: 0
@@ -38039,6 +38312,10 @@ components:
           maxLength: 128
         pgRepackOptions:
           $ref: "#/components/schemas/SQLExecPGRepackOptions"
+        archiveOptions:
+          $ref: "#/components/schemas/SQLExecArchiveOptions"
+        ghostOrphanCleanupOptions:
+          $ref: "#/components/schemas/SQLExecGhostOrphanCleanupOptions"
     ChangeSQLExecutionPlanListResponse:
       type: object
       additionalProperties: false
@@ -38156,6 +38433,40 @@ components:
           type: string
         updatedAtUtc:
           type: string
+        batchDurationMs:
+          type: integer
+          format: int64
+          minimum: 0
+        threadsRunning:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        maxThreadsRunning:
+          type: integer
+          minimum: 1
+        aimdAction:
+          type: string
+          enum: [increase, decrease, hold]
+        rowsArchived:
+          type: integer
+          format: int64
+          minimum: 0
+        rowsDeleted:
+          type: integer
+          format: int64
+          minimum: 0
+        estimatedTotalRows:
+          type: integer
+          format: int64
+          minimum: 0
+        etaSeconds:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
     ChangeSQLExecutionStep:
       type: object
       additionalProperties: false
@@ -38407,8 +38718,8 @@ components:
           enum: [pause, resume, cancel, throttle_update]
         batchSize:
           type: integer
-          minimum: 100
-          maximum: 5000
+          minimum: 10
+          maximum: 10000
         sleepMs:
           type: integer
           minimum: 0
@@ -39788,7 +40099,7 @@ components:
         execCredentialId: {type: integer, format: int64, minimum: 1}
         executionMode:
           type: string
-          enum: [dml_single_tx, dml_batched, mysql_instant, mysql_inplace, mysql_ghost, tidb_native_ddl, pg_safe_ddl, pg_repack]
+          enum: [dml_single_tx, dml_batched, mysql_instant, mysql_inplace, mysql_ghost, tidb_native_ddl, pg_safe_ddl, pg_repack, throttled_archive, ghost_orphan_cleanup]
     SQLRolloutPipelineStage:
       type: object
       additionalProperties: false
@@ -42858,3 +43169,523 @@ components:
         reason:
           type: string
           maxLength: 500
+    ClusterLockState:
+      type: string
+      enum: [active, unknown_held]
+    ClusterKeySource:
+      type: string
+      enum: [database_cluster, replication_topology, standalone_instance]
+    DBClusterMaintenanceLockView:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - clusterLockKey
+        - lockState
+        - executionMode
+        - holderExecutionId
+        - holderExecutionKey
+        - holderChangeRequestId
+        - holderChangeKey
+        - holderTargetResourceId
+        - holderTargetDisplayName
+        - holderRestricted
+        - acquiredAt
+        - updatedAt
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        clusterLockKey:
+          type: string
+          minLength: 1
+          maxLength: 128
+        lockState:
+          $ref: "#/components/schemas/ClusterLockState"
+        executionMode:
+          $ref: "#/components/schemas/SQLExecMode"
+        holderExecutionId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        holderExecutionKey:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        holderChangeRequestId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        holderChangeKey:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        holderTargetResourceId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        holderTargetDisplayName:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        holderRestricted:
+          type: boolean
+        acquiredAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    DBClusterMaintenanceLockResponse:
+      type: object
+      additionalProperties: false
+      required: [resourceId, clusterLockKey, clusterKeySource, memberResourceIds, locked, lock]
+      properties:
+        resourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        clusterLockKey:
+          type: string
+          minLength: 1
+          maxLength: 128
+        clusterKeySource:
+          $ref: "#/components/schemas/ClusterKeySource"
+        memberResourceIds:
+          type: array
+          items:
+            type: integer
+            format: int64
+            minimum: 1
+        locked:
+          type: boolean
+        lock:
+          oneOf:
+            - $ref: "#/components/schemas/DBClusterMaintenanceLockView"
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    ArchiveAction:
+      type: string
+      enum: [purge, copy_then_delete]
+    ArchiveRejectionReason:
+      type: string
+      enum:
+        - empty_where
+        - tautology_where
+        - unsafe_sql_syntax
+        - full_table_scan
+        - table_not_found
+        - missing_single_pk
+        - archive_target_required
+        - archive_target_same_as_source
+        - archive_target_missing
+        - archive_target_schema_mismatch
+        - foreign_key_children_present
+        - triggers_present
+        - credential_mode_not_allowed
+        - database_not_allowed
+    ArchiveWarningCode:
+      type: string
+      enum:
+        - large_estimated_volume
+        - estimated_rows_exceeds_single_run_cap
+        - replica_lag_not_configured
+        - purge_irreversible
+    DBArchiveEstimateRequest:
+      type: object
+      additionalProperties: false
+      required: [execCredentialId, databaseName, tableName, wherePredicate, archiveAction]
+      properties:
+        execCredentialId:
+          type: integer
+          format: int64
+          minimum: 1
+        databaseName:
+          type: string
+          minLength: 1
+          maxLength: 128
+        schemaName:
+          type: string
+          maxLength: 128
+        tableName:
+          type: string
+          minLength: 1
+          maxLength: 128
+        wherePredicate:
+          type: string
+          maxLength: 8192
+        archiveAction:
+          $ref: "#/components/schemas/ArchiveAction"
+        archiveTargetTable:
+          type: string
+          maxLength: 128
+    DBArchiveEstimateResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - resourceId
+        - engine
+        - databaseName
+        - schemaName
+        - tableName
+        - pkColumn
+        - pkType
+        - archiveAction
+        - archiveTargetTable
+        - safe
+        - rejectionReasons
+        - warnings
+        - estimatedRows
+        - indexUsed
+        - accessType
+        - fullTableScan
+        - recommendedBatchSize
+        - recommendedSleepMs
+        - suggestedSql
+      properties:
+        resourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        engine:
+          $ref: "#/components/schemas/DBExecEngine"
+        databaseName:
+          type: string
+        schemaName:
+          type: string
+        tableName:
+          type: string
+        pkColumn:
+          type: string
+        pkType:
+          type: string
+        archiveAction:
+          $ref: "#/components/schemas/ArchiveAction"
+        archiveTargetTable:
+          type: string
+        safe:
+          type: boolean
+        rejectionReasons:
+          type: array
+          items:
+            $ref: "#/components/schemas/ArchiveRejectionReason"
+        warnings:
+          type: array
+          items:
+            $ref: "#/components/schemas/ArchiveWarningCode"
+        estimatedRows:
+          type: integer
+          format: int64
+          minimum: 0
+        indexUsed:
+          type: string
+        accessType:
+          type: string
+        fullTableScan:
+          type: boolean
+        recommendedBatchSize:
+          type: integer
+          minimum: 10
+          maximum: 10000
+        recommendedSleepMs:
+          type: integer
+          minimum: 0
+          maximum: 10000
+        suggestedSql:
+          type: string
+    SQLExecArchiveOptions:
+      type: object
+      additionalProperties: false
+      required: [archiveAction, tableName, wherePredicate]
+      properties:
+        archiveAction:
+          $ref: "#/components/schemas/ArchiveAction"
+        archiveTargetTable:
+          type: string
+          maxLength: 128
+        tableName:
+          type: string
+          minLength: 1
+          maxLength: 128
+        wherePredicate:
+          type: string
+          minLength: 1
+          maxLength: 8192
+        minBatchSize:
+          type: integer
+          minimum: 10
+          maximum: 5000
+        maxBatchSize:
+          type: integer
+          minimum: 10
+          maximum: 10000
+        targetBatchLatencyMs:
+          type: integer
+          minimum: 50
+          maximum: 10000
+        maxThreadsRunning:
+          type: integer
+          minimum: 5
+          maximum: 500
+    SQLExecArchiveBounds:
+      type: object
+      additionalProperties: false
+      required:
+        - archiveAction
+        - tableName
+        - pkColumn
+        - estimatedRows
+        - indexUsed
+        - minBatchSize
+        - maxBatchSize
+        - targetBatchLatencyMs
+        - maxThreadsRunning
+      properties:
+        archiveAction:
+          $ref: "#/components/schemas/ArchiveAction"
+        archiveTargetTable:
+          type: string
+        tableName:
+          type: string
+        pkColumn:
+          type: string
+        estimatedRows:
+          type: integer
+          format: int64
+          minimum: 0
+        indexUsed:
+          type: string
+        minBatchSize:
+          type: integer
+          minimum: 10
+          maximum: 5000
+        maxBatchSize:
+          type: integer
+          minimum: 10
+          maximum: 10000
+        targetBatchLatencyMs:
+          type: integer
+          minimum: 50
+          maximum: 10000
+        maxThreadsRunning:
+          type: integer
+          minimum: 5
+          maximum: 500
+    GhostOrphanSuffix:
+      type: string
+      enum: [gho, ghc, del]
+    GhostOrphanReasonCode:
+      type: string
+      enum:
+        - active_controlhub_execution
+        - active_db_session_or_mdl
+        - recent_ghc_heartbeat
+        - cooldown_not_elapsed
+        - unknown_update_time
+        - paired_table_active
+    DBGhostOrphanItem:
+      type: object
+      additionalProperties: false
+      required:
+        - databaseName
+        - tableName
+        - baseTableName
+        - suffix
+        - estimatedRows
+        - sizeBytes
+        - createdAt
+        - updatedAt
+        - idleHours
+        - activeMigrationDetected
+        - activeMigrationReason
+        - cooldownSatisfied
+        - eligibleForCleanup
+        - requiresPreDrain
+        - ineligibleReason
+      properties:
+        databaseName:
+          type: string
+        tableName:
+          type: string
+        baseTableName:
+          type: string
+        suffix:
+          $ref: "#/components/schemas/GhostOrphanSuffix"
+        estimatedRows:
+          type: integer
+          format: int64
+          minimum: 0
+        sizeBytes:
+          type: integer
+          format: int64
+          minimum: 0
+        createdAt:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        updatedAt:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        idleHours:
+          type: number
+          minimum: 0
+        activeMigrationDetected:
+          type: boolean
+        activeMigrationReason:
+          oneOf:
+            - $ref: "#/components/schemas/GhostOrphanReasonCode"
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        cooldownSatisfied:
+          type: boolean
+        eligibleForCleanup:
+          type: boolean
+        requiresPreDrain:
+          type: boolean
+        ineligibleReason:
+          oneOf:
+            - $ref: "#/components/schemas/GhostOrphanReasonCode"
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    DBGhostOrphanScanResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - resourceId
+        - engine
+        - clusterLockKey
+        - minCooldownHours
+        - scannedAt
+        - totalOrphans
+        - eligibleCount
+        - totalReclaimableBytes
+        - items
+      properties:
+        resourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        engine:
+          type: string
+          enum: [mysql]
+        clusterLockKey:
+          type: string
+        minCooldownHours:
+          type: integer
+          minimum: 24
+          maximum: 720
+        scannedAt:
+          type: string
+          format: date-time
+        totalOrphans:
+          type: integer
+          minimum: 0
+        eligibleCount:
+          type: integer
+          minimum: 0
+        totalReclaimableBytes:
+          type: integer
+          format: int64
+          minimum: 0
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBGhostOrphanItem"
+    SQLExecGhostOrphanTableRef:
+      type: object
+      additionalProperties: false
+      required: [databaseName, tableName]
+      properties:
+        databaseName:
+          type: string
+          minLength: 1
+          maxLength: 128
+        tableName:
+          type: string
+          minLength: 6
+          maxLength: 128
+          pattern: "^_(.+)_(gho|ghc|del)$"
+    SQLExecGhostOrphanCleanupOptions:
+      type: object
+      additionalProperties: false
+      required: [tables]
+      properties:
+        tables:
+          type: array
+          minItems: 1
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/SQLExecGhostOrphanTableRef"
+        minCooldownHours:
+          type: integer
+          minimum: 24
+          maximum: 720
+        drainLargeTables:
+          type: boolean
+        drainBatchSize:
+          type: integer
+          minimum: 100
+          maximum: 10000
+        drainSleepMs:
+          type: integer
+          minimum: 0
+          maximum: 5000
+    SQLExecGhostOrphanBoundTable:
+      type: object
+      additionalProperties: false
+      required: [databaseName, tableName, baseTableName, suffix, sizeBytes, estimatedRows, requiresPreDrain]
+      properties:
+        databaseName:
+          type: string
+        tableName:
+          type: string
+        baseTableName:
+          type: string
+        suffix:
+          $ref: "#/components/schemas/GhostOrphanSuffix"
+        sizeBytes:
+          type: integer
+          format: int64
+          minimum: 0
+        estimatedRows:
+          type: integer
+          format: int64
+          minimum: 0
+        requiresPreDrain:
+          type: boolean
+    SQLExecGhostOrphanCleanupBounds:
+      type: object
+      additionalProperties: false
+      required: [tables, minCooldownHours, drainLargeTables, drainBatchSize, drainSleepMs, totalReclaimableBytes]
+      properties:
+        tables:
+          type: array
+          minItems: 1
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/SQLExecGhostOrphanBoundTable"
+        minCooldownHours:
+          type: integer
+          minimum: 24
+          maximum: 720
+        drainLargeTables:
+          type: boolean
+        drainBatchSize:
+          type: integer
+          minimum: 100
+          maximum: 10000
+        drainSleepMs:
+          type: integer
+          minimum: 0
+          maximum: 5000
+        totalReclaimableBytes:
+          type: integer
+          format: int64
+          minimum: 0

@@ -35,7 +35,7 @@ func setupV1230TestServer(t *testing.T, dbPrefix string) (*sql.DB, http.Handler,
 	keyRaw := bytes.Repeat([]byte{0x4b, 0x19}, 16)
 	cfg := config.Config{
 		JWTSecret:                 "v1230-integration-jwt-secret-0123456789abcdef",
-		BuildVersion:              "1.23.0",
+		BuildVersion:              "1.24.0",
 		CredentialEncryptionKey:   keyRaw,
 		CredentialEncryptionKeyID: "k1",
 		PersonalQueryTokens:       true,
@@ -51,15 +51,23 @@ func setupV1230TestServer(t *testing.T, dbPrefix string) (*sql.DB, http.Handler,
 }
 
 func TestV1230_Migration00075_GuardAndUpDownUp(t *testing.T) {
-	db := setupIsolatedV160DB(t, "ch_v1230_mig_it")
-	adminID := insertAuthzTestUser(t, db, "v1230-mig-admin@example.com", "admin")
-	now := time.Now().UTC().Truncate(time.Microsecond)
+	const guardSchema = "ch_v1230_mig_it"
+	admin := setupTestDB(t)
+	dropDatabase(t, admin, guardSchema)
+	createDatabase(t, admin, guardSchema)
+	t.Cleanup(func() { dropDatabase(t, admin, guardSchema) })
 
+	db := openNamedTestDB(t, guardSchema)
 	goose.SetBaseFS(migrations.FS)
 	defer goose.SetBaseFS(nil)
 	if err := goose.SetDialect("mysql"); err != nil {
 		t.Fatalf("goose dialect: %v", err)
 	}
+	if err := goose.UpTo(db, ".", 75); err != nil {
+		t.Fatalf("goose.UpTo(75): %v", err)
+	}
+	adminID := insertAuthzTestUser(t, db, "v1230-mig-admin@example.com", "admin")
+	now := time.Now().UTC().Truncate(time.Microsecond)
 	assertUpgradeSchemaVersion(t, db, 75)
 
 	// 1. DB CHECK chk_awp_auto_approve_safe rejects BOTH production AND NULL environment_tier auto_approve=1 at SQL layer.

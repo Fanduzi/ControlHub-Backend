@@ -383,8 +383,8 @@ func (s *SQLExecService) ControlExecution(
 		if req.BatchSize == nil && req.SleepMs == nil && req.MaxLagMs == nil {
 			return model.ChangeSQLExecution{}, fmt.Errorf("%w: throttle_update requires at least one of batchSize, sleepMs, or maxLagMs", ErrValidationFailed)
 		}
-		if req.BatchSize != nil && (*req.BatchSize < model.MinSQLExecBatchSize || *req.BatchSize > model.MaxSQLExecBatchSize) {
-			return model.ChangeSQLExecution{}, fmt.Errorf("%w: batchSize must be between %d and %d", ErrValidationFailed, model.MinSQLExecBatchSize, model.MaxSQLExecBatchSize)
+		if req.BatchSize != nil && (*req.BatchSize < model.MinArchiveMinBatchSize || *req.BatchSize > model.MaxArchiveMaxBatchSize) {
+			return model.ChangeSQLExecution{}, fmt.Errorf("%w: batchSize must be between %d and %d", ErrValidationFailed, model.MinArchiveMinBatchSize, model.MaxArchiveMaxBatchSize)
 		}
 		if req.SleepMs != nil && *req.SleepMs > model.MaxSQLExecSleepMs {
 			return model.ChangeSQLExecution{}, fmt.Errorf("%w: sleepMs must be between 0 and %d", ErrValidationFailed, model.MaxSQLExecSleepMs)

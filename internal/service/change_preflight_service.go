@@ -109,6 +109,12 @@ type PreflightBlastRadiusAnalyzer interface {
 	Analyze(ctx context.Context, rootID uint64, depth int) (*model.BlastRadiusResponse, error)
 }
 
+// PreflightClusterLockReader is an optional repository extension providing
+// cluster-wide maintenance mutex status with live AccessScope holder redaction.
+type PreflightClusterLockReader interface {
+	GetClusterMaintenanceLockForPreflight(ctx context.Context, excludeChangeID, targetResourceID uint64) (model.DBClusterMaintenanceLockResponse, error)
+}
+
 // ChangePreflightRepository supplies read-only pre-flight queries and immutable
 // report persistence.
 type ChangePreflightRepository interface {
@@ -1326,26 +1332,97 @@ func (s *ChangePreflightService) evaluateClusterConflictsCheck(
 	if err != nil {
 		return unknownCheckFromErr(err, &href)
 	}
+
+	var (
+		clusterLockKey string
+		lockState      = model.ClusterLockStateUnlocked
+		lockResp       *model.DBClusterMaintenanceLockResponse
+	)
+	if lockReader, ok := s.repo.(PreflightClusterLockReader); ok {
+		lr, lErr := lockReader.GetClusterMaintenanceLockForPreflight(ctx, pctx.Change.ID, *pctx.TargetResourceID)
+		if lErr != nil {
+			return unknownCheckFromErr(lErr, &href)
+		}
+		lockResp = &lr
+		clusterLockKey = lr.ClusterLockKey
+		if len(lr.MemberResourceIDs) > len(clusterIDs) {
+			clusterIDs = lr.MemberResourceIDs
+		}
+		if lr.Locked && lr.Lock != nil {
+			lockState = lr.Lock.LockState
+		}
+	}
+
 	conflicts, err := s.repo.ListActiveExecutionConflictsForResources(ctx, pctx.Change.ID, clusterIDs)
 	if err != nil {
 		return unknownCheckFromErr(err, &href)
 	}
 	visibleKeys := make([]string, 0)
+	seenKeys := make(map[string]struct{})
 	restrictedCount := 0
 	for _, c := range conflicts {
 		if c.Visible && c.ExecutionKey != "" {
-			if len(visibleKeys) < 10 {
-				visibleKeys = append(visibleKeys, c.ExecutionKey)
+			if _, dup := seenKeys[c.ExecutionKey]; !dup {
+				seenKeys[c.ExecutionKey] = struct{}{}
+				if len(visibleKeys) < 10 {
+					visibleKeys = append(visibleKeys, c.ExecutionKey)
+				}
 			}
 		} else {
 			restrictedCount++
 		}
 	}
+	conflictCount := len(conflicts)
+	if lockResp != nil && lockResp.Locked && lockResp.Lock != nil {
+		if !lockResp.Lock.HolderRestricted && lockResp.Lock.HolderExecutionKey != nil && *lockResp.Lock.HolderExecutionKey != "" {
+			ek := *lockResp.Lock.HolderExecutionKey
+			if _, dup := seenKeys[ek]; !dup {
+				seenKeys[ek] = struct{}{}
+				if len(visibleKeys) < 10 {
+					visibleKeys = append(visibleKeys, ek)
+				}
+				conflictCount++
+			}
+		} else if lockResp.Lock.HolderRestricted && conflictCount == 0 {
+			restrictedCount++
+			conflictCount = 1
+		}
+	}
+
 	metrics := map[string]any{
-		"conflictCount":           len(conflicts),
+		"conflictCount":           conflictCount,
 		"clusterResourceCount":    len(clusterIDs),
 		"visibleExecutionKeys":    visibleKeys,
 		"restrictedConflictCount": restrictedCount,
+		"lockState":               lockState,
+	}
+	if clusterLockKey != "" {
+		metrics["clusterLockKey"] = clusterLockKey
+	}
+
+	if lockResp != nil && lockResp.Locked && lockResp.Lock != nil {
+		if lockResp.Lock.LockState == model.ClusterLockStateUnknownHeld {
+			return preflightCheckOutcome{
+				item: model.ChangePreflightCheckItem{
+					Status:     model.PreflightStatusRed,
+					Severity:   model.PreflightSeverityHardBlock,
+					Summary:    "Cluster maintenance lock is held by an unreconciled unknown execution; admin reconciliation is required before admitting new changes.",
+					DetailCode: "cluster_lock_unknown_held",
+					Metrics:    metrics,
+					Href:       &href,
+				},
+			}
+		}
+		return preflightCheckOutcome{
+			item: model.ChangePreflightCheckItem{
+				Status:     model.PreflightStatusRed,
+				Severity:   model.PreflightSeverityHardBlock,
+				Summary:    "Cluster maintenance lock is currently held by an active SQL or maintenance execution on this cluster.",
+				DetailCode: "cluster_maintenance_lock_held",
+				Metrics:    metrics,
+				Href:       &href,
+			},
+		}
 	}
 	if len(conflicts) > 0 {
 		return preflightCheckOutcome{

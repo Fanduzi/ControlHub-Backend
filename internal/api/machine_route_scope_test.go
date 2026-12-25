@@ -373,6 +373,9 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"db pg maintenance advisor stays operator session only", http.MethodGet, "/databases/22/pg-maintenance-advisor", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"db remediations list stays operator session only", http.MethodGet, "/databases/22/remediations", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"db remediations execute stays operator session only", http.MethodPost, "/databases/22/remediations", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"service token with ops:read rejected on database maintenance lock", http.MethodGet, "/databases/22/maintenance-lock", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"db maintenance archive estimate stays operator session only", http.MethodPost, "/databases/22/maintenance/archive-estimate", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"db maintenance ghost orphans stays operator session only", http.MethodGet, "/databases/22/maintenance/ghost-orphans", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"db exec credentials scoped list stays operator session only", http.MethodGet, "/db-execution-credentials", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"query disclosure policies bulk stays operator session only", http.MethodPut, "/query-disclosure-policies/bulk", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"db exec credentials list stays operator session only", http.MethodGet, "/admin/db-execution-credentials", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
@@ -473,6 +476,7 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.SchemaDiffService = &stubSchemaDiffBoundaryAPI{}
 			server.deps.DisclosureDiscoveryService = &stubDisclosureDiscoveryBoundaryAPI{}
 			server.deps.DBDiagnosticsService = &stubDBDiagnosticsBoundaryAPI{}
+			server.deps.DBMaintenanceService = &stubDBMaintenanceBoundaryAPI{}
 			server.deps.IncidentForensicsService = &stubIncidentForensicsBoundaryAPI{}
 			server.deps.DBExecCredentialService = &stubDBExecCredentialBoundaryAPI{}
 			server.deps.DBDDLRunnerService = &stubDBDDLRunnerBoundaryAPI{}
@@ -654,6 +658,7 @@ func TestPersonalSRERouteScopeBudgetAndMFAMatrix(t *testing.T) {
 		server.deps.SchemaDiffService = &stubSchemaDiffBoundaryAPI{}
 		server.deps.DisclosureDiscoveryService = &stubDisclosureDiscoveryBoundaryAPI{}
 		server.deps.DBDiagnosticsService = &stubDBDiagnosticsBoundaryAPI{}
+		server.deps.DBMaintenanceService = &stubDBMaintenanceBoundaryAPI{}
 		server.deps.DBHealthDigestService = &stubDBHealthDigestBoundaryAPI{}
 		server.deps.DBExecCredentialService = &stubDBExecCredentialBoundaryAPI{}
 		return NewRouter(server.deps)
@@ -675,6 +680,7 @@ func TestPersonalSRERouteScopeBudgetAndMFAMatrix(t *testing.T) {
 		{"get databases health summary", http.MethodGet, "/databases/health-summary", "", model.MachineScopeOpsRead, http.StatusOK},
 		{"get database health profile", http.MethodGet, "/databases/22/health-profile", "", model.MachineScopeOpsRead, http.StatusOK},
 		{"get table lifecycle timeline", http.MethodGet, "/databases/22/tables/lifecycle?table=orders", "", model.MachineScopeOpsRead, http.StatusOK},
+		{"get database maintenance lock", http.MethodGet, "/databases/22/maintenance-lock", "", model.MachineScopeOpsRead, http.StatusOK},
 		{"get blast radius", http.MethodGet, "/resources/1/blast-radius", "", model.MachineScopeRelationsRead, http.StatusOK},
 		{"list changes", http.MethodGet, "/changes", "", model.MachineScopeOpsRead, http.StatusOK},
 		{"get change", http.MethodGet, "/changes/1", "", model.MachineScopeOpsRead, http.StatusOK},
@@ -801,6 +807,8 @@ func TestPersonalSRERouteScopeBudgetAndMFAMatrix(t *testing.T) {
 		{http.MethodGet, "/databases/22/pg-maintenance-advisor", model.MachineScopeOpsRead},
 		{http.MethodGet, "/databases/22/remediations", model.MachineScopeOpsRead},
 		{http.MethodPost, "/databases/22/remediations", model.MachineScopeOpsRead},
+		{http.MethodPost, "/databases/22/maintenance/archive-estimate", model.MachineScopeOpsRead},
+		{http.MethodGet, "/databases/22/maintenance/ghost-orphans", model.MachineScopeOpsRead},
 		{http.MethodGet, "/db-execution-credentials", model.MachineScopeOpsRead},
 		{http.MethodGet, "/ops/db-health-digest/preview", model.MachineScopeOpsRead},
 		{http.MethodPut, "/query-disclosure-policies/bulk", model.MachineScopeOpsRead},

@@ -89,6 +89,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	deps.SchemaDiffService = &stubSchemaDiffBoundaryAPI{}
 	deps.DisclosureDiscoveryService = &stubDisclosureDiscoveryBoundaryAPI{}
 	deps.DBDiagnosticsService = &stubDBDiagnosticsBoundaryAPI{}
+	deps.DBMaintenanceService = &stubDBMaintenanceBoundaryAPI{}
 	deps.DBExecCredentialService = &stubDBExecCredentialBoundaryAPI{}
 	deps.DBDDLRunnerService = &stubDBDDLRunnerBoundaryAPI{}
 	deps.SQLExecPlanService = &stubSQLExecPlanBoundaryAPI{}
@@ -436,6 +437,7 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 	deps.SchemaDiffService = &stubSchemaDiffBoundaryAPI{}
 	deps.DisclosureDiscoveryService = &stubDisclosureDiscoveryBoundaryAPI{}
 	deps.DBDiagnosticsService = &stubDBDiagnosticsBoundaryAPI{}
+	deps.DBMaintenanceService = &stubDBMaintenanceBoundaryAPI{}
 	deps.DBExecCredentialService = &stubDBExecCredentialBoundaryAPI{}
 	deps.DBDDLRunnerService = &stubDBDDLRunnerBoundaryAPI{}
 	deps.SQLExecPlanService = &stubSQLExecPlanBoundaryAPI{}
@@ -533,6 +535,8 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 		{http.MethodGet, "/databases/22/diagnostics/history", ""},
 		{http.MethodGet, "/databases/22/workload", ""},
 		{http.MethodGet, "/databases/22/pg-maintenance-advisor", ""},
+		{http.MethodGet, "/databases/22/maintenance-lock", ""},
+		{http.MethodGet, "/databases/22/maintenance/ghost-orphans", ""},
 		{http.MethodPost, "/query-targets/22/execute", `{"statement":"select 1 as value","maxRows":100}`},
 		{http.MethodPost, "/query-access-requests", `{"kind":"target_access","targetResourceId":22,"reason":"viewer read access","requestedDurationMinutes":60}`},
 		{http.MethodGet, "/gitops-sql-revisions", ""},
@@ -638,6 +642,7 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 		{http.MethodPost, "/sql-rollouts/1/cancel", `{}`},
 		{http.MethodPut, "/schema-catalog/notes", `{"resourceId":22,"database":"orders","table":"users","column":"status","businessNote":"viewer blocked","tags":["core"]}`},
 		{http.MethodDelete, "/schema-catalog/notes/1", ""},
+		{http.MethodPost, "/databases/22/maintenance/archive-estimate", `{"execCredentialId":1,"databaseName":"orders","tableName":"order_events","wherePredicate":"created_at < '2025-01-01'","archiveAction":"purge"}`},
 	}
 	for _, tc := range blockedMutations {
 		t.Run("viewer blocks "+tc.method+" "+tc.path, func(t *testing.T) {
@@ -945,6 +950,8 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"actionKind":"mysql_kill_query","observationHandle":"opaque-handle","reason":"clear runaway reporting lock","idempotencyKey":"idem-boundary-1"}`
 	case "POST /databases/{id}/slow-queries/draft-index-change":
 		return `{"databaseName":"appdb","sql":"ALTER TABLE orders ADD INDEX idx_orders_status (status)"}`
+	case "POST /databases/{id}/maintenance/archive-estimate":
+		return `{"execCredentialId":1,"databaseName":"orders","tableName":"order_events","wherePredicate":"created_at < '2025-01-01'","archiveAction":"purge"}`
 	case "POST /admin/db-execution-credentials":
 		return `{"name":"boundary-orders-rw","resourceId":22,"engine":"mysql","allowedDatabases":["appdb"],"allowedModes":["dml_single_tx"],"dsn":"exec_rw:pw@tcp(10.0.0.10:3306)/appdb?tls=true"}`
 	case "PUT /admin/db-execution-credentials/{id}":
@@ -2845,4 +2852,47 @@ func (*stubApprovalWorkflowBoundaryAPI) Update(_ context.Context, actor service.
 }
 func (*stubApprovalWorkflowBoundaryAPI) Delete(context.Context, service.AuthenticatedUser, uint64) error {
 	return nil
+}
+
+type stubDBMaintenanceBoundaryAPI struct{}
+
+func (*stubDBMaintenanceBoundaryAPI) GetMaintenanceLockStatus(_ context.Context, resourceID uint64) (model.DBClusterMaintenanceLockResponse, error) {
+	return model.DBClusterMaintenanceLockResponse{
+		ResourceID:        resourceID,
+		ClusterLockKey:    fmt.Sprintf("instance:%d", resourceID),
+		ClusterKeySource:  model.ClusterKeySourceStandaloneInstance,
+		MemberResourceIDs: []uint64{resourceID},
+		Locked:            false,
+	}, nil
+}
+
+func (*stubDBMaintenanceBoundaryAPI) EstimateArchive(_ context.Context, _ service.AuthenticatedUser, resourceID uint64, req model.DBArchiveEstimateRequest) (model.DBArchiveEstimateResponse, error) {
+	return model.DBArchiveEstimateResponse{
+		ResourceID:           resourceID,
+		Engine:               model.DBDiagEngineMySQL,
+		DatabaseName:         req.DatabaseName,
+		TableName:            req.TableName,
+		PKColumn:             "id",
+		PKType:               "bigint",
+		ArchiveAction:        req.ArchiveAction,
+		Safe:                 true,
+		IndexUsed:            "idx_created_at",
+		AccessType:           "range",
+		EstimatedRows:        120,
+		RecommendedBatchSize: 500,
+		RecommendedSleepMs:   100,
+		RejectionReasons:     []string{},
+		Warnings:             []string{},
+	}, nil
+}
+
+func (*stubDBMaintenanceBoundaryAPI) ScanGhostOrphans(_ context.Context, _ service.AuthenticatedUser, resourceID uint64, cooldownHours int) (model.DBGhostOrphanScanResponse, error) {
+	return model.DBGhostOrphanScanResponse{
+		ResourceID:       resourceID,
+		Engine:           model.DBDiagEngineMySQL,
+		ClusterLockKey:   fmt.Sprintf("instance:%d", resourceID),
+		MinCooldownHours: cooldownHours,
+		ScannedAt:        time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC),
+		Items:            []model.DBGhostOrphanItem{},
+	}, nil
 }

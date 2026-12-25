@@ -232,6 +232,17 @@ func TestOpenAPIFuzz(t *testing.T) {
 	dbDDLRunnerSvc := service.NewDBDDLRunnerService(sqlExecRunnerRepo, credKeyring, wallClock{})
 	sqlExecPlanSvc := service.NewSQLExecPlanService(sqlExecPlanRepo, sqlExecCredRepo, credKeyring, sqlExecCfg, nil, wallClock{}).
 		WithSQLAuditRuleService(sqlAuditRuleSvc)
+	maintRepo := mysql.NewDBMaintenanceRepository(db)
+	sqlExecPlanSvc.WithMaintenanceRepo(maintRepo)
+	dbMaintenanceSvc := service.NewDBMaintenanceService(
+		maintRepo,
+		sqlExecCredRepo,
+		dbDiagRepo,
+		credKeyring,
+		sqlExecCfg,
+		config.DBDiagnosticsConfig{IsProduction: true, AllowPrivate: false},
+		wallClock{},
+	)
 	sqlExecSvc := service.NewSQLExecService(sqlExecRepo, userMFAService, wallClock{}).WithRollbackSupport(credKeyring, sqlExecCfg)
 	gitopsSQLSvc := service.NewGitOpsSQLService(mysql.NewGitOpsSQLRepository(db), alertRateLimitRepo, credKeyring, nil, wallClock{}).
 		WithSSRFPolicy(sqlExecCfg.SSRFPolicy(), false).
@@ -288,6 +299,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 		DataDictionaryService:   dataDictionarySvc,
 		TeamSQLSnippetService:   teamSnippetSvc,
 		DBDiagnosticsService:    dbDiagnosticsSvc,
+		DBMaintenanceService:    dbMaintenanceSvc,
 		IncidentForensicsService: service.NewIncidentForensicsService(
 			mysql.NewIncidentForensicsRepository(db),
 			dbDiagRepo,
@@ -321,7 +333,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 		OnboardingSummaryService: service.NewOnboardingSummaryService(
 			mysql.NewOnboardingSummaryRepository(db),
 			service.OnboardingSummaryConfig{
-				ServerVersion:   "v1.23.0",
+				ServerVersion:   "v1.24.0",
 				EnvironmentMode: model.EnvironmentModeNonProduction,
 			},
 			wallClock{},
@@ -567,6 +579,9 @@ func TestOpenAPIFuzz(t *testing.T) {
 		{http.MethodGet, "/databases/1/pg-maintenance-advisor"},
 		{http.MethodGet, "/databases/1/remediations"},
 		{http.MethodPost, "/databases/1/remediations"},
+		{http.MethodGet, "/databases/1/maintenance-lock"},
+		{http.MethodPost, "/databases/1/maintenance/archive-estimate"},
+		{http.MethodGet, "/databases/1/maintenance/ghost-orphans"},
 		{http.MethodGet, "/db-execution-credentials"},
 		{http.MethodPut, "/query-disclosure-policies/bulk"},
 		{http.MethodGet, "/admin/db-execution-credentials"},

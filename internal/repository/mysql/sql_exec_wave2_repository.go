@@ -264,6 +264,9 @@ func (r *SQLExecRepository) ControlExecutionWithAudit(
 			`, nextSeq, nextSeq, cancelSummary, dbNowStr, dbNowStr, curExec.ID); err != nil {
 				return model.ChangeSQLExecution{}, err
 			}
+			if err := releaseClusterMaintenanceLockTx(ctx, tx, curExec.ID); err != nil {
+				return model.ChangeSQLExecution{}, err
+			}
 			if _, err := tx.ExecContext(ctx, `
 				update change_sql_execution_steps
 				set status = 'cancelled', finished_at = ?, updated_at = ?
@@ -312,12 +315,35 @@ func (r *SQLExecRepository) ControlExecutionWithAudit(
 		if curExec.Status != model.SQLExecStatusQueued && curExec.Status != model.SQLExecStatusRunning && curExec.Status != model.SQLExecStatusPaused && curExec.Status != model.SQLExecStatusAwaitingCutover {
 			return model.ChangeSQLExecution{}, service.ErrSQLExecInvalidState
 		}
-		if curExec.ExecutionMode != model.SQLExecModeDMLBatched && curExec.ExecutionMode != model.SQLExecModeTiDBNative && curExec.ExecutionMode != model.SQLExecModeMySQLGhost {
+		if curExec.ExecutionMode != model.SQLExecModeDMLBatched &&
+			curExec.ExecutionMode != model.SQLExecModeTiDBNative &&
+			curExec.ExecutionMode != model.SQLExecModeMySQLGhost &&
+			curExec.ExecutionMode != model.SQLExecModeThrottledArchive {
 			return model.ChangeSQLExecution{}, service.ErrSQLExecInvalidState
 		}
 		// Never overwrite a pending unacknowledged pause or cancel signal!
 		if hasUnackedStop {
 			return model.ChangeSQLExecution{}, service.ErrSQLExecInvalidState
+		}
+		// Enforce mode-specific batchSize bounds.
+		if req.BatchSize != nil {
+			minB := uint32(model.MinSQLExecBatchSize)
+			maxB := uint32(model.MaxSQLExecBatchSize)
+			if curExec.ExecutionMode == model.SQLExecModeThrottledArchive {
+				minB = model.MinArchiveMinBatchSize
+				maxB = model.MaxArchiveMaxBatchSize
+				if plan.Bounds.ArchiveOptions != nil {
+					if plan.Bounds.ArchiveOptions.MinBatchSize >= model.MinArchiveMinBatchSize {
+						minB = plan.Bounds.ArchiveOptions.MinBatchSize
+					}
+					if plan.Bounds.ArchiveOptions.MaxBatchSize >= minB {
+						maxB = plan.Bounds.ArchiveOptions.MaxBatchSize
+					}
+				}
+			}
+			if *req.BatchSize < minB || *req.BatchSize > maxB {
+				return model.ChangeSQLExecution{}, fmt.Errorf("%w: batchSize must be between %d and %d", service.ErrValidationFailed, minB, maxB)
+			}
 		}
 		// Preserve runtime invariant: lagCheckMode=required forbids maxLagMs=0!
 		if plan.Bounds.LagCheckMode == model.SQLExecLagCheckRequired && req.MaxLagMs != nil && *req.MaxLagMs == 0 {

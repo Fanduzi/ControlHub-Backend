@@ -60,6 +60,7 @@ type Dependencies struct {
 	SchemaDiffService          schemaDiffAPI
 	DisclosureDiscoveryService disclosureDiscoveryAPI
 	DBDiagnosticsService       dbDiagnosticsAPI
+	DBMaintenanceService       dbMaintenanceAPI
 	DBExecCredentialService    dbExecCredentialAPI
 	DBDDLRunnerService         dbDDLRunnerAPI
 	SQLExecPlanService         sqlExecPlanAPI
@@ -626,6 +627,7 @@ func NewRouter(deps Dependencies) *chi.Mux {
 	registerPhase2Routes(router, deps, requireUser, emitter)
 	registerPhase3Routes(router, deps, requireUser, emitter)
 	registerDBDiagnosticsRoutes(router, deps, emitter)
+	registerDBMaintenanceRoutes(router, deps, emitter)
 	registerSQLExecRoutes(router, deps, requireUser, emitter)
 	registerDataExportRoutes(router, deps, emitter)
 	registerComplianceAndKMSSecurityRoutes(router, deps, emitter)

@@ -4,18 +4,18 @@
 
 ControlHub ships as a single static pure-Go binary (`CGO_ENABLED=0`) and non-root `FROM scratch` Docker image (`ghcr.io/fanduzi/controlhub`) that embeds the Vite + React 19 Console SPA (`go:embed`), built-in Go Console BFF, and Goose SQL migrations — **zero Node.js runtime in production**.
 
-## Key Capabilities (`v1.23.0`)
+## Key Capabilities (`v1.24.0`)
 
-| Area | What ships in `v1.23.0` |
+| Area | What ships in `v1.24.0` |
 | --- | --- |
 | **Zero-Trust 6-Engine Query Workbench** | Governed read-only execution, Explain, schema autocomplete, selection statistics, column-level disclosure masking with provenance & time-boxed **Temporary Plaintext Reveal Grants** (`15m–4h`), multi-replica active-query monitoring & cross-replica Kill Query, governed asynchronous ZIP data export tickets, saved templates & team SQL snippets, and atomic history/audit across **MySQL, TiDB, PostgreSQL (14–17)**, **ClickHouse** (local & remote TLS, worksheet SQL, `IN`/`IS NULL`/aggregations, daily counts), **Redis** (TLS + ACL `GET`/`HGET`/`TYPE`/`TTL`/`SCAN`/`LRANGE`/bounded `HSCAN`+`SSCAN`/`ZRANGE`/redacted `SLOWLOG GET`), and **MongoDB** (TLS + index-gated `find` & bounded `aggregate`). |
 | **Data Dictionary, ER Diagram, Schema Diff & PII Discovery** | Global Data Dictionary search (`GET /schema-catalog/search`) with team business notes, tags, and personal favorite tables; live MySQL/TiDB & PostgreSQL database-wide ER diagrams with physical FK + inferred `*_id` edges and dialect-quoted JOIN snippets; cross-target **Schema Diff** with GitHub-style DDL snapshots & combined repair `ALTER` generation; and dictionary-enriched **PII Auto-Discovery** with one-click bulk `masked_no_copy` tightening. |
-| **Governed SQL Changes, Pull-Runner DDL & GitOps Rollouts** | Configurable per-environment **23-rule SQL Audit Engine** (`default`/`dev_relaxed`/`staging_standard`/`prod_strict`) + live two-tier read-only impact prechecks; managed SQL execution engine (bounded single-tx & batched throttled DML, MySQL `INSTANT`/`INPLACE`, PG `CONCURRENTLY`/two-phase constraints, TiDB native DDL) + pull-mode `controlhub-ddl-runner` (**`gh-ost`**, **`binlogviz flashback`**, and **`pg_repack`**); GitOps SQL PR intake (`github_actions`/`gitlab_ci`/`generic`) and progressive multi-stage **SQL Rollout Pipelines** with canary gates & production Step-Up TOTP. |
+| **Governed SQL Changes, Pull-Runner DDL, Archiving & GitOps Rollouts** | Configurable per-environment **23-rule SQL Audit Engine** (`default`/`dev_relaxed`/`staging_standard`/`prod_strict`) + live two-tier read-only impact prechecks + 3-second concurrent Change Pre-Flight + multi-stage approval workflows + scheduled maintenance auto-execution; **Cluster-Wide Maintenance Mutex** (`db_cluster_maintenance_locks` with fail-safe `unknown_held` retention), managed SQL execution engine (bounded single-tx & batched throttled DML, **AIMD Throttled Data Archiving** `throttled_archive`, MySQL `INSTANT`/`INPLACE`, **`gh-ost` Orphan Shadow Table Discovery & Cleanup** `ghost_orphan_cleanup`, PG `CONCURRENTLY`/two-phase constraints, TiDB native DDL) + pull-mode `controlhub-ddl-runner` (**`gh-ost`**, **`binlogviz flashback`**, and **`pg_repack`**); GitOps SQL PR intake (`github_actions`/`gitlab_ci`/`generic`) and progressive multi-stage **SQL Rollout Pipelines** with canary gates & production Step-Up TOTP. |
 | **Live DB Diagnostics, Alert Auto-Forensics & Write-Storm Attribution** | Isolated least-privilege live diagnostics across MySQL, TiDB, and PostgreSQL (sessions, locks, replication, optional BinlogServer & TiCDC feeds, controlled Step-Up kill remediation), **Alert Auto-Forensics Black Box** (`GET /incidents/{id}/forensics`, `POST /incidents/{id}/forensics/capture`) with deterministic 9-rule RCA & 90s storm cooldown, **Cross-Engine Table Workload & AST Write-Storm Attribution** (`GET /databases/{id}/workload` distinguishing write targets from read-only joined tables), **Top SQL Slow Query Digest** & index-change drafting, **PostgreSQL Maintenance Advisor** (table bloat, autovacuum, unused/missing indexes, **MultiXact wraparound**, per-table freeze age, and **`idle in transaction` depth**), and scheduled **Daily DB Health Digest** (`db_health_digest`). |
 | **Enterprise Auth, Governance & SRE Operations** | Local Argon2id + RFC 6238 TOTP MFA (8 recovery codes, enforceable admin/prod MFA policy, `controlhub reset-mfa`), OIDC/SSO (PKCE `S256` + JWKS + group-to-role & group-to-team sync), `admin`/`editor`/`viewer` + Teams Scoped RBAC, **10-table AES-256-GCM Credential Vault & External Envelope KMS** (`vault_transit`/`aws_kms`/`http_kms`), SOC2/ISO27001 Compliance Posture & signed Evidence Pack ZIP exports, SSRF-protected outbound webhooks & signed **IM Interactive Approval Cards** (Feishu, DingTalk, WeCom, Slack), built-in HA Scheduler, pure-Go TLS Cert Scanner & **Expiry Radar**, authenticated Internal Status Page, On-Call rotations, Escalations, Incidents, Change Freeze/Maintenance Windows, and Governed Runbooks. |
 | **CMDB, Auto-Discovery & Investigations** | Typed CI profiles (8 types), directed topology & blast-radius graph, bulk mutation preview/confirm, built-in read-only discovery collectors (`controlhub collect k8s`, `controlhub collect cloud` AWS/Aliyun/TencentCloud, `controlhub collect host`, `controlhub-catalog-sync`), deployment receipts, Prometheus latency/error-rate investigation runs, and admin Onboarding Hub readiness summary (`GET /admin/onboarding/summary`). |
-| **BYOA Local Agent Bridge & 41-Tool MCP** | Full-stack **41-tool `controlhub-mcp`** governed read-only/draft MCP server (including `get_incident_forensics`, `get_db_workload_attribution`, `get_db_health_profile`, `get_table_lifecycle_timeline`, and `run_change_preflight`) + loopback-only **`controlhub-agent-bridge` 2.1** connecting Console directly to local Codex, Pi Coding Agent, or ACP runtimes with one-click macOS/Linux/Windows installers and hot-reloadable MCP config — zero server-hosted LLMs and zero DB credentials exposed to models. |
-| **Production Delivery & Observability** | Single binary + `FROM scratch` image (`controlhub init`, `controlhub doctor`, `controlhub healthcheck`, `/health`, `/readyz`, authenticated zero-DB-scrape Prometheus `/metrics`), 5-minute **6-Engine Local Playground** ([deploy/demo](deploy/demo/)), turnkey Zero-K8s Production Compose stack ([deploy/compose](deploy/compose/)) with Caddy TLS and `--profile observability`, hardened Linux VM `systemd` ([deploy/systemd](deploy/systemd/)), OCI Helm chart (`oci://ghcr.io/fanduzi/charts/controlhub:1.23.0`, [charts/controlhub](charts/controlhub/)), ready-to-import Prometheus alerts + Grafana dashboard ([deploy/observability](deploy/observability/)), and SLSA Build Provenance + SPDX SBOM + keyless Cosign attestations. |
+| **BYOA Local Agent Bridge & 42-Tool MCP** | Full-stack **42-tool `controlhub-mcp`** governed read-only/draft MCP server (including `get_incident_forensics`, `get_db_workload_attribution`, `get_db_health_profile`, `get_table_lifecycle_timeline`, `run_change_preflight`, and `get_db_maintenance_status`) + loopback-only **`controlhub-agent-bridge` 2.1** connecting Console directly to local Codex, Pi Coding Agent, or ACP runtimes with one-click macOS/Linux/Windows installers and hot-reloadable MCP config — zero server-hosted LLMs and zero DB credentials exposed to models. |
+| **Production Delivery & Observability** | Single binary + `FROM scratch` image (`controlhub init`, `controlhub doctor`, `controlhub healthcheck`, `/health`, `/readyz`, authenticated zero-DB-scrape Prometheus `/metrics`), 5-minute **6-Engine Local Playground** ([deploy/demo](deploy/demo/)), turnkey Zero-K8s Production Compose stack ([deploy/compose](deploy/compose/)) with Caddy TLS and `--profile observability`, hardened Linux VM `systemd` ([deploy/systemd](deploy/systemd/)), OCI Helm chart (`oci://ghcr.io/fanduzi/charts/controlhub:1.24.0`, [charts/controlhub](charts/controlhub/)), ready-to-import Prometheus alerts + Grafana dashboard ([deploy/observability](deploy/observability/)), and SLSA Build Provenance + SPDX SBOM + keyless Cosign attestations. |
 
 > **Rolling out ControlHub across your company?** Follow the **[Day-1 Company Onboarding Playbook](docs/company-onboarding.md)** for production deployment, OIDC/KMS hardening, Kubernetes/Cloud/Host CMDB discovery, 6-engine DB onboarding, IM interactive approvals, and BYOA AI rollout.
 
@@ -43,7 +43,7 @@ Use the turnkey hardened Compose kit under [deploy/compose](deploy/compose/) (`m
 cd deploy/compose
 # Generate 0600 CSPRNG secrets & prometheus-metrics.token (never prints secrets)
 docker run --rm -u "$(id -u):$(id -g)" -v "$(pwd):/out" \
-  ghcr.io/fanduzi/controlhub:v1.23.0 \
+  ghcr.io/fanduzi/controlhub:v1.24.0 \
   init --mode compose --out /out --console-origin https://controlhub.example.com
 
 # Core stack (or add `--profile observability` for Prometheus + Alertmanager + Grafana;
@@ -67,7 +67,7 @@ See [deploy/compose/README.md](deploy/compose/README.md) for local `localhost` e
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.23.0 \
+  --version 1.24.0 \
   --namespace controlhub --create-namespace \
   --set existingSecret=controlhub-secrets \
   --set env.CONTROLHUB_BFF_CONSOLE_ORIGIN=https://controlhub.example.com
@@ -81,10 +81,10 @@ Download the release tarball for `linux`/`darwin` (`amd64`/`arm64`) from [GitHub
 
 ```bash
 # Verify SLSA provenance & SPDX SBOM attestation (binary archive, OCI Helm chart, or GHCR image)
-gh attestation verify controlhub_v1.23.0_linux_amd64.tar.gz --repo Fanduzi/ControlHub-Backend
-gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.23.0 --repo Fanduzi/ControlHub-Backend
-gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.23.0 --repo Fanduzi/ControlHub-Backend
-cosign verify ghcr.io/fanduzi/controlhub:v1.23.0 \
+gh attestation verify controlhub_v1.24.0_linux_amd64.tar.gz --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.24.0 --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.24.0 --repo Fanduzi/ControlHub-Backend
+cosign verify ghcr.io/fanduzi/controlhub:v1.24.0 \
   --certificate-identity-regexp='^https://github\.com/Fanduzi/ControlHub-Backend/\.github/workflows/release\.yml@' \
   --certificate-oidc-issuer='https://token.actions.githubusercontent.com'
 

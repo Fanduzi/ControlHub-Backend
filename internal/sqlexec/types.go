@@ -61,10 +61,11 @@ type TargetPin struct {
 
 // ColumnMeta describes one base-table column observed read-only at compile time.
 type ColumnMeta struct {
-	Name      string
-	DataType  string
-	Generated bool
-	Nullable  bool
+	Name       string
+	DataType   string
+	Generated  bool
+	Nullable   bool
+	HasDefault bool
 }
 
 // UniqueKeyMeta describes one PRIMARY or non-prefix UNIQUE index whose columns
@@ -89,8 +90,10 @@ type TableSafetyMetadata struct {
 	StorageEngine           string // e.g. "InnoDB" on MySQL/TiDB, "permanent" on PostgreSQL
 	PrimaryKeyColumns       []string
 	PrimaryKeyDataType      string // normalized: "int64" or "uint64"
+	PrimaryKeySQLType       string // raw SQL type name, e.g. "bigint", "int", "int8"
 	NonNullUniqueKeys       []UniqueKeyMeta
 	Columns                 map[string]ColumnMeta
+	ColumnOrder             []string
 	TriggerCount            int
 	CascadeChildFKCount     int
 	InboundFKCount          int
@@ -279,11 +282,12 @@ type StepStatusUpdate struct {
 
 // BatchedExecCallbacks decouples internal/sqlexec from control-plane persistence.
 type BatchedExecCallbacks struct {
-	PollControl      func(ctx context.Context) (BatchedControlSnapshot, error)
-	ReportProgress   func(ctx context.Context, upd BatchedProgressUpdate) error
-	UpdateStep       func(ctx context.Context, upd StepStatusUpdate) error
-	BeforeBatch      func(ctx context.Context, batchNo uint32) error
-	LagProbeOverride func(ctx context.Context) (ReplicaLagProbe, error)
+	PollControl          func(ctx context.Context) (BatchedControlSnapshot, error)
+	ReportProgress       func(ctx context.Context, upd BatchedProgressUpdate) error
+	UpdateStep           func(ctx context.Context, upd StepStatusUpdate) error
+	BeforeBatch          func(ctx context.Context, batchNo uint32) error
+	LagProbeOverride     func(ctx context.Context) (ReplicaLagProbe, error)
+	ThreadsProbeOverride func(ctx context.Context) (int64, bool, error)
 }
 
 // TiDBDDLResumeState restores correlation and paused external job identity when

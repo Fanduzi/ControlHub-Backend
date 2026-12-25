@@ -254,9 +254,26 @@ func (r *SQLExecRepository) AdmitExecutionWithAudit(
 		return model.ChangeSQLExecution{}, service.ErrSQLExecPlanMismatch
 	}
 
+	// Resolve full connected cluster component and acquire canonical InnoDB
+	// locks in deterministic ascending resource ID order BEFORE FOR SHARE reads
+	// on resources (prevents S->X upgrade deadlocks and serializes concurrent
+	// admissions across primary, sibling replicas, and all DBs on the cluster).
+	clusterScope, err := ResolveClusterMaintenanceScopeTx(ctx, tx, plan.TargetResourceID)
+	if err != nil {
+		return model.ChangeSQLExecution{}, fmt.Errorf("resolve cluster maintenance scope: %w", err)
+	}
+	if err := lockResourcesAscendingForUpdateTx(ctx, tx, clusterScope.AllNodeIDs); err != nil {
+		return model.ChangeSQLExecution{}, err
+	}
+
 	// Verify live scoped target CI and pinned execution credential under AccessScope + FOR SHARE.
 	liveRes, _, err := verifyScopedLiveTargetAndCredTx(ctx, tx, plan, plan.ExecCredentialPolicyVersion, true)
 	if err != nil {
+		return model.ChangeSQLExecution{}, err
+	}
+
+	// Enforce cluster-wide maintenance mutex under locked component resources.
+	if err := checkClusterMaintenanceLockConflictTx(ctx, tx, clusterScope, 0, cur.ID); err != nil {
 		return model.ChangeSQLExecution{}, err
 	}
 
@@ -384,6 +401,9 @@ func (r *SQLExecRepository) AdmitExecutionWithAudit(
 	execID := uint64(execID64)
 	execKey := fmt.Sprintf("SQLEXEC-%06d", execID)
 	if _, err := tx.ExecContext(ctx, `update change_sql_executions set execution_key = ? where id = ?`, execKey, execID); err != nil {
+		return model.ChangeSQLExecution{}, err
+	}
+	if err := insertClusterMaintenanceLockTx(ctx, tx, clusterScope, execID, cur.ID, plan.TargetResourceID, plan.ExecutionMode, dbNowStr); err != nil {
 		return model.ChangeSQLExecution{}, err
 	}
 
@@ -604,6 +624,9 @@ func (r *SQLExecRepository) ReconcileUnknownExecutionWithAudit(
 		where id = ?
 	`, finalOutcome, progress, rowsAffected, actor.ID, dbNowStr, note, dbNowStr, dbNowStr, curExec.ID); err != nil {
 		return model.ChangeSQLExecution{}, fmt.Errorf("reconcile change_sql_executions: %w", err)
+	}
+	if err := releaseClusterMaintenanceLockTx(ctx, tx, curExec.ID); err != nil {
+		return model.ChangeSQLExecution{}, err
 	}
 	switch finalOutcome {
 	case model.SQLExecStatusFailed:

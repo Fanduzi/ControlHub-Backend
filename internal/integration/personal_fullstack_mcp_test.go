@@ -169,6 +169,7 @@ func TestPersonalFullStackMCP(t *testing.T) {
 		model.MachineScopeGovernedSelect,
 		model.MachineScopeInvestigationsRead,
 		model.MachineScopeInvestigationsDraft,
+		model.MachineScopeOpsRead,
 	}
 	aliceFull := issuePersonal(aliceLogin, "M13 full-stack", fullScopes)
 	aliceQueryOnly := issuePersonal(aliceLogin, "M13 query-only", []model.MachineScope{model.MachineScopeGovernedSelect})
@@ -178,7 +179,7 @@ func TestPersonalFullStackMCP(t *testing.T) {
 	bobClient := connectFullStackMCP(t, bin, server.URL, bobFull.Secret)
 	queryOnlyClient := connectFullStackMCP(t, bin, server.URL, aliceQueryOnly.Secret)
 
-	// Verify exact 36-tool surface on controlhub-mcp (28 prior + 8 v1.10.0 Wave 3 governed tools).
+	// Verify exact 42-tool surface on controlhub-mcp (including v1.24.0 get_db_maintenance_status).
 	listed, err := aliceClient.ListTools(t.Context(), nil)
 	if err != nil {
 		t.Fatalf("list tools: %v", err)
@@ -198,6 +199,7 @@ func TestPersonalFullStackMCP(t *testing.T) {
 		"get_blast_radius",
 		"get_change",
 		"get_db_health_profile",
+		"get_db_maintenance_status",
 		"get_db_workload_attribution",
 		"get_deployment_investigation",
 		"get_incident",
@@ -407,4 +409,11 @@ func TestPersonalFullStackMCP(t *testing.T) {
 		"targetId":  mysqlTarget,
 		"statement": "SELECT id FROM qe_sandbox_fixtures WHERE id = 1",
 	}, "")
+
+	// 8. get_db_maintenance_status (v1.24.0 Tool #42, ops:read)
+	rawMaintStatus := personalMCPCall(t, aliceClient, "get_db_maintenance_status", map[string]any{"resourceId": mysqlTarget}, "")
+	if !strings.Contains(rawMaintStatus, `"locked":false`) || !strings.Contains(rawMaintStatus, fmt.Sprintf(`/databases/%d/diagnostics?tab=maintenance`, mysqlTarget)) {
+		t.Fatalf("get_db_maintenance_status unexpected result: %s", rawMaintStatus)
+	}
+	personalMCPCall(t, queryOnlyClient, "get_db_maintenance_status", map[string]any{"resourceId": mysqlTarget}, `machine_scope_denied: personal token requires scope "ops:read"`)
 }
