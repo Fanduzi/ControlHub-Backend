@@ -1130,14 +1130,14 @@ func TestV190Wave2_PostgreSQL16_LocalCASRollback_And_SafeDDL(t *testing.T) {
 	if _, err := blockerTx.Exec(ctx, `LOCK TABLE public.pg_orders IN ACCESS SHARE MODE`); err != nil {
 		t.Fatalf("acquire ACCESS SHARE lock: %v", err)
 	}
+	env.submitApproveAndAdmit(chLock.ID, planLock)
 	var blockerWG sync.WaitGroup
 	blockerWG.Add(1)
 	go func() {
 		defer blockerWG.Done()
-		time.Sleep(1600 * time.Millisecond)
+		time.Sleep(1800 * time.Millisecond)
 		_ = blockerTx.Commit(context.Background())
 	}()
-	env.submitApproveAndAdmit(chLock.ID, planLock)
 	exLock := env.waitStatus(chLock.ID, model.SQLExecStatusSucceeded, 25*time.Second)
 	blockerWG.Wait()
 	if len(exLock.Steps) != 1 {

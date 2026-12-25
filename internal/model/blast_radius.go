@@ -63,6 +63,9 @@ type BlastRadiusImpactedService struct {
 	EnvironmentTier string                `json:"environmentTier,omitempty"`
 	Hop             int                   `json:"hop"`
 	ImpactKind      BlastRadiusImpactKind `json:"impactKind"`
+	// OwningTeamID is internal-only server provenance linking a visible service
+	// to its verified owning team when one exists (never serialized on wire).
+	OwningTeamID *uint64 `json:"-"`
 }
 
 // BlastRadiusImpactedTeam summarizes one team owning visible impacted CIs.

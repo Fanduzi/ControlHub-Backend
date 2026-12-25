@@ -342,10 +342,11 @@ func (s *DataExportService) GetByID(ctx context.Context, actor AuthenticatedUser
 	return enrichDataExportTicket(actor, ticket, s.clock.Now().UTC(), true), nil
 }
 
-// Approve approves a pending export ticket (admin only, non-self, anti-TOCTOU
-// expectedSpecSha256, and Step-Up TOTP on production targets).
+// Approve approves a pending export ticket (or advances the current approval
+// workflow stage when a multi-stage policy applies), enforcing SoD,
+// anti-TOCTOU expectedSpecSha256, and Step-Up TOTP on production targets.
 func (s *DataExportService) Approve(ctx context.Context, actor AuthenticatedUser, id uint64, req model.DataExportApproveRequest) (model.DataExportTicket, error) {
-	if actor.ID == 0 || actor.Role != "admin" {
+	if actor.ID == 0 || actor.Role == "viewer" {
 		return model.DataExportTicket{}, ErrQueryCredentialForbidden
 	}
 	if id == 0 {
@@ -355,6 +356,18 @@ func (s *DataExportService) Approve(ctx context.Context, actor AuthenticatedUser
 	if !model.IsValidLowerHex64(expectedSpec) {
 		return model.DataExportTicket{}, fmt.Errorf("%w: expectedSpecSha256 must be a 64-character lowercase hex SHA-256 digest", ErrValidationFailed)
 	}
+	if req.ExpectedStageOrder != nil {
+		if *req.ExpectedStageOrder < 1 || *req.ExpectedStageOrder > model.MaxApprovalWorkflowStages {
+			return model.DataExportTicket{}, fmt.Errorf("%w: expectedStageOrder must be between 1 and %d", ErrValidationFailed, model.MaxApprovalWorkflowStages)
+		}
+		ctx = WithExpectedApprovalStageOrder(ctx, *req.ExpectedStageOrder)
+	}
+	if req.ExpectedWorkflowRound != nil {
+		if *req.ExpectedWorkflowRound < 1 {
+			return model.DataExportTicket{}, fmt.Errorf("%w: expectedWorkflowRound must be at least 1", ErrValidationFailed)
+		}
+		ctx = WithExpectedApprovalWorkflowRound(ctx, *req.ExpectedWorkflowRound)
+	}
 	note, err := validateOptionalDecisionNote(req.Note)
 	if err != nil {
 		return model.DataExportTicket{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
@@ -362,22 +375,67 @@ func (s *DataExportService) Approve(ctx context.Context, actor AuthenticatedUser
 
 	// Non-locking scoped preflight BEFORE consuming single-use Step-Up TOTP so
 	// stale/invalid/self-approval requests never burn a 30s TOTP step.
+	ctx = WithAuthenticatedActor(ctx, actor)
 	ticket, err := s.repo.GetByID(ctx, id)
 	if err != nil {
+		if errors.Is(err, ErrDataExportNotFound) && actor.Role != "admin" {
+			return model.DataExportTicket{}, ErrQueryCredentialForbidden
+		}
 		return model.DataExportTicket{}, err
 	}
-	tier := ticket.TargetTier
-	if err := RequireMFAForProductionTier(ctx, &tier); err != nil {
-		return model.DataExportTicket{}, err
-	}
-	if ticket.RequesterUserID == actor.ID {
-		return model.DataExportTicket{}, ErrDataExportSelfApprovalForbidden
-	}
-	if ticket.Status != model.DataExportStatusPendingApproval {
-		return model.DataExportTicket{}, fmt.Errorf("%w: ticket is in %s status", ErrDataExportConflict, ticket.Status)
-	}
-	if ticket.SpecSHA256 != expectedSpec {
-		return model.DataExportTicket{}, fmt.Errorf("%w: expectedSpecSha256 does not match ticket specification", ErrDataExportConflict)
+	hasActiveWF := ticket.ApprovalWorkflow != nil && ticket.ApprovalWorkflow.CurrentStageOrder != nil
+	if !hasActiveWF {
+		// Preserve legacy no-policy error ordering: admin role check precedes
+		// self-approval and conflict checks.
+		if actor.Role != "admin" {
+			return model.DataExportTicket{}, ErrQueryCredentialForbidden
+		}
+		tier := ticket.TargetTier
+		if err := RequireMFAForProductionTier(ctx, &tier); err != nil {
+			return model.DataExportTicket{}, err
+		}
+		if ticket.RequesterUserID == actor.ID {
+			return model.DataExportTicket{}, ErrDataExportSelfApprovalForbidden
+		}
+		if ticket.Status != model.DataExportStatusPendingApproval {
+			return model.DataExportTicket{}, fmt.Errorf("%w: ticket is in %s status", ErrDataExportConflict, ticket.Status)
+		}
+		if ticket.SpecSHA256 != expectedSpec {
+			return model.DataExportTicket{}, fmt.Errorf("%w: expectedSpecSha256 does not match ticket specification", ErrDataExportConflict)
+		}
+		if req.ExpectedStageOrder != nil || req.ExpectedWorkflowRound != nil {
+			return model.DataExportTicket{}, ErrDataExportConflict
+		}
+	} else {
+		tier := ticket.TargetTier
+		if err := RequireMFAForProductionTier(ctx, &tier); err != nil {
+			return model.DataExportTicket{}, err
+		}
+		if ticket.RequesterUserID == actor.ID {
+			return model.DataExportTicket{}, ErrDataExportSelfApprovalForbidden
+		}
+		if ticket.Status != model.DataExportStatusPendingApproval {
+			return model.DataExportTicket{}, fmt.Errorf("%w: ticket is in %s status", ErrDataExportConflict, ticket.Status)
+		}
+		if ticket.SpecSHA256 != expectedSpec {
+			return model.DataExportTicket{}, fmt.Errorf("%w: expectedSpecSha256 does not match ticket specification", ErrDataExportConflict)
+		}
+		if req.ExpectedStageOrder != nil && *ticket.ApprovalWorkflow.CurrentStageOrder != *req.ExpectedStageOrder {
+			return model.DataExportTicket{}, ErrDataExportConflict
+		}
+		if req.ExpectedWorkflowRound != nil && ticket.ApprovalWorkflow.WorkflowRound != uint32(*req.ExpectedWorkflowRound) {
+			return model.DataExportTicket{}, ErrDataExportConflict
+		}
+		if !ticket.ApprovalWorkflow.CanApproveCurrentStage {
+			switch ticket.ApprovalWorkflow.CannotApproveReason {
+			case "self_approval_forbidden", "already_approved_prior_stage":
+				return model.DataExportTicket{}, ErrDataExportSelfApprovalForbidden
+			case "mfa_required":
+				return model.DataExportTicket{}, ErrMFAEnrollmentRequired
+			default:
+				return model.DataExportTicket{}, ErrQueryCredentialForbidden
+			}
+		}
 	}
 
 	isProd := isProductionOrUnknownTier(nil, ticket.TargetTier)
@@ -398,35 +456,89 @@ func (s *DataExportService) Approve(ctx context.Context, actor AuthenticatedUser
 	if err != nil {
 		return model.DataExportTicket{}, err
 	}
-	s.recordOutcome(updated.Engine, "approved")
+	if updated.Status == model.DataExportStatusApproved {
+		s.recordOutcome(updated.Engine, "approved")
+	}
 	return enrichDataExportTicket(actor, updated, now, true), nil
 }
 
-// Reject rejects a pending export ticket (admin only, non-self).
+// Reject rejects a pending export ticket (eligible stage approver or admin, non-self).
 func (s *DataExportService) Reject(ctx context.Context, actor AuthenticatedUser, id uint64, req model.DataExportDecisionRequest) (model.DataExportTicket, error) {
-	if actor.ID == 0 || actor.Role != "admin" {
+	if actor.ID == 0 || actor.Role == "viewer" {
 		return model.DataExportTicket{}, ErrQueryCredentialForbidden
 	}
 	if id == 0 {
 		return model.DataExportTicket{}, fmt.Errorf("%w: export id must be positive", ErrValidationFailed)
 	}
+	if req.ExpectedStageOrder != nil {
+		if *req.ExpectedStageOrder < 1 || *req.ExpectedStageOrder > model.MaxApprovalWorkflowStages {
+			return model.DataExportTicket{}, fmt.Errorf("%w: expectedStageOrder must be between 1 and %d", ErrValidationFailed, model.MaxApprovalWorkflowStages)
+		}
+		ctx = WithExpectedApprovalStageOrder(ctx, *req.ExpectedStageOrder)
+	}
+	if req.ExpectedWorkflowRound != nil {
+		if *req.ExpectedWorkflowRound < 1 {
+			return model.DataExportTicket{}, fmt.Errorf("%w: expectedWorkflowRound must be at least 1", ErrValidationFailed)
+		}
+		ctx = WithExpectedApprovalWorkflowRound(ctx, *req.ExpectedWorkflowRound)
+	}
 	note, err := validateOptionalDecisionNote(req.Note)
 	if err != nil {
 		return model.DataExportTicket{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
 	}
+	ctx = WithAuthenticatedActor(ctx, actor)
 	ticket, err := s.repo.GetByID(ctx, id)
 	if err != nil {
+		if errors.Is(err, ErrDataExportNotFound) && actor.Role != "admin" {
+			return model.DataExportTicket{}, ErrQueryCredentialForbidden
+		}
 		return model.DataExportTicket{}, err
 	}
-	tier := ticket.TargetTier
-	if err := RequireMFAForProductionTier(ctx, &tier); err != nil {
-		return model.DataExportTicket{}, err
-	}
-	if ticket.RequesterUserID == actor.ID {
-		return model.DataExportTicket{}, ErrDataExportSelfApprovalForbidden
-	}
-	if ticket.Status != model.DataExportStatusPendingApproval {
-		return model.DataExportTicket{}, fmt.Errorf("%w: ticket is in %s status", ErrDataExportConflict, ticket.Status)
+	hasActiveWF := ticket.ApprovalWorkflow != nil && ticket.ApprovalWorkflow.CurrentStageOrder != nil
+	if !hasActiveWF {
+		if actor.Role != "admin" {
+			return model.DataExportTicket{}, ErrQueryCredentialForbidden
+		}
+		tier := ticket.TargetTier
+		if err := RequireMFAForProductionTier(ctx, &tier); err != nil {
+			return model.DataExportTicket{}, err
+		}
+		if ticket.RequesterUserID == actor.ID {
+			return model.DataExportTicket{}, ErrDataExportSelfApprovalForbidden
+		}
+		if ticket.Status != model.DataExportStatusPendingApproval {
+			return model.DataExportTicket{}, fmt.Errorf("%w: ticket is in %s status", ErrDataExportConflict, ticket.Status)
+		}
+		if req.ExpectedStageOrder != nil || req.ExpectedWorkflowRound != nil {
+			return model.DataExportTicket{}, ErrDataExportConflict
+		}
+	} else {
+		tier := ticket.TargetTier
+		if err := RequireMFAForProductionTier(ctx, &tier); err != nil {
+			return model.DataExportTicket{}, err
+		}
+		if ticket.RequesterUserID == actor.ID {
+			return model.DataExportTicket{}, ErrDataExportSelfApprovalForbidden
+		}
+		if ticket.Status != model.DataExportStatusPendingApproval {
+			return model.DataExportTicket{}, fmt.Errorf("%w: ticket is in %s status", ErrDataExportConflict, ticket.Status)
+		}
+		if req.ExpectedStageOrder != nil && *ticket.ApprovalWorkflow.CurrentStageOrder != *req.ExpectedStageOrder {
+			return model.DataExportTicket{}, ErrDataExportConflict
+		}
+		if req.ExpectedWorkflowRound != nil && ticket.ApprovalWorkflow.WorkflowRound != uint32(*req.ExpectedWorkflowRound) {
+			return model.DataExportTicket{}, ErrDataExportConflict
+		}
+		if !ticket.ApprovalWorkflow.CanApproveCurrentStage {
+			switch ticket.ApprovalWorkflow.CannotApproveReason {
+			case "self_approval_forbidden", "already_approved_prior_stage":
+				return model.DataExportTicket{}, ErrDataExportSelfApprovalForbidden
+			case "mfa_required":
+				return model.DataExportTicket{}, ErrMFAEnrollmentRequired
+			default:
+				return model.DataExportTicket{}, ErrQueryCredentialForbidden
+			}
+		}
 	}
 	now := s.clock.Now().UTC()
 	updated, err := s.repo.RejectWithAudit(ctx, actor, id, note, now)
@@ -580,9 +692,13 @@ func enrichDataExportTicket(actor AuthenticatedUser, t model.DataExportTicket, n
 		t.MaskedColumns = []string{}
 	}
 	t.RequiresStepUpTOTP = isProductionOrUnknownTier(nil, t.TargetTier)
-	t.CanApprove = actor.Role == "admin" &&
-		t.Status == model.DataExportStatusPendingApproval &&
-		t.RequesterUserID != actor.ID
+	if t.ApprovalWorkflow != nil {
+		t.CanApprove = t.ApprovalWorkflow.CanApproveCurrentStage
+	} else {
+		t.CanApprove = actor.Role == "admin" &&
+			t.Status == model.DataExportStatusPendingApproval &&
+			t.RequesterUserID != actor.ID
+	}
 	t.CanCancel = actor.Role != "viewer" &&
 		(t.Status == model.DataExportStatusPendingApproval || t.Status == model.DataExportStatusApproved) &&
 		(actor.Role == "admin" || t.RequesterUserID == actor.ID)
@@ -741,6 +857,9 @@ func (w *DataExportWorker) loop(ctx context.Context) {
 			for ctx.Err() == nil {
 				claimed, err := w.RunOnce(ctx)
 				if err != nil {
+					if isClosedLeaseDBError(err) {
+						return
+					}
 					if ctx.Err() == nil {
 						w.logger.Warn("data export worker tick failed", "worker_id", w.workerID, "err", err)
 					}
@@ -765,8 +884,13 @@ func (w *DataExportWorker) sweepLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-sweepTicker.C:
-			if _, err := w.SweepOnce(ctx); err != nil && ctx.Err() == nil {
-				w.logger.Warn("data export sweep failed", "worker_id", w.workerID, "err", err)
+			if _, err := w.SweepOnce(ctx); err != nil {
+				if isClosedLeaseDBError(err) {
+					return
+				}
+				if ctx.Err() == nil {
+					w.logger.Warn("data export sweep failed", "worker_id", w.workerID, "err", err)
+				}
 			}
 		}
 	}

@@ -57,6 +57,7 @@ type ParsedIMCallback struct {
 	EntityType      string
 	EntityID        uint64
 	ExpectedVersion uint64
+	StepOrder       int
 	Action          string
 	Reason          string
 	NonceSeed       string
@@ -67,6 +68,7 @@ type imActionPayload struct {
 	EntityID      uint64 `json:"entityId"`
 	EntityVersion uint64 `json:"entityVersion,omitempty"`
 	Version       uint64 `json:"version,omitempty"`
+	StepOrder     int    `json:"stepOrder,omitempty"`
 	Action        string `json:"action"`
 	Reason        string `json:"reason,omitempty"`
 }
@@ -207,6 +209,9 @@ func verifyAndParseSlackCallback(signingSecret, expectedTenantID string, headers
 	nonceParts := []string{"slack", tsStr, strings.TrimSpace(env.TriggerID), strings.TrimSpace(env.Actions[0].ActionTS), strings.TrimSpace(env.Container.MessageTS), strings.TrimSpace(env.User.ID), act.EntityType, strconv.FormatUint(act.EntityID, 10), act.Action}
 	if expectedVer > 0 {
 		nonceParts = append(nonceParts, "v"+strconv.FormatUint(expectedVer, 10))
+	}
+	if act.StepOrder > 0 {
+		nonceParts = append(nonceParts, "s"+strconv.Itoa(act.StepOrder))
 	}
 	if strings.TrimSpace(env.TriggerID) == "" && strings.TrimSpace(env.Actions[0].ActionTS) == "" {
 		sum := sha256.Sum256(rawBody)
@@ -646,6 +651,26 @@ func parseIMActionValue(raw string) (imActionPayload, error) {
 				EntityVersion: ver,
 				Action:        parts[4],
 			}, nil
+		case 6:
+			id, err := strconv.ParseUint(parts[2], 10, 64)
+			if err != nil || id == 0 {
+				return imActionPayload{}, fmt.Errorf("%w: invalid entityId in callback action key", ErrValidationFailed)
+			}
+			ver, err := strconv.ParseUint(parts[3], 10, 64)
+			if err != nil || ver == 0 {
+				return imActionPayload{}, fmt.Errorf("%w: invalid entityVersion in callback action key", ErrValidationFailed)
+			}
+			stepOrd, err := strconv.Atoi(parts[4])
+			if err != nil || stepOrd < 1 || stepOrd > model.MaxApprovalWorkflowStages {
+				return imActionPayload{}, fmt.Errorf("%w: invalid stepOrder in callback action key", ErrValidationFailed)
+			}
+			return imActionPayload{
+				EntityType:    parts[1],
+				EntityID:      id,
+				EntityVersion: ver,
+				StepOrder:     stepOrd,
+				Action:        parts[5],
+			}, nil
 		default:
 			return imActionPayload{}, fmt.Errorf("%w: malformed callback action key", ErrValidationFailed)
 		}
@@ -689,12 +714,16 @@ func finalizeParsedIMCallback(tenantID, extUser string, act imActionPayload, non
 	if expectedVersion == 0 {
 		expectedVersion = act.Version
 	}
+	if act.StepOrder < 0 || act.StepOrder > model.MaxApprovalWorkflowStages {
+		return ParsedIMCallback{}, fmt.Errorf("%w: stepOrder must be between 1 and %d", ErrValidationFailed, model.MaxApprovalWorkflowStages)
+	}
 	return ParsedIMCallback{
 		TenantID:        tenantID,
 		ExternalUserID:  extUser,
 		EntityType:      entityType,
 		EntityID:        act.EntityID,
 		ExpectedVersion: expectedVersion,
+		StepOrder:       act.StepOrder,
 		Action:          action,
 		Reason:          reason,
 		NonceSeed:       nonceSeed,

@@ -45,9 +45,13 @@ var (
 	approveQueryAccessAllowedFields = map[string][]string{
 		"approvedDurationMinutes": nil,
 		"decisionNote":            nil,
+		"expectedStageOrder":      nil,
+		"expectedWorkflowRound":   nil,
 	}
 	rejectQueryAccessAllowedFields = map[string][]string{
-		"decisionNote": nil,
+		"decisionNote":          nil,
+		"expectedStageOrder":    nil,
+		"expectedWorkflowRound": nil,
 	}
 	revokeQueryAccessAllowedFields = map[string][]string{
 		"decisionNote": nil,
@@ -234,6 +238,8 @@ func handleApproveQueryAccessRequest(svc queryAccessRequestAPI) http.HandlerFunc
 		if err := decodeStrictQueryAccessBody(r, true, approveQueryAccessAllowedFields, &req,
 			nullScalarField{"approvedDurationMinutes", "integer"},
 			nullScalarField{"decisionNote", "string"},
+			nullScalarField{"expectedStageOrder", "integer"},
+			nullScalarField{"expectedWorkflowRound", "integer"},
 		); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
@@ -263,6 +269,8 @@ func handleRejectQueryAccessRequest(svc queryAccessRequestAPI) http.HandlerFunc 
 		var req model.QueryAccessRequestRejectInput
 		if err := decodeStrictQueryAccessBody(r, false, rejectQueryAccessAllowedFields, &req,
 			nullScalarField{"decisionNote", "string"},
+			nullScalarField{"expectedStageOrder", "integer"},
+			nullScalarField{"expectedWorkflowRound", "integer"},
 		); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
@@ -397,6 +405,8 @@ func writeQueryAccessRequestError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
 	case errors.Is(err, service.ErrQueryAccessRequestConflict):
 		writeJSONError(w, http.StatusConflict, "resource_conflict", err.Error())
+	case errors.Is(err, service.ErrChangeSpecChanged):
+		writeJSONError(w, http.StatusConflict, "change_spec_changed", err.Error())
 	default:
 		writeJSONError(w, http.StatusInternalServerError, "internal_error", "unexpected server failure")
 	}

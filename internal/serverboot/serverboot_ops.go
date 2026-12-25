@@ -25,6 +25,8 @@ type opsSubsystems struct {
 	probeConfigSvc       *service.ProbeConfigService
 	govWindowSvc         *service.GovernanceWindowService
 	changeReqSvc         *service.ChangeRequestService
+	changePreflightSvc   *service.ChangePreflightService
+	approvalWorkflowSvc  *service.ApprovalWorkflowService
 	runbookTargetSvc     *service.RunbookTargetService
 	runbookSvc           *service.RunbookService
 	runbookExecSvc       *service.RunbookExecutionService
@@ -110,6 +112,8 @@ func buildOpsSubsystems(
 	govWindowSvc := service.NewGovernanceWindowService(govWindowRepo, RealClock{})
 	changeReqRepo := mysql.NewChangeRequestRepository(db)
 	changeReqSvc := service.NewChangeRequestService(changeReqRepo, RealClock{})
+	changePreflightSvc := service.NewChangePreflightService(mysql.NewChangePreflightRepository(db), blastRadiusSvc, RealClock{})
+	approvalWorkflowSvc := service.NewApprovalWorkflowService(mysql.NewApprovalWorkflowRepository(db), RealClock{})
 	runbookTargetRepo := mysql.NewRunbookTargetRepository(db)
 	runbookTargetSvc := service.NewRunbookTargetService(runbookTargetRepo, credKeyring, cfg.WebhookAllowPrivateURLs, RealClock{})
 	runbookRepo := mysql.NewRunbookRepository(db)
@@ -175,6 +179,8 @@ func buildOpsSubsystems(
 		probeConfigSvc:       probeConfigSvc,
 		govWindowSvc:         govWindowSvc,
 		changeReqSvc:         changeReqSvc,
+		changePreflightSvc:   changePreflightSvc,
+		approvalWorkflowSvc:  approvalWorkflowSvc,
 		runbookTargetSvc:     runbookTargetSvc,
 		runbookSvc:           runbookSvc,
 		runbookExecSvc:       runbookExecSvc,

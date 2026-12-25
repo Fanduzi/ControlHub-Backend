@@ -189,8 +189,13 @@ func (w *SQLExecWorker) loop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-sweepTicker.C:
-			if swept, err := w.SweepOnce(ctx); err != nil && ctx.Err() == nil {
-				w.logger.Warn("sql execution expired lease sweep failed", "worker_id", w.workerID, "err", err)
+			if swept, err := w.SweepOnce(ctx); err != nil {
+				if isClosedLeaseDBError(err) {
+					return
+				}
+				if ctx.Err() == nil {
+					w.logger.Warn("sql execution expired lease sweep failed", "worker_id", w.workerID, "err", err)
+				}
 			} else if swept > 0 {
 				w.logger.Warn("swept expired sql execution leases to unknown", "worker_id", w.workerID, "count", swept)
 			}
@@ -199,6 +204,9 @@ func (w *SQLExecWorker) loop(ctx context.Context) {
 			for ctx.Err() == nil {
 				claimed, err := w.RunOnce(ctx)
 				if err != nil {
+					if isClosedLeaseDBError(err) {
+						return
+					}
 					if ctx.Err() == nil {
 						w.logger.Warn("sql execution worker cycle failed", "worker_id", w.workerID, "err", err)
 					}

@@ -24,6 +24,11 @@ const (
 	// statements; admin 2xx for shared templates and own personal statements,
 	// 404 for others' personal statements. Not a uniform admin-only gate.
 	ConditionalSavedStatementMutation Class = "conditional-saved-statement-mutation"
+	// ConditionalApprovalDecision: anonymous 401; viewer 403; non-eligible
+	// editor (or no matching workflow policy) 403; assigned non-self stage
+	// approver editor under an active matching workflow policy 2xx; admin 2xx
+	// (fallback or assigned admin stage).
+	ConditionalApprovalDecision Class = "conditional-approval-decision"
 )
 
 // Operation describes one protected operation.
@@ -40,7 +45,7 @@ type Operation struct {
 // saved-statement mutations. The result is a fresh slice.
 func (c Class) RequiredOpenAPIResponses() []string {
 	switch c {
-	case RouterAdmin, HandlerAdmin, FreshTargetApproval:
+	case RouterAdmin, HandlerAdmin, FreshTargetApproval, ConditionalApprovalDecision:
 		return []string{"401", "403"}
 	case ConditionalSavedStatementMutation:
 		return []string{"401", "403", "404"}
@@ -223,6 +228,15 @@ func All() []Operation {
 		{FreshAnyRole, "POST", "/changes/{id}/start", "/changes/1/start"},
 		{FreshAnyRole, "POST", "/changes/{id}/complete", "/changes/1/complete"},
 		{FreshAnyRole, "POST", "/changes/{id}/cancel", "/changes/1/cancel"},
+		// Phase 3 (v1.23.0): 3-Second Change Pre-Flight & Configurable Multi-Stage Approval Workflows.
+		{AuthenticatedRead, "GET", "/changes/{id}/preflight", "/changes/1/preflight"},
+		{FreshAnyRole, "POST", "/changes/{id}/preflight", "/changes/1/preflight"},
+		{AuthenticatedRead, "GET", "/changes/{id}/preflight/history", "/changes/1/preflight/history"},
+		{FreshAnyRole, "GET", "/sql-rollouts/{id}/stages/{stageOrdinal}/preflight", "/sql-rollouts/1/stages/1/preflight"},
+		{RouterAdmin, "GET", "/admin/approval-workflows", "/admin/approval-workflows"},
+		{RouterAdmin, "POST", "/admin/approval-workflows", "/admin/approval-workflows"},
+		{RouterAdmin, "PUT", "/admin/approval-workflows/{id}", "/admin/approval-workflows/1"},
+		{RouterAdmin, "DELETE", "/admin/approval-workflows/{id}", "/admin/approval-workflows/1"},
 		{RouterAdmin, "GET", "/admin/runbook-targets", "/admin/runbook-targets"},
 		{RouterAdmin, "POST", "/admin/runbook-targets", "/admin/runbook-targets"},
 		{RouterAdmin, "POST", "/admin/runbook-targets/rewrap", "/admin/runbook-targets/rewrap"},
@@ -323,6 +337,8 @@ func All() []Operation {
 		{FreshAnyRole, "POST", "/changes/{id}/execution-plans", "/changes/1/execution-plans"},
 		{AuthenticatedRead, "GET", "/changes/{id}/execution", "/changes/1/execution"},
 		{FreshAnyRole, "POST", "/changes/{id}/execution", "/changes/1/execution"},
+		{FreshAnyRole, "POST", "/changes/{id}/execution/schedule", "/changes/1/execution/schedule"},
+		{FreshAnyRole, "POST", "/changes/{id}/execution/schedule/cancel", "/changes/1/execution/schedule/cancel"},
 		{FreshAnyRole, "POST", "/changes/{id}/execution/control", "/changes/1/execution/control"},
 		{FreshAnyRole, "POST", "/changes/{id}/execution/cut-over", "/changes/1/execution/cut-over"},
 		{FreshAnyRole, "POST", "/changes/{id}/execution/flashback-plan", "/changes/1/execution/flashback-plan"},
@@ -355,8 +371,8 @@ func All() []Operation {
 		{FreshAnyRole, "GET", "/query-access-requests", "/query-access-requests"},
 		{FreshAnyRole, "GET", "/query-access-requests/{id}", "/query-access-requests/1"},
 		{FreshAnyRole, "POST", "/query-access-requests/{id}/cancel", "/query-access-requests/1/cancel"},
-		{RouterAdmin, "POST", "/query-access-requests/{id}/approve", "/query-access-requests/1/approve"},
-		{RouterAdmin, "POST", "/query-access-requests/{id}/reject", "/query-access-requests/1/reject"},
+		{ConditionalApprovalDecision, "POST", "/query-access-requests/{id}/approve", "/query-access-requests/1/approve"},
+		{ConditionalApprovalDecision, "POST", "/query-access-requests/{id}/reject", "/query-access-requests/1/reject"},
 		{RouterAdmin, "POST", "/query-access-requests/{id}/revoke", "/query-access-requests/1/revoke"},
 		{FreshAnyRole, "POST", "/query-targets/{id}/execute", "/query-targets/22/execute"},
 		{FreshAnyRole, "POST", "/query-targets/{id}/explain", "/query-targets/22/explain"},
@@ -424,8 +440,8 @@ func All() []Operation {
 		{FreshAnyRole, "GET", "/data-exports", "/data-exports"},
 		{FreshAnyRole, "POST", "/data-exports", "/data-exports"},
 		{FreshAnyRole, "GET", "/data-exports/{id}", "/data-exports/1"},
-		{RouterAdmin, "POST", "/data-exports/{id}/approve", "/data-exports/1/approve"},
-		{RouterAdmin, "POST", "/data-exports/{id}/reject", "/data-exports/1/reject"},
+		{ConditionalApprovalDecision, "POST", "/data-exports/{id}/approve", "/data-exports/1/approve"},
+		{ConditionalApprovalDecision, "POST", "/data-exports/{id}/reject", "/data-exports/1/reject"},
 		{FreshAnyRole, "POST", "/data-exports/{id}/cancel", "/data-exports/1/cancel"},
 		{FreshAnyRole, "POST", "/data-exports/{id}/revoke", "/data-exports/1/revoke"},
 		{FreshAnyRole, "GET", "/data-exports/{id}/download", "/data-exports/1/download"},

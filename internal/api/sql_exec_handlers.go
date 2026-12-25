@@ -30,6 +30,8 @@ type sqlExecPlanAPI interface {
 type sqlExecAPI interface {
 	GetExecution(ctx context.Context, changeID uint64) (model.ChangeSQLExecution, error)
 	AdmitExecution(ctx context.Context, actor service.AuthenticatedUser, changeID uint64, req model.ChangeSQLExecutionAdmitRequest) (model.ChangeSQLExecution, error)
+	ScheduleExecution(ctx context.Context, actor service.AuthenticatedUser, changeID uint64, req model.ChangeSQLExecutionScheduleRequest) (model.ChangeRequest, error)
+	CancelScheduledExecution(ctx context.Context, actor service.AuthenticatedUser, changeID uint64, req model.ChangeSQLExecutionScheduleCancelRequest) (model.ChangeRequest, error)
 	ReconcileExecution(ctx context.Context, actor service.AuthenticatedUser, changeID uint64, req model.ChangeSQLExecutionReconcileRequest) (model.ChangeSQLExecution, error)
 	ControlExecution(ctx context.Context, actor service.AuthenticatedUser, changeID uint64, req model.ChangeSQLExecutionControlRequest) (model.ChangeSQLExecution, error)
 	RollbackExecution(ctx context.Context, actor service.AuthenticatedUser, changeID uint64, req model.ChangeSQLExecutionRollbackRequest) (model.ChangeSQLExecutionRollbackResponse, error)
@@ -284,6 +286,60 @@ func handleAdmitChangeSQLExecution(svc sqlExecAPI) http.HandlerFunc {
 	}
 }
 
+func handleScheduleChangeSQLExecution(svc sqlExecAPI) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		actor, ok := actorFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+			return
+		}
+		changeID, err := parseUint64IDParam(chi.URLParam(r, "id"), "change id")
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+			return
+		}
+		var req model.ChangeSQLExecutionScheduleRequest
+		if status, code, msg, ok := decodeGovernanceJSONBody(r, sqlExecMaxBodyBytes, false, &req); !ok {
+			writeJSONError(w, status, code, msg)
+			return
+		}
+		updated, err := svc.ScheduleExecution(r.Context(), actor, changeID, req)
+		if err != nil {
+			writeSQLExecError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, updated)
+	}
+}
+
+func handleCancelChangeSQLExecutionSchedule(svc sqlExecAPI) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		actor, ok := actorFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+			return
+		}
+		changeID, err := parseUint64IDParam(chi.URLParam(r, "id"), "change id")
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+			return
+		}
+		var req model.ChangeSQLExecutionScheduleCancelRequest
+		if status, code, msg, ok := decodeGovernanceJSONBody(r, sqlExecMaxBodyBytes, true, &req); !ok {
+			writeJSONError(w, status, code, msg)
+			return
+		}
+		updated, err := svc.CancelScheduledExecution(r.Context(), actor, changeID, req)
+		if err != nil {
+			writeSQLExecError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, updated)
+	}
+}
+
 func handleReconcileChangeSQLExecution(svc sqlExecAPI) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -461,6 +517,12 @@ func writeSQLExecError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusNotFound, "resource_not_found", err.Error())
 	case errors.Is(err, service.ErrChangeRequestNotFound):
 		writeJSONError(w, http.StatusNotFound, "change_not_found", err.Error())
+	case errors.Is(err, service.ErrGovernanceWindowNotFound):
+		writeJSONError(w, http.StatusNotFound, "governance_window_not_found", err.Error())
+	case errors.Is(err, service.ErrGovernanceWindowAlreadyCancelled):
+		writeJSONError(w, http.StatusConflict, "governance_window_already_cancelled", err.Error())
+	case errors.Is(err, service.ErrSQLRolloutRunNotFound):
+		writeJSONError(w, http.StatusNotFound, "sql_rollout_run_not_found", err.Error())
 	case errors.Is(err, service.ErrSQLPrecheckNotFound):
 		writeJSONError(w, http.StatusNotFound, "sql_precheck_not_found", err.Error())
 	case errors.Is(err, service.ErrSQLExecPlanNotFound):

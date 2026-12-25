@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# ControlHub v1.22.1 — 6-Engine Local Playground Bootstrap & Seeder
+# ControlHub v1.23.0 — 6-Engine Local Playground Bootstrap & Seeder
 #
 # WARNING: LOCAL PLAYGROUND / DEMO ONLY — NOT FOR PRODUCTION.
 # Generates ephemeral local TLS certificates and local demo secrets under
@@ -231,7 +231,7 @@ fi
 # 2. Boot all containers and wait for readiness
 # ------------------------------------------------------------------------------
 prepare_state
-log "Starting ControlHub v1.22.1 + all 6 database engines via Docker Compose..."
+log "Starting ControlHub v1.23.0 + all 6 database engines via Docker Compose..."
 compose up -d --wait
 
 wait_http() {
@@ -1051,6 +1051,7 @@ if [ -z "${EXISTING_CHANGE}" ]; then
   api_expect "200,201" POST "/changes/${CHANGE_ID}/execution-plans" "{\"precheckId\":${PRECHECK_ID},\"execCredentialId\":${MYSQL_EXEC_CRED_ID},\"databaseName\":\"shop_demo_staging\",\"executionMode\":\"mysql_instant\"}" "${DEV_TOKEN}"
   api_expect "200,201" POST "/changes/${CHANGE_ID}/submit" '{}' "${DEV_TOKEN}"
 fi
+DEMO_DDL_CHANGE_ID="${CHANGE_ID:-${EXISTING_CHANGE}}"
 
 # Pending governed Data Export ticket submitted by dev@company.local (demonstrates maskedColumns + SQL preview)
 api_expect "200" GET "/data-exports?status=pending_approval" "" "${DEV_TOKEN}"
@@ -2777,6 +2778,87 @@ if [ -z "${EXISTING_ONCALL}" ]; then
   api_expect "200,201" POST /oncall/schedules "{\"teamId\":${TEAM_ID},\"name\":\"Platform Primary On-Call\",\"timezone\":\"UTC\",\"rotationStartDate\":\"${ONCALL_START_DATE}\",\"handoffTime\":\"09:00\",\"shiftLengthDays\":7,\"active\":true,\"memberUserIds\":[${ADMIN_USER_ID},${DEV_USER_ID}]}"
 fi
 
+# v1.23.0 Demo Fixtures: Multi-Stage Approval Workflows, Upcoming Maintenance Window & Persisted Pre-Flight Report
+log "Seeding v1.23.0 Approval Workflow Policies, Upcoming Maintenance Window & Change Pre-Flight Snapshot..."
+api_expect "200,201,409" POST /admin/approval-workflows "$(python3 -c 'import json,sys; print(json.dumps({
+  "name": "Production & Staging DDL Two-Stage Review",
+  "description": "Stage 1 Platform Core Team Lead review followed by Stage 2 distinct DBA/Admin sign-off",
+  "ticketKind": "change_request",
+  "enabled": True,
+  "priority": 100,
+  "environmentTier": "staging",
+  "minRiskLevel": "medium",
+  "changeType": "database_ddl",
+  "autoApprove": False,
+  "stages": [
+    {"stageOrder": 1, "label": "Team Lead Review", "approverKind": "team_lead", "approverTeamId": int(sys.argv[1]), "allowAdminFallback": True, "requireDistinctApprover": True},
+    {"stageOrder": 2, "label": "DBA / Admin Final Sign-Off", "approverKind": "admin", "allowAdminFallback": True, "requireDistinctApprover": True}
+  ]
+}))' "${TEAM_ID}")"
+api_expect "200,201,409" POST /admin/approval-workflows '{"name":"Development Low-Risk Auto-Approve (Template)","description":"Disabled example policy demonstrating safe non-production low-risk auto-approval","ticketKind":"change_request","enabled":false,"priority":200,"environmentTier":"development","minRiskLevel":"low","autoApprove":true,"stages":[]}'
+
+api_expect "200" GET "/governance-windows?windowKind=maintenance_window"
+EXISTING_MAINT_WIN="$(printf '%s' "${API_RESP_BODY}" | python3 -c 'import datetime,json,sys
+now = datetime.datetime.now(datetime.timezone.utc)
+items = json.load(sys.stdin).get("items", [])
+found = ""
+for w in items:
+    if w.get("name") != "Demo Upcoming Maintenance Window" or w.get("cancelledAt"):
+        continue
+    ends_raw = w.get("endsAt") or ""
+    if not ends_raw:
+        continue
+    try:
+        ends_at = datetime.datetime.fromisoformat(ends_raw.replace("Z", "+00:00"))
+    except ValueError:
+        continue
+    if ends_at.tzinfo is None:
+        ends_at = ends_at.replace(tzinfo=datetime.timezone.utc)
+    if ends_at > now:
+        found = str(w["id"])
+        break
+print(found)')"
+if [ -z "${EXISTING_MAINT_WIN}" ]; then
+  MAINT_WIN_PAYLOAD="$(python3 -c 'import datetime,json
+now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+print(json.dumps({
+  "windowKind": "maintenance_window",
+  "name": "Demo Upcoming Maintenance Window",
+  "reason": "Scheduled database maintenance window for trying v1.23.0 auto-execution",
+  "startsAt": (now + datetime.timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+  "endsAt": (now + datetime.timedelta(hours=26)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+  "suppressAlerts": False
+}))')"
+  api_expect "200,201" POST /governance-windows "${MAINT_WIN_PAYLOAD}"
+fi
+
+PREFLIGHT_CHANGE_ID="${DEMO_DDL_CHANGE_ID}"
+api_expect "200" GET "/changes?q=CHG-000005"
+CHG5_ID="$(printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; items=json.load(sys.stdin).get("items",[]); print(next((str(c["id"]) for c in items if c.get("changeKey")=="CHG-000005"), ""))')"
+if [ -n "${CHG5_ID}" ]; then
+  PREFLIGHT_CHANGE_ID="${CHG5_ID}"
+fi
+if [ -n "${PREFLIGHT_CHANGE_ID}" ]; then
+  api_expect "200" GET "/changes/${PREFLIGHT_CHANGE_ID}/preflight/history?limit=5"
+  EXISTING_PF_COUNT="$(printf '%s' "${API_RESP_BODY}" | python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("items", [])))')"
+  if [ "${EXISTING_PF_COUNT}" = "0" ]; then
+    api_expect "200,201" POST "/changes/${PREFLIGHT_CHANGE_ID}/preflight" '{}'
+  fi
+  api_expect "200" GET "/changes/${PREFLIGHT_CHANGE_ID}/preflight"
+  printf '%s' "${API_RESP_BODY}" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert len(d.get("checks", [])) == 8, f"expected 8 preflight checks, got {d}"
+assert d.get("verdict") in ("green", "yellow", "red", "gray"), f"invalid preflight verdict: {d}"
+'
+fi
+api_expect "200" GET "/admin/approval-workflows"
+printf '%s' "${API_RESP_BODY}" | python3 -c '
+import json, sys
+items = json.load(sys.stdin).get("items", [])
+assert any(p.get("name") == "Production & Staging DDL Two-Stage Review" for p in items), "missing seeded v1.23.0 approval workflow policy"
+'
+
 # ------------------------------------------------------------------------------
 # 6. Verify final seeded workspace state before declaring Ready
 # ------------------------------------------------------------------------------
@@ -2827,7 +2909,7 @@ if not any(s.get("name") == "Platform Primary On-Call" for s in items):
 cat <<SUMMARY
 
 ================================================================================
- ControlHub v1.22.1 — 6-Engine Local Playground Ready! (DEMO ONLY)
+ ControlHub v1.23.0 — 6-Engine Local Playground Ready! (DEMO ONLY)
 ================================================================================
  Console URL:   http://localhost:${CONTROLHUB_PORT}
  Admin login:   ${ADMIN_EMAIL}  /  ${ADMIN_PASSWORD}

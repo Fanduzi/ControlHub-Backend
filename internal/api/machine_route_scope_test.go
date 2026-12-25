@@ -478,6 +478,8 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.DBDDLRunnerService = &stubDBDDLRunnerBoundaryAPI{}
 			server.deps.SQLExecPlanService = &stubSQLExecPlanBoundaryAPI{}
 			server.deps.SQLExecService = &stubSQLExecBoundaryAPI{}
+			server.deps.ChangePreflightService = &stubChangePreflightBoundaryAPI{}
+			server.deps.ApprovalWorkflowService = &stubApprovalWorkflowBoundaryAPI{}
 			server.deps.GitOpsSQLService = &stubGitOpsSQLBoundaryAPI{}
 			server.deps.SQLRolloutService = &stubSQLRolloutBoundaryAPI{}
 			server.deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
@@ -638,6 +640,9 @@ func TestPersonalSRERouteScopeBudgetAndMFAMatrix(t *testing.T) {
 		server.deps.BlastRadiusService = &stubBlastRadiusBoundaryAPI{}
 		server.deps.GovernanceWindowService = &stubGovernanceWindowBoundaryAPI{}
 		server.deps.ChangeRequestService = &stubChangeRequestBoundaryAPI{}
+		server.deps.ChangePreflightService = &stubChangePreflightBoundaryAPI{}
+		server.deps.ApprovalWorkflowService = &stubApprovalWorkflowBoundaryAPI{}
+		server.deps.SQLExecService = &stubSQLExecBoundaryAPI{}
 		server.deps.RunbookService = &stubRunbookBoundaryAPI{}
 		server.deps.RunbookExecutionService = &stubRunbookExecutionBoundaryAPI{}
 		server.deps.DiscoveryRunService = &stubDiscoveryRunBoundaryAPI{}
@@ -673,6 +678,8 @@ func TestPersonalSRERouteScopeBudgetAndMFAMatrix(t *testing.T) {
 		{"get blast radius", http.MethodGet, "/resources/1/blast-radius", "", model.MachineScopeRelationsRead, http.StatusOK},
 		{"list changes", http.MethodGet, "/changes", "", model.MachineScopeOpsRead, http.StatusOK},
 		{"get change", http.MethodGet, "/changes/1", "", model.MachineScopeOpsRead, http.StatusOK},
+		{"get change preflight", http.MethodGet, "/changes/1/preflight", "", model.MachineScopeOpsRead, http.StatusOK},
+		{"get change preflight history", http.MethodGet, "/changes/1/preflight/history", "", model.MachineScopeOpsRead, http.StatusOK},
 		{"list governance windows", http.MethodGet, "/governance-windows", "", model.MachineScopeOpsRead, http.StatusOK},
 		{"get governance window", http.MethodGet, "/governance-windows/1", "", model.MachineScopeOpsRead, http.StatusOK},
 		{"list runbooks", http.MethodGet, "/runbooks", "", model.MachineScopeOpsRead, http.StatusOK},
@@ -734,6 +741,14 @@ func TestPersonalSRERouteScopeBudgetAndMFAMatrix(t *testing.T) {
 		{http.MethodPost, "/changes/1/start", model.MachineScopeOpsRead},
 		{http.MethodPost, "/changes/1/complete", model.MachineScopeOpsRead},
 		{http.MethodPost, "/changes/1/cancel", model.MachineScopeOpsRead},
+		{http.MethodPost, "/changes/1/preflight", model.MachineScopeOpsRead},
+		{http.MethodGet, "/sql-rollouts/1/stages/1/preflight", model.MachineScopeOpsRead},
+		{http.MethodGet, "/admin/approval-workflows", model.MachineScopeOpsRead},
+		{http.MethodPost, "/admin/approval-workflows", model.MachineScopeOpsRead},
+		{http.MethodPut, "/admin/approval-workflows/1", model.MachineScopeOpsRead},
+		{http.MethodDelete, "/admin/approval-workflows/1", model.MachineScopeOpsRead},
+		{http.MethodPost, "/changes/1/execution/schedule", model.MachineScopeOpsRead},
+		{http.MethodPost, "/changes/1/execution/schedule/cancel", model.MachineScopeOpsRead},
 		{http.MethodPost, "/governance-windows", model.MachineScopeOpsRead},
 		{http.MethodPost, "/governance-windows/1/cancel", model.MachineScopeOpsRead},
 		{http.MethodPost, "/runbooks", model.MachineScopeOpsRead},

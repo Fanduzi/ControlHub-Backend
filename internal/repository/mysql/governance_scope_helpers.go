@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
@@ -195,7 +196,12 @@ func findBlockingChangeFreezes(freezes []model.GovernanceWindow, target model.Sc
 }
 
 func isProdOrGlobalTier(tier *string) bool {
-	return tier == nil || *tier == "" || *tier == model.EnvironmentTierProduction
+	return tier == nil || strings.TrimSpace(*tier) == "" || strings.EqualFold(strings.TrimSpace(*tier), model.EnvironmentTierProduction)
+}
+
+func hasVerifiedStepUpProof(proofRef string) bool {
+	trimmed := strings.TrimSpace(proofRef)
+	return trimmed != "" && !strings.HasPrefix(strings.ToLower(trimmed), "nonprod:")
 }
 
 func verifyScopedIncidentExistsTx(ctx context.Context, tx *sql.Tx, incidentID uint64) error {

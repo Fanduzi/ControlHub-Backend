@@ -196,6 +196,107 @@ func (s *SQLExecService) AdmitExecution(
 	return execItem, nil
 }
 
+// ScheduleExecution arms an approved managed_sql change request for automated
+// maintenance window execution after verifying plan pin, future window bounds,
+// live MFA, and single-use Step-Up TOTP on production/unknown tiers.
+func (s *SQLExecService) ScheduleExecution(
+	ctx context.Context,
+	actor AuthenticatedUser,
+	changeID uint64,
+	req model.ChangeSQLExecutionScheduleRequest,
+) (model.ChangeRequest, error) {
+	if actor.ID == 0 || actor.Role == "viewer" {
+		return model.ChangeRequest{}, ErrQueryCredentialForbidden
+	}
+	if changeID == 0 {
+		return model.ChangeRequest{}, fmt.Errorf("%w: change id must be positive", ErrValidationFailed)
+	}
+	if req.ScheduledExecuteAt.IsZero() {
+		return model.ChangeRequest{}, fmt.Errorf("%w: scheduledExecuteAt is required", ErrValidationFailed)
+	}
+	if req.ScheduledWindowID != nil && *req.ScheduledWindowID == 0 {
+		return model.ChangeRequest{}, fmt.Errorf("%w: scheduledWindowId must be positive", ErrValidationFailed)
+	}
+	normPlanSHA := strings.ToLower(strings.TrimSpace(req.ExpectedPlanSHA256))
+	if !model.IsValidLowerHex64(normPlanSHA) {
+		return model.ChangeRequest{}, fmt.Errorf("%w: expectedPlanSha256 must be a 64-character lowercase hex SHA-256 digest", ErrValidationFailed)
+	}
+	req.ExpectedPlanSHA256 = normPlanSHA
+
+	now := s.clock.Now().UTC().Truncate(time.Microsecond)
+	schedAt := req.ScheduledExecuteAt.UTC().Truncate(time.Microsecond)
+	if !schedAt.After(now) {
+		return model.ChangeRequest{}, fmt.Errorf("%w: scheduledExecuteAt must be in the future", ErrValidationFailed)
+	}
+	if schedAt.After(now.Add(model.MaxChangeScheduleLeadTime)) {
+		return model.ChangeRequest{}, fmt.Errorf("%w: scheduledExecuteAt must be within 30 days", ErrValidationFailed)
+	}
+	req.ScheduledExecuteAt = schedAt
+
+	schedRepo, ok := s.repo.(SQLExecScheduleRepository)
+	if !ok {
+		return model.ChangeRequest{}, errors.New("scheduled execution repository is not configured")
+	}
+
+	// Non-locking scoped preflight BEFORE consuming single-use Step-Up TOTP.
+	preflight, err := schedRepo.GetSchedulePreflight(ctx, changeID)
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	if err := RequireMFAForProductionTier(ctx, preflight.ParentEnvironmentTier); err != nil {
+		return model.ChangeRequest{}, err
+	}
+	if preflight.TargetEnvironmentTier != "" {
+		tTier := preflight.TargetEnvironmentTier
+		if err := RequireMFAForProductionTier(ctx, &tTier); err != nil {
+			return model.ChangeRequest{}, err
+		}
+	}
+	if preflight.ExecutionKind != model.ChangeExecutionKindManagedSQL || preflight.ExecutionStatus != "" || preflight.BelongsToRollout {
+		return model.ChangeRequest{}, ErrSQLExecInvalidState
+	}
+	if preflight.ChangeStatus != model.ChangeStatusApproved {
+		return model.ChangeRequest{}, ErrChangeInvalidTransition
+	}
+	if preflight.ApprovalExpiresAt == nil || !schedAt.Before(preflight.ApprovalExpiresAt.UTC()) {
+		return model.ChangeRequest{}, ErrChangeApprovalExpired
+	}
+	if preflight.ApprovedPlanID == nil || preflight.ApprovedPlanSHA256 != req.ExpectedPlanSHA256 {
+		return model.ChangeRequest{}, ErrSQLExecPlanMismatch
+	}
+
+	stepUpProof, err := s.verifyStepUpIfRequired(ctx, actor.ID, preflight.ParentEnvironmentTier, preflight.TargetEnvironmentTier, req.TOTPCode)
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	return schedRepo.ScheduleExecutionWithAudit(ctx, actor, changeID, req, stepUpProof, now)
+}
+
+// CancelScheduledExecution cancels an armed or held scheduled execution and
+// clears its sealed Step-Up proof reference.
+func (s *SQLExecService) CancelScheduledExecution(
+	ctx context.Context,
+	actor AuthenticatedUser,
+	changeID uint64,
+	req model.ChangeSQLExecutionScheduleCancelRequest,
+) (model.ChangeRequest, error) {
+	if actor.ID == 0 || actor.Role == "viewer" {
+		return model.ChangeRequest{}, ErrQueryCredentialForbidden
+	}
+	if changeID == 0 {
+		return model.ChangeRequest{}, fmt.Errorf("%w: change id must be positive", ErrValidationFailed)
+	}
+	reason, err := model.ValidateGovernanceText("reason", req.Reason, 0, model.MaxChangeRejectionRunes, false)
+	if err != nil {
+		return model.ChangeRequest{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
+	}
+	schedRepo, ok := s.repo.(SQLExecScheduleRepository)
+	if !ok {
+		return model.ChangeRequest{}, errors.New("scheduled execution repository is not configured")
+	}
+	return schedRepo.CancelScheduledExecutionWithAudit(ctx, actor, changeID, reason, s.clock.Now().UTC().Truncate(time.Microsecond))
+}
+
 // ReconcileExecution allows a fresh administrator (with Step-Up TOTP on
 // production) to settle an ambiguous ('unknown') SQL execution and its parent
 // change request atomically, releasing uk_cse_active_target_db and recording
@@ -752,7 +853,7 @@ func (s *SQLExecService) verifyStepUpIfRequired(
 	targetTier string,
 	totpCode string,
 ) (string, error) {
-	isProd := isProductionOrUnknownTier(parentTier, targetTier)
+	isProd := isProdOrGlobalTierPair(parentTier, targetTier)
 	requireTOTP := isProd || strings.TrimSpace(totpCode) != ""
 	if !requireTOTP {
 		return generateSQLExecNonProdProofRef()
@@ -768,6 +869,22 @@ func (s *SQLExecService) verifyStepUpIfRequired(
 		return "", err
 	}
 	return proof, nil
+}
+
+// isProdOrGlobalTierPair returns true whenever the parent change scope is
+// global (nil/empty) or production, OR the target resource tier is unknown or
+// production. Matches repository isProdOrGlobalTier on both dimensions so a
+// global change targeting a staging resource always requires real Step-Up TOTP.
+func isProdOrGlobalTierPair(parentTier *string, targetTier string) bool {
+	if parentTier == nil {
+		return true
+	}
+	pt := strings.ToLower(strings.TrimSpace(*parentTier))
+	if pt == "" || pt == model.EnvironmentTierProduction {
+		return true
+	}
+	tt := strings.ToLower(strings.TrimSpace(targetTier))
+	return tt == "" || tt == model.EnvironmentTierProduction
 }
 
 func isProductionOrUnknownTier(parentTier *string, targetTier string) bool {

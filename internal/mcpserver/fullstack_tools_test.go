@@ -86,7 +86,7 @@ func TestServerToolSurfacesAndAnnotations(t *testing.T) {
 		}
 	})
 
-	t.Run("controlhub exposes exact 40 tools with expected annotations", func(t *testing.T) {
+	t.Run("controlhub exposes exact 41 tools with expected annotations", func(t *testing.T) {
 		cs := connectInMemory(t, NewFullServer(up))
 		info := cs.InitializeResult().ServerInfo
 		if info.Name != "controlhub" || info.Version != "1.0.0" {
@@ -164,6 +164,7 @@ func TestServerToolSurfacesAndAnnotations(t *testing.T) {
 			"list_service_slos",
 			"list_targets",
 			"request_query_access",
+			"run_change_preflight",
 			"run_readonly_query",
 			"run_sql_change_precheck",
 			"save_investigation_draft",

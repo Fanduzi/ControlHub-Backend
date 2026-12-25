@@ -117,6 +117,39 @@ func TestVerifyAndParseIMCallback_AllFourProviders(t *testing.T) {
 		}
 	})
 
+	t.Run("v1.23.0 multi-stage stepOrder JSON and 6-part WeCom key parsing with distinct nonces", func(t *testing.T) {
+		payloadS1 := `{"type":"block_actions","trigger_id":"trig-stage","team":{"id":"T_CORP_1"},"user":{"id":"U_OP_1"},"actions":[{"action_id":"controlhub_approve","action_ts":"1797000000.001","value":"{\"entityType\":\"change_request\",\"entityId\":42,\"entityVersion\":2,\"stepOrder\":1,\"action\":\"approve\"}"}]}`
+		payloadS2 := `{"type":"block_actions","trigger_id":"trig-stage","team":{"id":"T_CORP_1"},"user":{"id":"U_OP_1"},"actions":[{"action_id":"controlhub_approve","action_ts":"1797000000.001","value":"{\"entityType\":\"change_request\",\"entityId\":42,\"entityVersion\":3,\"stepOrder\":2,\"action\":\"approve\"}"}]}`
+		secret := "slack-stage-secret"
+		raw1 := []byte(url.Values{"payload": {payloadS1}}.Encode())
+		raw2 := []byte(url.Values{"payload": {payloadS2}}.Encode())
+		got1, err := VerifyAndParseIMCallback(model.IMProviderSlack, secret, "", "T_CORP_1", IMCallbackHeaders{
+			ContentType: "application/x-www-form-urlencoded", SlackTimestamp: tsSec, SlackSignature: signSlackForTest(secret, tsSec, raw1),
+		}, raw1, now)
+		if err != nil || got1.StepOrder != 1 || got1.ExpectedVersion != 2 {
+			t.Fatalf("stage 1 slack parse = %+v err=%v", got1, err)
+		}
+		got2, err := VerifyAndParseIMCallback(model.IMProviderSlack, secret, "", "T_CORP_1", IMCallbackHeaders{
+			ContentType: "application/x-www-form-urlencoded", SlackTimestamp: tsSec, SlackSignature: signSlackForTest(secret, tsSec, raw2),
+		}, raw2, now)
+		if err != nil || got2.StepOrder != 2 || got2.ExpectedVersion != 3 {
+			t.Fatalf("stage 2 slack parse = %+v err=%v", got2, err)
+		}
+		if got1.NonceSeed == got2.NonceSeed {
+			t.Fatalf("stage 1 and stage 2 must produce distinct NonceSeed: %q", got1.NonceSeed)
+		}
+
+		// 6-part WeCom key parsing: ch:<entityType>:<entityId>:<entityVersion>:<stepOrder>:<action>
+		wecomAct, err := parseIMActionValue("ch:change_request:42:3:2:approve")
+		if err != nil || wecomAct.EntityType != model.IMCallbackEntityChangeRequest || wecomAct.EntityID != 42 || wecomAct.EntityVersion != 3 || wecomAct.StepOrder != 2 || wecomAct.Action != model.IMCallbackActionApprove {
+			t.Fatalf("6-part WeCom parse = %+v err=%v", wecomAct, err)
+		}
+		// Reject invalid stepOrder > 3.
+		if _, err := parseIMActionValue("ch:change_request:42:3:4:approve"); err == nil {
+			t.Fatal("expected stepOrder=4 to fail validation")
+		}
+	})
+
 	t.Run("feishu signed callback and url_verification challenge", func(t *testing.T) {
 		secret := "feishu-encrypt-key-abc"
 		nonce := "nonce-777"

@@ -67,6 +67,8 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		ProbeConfigService:           &boundaryProbeConfigStub{},
 		GovernanceWindowService:      &boundaryGovernanceWindowStub{},
 		ChangeRequestService:         &boundaryChangeRequestStub{},
+		ChangePreflightService:       &boundaryChangePreflightStub{},
+		ApprovalWorkflowService:      &boundaryApprovalWorkflowStub{},
 		RunbookTargetService:         &boundaryRunbookTargetStub{},
 		RunbookService:               &boundaryRunbookStub{},
 		RunbookExecutionService:      &boundaryRunbookExecutionStub{},
@@ -262,7 +264,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		t.Run("editor "+op.Method+" "+op.Path, func(t *testing.T) {
 			got, body := doBoundaryRequest(t, router, op.Method, pathForActor(op, editorID), bodyForOp(op), editorToken)
 			switch op.Class {
-			case operatoraccess.RouterAdmin, operatoraccess.HandlerAdmin, operatoraccess.FreshTargetApproval:
+			case operatoraccess.RouterAdmin, operatoraccess.HandlerAdmin, operatoraccess.FreshTargetApproval, operatoraccess.ConditionalApprovalDecision:
 				if got != http.StatusForbidden {
 					t.Fatalf("status = %d, want 403; body=%s", got, body)
 				}
@@ -354,6 +356,68 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		}
 		if got, _ := doBoundaryRequest(t, router, http.MethodDelete, fmt.Sprintf("%s/%d", listPath, adminPersonalID), "", adminToken); got != http.StatusNoContent {
 			t.Fatalf("admin delete own personal = %d, want 204", got)
+		}
+	})
+
+	// P2-09 conditional approval decision authorization against real MySQL:
+	// an assigned non-admin stage-approver editor succeeds (200) while a
+	// non-eligible editor receives 403 forbidden.
+	t.Run("conditional approval decision stage-approver vs non-eligible editor", func(t *testing.T) {
+		nowUTC := time.Now().UTC().Truncate(time.Microsecond)
+		teamRes, err := db.Exec(`INSERT INTO teams (slug, name, description, created_at, updated_at) VALUES (?, 'Boundary Approver Team', '', ?, ?)`,
+			fmt.Sprintf("boundary-appr-%d", time.Now().UnixNano()), nowUTC, nowUTC)
+		if err != nil {
+			t.Fatalf("seed boundary team: %v", err)
+		}
+		teamID64, _ := teamRes.LastInsertId()
+		teamID := uint64(teamID64)
+		t.Cleanup(func() {
+			_, _ = db.Exec(`DELETE FROM approval_workflow_steps WHERE policy_id IN (SELECT id FROM approval_workflow_policies WHERE name LIKE 'Boundary QAR Stage%')`)
+			_, _ = db.Exec(`DELETE FROM approval_workflow_policies WHERE name LIKE 'Boundary QAR Stage%'`)
+			_, _ = db.Exec(`DELETE FROM team_members WHERE team_id = ?`, teamID)
+			_, _ = db.Exec(`DELETE FROM teams WHERE id = ?`, teamID)
+		})
+		if _, err := db.Exec(`INSERT INTO team_members (team_id, user_id, role, created_at) VALUES (?, ?, 'lead', ?)`, teamID, editorID, nowUTC); err != nil {
+			t.Fatalf("seed boundary team lead: %v", err)
+		}
+		stagesJSON := fmt.Sprintf(`[{"stageOrder":1,"label":"Team Lead","approverKind":"team_lead","approverTeamId":%d,"allowAdminFallback":true,"requireDistinctApprover":true},{"stageOrder":2,"label":"Admin","approverKind":"admin","allowAdminFallback":true,"requireDistinctApprover":true}]`, teamID)
+		if _, err := db.Exec(`
+			INSERT INTO approval_workflow_policies (
+				name, description, ticket_kind, enabled, priority, environment_tier,
+				auto_approve, stages_json, version, created_by_user_id, created_at, updated_at
+			) VALUES (?, '', 'query_access', 1, 1, 'staging', 0, ?, 1, ?, ?, ?)
+		`, fmt.Sprintf("Boundary QAR Stage %d", time.Now().UnixNano()), stagesJSON, adminID, nowUTC, nowUTC); err != nil {
+			t.Fatalf("seed boundary QAR workflow policy: %v", err)
+		}
+
+		// Admin submits two staging query access requests so editor (team lead) is non-self.
+		seedStgQAR := func() uint64 {
+			created, err := queryAccessSvc.Submit(context.Background(), service.AuthenticatedUser{ID: adminID, Role: "admin"}, model.QueryAccessRequestCreateInput{
+				Kind: model.QueryAccessRequestKindTargetAccess, TargetResourceID: stagingDBID,
+				Reason: "boundary conditional approval", RequestedDurationMinutes: 60,
+			})
+			if err != nil {
+				t.Fatalf("submit staging QAR: %v", err)
+			}
+			return created.ID
+		}
+		qarApproveID := seedStgQAR()
+		qarRejectID := seedStgQAR()
+
+		// Non-eligible editor2 (not in team) -> 403 forbidden on both approve and reject.
+		if got, body := doBoundaryRequest(t, router, http.MethodPost, fmt.Sprintf("/query-access-requests/%d/approve", qarApproveID), `{"expectedStageOrder":1}`, editor2Token); got != http.StatusForbidden {
+			t.Fatalf("non-eligible editor2 approve QAR = %d, want 403; body=%s", got, body)
+		}
+		if got, body := doBoundaryRequest(t, router, http.MethodPost, fmt.Sprintf("/query-access-requests/%d/reject", qarRejectID), `{"decisionNote":"not allowed","expectedStageOrder":1}`, editor2Token); got != http.StatusForbidden {
+			t.Fatalf("non-eligible editor2 reject QAR = %d, want 403; body=%s", got, body)
+		}
+
+		// Assigned team-lead editor -> 200 OK on stage 1 approve (stays pending) and reject!
+		if got, body := doBoundaryRequest(t, router, http.MethodPost, fmt.Sprintf("/query-access-requests/%d/approve", qarApproveID), `{"expectedStageOrder":1,"decisionNote":"lead ok"}`, editorToken); got != http.StatusOK || !strings.Contains(body, `"status":"pending"`) {
+			t.Fatalf("assigned editor approve QAR stage 1 = %d, want 200 pending; body=%s", got, body)
+		}
+		if got, body := doBoundaryRequest(t, router, http.MethodPost, fmt.Sprintf("/query-access-requests/%d/reject", qarRejectID), `{"decisionNote":"lead reject","expectedStageOrder":1}`, editorToken); got != http.StatusOK || !strings.Contains(body, `"status":"rejected"`) {
+			t.Fatalf("assigned editor reject QAR stage 1 = %d, want 200 rejected; body=%s", got, body)
 		}
 	})
 }
@@ -700,6 +764,12 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"sql":"UPDATE orders SET status='archived' WHERE id=1","execCredentialId":1,"databaseName":"appdb"}`
 	case "POST /changes/{id}/execution":
 		return `{"expectedPlanSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`
+	case "POST /changes/{id}/execution/schedule":
+		return `{"scheduledExecuteAt":"2026-06-23T08:00:00Z","expectedPlanSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`
+	case "POST /changes/{id}/execution/schedule/cancel", "POST /changes/{id}/preflight":
+		return `{}`
+	case "POST /admin/approval-workflows", "PUT /admin/approval-workflows/{id}":
+		return `{"name":"Boundary Two-Stage","ticketKind":"change_request","enabled":true,"priority":100,"stages":[{"stageOrder":1,"label":"Admin Review","approverKind":"admin","allowAdminFallback":true,"requireDistinctApprover":true}]}`
 	case "POST /changes/{id}/execution/control":
 		return `{"action":"pause"}`
 	case "POST /changes/{id}/execution/cut-over":
@@ -1064,7 +1134,7 @@ type boundaryOnboardingSummaryStub struct{}
 
 func (*boundaryOnboardingSummaryStub) GetSummary(context.Context) (model.OnboardingSummaryResponse, error) {
 	return model.OnboardingSummaryResponse{
-		ServerVersion:   "v1.22.1",
+		ServerVersion:   "v1.23.0",
 		EnvironmentMode: model.EnvironmentModeProduction,
 	}, nil
 }
@@ -1991,6 +2061,26 @@ func (*boundarySQLExecStub) AdmitExecution(_ context.Context, actor service.Auth
 		InitiatedByUserID: actor.ID, ControlSignal: model.SQLExecSignalNone, Version: 1, CreatedAt: now, UpdatedAt: now, Steps: []model.ChangeSQLExecutionStep{},
 	}, nil
 }
+func (*boundarySQLExecStub) ScheduleExecution(_ context.Context, actor service.AuthenticatedUser, changeID uint64, req model.ChangeSQLExecutionScheduleRequest) (model.ChangeRequest, error) {
+	now := time.Now().UTC()
+	schedAt := req.ScheduledExecuteAt
+	if schedAt.IsZero() {
+		schedAt = now.Add(time.Hour)
+	}
+	return model.ChangeRequest{
+		ID: changeID, ChangeKey: "CHG-000001", Title: "Boundary Change", Status: model.ChangeStatusApproved,
+		ExecutionKind: model.ChangeExecutionKindManagedSQL, RequesterUserID: actor.ID, Version: 2, CreatedAt: now, UpdatedAt: now,
+		ScheduledExecution: &model.ChangeScheduledExecutionSummary{Status: model.ChangeScheduleStatusArmed, ScheduledExecuteAt: &schedAt, ScheduledByUserID: &actor.ID},
+	}, nil
+}
+func (*boundarySQLExecStub) CancelScheduledExecution(_ context.Context, actor service.AuthenticatedUser, changeID uint64, _ model.ChangeSQLExecutionScheduleCancelRequest) (model.ChangeRequest, error) {
+	now := time.Now().UTC()
+	return model.ChangeRequest{
+		ID: changeID, ChangeKey: "CHG-000001", Title: "Boundary Change", Status: model.ChangeStatusApproved,
+		ExecutionKind: model.ChangeExecutionKindManagedSQL, RequesterUserID: actor.ID, Version: 3, CreatedAt: now, UpdatedAt: now,
+		ScheduledExecution: &model.ChangeScheduledExecutionSummary{Status: model.ChangeScheduleStatusCancelled},
+	}, nil
+}
 func (*boundarySQLExecStub) ReconcileExecution(_ context.Context, actor service.AuthenticatedUser, changeID uint64, req model.ChangeSQLExecutionReconcileRequest) (model.ChangeSQLExecution, error) {
 	now := time.Now().UTC()
 	note := req.Note
@@ -2302,9 +2392,15 @@ func (*boundaryDataExportStub) GetByID(_ context.Context, actor service.Authenti
 	return boundarySampleDataExportTicket(actor, id, model.DataExportStatusPendingApproval), nil
 }
 func (*boundaryDataExportStub) Approve(_ context.Context, actor service.AuthenticatedUser, id uint64, _ model.DataExportApproveRequest) (model.DataExportTicket, error) {
+	if actor.Role != "admin" {
+		return model.DataExportTicket{}, service.ErrQueryCredentialForbidden
+	}
 	return boundarySampleDataExportTicket(actor, id, model.DataExportStatusApproved), nil
 }
 func (*boundaryDataExportStub) Reject(_ context.Context, actor service.AuthenticatedUser, id uint64, _ model.DataExportDecisionRequest) (model.DataExportTicket, error) {
+	if actor.Role != "admin" {
+		return model.DataExportTicket{}, service.ErrQueryCredentialForbidden
+	}
 	return boundarySampleDataExportTicket(actor, id, model.DataExportStatusRejected), nil
 }
 func (*boundaryDataExportStub) Cancel(_ context.Context, actor service.AuthenticatedUser, id uint64, _ model.DataExportDecisionRequest) (model.DataExportTicket, error) {
@@ -2322,6 +2418,56 @@ func (*boundaryDataExportStub) Download(_ context.Context, actor service.Authent
 }
 
 type boundaryPresenceStub struct{}
+
+type boundaryChangePreflightStub struct{}
+
+func (*boundaryChangePreflightStub) Evaluate(_ context.Context, changeID uint64) (model.ChangePreflightResult, error) {
+	now := time.Now().UTC()
+	return model.ChangePreflightResult{
+		ChangeRequestID: changeID, ChangeKey: "CHG-000001", ChangeSpecSHA256: strings.Repeat("a", 64),
+		Verdict: model.PreflightStatusGreen, EvaluatedAt: now,
+		Checks: []model.ChangePreflightCheckItem{}, AffectedOwners: []model.ChangePreflightAffectedOwner{},
+	}, nil
+}
+func (s *boundaryChangePreflightStub) EvaluateAndPersist(ctx context.Context, _ service.AuthenticatedUser, changeID uint64) (model.ChangePreflightResult, error) {
+	res, err := s.Evaluate(ctx, changeID)
+	id := uint64(1)
+	res.ReportID = &id
+	return res, err
+}
+func (*boundaryChangePreflightStub) History(context.Context, uint64, int) (model.ChangePreflightHistoryResponse, error) {
+	return model.ChangePreflightHistoryResponse{Items: []model.ChangePreflightResult{}}, nil
+}
+func (*boundaryChangePreflightStub) EvaluateRolloutStage(_ context.Context, rolloutID uint64, stageOrdinal uint32) (model.SQLRolloutStagePreflightResponse, error) {
+	now := time.Now().UTC()
+	return model.SQLRolloutStagePreflightResponse{
+		RolloutRunID: rolloutID, StageOrdinal: stageOrdinal, Verdict: model.PreflightStatusGreen,
+		EvaluatedAt: now, Targets: []model.SQLRolloutStagePreflightTargetItem{},
+	}, nil
+}
+
+type boundaryApprovalWorkflowStub struct{}
+
+func (*boundaryApprovalWorkflowStub) List(context.Context, service.AuthenticatedUser, string) (model.ApprovalWorkflowPolicyListResponse, error) {
+	return model.ApprovalWorkflowPolicyListResponse{Items: []model.ApprovalWorkflowPolicy{}}, nil
+}
+func (*boundaryApprovalWorkflowStub) Create(_ context.Context, actor service.AuthenticatedUser, req model.ApprovalWorkflowPolicyUpsertRequest) (model.ApprovalWorkflowPolicy, error) {
+	now := time.Now().UTC()
+	return model.ApprovalWorkflowPolicy{
+		ID: 1, Name: req.Name, TicketKind: req.TicketKind, Enabled: true, Priority: 100,
+		Stages: req.Stages, Version: 1, CreatedByUserID: &actor.ID, CreatedAt: now, UpdatedAt: now,
+	}, nil
+}
+func (*boundaryApprovalWorkflowStub) Update(_ context.Context, actor service.AuthenticatedUser, id uint64, req model.ApprovalWorkflowPolicyUpsertRequest) (model.ApprovalWorkflowPolicy, error) {
+	now := time.Now().UTC()
+	return model.ApprovalWorkflowPolicy{
+		ID: id, Name: req.Name, TicketKind: req.TicketKind, Enabled: true, Priority: 100,
+		Stages: req.Stages, Version: 2, UpdatedByUserID: &actor.ID, CreatedAt: now, UpdatedAt: now,
+	}, nil
+}
+func (*boundaryApprovalWorkflowStub) Delete(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
+}
 
 func (*boundaryPresenceStub) Heartbeat(_ context.Context, _ service.AuthenticatedUser, _ model.PresenceHeartbeatRequest) (model.PresenceHeartbeatResponse, error) {
 	return model.PresenceHeartbeatResponse{

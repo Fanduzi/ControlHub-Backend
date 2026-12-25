@@ -78,6 +78,7 @@ type IMApprovalAuditContext struct {
 	Provider           string
 	CallbackConfigID   uint64
 	ExternalUserIDHash string
+	StepOrder          int
 }
 
 // IMApprovalRepository performs transactional non-production approval/rejection
@@ -85,8 +86,8 @@ type IMApprovalAuditContext struct {
 type IMApprovalRepository interface {
 	ProcessIMChangeDecision(ctx context.Context, actor AuthenticatedUser, changeID, expectedVersion uint64, action, reason string, auditCtx IMApprovalAuditContext, now time.Time) (string, error)
 	ProcessIMRunbookExecutionDecision(ctx context.Context, actor AuthenticatedUser, execID uint64, action, reason string, auditCtx IMApprovalAuditContext, now time.Time) (string, error)
-	ProcessIMQueryAccessDecision(ctx context.Context, actor AuthenticatedUser, reqID uint64, action, reason string, auditCtx IMApprovalAuditContext, now time.Time) (string, error)
-	ProcessIMDataExportDecision(ctx context.Context, actor AuthenticatedUser, ticketID uint64, action, reason string, auditCtx IMApprovalAuditContext, now time.Time) (string, error)
+	ProcessIMQueryAccessDecision(ctx context.Context, actor AuthenticatedUser, reqID, expectedVersion uint64, action, reason string, auditCtx IMApprovalAuditContext, now time.Time) (string, error)
+	ProcessIMDataExportDecision(ctx context.Context, actor AuthenticatedUser, ticketID, expectedVersion uint64, action, reason string, auditCtx IMApprovalAuditContext, now time.Time) (string, error)
 }
 
 // IMLiveUserReader resolves live operator state (is_active, role, MFA, AccessScope).
@@ -596,12 +597,17 @@ func (s *IMCallbackService) ProcessCallback(
 
 	scopedCtx := model.WithAccessScope(ctx, actor.AccessScope)
 	scopedCtx = WithActorMFAState(scopedCtx, actor.MFAEnrolled, actor.SecurityPolicy.RequireMFAForProductionAccess)
+	scopedCtx = WithAuthenticatedActor(scopedCtx, actor)
+	if parsed.StepOrder > 0 {
+		scopedCtx = WithExpectedApprovalStageOrder(scopedCtx, parsed.StepOrder)
+	}
 
 	extHash := sha256.Sum256([]byte(rec.Provider + ":" + rec.ExpectedTenantID + ":" + parsed.ExternalUserID))
 	auditCtx := IMApprovalAuditContext{
 		Provider:           rec.Provider,
 		CallbackConfigID:   rec.ID,
 		ExternalUserIDHash: hex.EncodeToString(extHash[:16]),
+		StepOrder:          parsed.StepOrder,
 	}
 
 	var outcome string
@@ -611,9 +617,9 @@ func (s *IMCallbackService) ProcessCallback(
 	case model.IMCallbackEntityRunbookExecution:
 		outcome, err = s.approvals.ProcessIMRunbookExecutionDecision(scopedCtx, actor, parsed.EntityID, parsed.Action, parsed.Reason, auditCtx, now)
 	case model.IMCallbackEntityQueryAccessRequest:
-		outcome, err = s.approvals.ProcessIMQueryAccessDecision(scopedCtx, actor, parsed.EntityID, parsed.Action, parsed.Reason, auditCtx, now)
+		outcome, err = s.approvals.ProcessIMQueryAccessDecision(scopedCtx, actor, parsed.EntityID, parsed.ExpectedVersion, parsed.Action, parsed.Reason, auditCtx, now)
 	case model.IMCallbackEntityDataExportTicket:
-		outcome, err = s.approvals.ProcessIMDataExportDecision(scopedCtx, actor, parsed.EntityID, parsed.Action, parsed.Reason, auditCtx, now)
+		outcome, err = s.approvals.ProcessIMDataExportDecision(scopedCtx, actor, parsed.EntityID, parsed.ExpectedVersion, parsed.Action, parsed.Reason, auditCtx, now)
 	default:
 		return model.IMCallbackActionResult{}, ErrIMCallbackProductionForbidden
 	}

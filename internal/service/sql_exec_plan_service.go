@@ -243,7 +243,7 @@ func (s *SQLExecPlanService) CompileAndAttach(
 	}
 
 	// Resolve bounded execution caps strictly within credential ceiling.
-	isProd := isProductionOrUnknownTier(parent.EnvironmentTier, targetTier)
+	isProd := isProdOrGlobalTierPair(parent.EnvironmentTier, targetTier)
 	bounds, err := resolveSQLExecPlanBounds(cred, mode, req, isProd)
 	if err != nil {
 		return model.ChangeSQLExecutionPlan{}, err

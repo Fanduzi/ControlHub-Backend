@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ControlHub API
-  version: 1.22.1
+  version: 1.23.0
   description: >
     The Operator Access Boundary requires a Backend Bearer Credential for all
     operational APIs. Authenticated editors can read Inventory and use governed
@@ -2724,10 +2724,10 @@ paths:
         - name: scope
           in: query
           required: false
-          description: Optional visibility scope (mine or all; non-admins and personal tokens always receive mine).
+          description: Optional visibility scope (mine, all, or approvable; non-admins receive mine except scope=approvable which returns pending tickets assigned to their workflow stage; personal tokens always receive mine).
           schema:
             type: string
-            enum: [mine, all]
+            enum: [mine, all, approvable]
         - name: status
           in: query
           required: false
@@ -2907,17 +2907,25 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
   /query-access-requests/{id}/approve:
     post:
-      summary: Approve another operator's pending query access request
+      summary: Approve another operator's pending query access request (or advance an active workflow stage)
       operationId: approveQueryAccessRequest
       description: >
         Approves another operator's pending query access request for a bounded
         duration (60, 240, or 1440 minutes for target_access/export_exception;
         15, 30, 60, or 240 minutes and <= requestedDurationMinutes for
-        disclosure_reveal; defaulting to requestedDurationMinutes). Requires a
-        fresh administrator session, enforces production MFA enrollment when the
-        target is production (mfa_enrollment_required), and blocks self-approval
-        with 403 self_approval_forbidden. Machine credentials cannot call this
-        endpoint.
+        disclosure_reveal; defaulting to requestedDurationMinutes). When a
+        multi-stage approval workflow policy matches the request, an assigned
+        non-viewer stage approver (such as a team_lead or team_member) or an
+        eligible admin fallback may decide the current stage; approving an
+        intermediate stage returns 200 with status remaining pending and
+        approvalWorkflow advanced to the next stage, while approving the final
+        stage activates the grant. When no workflow policy matches, requires a
+        fresh administrator session. Enforces production MFA enrollment when the
+        target is production (mfa_enrollment_required), optional anti-TOCTOU
+        expectedStageOrder/expectedWorkflowRound guards, and blocks
+        self-approval (or duplicate prior-stage approval when distinct approvers
+        are required) with 403 self_approval_forbidden. Machine credentials
+        cannot call this endpoint.
       security:
         - bearerAuth: []
       parameters:
@@ -2931,14 +2939,14 @@ paths:
             minimum: 1
       requestBody:
         required: false
-        description: Optional approved duration override and decision note. An empty body is accepted.
+        description: Optional approved duration override, decision note, and anti-TOCTOU stage/round guards. An empty body is accepted.
         content:
           application/json:
             schema:
               $ref: "#/components/schemas/ApproveQueryAccessRequestBody"
       responses:
         "200":
-          description: Approved query access request
+          description: Approved query access request (or pending request advanced to the next workflow stage)
           content:
             application/json:
               schema:
@@ -2956,7 +2964,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Admin role required, machine credential denied, production MFA enrollment required (mfa_enrollment_required), or requester attempted self-approval
+          description: Caller is not an eligible stage approver (or admin fallback when no policy applies), machine credential denied, production MFA enrollment required (mfa_enrollment_required), or requester/prior-stage approver attempted self-approval
           content:
             application/json:
               schema:
@@ -2968,7 +2976,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "409":
-          description: Query access request is no longer pending
+          description: Query access request is no longer pending or workflow stage/round mismatch
           content:
             application/json:
               schema:
@@ -2979,8 +2987,11 @@ paths:
       operationId: rejectQueryAccessRequest
       description: >
         Rejects another operator's pending query access request with a mandatory
-        decision note. Requires a fresh administrator session and blocks
-        self-rejection with 403 self_approval_forbidden. Machine credentials
+        decision note. Permitted for an assigned non-viewer stage approver when
+        an active multi-stage approval workflow policy applies, or a fresh
+        administrator session in fallback mode. Blocks self-rejection with 403
+        self_approval_forbidden and enforces optional anti-TOCTOU
+        expectedStageOrder/expectedWorkflowRound guards. Machine credentials
         cannot call this endpoint.
       security:
         - bearerAuth: []
@@ -3019,7 +3030,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Admin role required, machine credential denied, or requester attempted self-rejection
+          description: Caller is not an eligible stage approver (or admin fallback when no policy applies), machine credential denied, or requester attempted self-rejection
           content:
             application/json:
               schema:
@@ -19373,6 +19384,529 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /changes/{id}/preflight:
+    get:
+      summary: Run read-only 3-second 8-check change pre-flight evaluation
+      description: >
+        Strictly read-only bounded 3-second concurrent evaluation across 8
+        deterministic checks (sql_static_audit, readonly_impact,
+        governance_windows, active_incidents, runtime_health,
+        cluster_conflicts, table_write_peak, blast_radius) under live
+        AccessScope and production MFA policy. Accepts a human Operator Session
+        or a personally owned ops:read Machine Credential under per-owner
+        PersonalQueryBudget (zero DB writes, zero PII/emails, zero raw SQL).
+      operationId: getChangePreflight
+      security:
+        - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: ops:read
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Bounded 3-second change pre-flight evaluation result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangePreflightResult"
+        "400":
+          description: Invalid change id or unsupported query parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Missing ops:read scope or production MFA enrollment required (mfa_enrollment_required)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Change request not found or outside caller AccessScope (change_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Personal owner budget reached
+          headers:
+            Retry-After:
+              schema: {type: integer}
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Fail-closed personal budget or audit storage failure
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      summary: Run and persist an immutable 3-second change pre-flight report snapshot
+      description: >
+        Fresh human non-viewer Operator Session only (Cache-Control: no-store).
+        Runs the 3-second 8-check pre-flight evaluation, persists an immutable
+        snapshot in change_preflight_reports, and records a
+        change.preflight_checked operational audit event.
+      operationId: createChangePreflight
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        "201":
+          description: Persisted immutable change pre-flight snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangePreflightResult"
+        "400":
+          description: Invalid change id or request body
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Viewer role, machine credential, or production MFA required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Change request not found or outside caller AccessScope (change_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /changes/{id}/preflight/history:
+    get:
+      summary: List recent persisted change pre-flight report snapshots
+      description: >
+        Lists up to 20 recent persisted immutable pre-flight snapshots for one
+        change request ordered newest first. Accepts a human Operator Session or
+        a personally owned ops:read Machine Credential under PersonalQueryBudget.
+      operationId: listChangePreflightHistory
+      security:
+        - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: ops:read
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: limit
+          required: false
+          description: Maximum snapshots to return (1-20; default 10).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 20
+            default: 10
+      responses:
+        "200":
+          description: Persisted pre-flight report snapshots
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangePreflightHistoryResponse"
+        "400":
+          description: Invalid change id or limit query parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Missing ops:read scope or production MFA required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Change request not found or outside caller AccessScope (change_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Personal owner budget reached
+          headers:
+            Retry-After:
+              schema: {type: integer}
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Fail-closed personal budget or audit storage failure
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/approval-workflows:
+    get:
+      summary: List configurable multi-stage approval workflow policies
+      description: >
+        Fresh global admin Operator Session only (Cache-Control: no-store).
+        Returns configured approval workflow policies ordered by priority ASC, id ASC.
+      operationId: listApprovalWorkflows
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: ticketKind
+          required: false
+          schema:
+            $ref: "#/components/schemas/ApprovalWorkflowTicketKind"
+      responses:
+        "200":
+          description: Approval workflow policy list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApprovalWorkflowPolicyListResponse"
+        "400":
+          description: Invalid ticketKind filter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global admin role required or machine credential rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      summary: Create a configurable multi-stage approval workflow policy
+      description: >
+        Fresh global admin Operator Session only (Cache-Control: no-store).
+        Validates 1-3 serial stages when autoApprove is false, or 0 stages with
+        strict non-production low-risk non-PII non-critical-SQL safety bounds
+        when autoApprove is true.
+      operationId: createApprovalWorkflow
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ApprovalWorkflowPolicyUpsertRequest"
+      responses:
+        "201":
+          description: Created approval workflow policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApprovalWorkflowPolicy"
+        "400":
+          description: Validation error or unsafe autoApprove policy configuration
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global admin role required or machine credential rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Referenced approverTeamId not found (team_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Duplicate policy name for ticketKind (resource_conflict)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/approval-workflows/{id}:
+    put:
+      summary: Update a configurable multi-stage approval workflow policy
+      description: >
+        Fresh global admin Operator Session only (Cache-Control: no-store).
+        Replaces an existing approval workflow policy with optional optimistic
+        expectedVersion guard. Historical step snapshots on active tickets remain immutable.
+      operationId: updateApprovalWorkflow
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ApprovalWorkflowPolicyUpsertRequest"
+      responses:
+        "200":
+          description: Updated approval workflow policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApprovalWorkflowPolicy"
+        "400":
+          description: Validation error or unsafe autoApprove policy configuration
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global admin role required or machine credential rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Approval workflow policy or referenced team not found (not_found, team_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Duplicate policy name or optimistic expectedVersion conflict (resource_conflict)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      summary: Delete an approval workflow policy
+      description: >
+        Fresh global admin Operator Session only (Cache-Control: no-store).
+        Deletes the workflow policy while preserving historical approval step snapshots.
+      operationId: deleteApprovalWorkflow
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "204":
+          description: Policy deleted
+        "400":
+          description: Invalid policy id
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global admin role required or machine credential rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Approval workflow policy not found (not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /changes/{id}/execution/schedule:
+    post:
+      summary: Arm scheduled maintenance-window auto-execution for an approved managed SQL change
+      description: >
+        Fresh human non-viewer Operator Session only (Cache-Control: no-store).
+        Validates approved managed_sql state, expectedPlanSha256 pinning,
+        scheduledExecuteAt bounds (< approvalExpiresAt), optional uncancelled
+        maintenance_window coverage, and fresh single-use Step-Up TOTP on
+        production/unknown tiers, storing a sealed proof reference for HA
+        ScheduledChangeExecWorker dispatch.
+      operationId: scheduleChangeSQLExecution
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangeSQLExecutionScheduleRequest"
+      responses:
+        "200":
+          description: Updated change request with armed scheduledExecution summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeRequest"
+        "400":
+          description: Invalid schedule timestamp, window scope, or request payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, stale operator Bearer token, or invalid TOTP code
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Viewer role, machine credential, MFA enrollment, or production Step-Up TOTP required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Change request or maintenance window not found (change_not_found, governance_window_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Invalid state, plan mismatch, cancelled window, or existing execution
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /changes/{id}/execution/schedule/cancel:
+    post:
+      summary: Cancel an armed or held scheduled SQL execution
+      description: >
+        Fresh human non-viewer Operator Session only (Cache-Control: no-store).
+        Cancels an armed or held (held_freeze, held_lag, held_busy) schedule and
+        clears its sealed Step-Up proof reference.
+      operationId: cancelChangeSQLExecutionSchedule
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangeSQLExecutionScheduleCancelRequest"
+      responses:
+        "200":
+          description: Updated change request with cancelled scheduledExecution summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeRequest"
+        "400":
+          description: Invalid change id or cancel reason
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Viewer role, machine credential, or production MFA required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Change request not found (change_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Change request has no cancellable armed or held schedule (sql_exec_invalid_state)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /changes/{id}/execution:
     get:
       summary: Inspect the 1:1 managed SQL execution state and step history
@@ -21469,6 +22003,62 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /sql-rollouts/{id}/stages/{stageOrdinal}/preflight:
+    get:
+      summary: Run bounded 3-second pre-flight rollup across all child changes in a rollout stage
+      description: >
+        Fresh human Operator Session only (Cache-Control: no-store). Evaluates
+        all child changes in the specified progressive SQL rollout stage within
+        a shared 3-second budget and returns aggregated verdict counts and per-target summaries.
+      operationId: getSQLRolloutStagePreflight
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: path
+          name: stageOrdinal
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 10
+      responses:
+        "200":
+          description: Bounded 3-second stage pre-flight rollup summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SQLRolloutStagePreflightResponse"
+        "400":
+          description: Invalid rollout id or stageOrdinal
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Machine credential rejected or production MFA enrollment required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Rollout run or stage not found (sql_rollout_run_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /sql-rollouts/{id}/stages/{stageOrdinal}/approve:
     post:
       summary: Atomically approve all pending child changes in a rollout stage under expectedStagePlansDigestSha256 and SoD
@@ -22214,11 +22804,19 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
   /data-exports/{id}/approve:
     post:
-      summary: Approve a pending governed data export ticket
+      summary: Approve a pending governed data export ticket (or advance an active workflow stage)
       description: >
         Approves a pending_approval data export ticket for asynchronous HA worker
-        execution. Requires a fresh admin operator distinct from the requester,
-        matching expectedSpecSha256, and fresh Step-Up TOTP on production targets.
+        execution. When an active multi-stage approval workflow policy applies,
+        an assigned non-viewer stage approver (or eligible admin fallback)
+        distinct from the requester may decide the current stage; approving an
+        intermediate stage returns 200 with status remaining pending_approval
+        and approvalWorkflow advanced to the next stage, while approving the
+        final stage queues the ticket for worker execution. When no policy
+        applies, requires a fresh admin operator distinct from the requester.
+        Enforces matching expectedSpecSha256, optional anti-TOCTOU
+        expectedStageOrder/expectedWorkflowRound guards, and fresh Step-Up TOTP
+        on production targets.
       operationId: approveDataExport
       security:
         - bearerAuth: []
@@ -22238,7 +22836,7 @@ paths:
               $ref: "#/components/schemas/DataExportApproveRequest"
       responses:
         "200":
-          description: Ticket approved and queued for asynchronous export execution
+          description: Ticket approved and queued for asynchronous export execution (or remaining pending_approval after advancing an intermediate workflow stage)
           headers:
             Cache-Control:
               schema: {type: string, enum: ["no-store"]}
@@ -22259,7 +22857,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Non-admin actor, self-approval forbidden, production MFA required, or Step-Up TOTP missing
+          description: Caller is not an eligible stage approver (or admin fallback when no policy applies), self-approval forbidden, production MFA required, or Step-Up TOTP missing
           content:
             application/json:
               schema:
@@ -22271,7 +22869,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "409":
-          description: Ticket is not pending_approval or expectedSpecSha256 mismatch
+          description: Ticket is not pending_approval, expectedSpecSha256 mismatch, or workflow stage/round mismatch
           content:
             application/json:
               schema:
@@ -22280,8 +22878,11 @@ paths:
     post:
       summary: Reject a pending governed data export ticket
       description: >
-        Rejects a pending_approval data export ticket. Requires a fresh admin
-        operator distinct from the requester.
+        Rejects a pending_approval data export ticket. Permitted for an assigned
+        non-viewer stage approver under an active matching multi-stage approval
+        workflow policy, or a fresh admin operator distinct from the requester
+        when no policy applies. Enforces optional anti-TOCTOU
+        expectedStageOrder/expectedWorkflowRound guards.
       operationId: rejectDataExport
       security:
         - bearerAuth: []
@@ -22322,7 +22923,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Non-admin actor, self-review forbidden, or production MFA required
+          description: Caller is not an eligible stage approver (or admin fallback when no policy applies), self-review forbidden, or production MFA required
           content:
             application/json:
               schema:
@@ -26652,6 +27253,11 @@ components:
         updatedAt:
           type: string
           format: date-time
+        approvalWorkflow:
+          description: Optional multi-stage approval workflow progress when matched by an active approval workflow policy.
+          oneOf:
+            - $ref: "#/components/schemas/ApprovalWorkflowProgress"
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
     QueryAccessRequestListResponse:
       type: object
       additionalProperties: false
@@ -26737,6 +27343,15 @@ components:
         decisionNote:
           type: string
           maxLength: 500
+        expectedStageOrder:
+          type: integer
+          minimum: 1
+          maximum: 3
+          description: Optional anti-TOCTOU stage order guard for multi-stage approval workflows.
+        expectedWorkflowRound:
+          type: integer
+          minimum: 1
+          description: Optional anti-TOCTOU workflow round guard for multi-stage approval workflows.
     RejectQueryAccessRequestBody:
       type: object
       additionalProperties: false
@@ -26746,6 +27361,15 @@ components:
           type: string
           minLength: 1
           maxLength: 500
+        expectedStageOrder:
+          type: integer
+          minimum: 1
+          maximum: 3
+          description: Optional anti-TOCTOU stage order guard for multi-stage approval workflows.
+        expectedWorkflowRound:
+          type: integer
+          minimum: 1
+          description: Optional anti-TOCTOU workflow round guard for multi-stage approval workflows.
     RevokeQueryAccessRequestBody:
       type: object
       additionalProperties: false
@@ -30108,6 +30732,23 @@ components:
         resourceDisplayName:
           type: string
           nullable: true
+        rolloutRunId:
+          description: Optional parent SQL rollout run ID when this change belongs to a progressive SQL rollout stage.
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        approvalWorkflow:
+          description: Optional multi-stage approval workflow progress when matched by an active approval workflow policy.
+          oneOf:
+            - $ref: "#/components/schemas/ApprovalWorkflowProgress"
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        scheduledExecution:
+          description: Optional scheduled maintenance-window execution summary when armed, held, dispatched, or cancelled.
+          oneOf:
+            - $ref: "#/components/schemas/ChangeScheduledExecutionSummary"
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
     ChangeRequestListResponse:
       type: object
       required: [items, pageInfo]
@@ -30259,6 +30900,15 @@ components:
           type: string
           pattern: "^[0-9a-f]{64}$"
           description: Required for executionKind=managed_sql; must match the latest compiled execution plan's planSha256
+        expectedStageOrder:
+          type: integer
+          minimum: 1
+          maximum: 3
+          description: Optional anti-TOCTOU stage order guard for multi-stage approval workflows.
+        expectedWorkflowRound:
+          type: integer
+          minimum: 1
+          description: Optional anti-TOCTOU workflow round guard for multi-stage approval workflows.
     ChangeRequestRejectRequest:
       type: object
       additionalProperties: false
@@ -30266,6 +30916,15 @@ components:
         reason:
           type: string
           maxLength: 500
+        expectedStageOrder:
+          type: integer
+          minimum: 1
+          maximum: 3
+          description: Optional anti-TOCTOU stage order guard for multi-stage approval workflows.
+        expectedWorkflowRound:
+          type: integer
+          minimum: 1
+          description: Optional anti-TOCTOU workflow round guard for multi-stage approval workflows.
     ChangeRequestStartRequest:
       type: object
       additionalProperties: false
@@ -39581,6 +40240,15 @@ components:
         expectedSpecSha256:
           type: string
           pattern: "^[0-9a-f]{64}$"
+        expectedStageOrder:
+          type: integer
+          minimum: 1
+          maximum: 3
+          description: Optional anti-TOCTOU stage order guard for multi-stage approval workflows.
+        expectedWorkflowRound:
+          type: integer
+          minimum: 1
+          description: Optional anti-TOCTOU workflow round guard for multi-stage approval workflows.
         note:
           type: string
           maxLength: 500
@@ -39591,6 +40259,15 @@ components:
       type: object
       additionalProperties: false
       properties:
+        expectedStageOrder:
+          type: integer
+          minimum: 1
+          maximum: 3
+          description: Optional anti-TOCTOU stage order guard for multi-stage approval workflows.
+        expectedWorkflowRound:
+          type: integer
+          minimum: 1
+          description: Optional anti-TOCTOU workflow round guard for multi-stage approval workflows.
         note:
           type: string
           maxLength: 500
@@ -39755,6 +40432,11 @@ components:
         updatedAt:
           type: string
           format: date-time
+        approvalWorkflow:
+          description: Optional multi-stage approval workflow progress when matched by an active approval workflow policy.
+          oneOf:
+            - $ref: "#/components/schemas/ApprovalWorkflowProgress"
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
     DataExportListResponse:
       type: object
       additionalProperties: false
@@ -41715,3 +42397,464 @@ components:
         totalStorageBytes: {type: integer, format: int64, minimum: 0}
         estimatedDailyGrowthBytes: {type: integer, format: int64}
         daysUntilThreshold: {type: integer, minimum: 0}
+    PreflightStatus:
+      type: string
+      enum: [green, yellow, red, gray]
+    PreflightCheckKey:
+      type: string
+      enum:
+        - sql_static_audit
+        - readonly_impact
+        - governance_windows
+        - active_incidents
+        - runtime_health
+        - cluster_conflicts
+        - table_write_peak
+        - blast_radius
+    PreflightCheckSeverity:
+      type: string
+      enum: [hard_block, warning, info, unknown]
+    ChangePreflightCheckItem:
+      type: object
+      additionalProperties: false
+      required: [checkKey, status, severity, durationMs, summary, detailCode, metrics, href]
+      properties:
+        checkKey: {$ref: "#/components/schemas/PreflightCheckKey"}
+        status: {$ref: "#/components/schemas/PreflightStatus"}
+        severity: {$ref: "#/components/schemas/PreflightCheckSeverity"}
+        durationMs: {type: integer, format: int64, minimum: 0}
+        summary: {type: string}
+        detailCode: {type: string}
+        metrics:
+          type: object
+          additionalProperties: true
+        href:
+          oneOf:
+            - {type: string}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+    ChangePreflightAffectedOwner:
+      type: object
+      additionalProperties: false
+      required: [teamId, teamSlug, teamName, leadNames, serviceNames]
+      properties:
+        teamId: {type: integer, format: int64, minimum: 1}
+        teamSlug: {type: string}
+        teamName: {type: string}
+        leadNames:
+          type: array
+          items: {type: string}
+        serviceNames:
+          type: array
+          items: {type: string}
+    ChangePreflightResult:
+      type: object
+      additionalProperties: false
+      required:
+        - reportId
+        - changeRequestId
+        - changeKey
+        - changeSpecSha256
+        - precheckId
+        - planId
+        - targetResourceId
+        - verdict
+        - hardBlockCount
+        - warningCount
+        - unknownCount
+        - durationMs
+        - timedOut
+        - evaluatedAt
+        - checks
+        - affectedOwners
+        - restrictedImpactedCount
+        - notificationDraft
+        - latestSavedReportId
+        - latestSavedAt
+      properties:
+        reportId:
+          oneOf:
+            - {type: integer, format: int64, minimum: 1}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        changeRequestId: {type: integer, format: int64, minimum: 1}
+        changeKey: {type: string}
+        changeSpecSha256: {type: string}
+        precheckId:
+          oneOf:
+            - {type: integer, format: int64, minimum: 1}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        planId:
+          oneOf:
+            - {type: integer, format: int64, minimum: 1}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        targetResourceId:
+          oneOf:
+            - {type: integer, format: int64, minimum: 1}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        targetDisplayName:
+          oneOf:
+            - {type: string}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        verdict: {$ref: "#/components/schemas/PreflightStatus"}
+        hardBlockCount: {type: integer, minimum: 0}
+        warningCount: {type: integer, minimum: 0}
+        unknownCount: {type: integer, minimum: 0}
+        durationMs: {type: integer, format: int64, minimum: 0}
+        timedOut: {type: boolean}
+        evaluatedAt: {type: string, format: date-time}
+        checks:
+          type: array
+          items: {$ref: "#/components/schemas/ChangePreflightCheckItem"}
+        affectedOwners:
+          type: array
+          items: {$ref: "#/components/schemas/ChangePreflightAffectedOwner"}
+        restrictedImpactedCount: {type: integer, minimum: 0}
+        notificationDraft: {type: string}
+        latestSavedReportId:
+          oneOf:
+            - {type: integer, format: int64, minimum: 1}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        latestSavedAt:
+          oneOf:
+            - {type: string, format: date-time}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        triggeredByUserId:
+          oneOf:
+            - {type: integer, format: int64, minimum: 1}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        createdAt:
+          oneOf:
+            - {type: string, format: date-time}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+    ChangePreflightHistoryResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/ChangePreflightResult"}
+    SQLRolloutStagePreflightTargetItem:
+      type: object
+      additionalProperties: false
+      required:
+        - targetOrdinal
+        - targetResourceId
+        - targetDisplayName
+        - databaseName
+        - changeRequestId
+        - changeKey
+        - verdict
+        - hardBlockCount
+        - warningCount
+        - unknownCount
+        - timedOut
+        - topDetailCodes
+      properties:
+        targetOrdinal: {type: integer, minimum: 1}
+        targetResourceId: {type: integer, format: int64, minimum: 1}
+        targetDisplayName: {type: string}
+        databaseName: {type: string}
+        changeRequestId: {type: integer, format: int64, minimum: 1}
+        changeKey: {type: string}
+        verdict: {$ref: "#/components/schemas/PreflightStatus"}
+        hardBlockCount: {type: integer, minimum: 0}
+        warningCount: {type: integer, minimum: 0}
+        unknownCount: {type: integer, minimum: 0}
+        timedOut: {type: boolean}
+        topDetailCodes:
+          type: array
+          items: {type: string}
+    SQLRolloutStagePreflightResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - rolloutRunId
+        - stageOrdinal
+        - verdict
+        - hardBlockCount
+        - warningCount
+        - unknownCount
+        - durationMs
+        - timedOut
+        - evaluatedAt
+        - targets
+      properties:
+        rolloutRunId: {type: integer, format: int64, minimum: 1}
+        stageOrdinal: {type: integer, minimum: 1, maximum: 10}
+        verdict: {$ref: "#/components/schemas/PreflightStatus"}
+        hardBlockCount: {type: integer, minimum: 0}
+        warningCount: {type: integer, minimum: 0}
+        unknownCount: {type: integer, minimum: 0}
+        durationMs: {type: integer, format: int64, minimum: 0}
+        timedOut: {type: boolean}
+        evaluatedAt: {type: string, format: date-time}
+        targets:
+          type: array
+          items: {$ref: "#/components/schemas/SQLRolloutStagePreflightTargetItem"}
+    ApprovalWorkflowTicketKind:
+      type: string
+      enum: [change_request, data_export, query_access]
+    ApprovalWorkflowApproverKind:
+      type: string
+      enum: [team_lead, team_member, admin]
+    ApprovalWorkflowStepStatus:
+      type: string
+      enum: [pending, approved, rejected, skipped]
+    ApprovalWorkflowStageConfig:
+      type: object
+      additionalProperties: false
+      required: [stageOrder, label, approverKind, allowAdminFallback, requireDistinctApprover]
+      properties:
+        stageOrder: {type: integer, minimum: 1, maximum: 3}
+        label: {type: string, minLength: 1, maxLength: 120}
+        approverKind: {$ref: "#/components/schemas/ApprovalWorkflowApproverKind"}
+        approverTeamId:
+          oneOf:
+            - {type: integer, format: int64, minimum: 1}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        approverTeamName:
+          oneOf:
+            - {type: string}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        allowAdminFallback: {type: boolean}
+        requireDistinctApprover: {type: boolean}
+    ApprovalWorkflowPolicy:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - name
+        - description
+        - ticketKind
+        - enabled
+        - priority
+        - environmentTier
+        - minRiskLevel
+        - requireCriticalSql
+        - requirePii
+        - changeType
+        - autoApprove
+        - stages
+        - version
+        - createdByUserId
+        - updatedByUserId
+        - createdAt
+        - updatedAt
+      properties:
+        id: {type: integer, format: int64, minimum: 1}
+        name: {type: string}
+        description: {type: string}
+        ticketKind: {$ref: "#/components/schemas/ApprovalWorkflowTicketKind"}
+        enabled: {type: boolean}
+        priority: {type: integer, minimum: 1, maximum: 10000}
+        environmentTier:
+          oneOf:
+            - {type: string, enum: [production, staging, development, test]}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        minRiskLevel:
+          oneOf:
+            - {type: string, enum: [low, medium, high, critical]}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        requireCriticalSql: {type: boolean}
+        requirePii: {type: boolean}
+        changeType:
+          oneOf:
+            - {type: string, enum: [deployment, config, database_ddl, database_dml, infrastructure, runbook, other]}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        autoApprove: {type: boolean}
+        stages:
+          type: array
+          items: {$ref: "#/components/schemas/ApprovalWorkflowStageConfig"}
+        version: {type: integer, format: int64, minimum: 1}
+        createdByUserId:
+          oneOf:
+            - {type: integer, format: int64, minimum: 1}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        updatedByUserId:
+          oneOf:
+            - {type: integer, format: int64, minimum: 1}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    ApprovalWorkflowPolicyListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/ApprovalWorkflowPolicy"}
+    ApprovalWorkflowPolicyUpsertRequest:
+      type: object
+      additionalProperties: false
+      required: [name, ticketKind]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 120}
+        description: {type: string, maxLength: 500}
+        ticketKind: {$ref: "#/components/schemas/ApprovalWorkflowTicketKind"}
+        enabled: {type: boolean}
+        priority: {type: integer, minimum: 1, maximum: 10000}
+        environmentTier:
+          oneOf:
+            - {type: string, enum: [production, staging, development, test]}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        minRiskLevel:
+          oneOf:
+            - {type: string, enum: [low, medium, high, critical]}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        requireCriticalSql: {type: boolean}
+        requirePii: {type: boolean}
+        changeType:
+          oneOf:
+            - {type: string, enum: [deployment, config, database_ddl, database_dml, infrastructure, runbook, other]}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        autoApprove: {type: boolean}
+        stages:
+          type: array
+          maxItems: 3
+          items: {$ref: "#/components/schemas/ApprovalWorkflowStageConfig"}
+        expectedVersion:
+          type: integer
+          format: int64
+          minimum: 1
+    ApprovalWorkflowStep:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - workflowRound
+        - stageOrder
+        - stageLabel
+        - approverKind
+        - approverTeamId
+        - allowAdminFallback
+        - requireDistinctApprover
+        - status
+        - decidedByUserId
+        - decidedAt
+        - decisionNote
+      properties:
+        id: {type: integer, format: int64, minimum: 1}
+        workflowRound: {type: integer, minimum: 1}
+        stageOrder: {type: integer, minimum: 1, maximum: 3}
+        stageLabel: {type: string}
+        approverKind: {$ref: "#/components/schemas/ApprovalWorkflowApproverKind"}
+        approverTeamId:
+          oneOf:
+            - {type: integer, format: int64, minimum: 1}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        approverTeamName:
+          oneOf:
+            - {type: string}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        allowAdminFallback: {type: boolean}
+        requireDistinctApprover: {type: boolean}
+        status: {$ref: "#/components/schemas/ApprovalWorkflowStepStatus"}
+        decidedByUserId:
+          oneOf:
+            - {type: integer, format: int64, minimum: 1}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        decidedByDisplayName:
+          oneOf:
+            - {type: string}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        decidedAt:
+          oneOf:
+            - {type: string, format: date-time}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        decisionNote: {type: string}
+    ApprovalWorkflowProgress:
+      type: object
+      additionalProperties: false
+      required:
+        - policyId
+        - policyName
+        - workflowRound
+        - totalStages
+        - currentStageOrder
+        - autoApproved
+        - canApproveCurrentStage
+        - steps
+      properties:
+        policyId:
+          oneOf:
+            - {type: integer, format: int64, minimum: 1}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        policyName: {type: string}
+        workflowRound: {type: integer, minimum: 1}
+        totalStages: {type: integer, minimum: 1, maximum: 3}
+        currentStageOrder:
+          oneOf:
+            - {type: integer, minimum: 1, maximum: 3}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        autoApproved: {type: boolean}
+        canApproveCurrentStage: {type: boolean}
+        cannotApproveReason: {type: string}
+        steps:
+          type: array
+          items: {$ref: "#/components/schemas/ApprovalWorkflowStep"}
+    ChangeScheduleStatus:
+      type: string
+      enum: [none, armed, held_freeze, held_lag, held_busy, dispatched, cancelled]
+    ChangeScheduledExecutionSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+        - scheduledExecuteAt
+        - scheduledWindowId
+        - scheduledByUserId
+        - statusReason
+      properties:
+        status: {$ref: "#/components/schemas/ChangeScheduleStatus"}
+        scheduledExecuteAt:
+          oneOf:
+            - {type: string, format: date-time}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        scheduledWindowId:
+          oneOf:
+            - {type: integer, format: int64, minimum: 1}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        scheduledWindowName:
+          oneOf:
+            - {type: string}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        scheduledByUserId:
+          oneOf:
+            - {type: integer, format: int64, minimum: 1}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        scheduledByDisplayName:
+          oneOf:
+            - {type: string}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        statusReason:
+          oneOf:
+            - {type: string}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        expectedPlanSha256:
+          oneOf:
+            - {type: string, pattern: "^[0-9a-f]{64}$"}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+    ChangeSQLExecutionScheduleRequest:
+      type: object
+      additionalProperties: false
+      required: [scheduledExecuteAt, expectedPlanSha256]
+      properties:
+        scheduledExecuteAt: {type: string, format: date-time}
+        scheduledWindowId:
+          oneOf:
+            - {type: integer, format: int64, minimum: 1}
+            - {$ref: "#/components/schemas/QueryAccessNullableValue"}
+        expectedPlanSha256:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        totpCode:
+          type: string
+          maxLength: 32
+    ChangeSQLExecutionScheduleCancelRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          maxLength: 500

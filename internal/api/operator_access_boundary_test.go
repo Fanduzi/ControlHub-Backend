@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -65,6 +66,8 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	deps.ProbeConfigService = &stubProbeConfigBoundaryAPI{}
 	deps.GovernanceWindowService = &stubGovernanceWindowBoundaryAPI{}
 	deps.ChangeRequestService = &stubChangeRequestBoundaryAPI{}
+	deps.ChangePreflightService = &stubChangePreflightBoundaryAPI{}
+	deps.ApprovalWorkflowService = &stubApprovalWorkflowBoundaryAPI{}
 	deps.RunbookTargetService = &stubRunbookTargetBoundaryAPI{}
 	deps.RunbookService = &stubRunbookBoundaryAPI{}
 	deps.RunbookExecutionService = &stubRunbookExecutionBoundaryAPI{}
@@ -106,7 +109,8 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	now := time.Date(2026, 6, 22, 8, 0, 0, 0, time.UTC)
 	boundaryDeployments, boundarySaveBody, editorRunID, adminRunID, sharedRunID := newBoundaryDeploymentFixture(t, deps.TopologyService, now)
 	deps.DeploymentService = boundaryDeployments
-	accessSvc := service.NewQueryAccessRequestService(newAPITestAccessStore(), nil, boundaryFixedClock{now: now})
+	accessStore := newAPITestAccessStore()
+	accessSvc := service.NewQueryAccessRequestService(accessStore, nil, boundaryFixedClock{now: now})
 	deps.QueryAccessRequestService = accessSvc
 	router := NewRouter(deps)
 
@@ -203,7 +207,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		t.Run("editor "+op.Method+" "+op.Path, func(t *testing.T) {
 			got, body := doBoundaryRequest(t, router, op.Method, requestPathFor(op, 7), requestBodyFor(op), editorToken)
 			switch op.Class {
-			case operatoraccess.RouterAdmin, operatoraccess.HandlerAdmin, operatoraccess.FreshTargetApproval:
+			case operatoraccess.RouterAdmin, operatoraccess.HandlerAdmin, operatoraccess.FreshTargetApproval, operatoraccess.ConditionalApprovalDecision:
 				if got != http.StatusForbidden {
 					t.Fatalf("status = %d, want 403; body=%s", got, body)
 				}
@@ -303,6 +307,74 @@ func TestOperatorAccessBoundary(t *testing.T) {
 			t.Fatalf("admin delete own personal = %d, want 204", got)
 		}
 	})
+
+	// P2-09 conditional approval decision boundary: verify BOTH non-eligible
+	// editor denial (403) AND assigned stage-approver editor success (200) on
+	// /query-access-requests/{id}/approve|reject and /data-exports/{id}/approve|reject.
+	t.Run("conditional approval decision stage-approver vs non-eligible editor", func(t *testing.T) {
+		stageOne := 1
+		// Seed a pending query access request (owned by user 99) where editor (ID 7) IS assigned to stage 1.
+		qarApproveID := uint64(9001)
+		accessStore.requests[qarApproveID] = model.QueryAccessRequest{
+			ID: qarApproveID, Kind: model.QueryAccessRequestKindTargetAccess, TargetResourceID: 22,
+			RequesterUserID: 99, RequestedDurationMinutes: 60, Status: model.QueryAccessRequestStatusPending,
+			CreatedAt: now, UpdatedAt: now,
+			ApprovalWorkflow: &model.ApprovalWorkflowProgress{
+				PolicyName: "Team Lead Stage", WorkflowRound: 1, TotalStages: 2, CurrentStageOrder: &stageOne,
+				CanApproveCurrentStage: true,
+				Steps:                  []model.ApprovalWorkflowStep{{ID: 1, WorkflowRound: 1, StageOrder: 1, StageLabel: "Lead", ApproverKind: model.ApprovalApproverKindTeamLead, Status: model.ApprovalStepStatusPending}},
+			},
+		}
+		if got, body := doBoundaryRequest(t, router, http.MethodPost, fmt.Sprintf("/query-access-requests/%d/approve", qarApproveID), `{"expectedStageOrder":1}`, editorToken); got != http.StatusOK {
+			t.Fatalf("assigned editor approve QAR = %d, want 200; body=%s", got, body)
+		}
+		qarRejectID := uint64(9002)
+		accessStore.requests[qarRejectID] = model.QueryAccessRequest{
+			ID: qarRejectID, Kind: model.QueryAccessRequestKindTargetAccess, TargetResourceID: 22,
+			RequesterUserID: 99, RequestedDurationMinutes: 60, Status: model.QueryAccessRequestStatusPending,
+			CreatedAt: now, UpdatedAt: now,
+			ApprovalWorkflow: &model.ApprovalWorkflowProgress{
+				PolicyName: "Team Lead Stage", WorkflowRound: 1, TotalStages: 2, CurrentStageOrder: &stageOne,
+				CanApproveCurrentStage: true,
+				Steps:                  []model.ApprovalWorkflowStep{{ID: 2, WorkflowRound: 1, StageOrder: 1, StageLabel: "Lead", ApproverKind: model.ApprovalApproverKindTeamLead, Status: model.ApprovalStepStatusPending}},
+			},
+		}
+		if got, body := doBoundaryRequest(t, router, http.MethodPost, fmt.Sprintf("/query-access-requests/%d/reject", qarRejectID), `{"decisionNote":"stage 1 denied","expectedStageOrder":1}`, editorToken); got != http.StatusOK {
+			t.Fatalf("assigned editor reject QAR = %d, want 200; body=%s", got, body)
+		}
+		// Non-eligible editor (CanApproveCurrentStage=false) is denied 403.
+		qarDeniedID := uint64(9003)
+		accessStore.requests[qarDeniedID] = model.QueryAccessRequest{
+			ID: qarDeniedID, Kind: model.QueryAccessRequestKindTargetAccess, TargetResourceID: 22,
+			RequesterUserID: 99, RequestedDurationMinutes: 60, Status: model.QueryAccessRequestStatusPending,
+			CreatedAt: now, UpdatedAt: now,
+			ApprovalWorkflow: &model.ApprovalWorkflowProgress{
+				PolicyName: "Other Team Stage", WorkflowRound: 1, TotalStages: 2, CurrentStageOrder: &stageOne,
+				CanApproveCurrentStage: false, CannotApproveReason: "not_stage_approver",
+				Steps: []model.ApprovalWorkflowStep{{ID: 3, WorkflowRound: 1, StageOrder: 1, StageLabel: "Other", ApproverKind: model.ApprovalApproverKindTeamLead, Status: model.ApprovalStepStatusPending}},
+			},
+		}
+		if got, body := doBoundaryRequest(t, router, http.MethodPost, fmt.Sprintf("/query-access-requests/%d/approve", qarDeniedID), `{"expectedStageOrder":1}`, editorToken); got != http.StatusForbidden {
+			t.Fatalf("non-eligible editor approve QAR = %d, want 403; body=%s", got, body)
+		}
+		if got, body := doBoundaryRequest(t, router, http.MethodPost, fmt.Sprintf("/query-access-requests/%d/reject", qarDeniedID), `{"decisionNote":"denied","expectedStageOrder":1}`, editorToken); got != http.StatusForbidden {
+			t.Fatalf("non-eligible editor reject QAR = %d, want 403; body=%s", got, body)
+		}
+
+		// Data export assigned editor (id 9010) -> 200 on approve & reject; non-eligible editor (id 1) -> 403.
+		if got, body := doBoundaryRequest(t, router, http.MethodPost, "/data-exports/9010/approve", fmt.Sprintf(`{"expectedSpecSha256":"%s","expectedStageOrder":1}`, strings.Repeat("a", 64)), editorToken); got != http.StatusOK {
+			t.Fatalf("assigned editor approve data export = %d, want 200; body=%s", got, body)
+		}
+		if got, body := doBoundaryRequest(t, router, http.MethodPost, "/data-exports/9010/reject", `{"note":"stage 1 denied","expectedStageOrder":1}`, editorToken); got != http.StatusOK {
+			t.Fatalf("assigned editor reject data export = %d, want 200; body=%s", got, body)
+		}
+		if got, body := doBoundaryRequest(t, router, http.MethodPost, "/data-exports/1/approve", fmt.Sprintf(`{"expectedSpecSha256":"%s"}`, strings.Repeat("a", 64)), editorToken); got != http.StatusForbidden {
+			t.Fatalf("non-eligible editor approve data export = %d, want 403; body=%s", got, body)
+		}
+		if got, body := doBoundaryRequest(t, router, http.MethodPost, "/data-exports/1/reject", `{"note":"denied"}`, editorToken); got != http.StatusForbidden {
+			t.Fatalf("non-eligible editor reject data export = %d, want 403; body=%s", got, body)
+		}
+	})
 }
 
 // TestViewerReadOnlyBoundary proves the read-only viewer role may read
@@ -341,6 +413,8 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 	deps.ProbeConfigService = &stubProbeConfigBoundaryAPI{}
 	deps.GovernanceWindowService = &stubGovernanceWindowBoundaryAPI{}
 	deps.ChangeRequestService = &stubChangeRequestBoundaryAPI{}
+	deps.ChangePreflightService = &stubChangePreflightBoundaryAPI{}
+	deps.ApprovalWorkflowService = &stubApprovalWorkflowBoundaryAPI{}
 	deps.RunbookTargetService = &stubRunbookTargetBoundaryAPI{}
 	deps.RunbookService = &stubRunbookBoundaryAPI{}
 	deps.RunbookExecutionService = &stubRunbookExecutionBoundaryAPI{}
@@ -424,6 +498,9 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 		{http.MethodGet, "/governance-windows/1", ""},
 		{http.MethodGet, "/changes", ""},
 		{http.MethodGet, "/changes/1", ""},
+		{http.MethodGet, "/changes/1/preflight", ""},
+		{http.MethodGet, "/changes/1/preflight/history", ""},
+		{http.MethodGet, "/sql-rollouts/1/stages/1/preflight", ""},
 		{http.MethodGet, "/runbooks", ""},
 		{http.MethodGet, "/runbooks/1", ""},
 		{http.MethodPost, "/runbooks/1/dry-run", `{}`},
@@ -540,6 +617,9 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 		{http.MethodPost, "/changes/1/sql-prechecks", `{"engine":"mysql","sql":"SELECT 1"}`},
 		{http.MethodPost, "/changes/1/execution-plans", `{"sql":"UPDATE orders SET status='archived' WHERE id=1","execCredentialId":1,"databaseName":"appdb"}`},
 		{http.MethodPost, "/changes/1/execution", `{"expectedPlanSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`},
+		{http.MethodPost, "/changes/1/execution/schedule", `{"scheduledExecuteAt":"2026-06-23T08:00:00Z","expectedPlanSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`},
+		{http.MethodPost, "/changes/1/execution/schedule/cancel", `{}`},
+		{http.MethodPost, "/changes/1/preflight", `{}`},
 		{http.MethodPost, "/query/team-snippets", `{"name":"Viewer Snippet","engineType":"mysql","statement":"SELECT 1","owningTeamId":1}`},
 		{http.MethodPatch, "/query/team-snippets/1", `{"expectedVersion":1,"name":"Viewer Patch"}`},
 		{http.MethodDelete, "/query/team-snippets/1", ""},
@@ -568,9 +648,9 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 		})
 	}
 
-	// Viewer must also be rejected with 403 on every RouterAdmin and HandlerAdmin operation.
+	// Viewer must also be rejected with 403 on every RouterAdmin, HandlerAdmin, and ConditionalApprovalDecision operation.
 	for _, op := range operatoraccess.All() {
-		if op.Class != operatoraccess.RouterAdmin && op.Class != operatoraccess.HandlerAdmin {
+		if op.Class != operatoraccess.RouterAdmin && op.Class != operatoraccess.HandlerAdmin && op.Class != operatoraccess.ConditionalApprovalDecision {
 			continue
 		}
 		op := op
@@ -881,6 +961,12 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"sql":"UPDATE orders SET status='archived' WHERE id=1","execCredentialId":1,"databaseName":"appdb"}`
 	case "POST /changes/{id}/execution":
 		return `{"expectedPlanSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`
+	case "POST /changes/{id}/execution/schedule":
+		return `{"scheduledExecuteAt":"2026-06-23T08:00:00Z","expectedPlanSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`
+	case "POST /changes/{id}/execution/schedule/cancel", "POST /changes/{id}/preflight":
+		return `{}`
+	case "POST /admin/approval-workflows", "PUT /admin/approval-workflows/{id}":
+		return `{"name":"Boundary Two-Stage","ticketKind":"change_request","enabled":true,"priority":100,"stages":[{"stageOrder":1,"label":"Admin Review","approverKind":"admin","allowAdminFallback":true,"requireDistinctApprover":true}]}`
 	case "POST /changes/{id}/execution/control":
 		return `{"action":"pause"}`
 	case "POST /changes/{id}/execution/cut-over":
@@ -2183,6 +2269,26 @@ func (*stubSQLExecBoundaryAPI) AdmitExecution(_ context.Context, actor service.A
 		InitiatedByUserID: actor.ID, ControlSignal: model.SQLExecSignalNone, Version: 1, CreatedAt: now, UpdatedAt: now, Steps: []model.ChangeSQLExecutionStep{},
 	}, nil
 }
+func (*stubSQLExecBoundaryAPI) ScheduleExecution(_ context.Context, actor service.AuthenticatedUser, changeID uint64, req model.ChangeSQLExecutionScheduleRequest) (model.ChangeRequest, error) {
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	schedAt := req.ScheduledExecuteAt
+	if schedAt.IsZero() {
+		schedAt = now.Add(time.Hour)
+	}
+	return model.ChangeRequest{
+		ID: changeID, ChangeKey: "CHG-000001", Title: "Boundary Change", Status: model.ChangeStatusApproved,
+		ExecutionKind: model.ChangeExecutionKindManagedSQL, RequesterUserID: actor.ID, Version: 2, CreatedAt: now, UpdatedAt: now,
+		ScheduledExecution: &model.ChangeScheduledExecutionSummary{Status: model.ChangeScheduleStatusArmed, ScheduledExecuteAt: &schedAt, ScheduledByUserID: &actor.ID},
+	}, nil
+}
+func (*stubSQLExecBoundaryAPI) CancelScheduledExecution(_ context.Context, actor service.AuthenticatedUser, changeID uint64, _ model.ChangeSQLExecutionScheduleCancelRequest) (model.ChangeRequest, error) {
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	return model.ChangeRequest{
+		ID: changeID, ChangeKey: "CHG-000001", Title: "Boundary Change", Status: model.ChangeStatusApproved,
+		ExecutionKind: model.ChangeExecutionKindManagedSQL, RequesterUserID: actor.ID, Version: 3, CreatedAt: now, UpdatedAt: now,
+		ScheduledExecution: &model.ChangeScheduledExecutionSummary{Status: model.ChangeScheduleStatusCancelled},
+	}, nil
+}
 func (*stubSQLExecBoundaryAPI) ReconcileExecution(_ context.Context, actor service.AuthenticatedUser, changeID uint64, req model.ChangeSQLExecutionReconcileRequest) (model.ChangeSQLExecution, error) {
 	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
 	note := req.Note
@@ -2510,9 +2616,15 @@ func (*stubDataExportBoundaryAPI) GetByID(_ context.Context, actor service.Authe
 	return stubBoundaryDataExportTicket(actor, id, model.DataExportStatusPendingApproval), nil
 }
 func (*stubDataExportBoundaryAPI) Approve(_ context.Context, actor service.AuthenticatedUser, id uint64, _ model.DataExportApproveRequest) (model.DataExportTicket, error) {
+	if actor.Role != "admin" && !(actor.Role == "editor" && id == 9010) {
+		return model.DataExportTicket{}, service.ErrQueryCredentialForbidden
+	}
 	return stubBoundaryDataExportTicket(actor, id, model.DataExportStatusApproved), nil
 }
 func (*stubDataExportBoundaryAPI) Reject(_ context.Context, actor service.AuthenticatedUser, id uint64, _ model.DataExportDecisionRequest) (model.DataExportTicket, error) {
+	if actor.Role != "admin" && !(actor.Role == "editor" && id == 9010) {
+		return model.DataExportTicket{}, service.ErrQueryCredentialForbidden
+	}
 	return stubBoundaryDataExportTicket(actor, id, model.DataExportStatusRejected), nil
 }
 func (*stubDataExportBoundaryAPI) Cancel(_ context.Context, actor service.AuthenticatedUser, id uint64, _ model.DataExportDecisionRequest) (model.DataExportTicket, error) {
@@ -2683,4 +2795,54 @@ func (*stubDataDictionaryBoundaryAPI) GetERGraph(_ context.Context, _ service.Au
 		Nodes:       []model.ERGraphNode{},
 		Edges:       []model.ERGraphEdge{},
 	}, nil
+}
+
+type stubChangePreflightBoundaryAPI struct{}
+
+func (*stubChangePreflightBoundaryAPI) Evaluate(_ context.Context, changeID uint64) (model.ChangePreflightResult, error) {
+	now := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
+	return model.ChangePreflightResult{
+		ChangeRequestID: changeID, ChangeKey: "CHG-000001", ChangeSpecSHA256: strings.Repeat("a", 64),
+		Verdict: model.PreflightStatusGreen, EvaluatedAt: now,
+		Checks: []model.ChangePreflightCheckItem{}, AffectedOwners: []model.ChangePreflightAffectedOwner{},
+	}, nil
+}
+func (s *stubChangePreflightBoundaryAPI) EvaluateAndPersist(ctx context.Context, _ service.AuthenticatedUser, changeID uint64) (model.ChangePreflightResult, error) {
+	res, err := s.Evaluate(ctx, changeID)
+	id := uint64(1)
+	res.ReportID = &id
+	return res, err
+}
+func (*stubChangePreflightBoundaryAPI) History(context.Context, uint64, int) (model.ChangePreflightHistoryResponse, error) {
+	return model.ChangePreflightHistoryResponse{Items: []model.ChangePreflightResult{}}, nil
+}
+func (*stubChangePreflightBoundaryAPI) EvaluateRolloutStage(_ context.Context, rolloutID uint64, stageOrdinal uint32) (model.SQLRolloutStagePreflightResponse, error) {
+	now := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
+	return model.SQLRolloutStagePreflightResponse{
+		RolloutRunID: rolloutID, StageOrdinal: stageOrdinal, Verdict: model.PreflightStatusGreen,
+		EvaluatedAt: now, Targets: []model.SQLRolloutStagePreflightTargetItem{},
+	}, nil
+}
+
+type stubApprovalWorkflowBoundaryAPI struct{}
+
+func (*stubApprovalWorkflowBoundaryAPI) List(context.Context, service.AuthenticatedUser, string) (model.ApprovalWorkflowPolicyListResponse, error) {
+	return model.ApprovalWorkflowPolicyListResponse{Items: []model.ApprovalWorkflowPolicy{}}, nil
+}
+func (*stubApprovalWorkflowBoundaryAPI) Create(_ context.Context, actor service.AuthenticatedUser, req model.ApprovalWorkflowPolicyUpsertRequest) (model.ApprovalWorkflowPolicy, error) {
+	now := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
+	return model.ApprovalWorkflowPolicy{
+		ID: 1, Name: req.Name, TicketKind: req.TicketKind, Enabled: true, Priority: 100,
+		Stages: req.Stages, Version: 1, CreatedByUserID: &actor.ID, CreatedAt: now, UpdatedAt: now,
+	}, nil
+}
+func (*stubApprovalWorkflowBoundaryAPI) Update(_ context.Context, actor service.AuthenticatedUser, id uint64, req model.ApprovalWorkflowPolicyUpsertRequest) (model.ApprovalWorkflowPolicy, error) {
+	now := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
+	return model.ApprovalWorkflowPolicy{
+		ID: id, Name: req.Name, TicketKind: req.TicketKind, Enabled: true, Priority: 100,
+		Stages: req.Stages, Version: 2, UpdatedByUserID: &actor.ID, CreatedAt: now, UpdatedAt: now,
+	}, nil
+}
+func (*stubApprovalWorkflowBoundaryAPI) Delete(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
 }

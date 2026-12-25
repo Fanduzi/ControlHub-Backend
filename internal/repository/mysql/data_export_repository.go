@@ -129,39 +129,103 @@ func (r *DataExportRepository) CreateWithAudit(ctx context.Context, rec service.
 		v := owningTeamNull.V
 		owningTeamID = &v
 	}
-	payloadJSON, err := outbox.MarshalSanitizedDataExportPayload(outbox.DataExportPayloadInput{
-		OccurredAt:         ts,
-		TicketID:           exportID,
-		TargetResourceID:   rec.TargetResourceID,
-		TargetName:         targetDisplayName,
-		Engine:             rec.Engine,
-		DatabaseName:       rec.DatabaseName,
-		SchemaName:         rec.SchemaName,
-		Format:             rec.Format,
-		MaxRows:            rec.MaxRows,
-		MaskingMode:        rec.MaskingMode,
-		Reason:             rec.Reason,
-		Status:             model.DataExportStatusPendingApproval,
-		RequesterUserID:    rec.RequesterUserID,
-		RequesterName:      requesterName,
-		EnvironmentTier:    envTierStr,
-		IMApprovalEligible: model.IsNonProductionEnvironmentTier(envTierPtr),
-	})
+
+	matchIn := model.ApprovalWorkflowMatchInput{
+		TicketKind:      model.ApprovalTicketKindDataExport,
+		EnvironmentTier: envTierPtr,
+		HasPII:          len(rec.MaskedColumns) > 0,
+		IsAgentOrigin:   false,
+	}
+	matchedPolicy, err := matchApprovalWorkflowPolicyTx(ctx, tx, matchIn)
 	if err != nil {
 		return model.DataExportTicket{}, err
 	}
-	dedupeKey := fmt.Sprintf("data_export:%d:submitted:v1", exportID)
-	if err := insertOutboxEventWithTypeTx(
-		ctx, tx,
-		model.IMCallbackEntityDataExportTicket,
-		model.WebhookEventDataExportSubmitted,
-		exportID,
-		1,
-		dedupeKey,
-		owningTeamID,
-		payloadJSON,
-	); err != nil {
-		return model.DataExportTicket{}, err
+	autoApproved := matchedPolicy != nil && matchedPolicy.CanAutoApproveSafely(matchIn)
+
+	var (
+		firstStepOrder int
+		firstStepLabel string
+		totalStages    int
+	)
+	if autoApproved {
+		if _, _, err := materializeApprovalWorkflowStepsTx(ctx, tx, model.ApprovalTicketKindDataExport, exportID, matchedPolicy, true, ts); err != nil {
+			return model.DataExportTicket{}, err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE data_export_requests
+			   SET status = 'approved',
+			       reviewer_user_id = NULL,
+			       decision_note = ?,
+			       approved_at = ?,
+			       version = version + 1,
+			       updated_at = ?
+			 WHERE id = ?
+		`, model.ApprovalAutoApprovedDecisionNote, ts, ts, exportID); err != nil {
+			return model.DataExportTicket{}, fmt.Errorf("auto-approve data export request: %w", err)
+		}
+		autoAudit := []model.AuditChange{
+			{Field: "exportId", Operation: model.AuditChangeUpdate, After: exportID},
+			{Field: "status", Operation: model.AuditChangeUpdate, Before: model.DataExportStatusPendingApproval, After: model.DataExportStatusApproved},
+			{Field: "approvalWorkflow.policyId", Operation: model.AuditChangeAdd, After: matchedPolicy.ID},
+			{Field: "approvalWorkflow.policyName", Operation: model.AuditChangeAdd, After: matchedPolicy.Name},
+			{Field: "approvalWorkflow.autoApproved", Operation: model.AuditChangeAdd, After: true},
+		}
+		if err := insertAuditEventWithChanges(ctx, tx, rec.RequesterUserID, rec.TargetResourceID, "approval_workflow.auto_approved", "succeeded", autoAudit); err != nil {
+			return model.DataExportTicket{}, err
+		}
+	} else {
+		if matchedPolicy != nil && len(matchedPolicy.Stages) > 0 {
+			_, stages, mErr := materializeApprovalWorkflowStepsTx(ctx, tx, model.ApprovalTicketKindDataExport, exportID, matchedPolicy, false, ts)
+			if mErr != nil {
+				return model.DataExportTicket{}, mErr
+			}
+			if len(stages) > 0 {
+				firstStepOrder = stages[0].StageOrder
+				if firstStepOrder == 0 {
+					firstStepOrder = 1
+				}
+				firstStepLabel = stages[0].Label
+				totalStages = len(stages)
+			}
+		}
+		payloadJSON, err := outbox.MarshalSanitizedDataExportPayload(outbox.DataExportPayloadInput{
+			OccurredAt:         ts,
+			TicketID:           exportID,
+			EntityVersion:      1,
+			StepOrder:          firstStepOrder,
+			StageLabel:         firstStepLabel,
+			TotalStages:        totalStages,
+			TargetResourceID:   rec.TargetResourceID,
+			TargetName:         targetDisplayName,
+			Engine:             rec.Engine,
+			DatabaseName:       rec.DatabaseName,
+			SchemaName:         rec.SchemaName,
+			Format:             rec.Format,
+			MaxRows:            rec.MaxRows,
+			MaskingMode:        rec.MaskingMode,
+			Reason:             rec.Reason,
+			Status:             model.DataExportStatusPendingApproval,
+			RequesterUserID:    rec.RequesterUserID,
+			RequesterName:      requesterName,
+			EnvironmentTier:    envTierStr,
+			IMApprovalEligible: model.IsNonProductionEnvironmentTier(envTierPtr),
+		})
+		if err != nil {
+			return model.DataExportTicket{}, err
+		}
+		dedupeKey := fmt.Sprintf("data_export:%d:submitted:v1", exportID)
+		if err := insertOutboxEventWithTypeTx(
+			ctx, tx,
+			model.IMCallbackEntityDataExportTicket,
+			model.WebhookEventDataExportSubmitted,
+			exportID,
+			1,
+			dedupeKey,
+			owningTeamID,
+			payloadJSON,
+		); err != nil {
+			return model.DataExportTicket{}, err
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -229,11 +293,108 @@ func (r *DataExportRepository) List(ctx context.Context, q model.DataExportListQ
 	if err := rows.Err(); err != nil {
 		return nil, 0, fmt.Errorf("iterate data exports: %w", err)
 	}
+	if err := hydrateDataExportApprovalWorkflows(ctx, r.db, items); err != nil {
+		return nil, 0, err
+	}
 	return items, total, nil
 }
 
 func (r *DataExportRepository) GetByID(ctx context.Context, id uint64) (model.DataExportTicket, error) {
-	return r.getByIDQuery(ctx, r.db, id, true)
+	item, err := r.getByIDQuery(ctx, r.db, id, true)
+	if err != nil {
+		return model.DataExportTicket{}, err
+	}
+	slice := []model.DataExportTicket{item}
+	if err := hydrateDataExportApprovalWorkflows(ctx, r.db, slice); err != nil {
+		return model.DataExportTicket{}, err
+	}
+	return slice[0], nil
+}
+
+func hydrateDataExportApprovalWorkflows(ctx context.Context, q sqlQuerier, items []model.DataExportTicket) error {
+	if len(items) == 0 {
+		return nil
+	}
+	var actorPtr *service.AuthenticatedUser
+	if actor, ok := service.AuthenticatedActorFromContext(ctx); ok {
+		a := actor
+		actorPtr = &a
+	}
+	teamByRes, err := lookupResourceOwningTeamIDsBatch(ctx, q, func() []uint64 {
+		out := make([]uint64, len(items))
+		for i := range items {
+			out[i] = items[i].TargetResourceID
+		}
+		return out
+	}())
+	if err != nil {
+		return err
+	}
+	metas := make([]ticketApprovalHydrationMeta, len(items))
+	for i, t := range items {
+		tier := t.TargetTier
+		var tierPtr *string
+		if tier != "" {
+			tierPtr = &tier
+		}
+		metas[i] = ticketApprovalHydrationMeta{
+			TicketID:     t.ID,
+			IsPending:    t.Status == model.DataExportStatusPendingApproval,
+			RequesterID:  t.RequesterUserID,
+			OwningTeamID: teamByRes[t.TargetResourceID],
+			EnvTier:      tierPtr,
+		}
+	}
+	progressMap, err := hydrateApprovalWorkflowProgressBatch(ctx, q, model.ApprovalTicketKindDataExport, metas, actorPtr)
+	if err != nil {
+		return err
+	}
+	for i := range items {
+		if prog, ok := progressMap[items[i].ID]; ok {
+			items[i].ApprovalWorkflow = prog
+		}
+	}
+	return nil
+}
+
+func lookupResourceOwningTeamIDsBatch(ctx context.Context, q sqlQuerier, resourceIDs []uint64) (map[uint64]*uint64, error) {
+	seen := make(map[uint64]struct{}, len(resourceIDs))
+	args := make([]any, 0, len(resourceIDs))
+	for _, id := range resourceIDs {
+		if id == 0 {
+			continue
+		}
+		if _, dup := seen[id]; !dup {
+			seen[id] = struct{}{}
+			args = append(args, id)
+		}
+	}
+	out := make(map[uint64]*uint64, len(args))
+	if len(args) == 0 {
+		return out, nil
+	}
+	rows, err := q.QueryContext(ctx, `
+		SELECT r.id, tm.id
+		FROM resources r
+		JOIN teams tm ON tm.owner_id = r.owner_id AND tm.archived_at IS NULL
+		WHERE r.id IN (`+buildInClause(len(args))+`)
+		ORDER BY tm.id ASC
+	`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("batch lookup resource owning teams: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rid, tid uint64
+		if err := rows.Scan(&rid, &tid); err != nil {
+			return nil, err
+		}
+		if _, exists := out[rid]; !exists {
+			v := tid
+			out[rid] = &v
+		}
+	}
+	return out, rows.Err()
 }
 
 func (r *DataExportRepository) getByIDQuery(ctx context.Context, q rowQuerier, id uint64, enforceScope bool) (model.DataExportTicket, error) {
@@ -266,17 +427,151 @@ func (r *DataExportRepository) ApproveWithAudit(ctx context.Context, actor servi
 	if err != nil {
 		return model.DataExportTicket{}, err
 	}
-	if locked.RequesterUserID == actor.ID {
-		return model.DataExportTicket{}, service.ErrDataExportSelfApprovalForbidden
+
+	owningTeamID, err := lookupResourceOwningTeamIDTx(ctx, tx, locked.TargetResourceID)
+	if err != nil {
+		return model.DataExportTicket{}, err
 	}
-	if locked.Status != model.DataExportStatusPendingApproval {
-		return model.DataExportTicket{}, service.ErrDataExportConflict
+	workflowSteps, err := loadLatestApprovalStepsForUpdateTx(ctx, tx, model.ApprovalTicketKindDataExport, id)
+	if err != nil {
+		return model.DataExportTicket{}, err
 	}
-	if locked.SpecSHA256 != expectedSpecSHA256 {
-		return model.DataExportTicket{}, service.ErrDataExportConflict
+	curStep, nextStep := findCurrentPendingApprovalStep(workflowSteps)
+	if curStep == nil {
+		if actor.Role != "admin" {
+			return model.DataExportTicket{}, service.ErrQueryCredentialForbidden
+		}
+		if locked.RequesterUserID == actor.ID {
+			return model.DataExportTicket{}, service.ErrDataExportSelfApprovalForbidden
+		}
+		if locked.Status != model.DataExportStatusPendingApproval {
+			return model.DataExportTicket{}, service.ErrDataExportConflict
+		}
+		if locked.SpecSHA256 != expectedSpecSHA256 {
+			return model.DataExportTicket{}, service.ErrDataExportConflict
+		}
+		if err := verifyExpectedWorkflowStepTx(ctx, nil, service.ErrDataExportConflict); err != nil {
+			return model.DataExportTicket{}, err
+		}
+	} else {
+		if locked.RequesterUserID == actor.ID {
+			return model.DataExportTicket{}, service.ErrDataExportSelfApprovalForbidden
+		}
+		if locked.Status != model.DataExportStatusPendingApproval {
+			return model.DataExportTicket{}, service.ErrDataExportConflict
+		}
+		if locked.SpecSHA256 != expectedSpecSHA256 {
+			return model.DataExportTicket{}, service.ErrDataExportConflict
+		}
+		if err := verifyExpectedWorkflowStepTx(ctx, curStep, service.ErrDataExportConflict); err != nil {
+			return model.DataExportTicket{}, err
+		}
+		if curStep.RequireDistinctApprover && actorAlreadyApprovedPriorStage(workflowSteps, actor.ID, curStep.StageOrder) {
+			return model.DataExportTicket{}, service.ErrDataExportSelfApprovalForbidden
+		}
+		userTeamRoles, err := lookupUserTeamRolesQ(ctx, tx, actor.ID)
+		if err != nil {
+			return model.DataExportTicket{}, err
+		}
+		if !checkStageApproverEligibility(actor, *curStep, owningTeamID, userTeamRoles) {
+			return model.DataExportTicket{}, service.ErrQueryCredentialForbidden
+		}
 	}
 
 	ts := now.UTC().Truncate(time.Microsecond)
+	if curStep != nil && nextStep != nil {
+		tsStr := formatMySQLUTC(ts)
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE approval_workflow_steps
+			   SET status = 'approved',
+			       decided_by_user_id = ?,
+			       decided_at = ?,
+			       decision_note = ?,
+			       updated_at = ?
+			 WHERE id = ? AND status = 'pending'
+		`, actor.ID, tsStr, note, tsStr, curStep.ID); err != nil {
+			return model.DataExportTicket{}, fmt.Errorf("approve data export workflow step: %w", err)
+		}
+		nextVer := uint64(locked.Version) + 1
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE data_export_requests
+			   SET version = version + 1, updated_at = ?
+			 WHERE id = ? AND status = 'pending_approval' AND spec_sha256 = ?
+		`, ts, id, expectedSpecSHA256); err != nil {
+			return model.DataExportTicket{}, fmt.Errorf("bump data export version on stage approve: %w", err)
+		}
+		stageAudit := []model.AuditChange{
+			{Field: "exportId", Operation: model.AuditChangeUpdate, After: id},
+			{Field: "approvalWorkflow.stageOrder", Operation: model.AuditChangeUpdate, After: curStep.StageOrder},
+			{Field: "approvalWorkflow.stageLabel", Operation: model.AuditChangeAdd, After: curStep.StageLabel},
+			{Field: "approvalWorkflow.nextStageOrder", Operation: model.AuditChangeAdd, After: nextStep.StageOrder},
+		}
+		if err := insertAuditEventWithChanges(ctx, tx, actor.ID, locked.TargetResourceID, "approval_workflow.stage_approved", "succeeded", stageAudit); err != nil {
+			return model.DataExportTicket{}, err
+		}
+		tierStr := locked.TargetTier
+		var tierPtr *string
+		if tierStr != "" {
+			tierPtr = &tierStr
+		}
+		payloadJSON, err := outbox.MarshalSanitizedDataExportPayload(outbox.DataExportPayloadInput{
+			OccurredAt:         ts,
+			TicketID:           id,
+			EntityVersion:      nextVer,
+			StepOrder:          nextStep.StageOrder,
+			StageLabel:         nextStep.StageLabel,
+			TotalStages:        len(workflowSteps),
+			TargetResourceID:   locked.TargetResourceID,
+			TargetName:         locked.TargetDisplayName,
+			Engine:             locked.Engine,
+			DatabaseName:       locked.DatabaseName,
+			SchemaName:         locked.SchemaName,
+			Format:             locked.Format,
+			MaxRows:            locked.MaxRows,
+			MaskingMode:        locked.MaskingMode,
+			Reason:             locked.Reason,
+			Status:             model.DataExportStatusPendingApproval,
+			RequesterUserID:    locked.RequesterUserID,
+			RequesterName:      locked.RequesterName,
+			EnvironmentTier:    tierStr,
+			IMApprovalEligible: model.IsNonProductionEnvironmentTier(tierPtr),
+		})
+		if err != nil {
+			return model.DataExportTicket{}, err
+		}
+		dedupeKey := fmt.Sprintf("data_export:%d:submitted:v%d:s%d", id, nextVer, nextStep.StageOrder)
+		if err := insertOutboxEventWithTypeTx(
+			ctx, tx,
+			model.IMCallbackEntityDataExportTicket,
+			model.WebhookEventDataExportSubmitted,
+			id,
+			nextVer,
+			dedupeKey,
+			owningTeamID,
+			payloadJSON,
+		); err != nil {
+			return model.DataExportTicket{}, err
+		}
+		if err := tx.Commit(); err != nil {
+			return model.DataExportTicket{}, fmt.Errorf("commit stage approve data export tx: %w", err)
+		}
+		return r.GetByID(service.WithAuthenticatedActor(ctx, actor), id)
+	}
+
+	if curStep != nil {
+		tsStr := formatMySQLUTC(ts)
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE approval_workflow_steps
+			   SET status = 'approved',
+			       decided_by_user_id = ?,
+			       decided_at = ?,
+			       decision_note = ?,
+			       updated_at = ?
+			 WHERE id = ? AND status = 'pending'
+		`, actor.ID, tsStr, note, tsStr, curStep.ID); err != nil {
+			return model.DataExportTicket{}, fmt.Errorf("approve final data export workflow step: %w", err)
+		}
+	}
 	res, err := tx.ExecContext(ctx, `
 		UPDATE data_export_requests
 		   SET status = 'approved',
@@ -323,14 +618,66 @@ func (r *DataExportRepository) RejectWithAudit(ctx context.Context, actor servic
 	if err != nil {
 		return model.DataExportTicket{}, err
 	}
-	if locked.RequesterUserID == actor.ID {
-		return model.DataExportTicket{}, service.ErrDataExportSelfApprovalForbidden
+
+	owningTeamID, err := lookupResourceOwningTeamIDTx(ctx, tx, locked.TargetResourceID)
+	if err != nil {
+		return model.DataExportTicket{}, err
 	}
-	if locked.Status != model.DataExportStatusPendingApproval {
-		return model.DataExportTicket{}, service.ErrDataExportConflict
+	workflowSteps, err := loadLatestApprovalStepsForUpdateTx(ctx, tx, model.ApprovalTicketKindDataExport, id)
+	if err != nil {
+		return model.DataExportTicket{}, err
+	}
+	curStep, _ := findCurrentPendingApprovalStep(workflowSteps)
+	if curStep == nil {
+		if actor.Role != "admin" {
+			return model.DataExportTicket{}, service.ErrQueryCredentialForbidden
+		}
+		if locked.RequesterUserID == actor.ID {
+			return model.DataExportTicket{}, service.ErrDataExportSelfApprovalForbidden
+		}
+		if locked.Status != model.DataExportStatusPendingApproval {
+			return model.DataExportTicket{}, service.ErrDataExportConflict
+		}
+		if err := verifyExpectedWorkflowStepTx(ctx, nil, service.ErrDataExportConflict); err != nil {
+			return model.DataExportTicket{}, err
+		}
+	} else {
+		if locked.RequesterUserID == actor.ID {
+			return model.DataExportTicket{}, service.ErrDataExportSelfApprovalForbidden
+		}
+		if locked.Status != model.DataExportStatusPendingApproval {
+			return model.DataExportTicket{}, service.ErrDataExportConflict
+		}
+		if err := verifyExpectedWorkflowStepTx(ctx, curStep, service.ErrDataExportConflict); err != nil {
+			return model.DataExportTicket{}, err
+		}
+		userTeamRoles, err := lookupUserTeamRolesQ(ctx, tx, actor.ID)
+		if err != nil {
+			return model.DataExportTicket{}, err
+		}
+		if !checkStageApproverEligibility(actor, *curStep, owningTeamID, userTeamRoles) {
+			return model.DataExportTicket{}, service.ErrQueryCredentialForbidden
+		}
 	}
 
 	ts := now.UTC().Truncate(time.Microsecond)
+	if curStep != nil {
+		tsStr := formatMySQLUTC(ts)
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE approval_workflow_steps
+			   SET status = 'rejected', decided_by_user_id = ?, decided_at = ?, decision_note = ?, updated_at = ?
+			 WHERE id = ? AND status = 'pending'
+		`, actor.ID, tsStr, note, tsStr, curStep.ID); err != nil {
+			return model.DataExportTicket{}, fmt.Errorf("reject data export workflow step: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE approval_workflow_steps
+			   SET status = 'skipped', decision_note = 'prior_stage_rejected', decided_at = ?, updated_at = ?
+			 WHERE ticket_kind = ? AND ticket_id = ? AND workflow_round = ? AND status = 'pending'
+		`, tsStr, tsStr, model.ApprovalTicketKindDataExport, id, curStep.WorkflowRound); err != nil {
+			return model.DataExportTicket{}, fmt.Errorf("skip remaining data export workflow steps: %w", err)
+		}
+	}
 	res, err := tx.ExecContext(ctx, `
 		UPDATE data_export_requests
 		   SET status = 'rejected',
@@ -383,6 +730,9 @@ func (r *DataExportRepository) CancelWithAudit(ctx context.Context, actor servic
 	}
 
 	ts := now.UTC().Truncate(time.Microsecond)
+	if err := skipPendingApprovalStepsTx(ctx, tx, model.ApprovalTicketKindDataExport, id, "data_export_cancelled", ts); err != nil {
+		return model.DataExportTicket{}, err
+	}
 	res, err := tx.ExecContext(ctx, `
 		UPDATE data_export_requests
 		   SET status = 'cancelled',

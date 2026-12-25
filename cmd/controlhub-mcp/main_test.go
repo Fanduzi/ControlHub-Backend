@@ -75,6 +75,7 @@ func TestFullMCPServerIdentityAndToolSurface(t *testing.T) {
 		"list_service_slos",
 		"list_targets",
 		"request_query_access",
+		"run_change_preflight",
 		"run_readonly_query",
 		"run_sql_change_precheck",
 		"save_investigation_draft",

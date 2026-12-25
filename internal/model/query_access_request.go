@@ -139,6 +139,7 @@ type QueryAccessRequest struct {
 	RevokedAt                *time.Time                        `json:"revokedAt"`
 	CreatedAt                time.Time                         `json:"createdAt"`
 	UpdatedAt                time.Time                         `json:"updatedAt"`
+	ApprovalWorkflow         *ApprovalWorkflowProgress         `json:"approvalWorkflow,omitempty"`
 }
 
 // QueryAccessRequestListResponse is the { items: [...] } envelope for
@@ -187,11 +188,15 @@ type QueryDisclosureRevealGrant struct {
 type QueryAccessRequestApproveInput struct {
 	ApprovedDurationMinutes *int   `json:"approvedDurationMinutes,omitempty"`
 	DecisionNote            string `json:"decisionNote,omitempty"`
+	ExpectedStageOrder      *int   `json:"expectedStageOrder,omitempty"`
+	ExpectedWorkflowRound   *int   `json:"expectedWorkflowRound,omitempty"`
 }
 
 // QueryAccessRequestRejectInput is the payload for rejecting a request.
 type QueryAccessRequestRejectInput struct {
-	DecisionNote string `json:"decisionNote"`
+	DecisionNote          string `json:"decisionNote"`
+	ExpectedStageOrder    *int   `json:"expectedStageOrder,omitempty"`
+	ExpectedWorkflowRound *int   `json:"expectedWorkflowRound,omitempty"`
 }
 
 // QueryAccessRequestRevokeInput is the optional payload for revoking an active grant.
@@ -202,9 +207,12 @@ type QueryAccessRequestRevokeInput struct {
 // QueryAccessRequestListFilter carries optional server-side filters for listing
 // query access requests.
 type QueryAccessRequestListFilter struct {
-	Scope            string
-	RequesterUserID  *uint64
-	Status           string
-	Kind             QueryAccessRequestKind
-	TargetResourceID *uint64
+	Scope                  string
+	RequesterUserID        *uint64
+	ExcludeRequesterUserID *uint64
+	Status                 string
+	Kind                   QueryAccessRequestKind
+	TargetResourceID       *uint64
+	CursorCreatedAt        *time.Time
+	CursorID               *uint64
 }

@@ -446,6 +446,7 @@ type ChangeSQLExecutionPlanSummary struct {
 	RenderedSteps         []string  `json:"renderedSteps,omitempty"`
 	ExternalAuditVerdict  string    `json:"externalAuditVerdict,omitempty"`
 	TargetEnvironmentTier string    `json:"-"`
+	CreatedByUserID       uint64    `json:"-"`
 	CreatedAt             time.Time `json:"createdAt"`
 }
 

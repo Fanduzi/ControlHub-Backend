@@ -37,6 +37,8 @@ type Dependencies struct {
 	ProbeConfigService         probeConfigAPI
 	GovernanceWindowService    governanceWindowAPI
 	ChangeRequestService       changeRequestAPI
+	ChangePreflightService     changePreflightAPI
+	ApprovalWorkflowService    approvalWorkflowAPI
 	RunbookTargetService       runbookTargetAPI
 	RunbookService             runbookAPI
 	RunbookExecutionService    runbookExecutionAPI
@@ -520,9 +522,12 @@ func NewRouter(deps Dependencies) *chi.Mux {
 			r.Get("/query-access-requests/{id}", handleGetQueryAccessRequest(deps.QueryAccessRequestService))
 			r.Post("/query-access-requests/{id}/cancel", handleCancelQueryAccessRequest(deps.QueryAccessRequestService))
 			r.Group(func(r chi.Router) {
-				r.Use(requireAdminActor(emitter))
+				r.Use(requireNonViewerActor(emitter))
 				r.Post("/query-access-requests/{id}/approve", handleApproveQueryAccessRequest(deps.QueryAccessRequestService))
 				r.Post("/query-access-requests/{id}/reject", handleRejectQueryAccessRequest(deps.QueryAccessRequestService))
+			})
+			r.Group(func(r chi.Router) {
+				r.Use(requireAdminActor(emitter))
 				r.Post("/query-access-requests/{id}/revoke", handleRevokeQueryAccessRequest(deps.QueryAccessRequestService))
 			})
 		})

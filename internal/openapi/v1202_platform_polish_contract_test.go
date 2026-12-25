@@ -15,8 +15,8 @@ func TestOpenAPIV1202PlatformReviewPolishContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load openapi.yaml: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.22.1" {
-		t.Fatalf("info.version = %v, want 1.22.1", doc.Info)
+	if doc.Info == nil || doc.Info.Version != "1.23.0" {
+		t.Fatalf("info.version = %v, want 1.23.0", doc.Info)
 	}
 
 	// 1. Controlled error codes = 215 including change_sql_precheck_required.

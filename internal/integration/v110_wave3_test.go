@@ -393,7 +393,7 @@ func TestV110Wave3_MySQL80_AgentGovernedMCP_EndToEnd(t *testing.T) {
 	if _, err := imRepo.ProcessIMChangeDecision(context.Background(), imAdmin, draftResp.Change.ID, 0, model.IMCallbackActionApprove, "im approve attempt", imAudit, clk.Now()); !errors.Is(err, service.ErrIMCallbackProductionForbidden) {
 		t.Fatalf("IM approve agent-origin change err = %v, want ErrIMCallbackProductionForbidden", err)
 	}
-	if _, err := imRepo.ProcessIMQueryAccessDecision(context.Background(), imAdmin, qar.ID, model.IMCallbackActionApprove, "im approve attempt", imAudit, clk.Now()); !errors.Is(err, service.ErrIMCallbackProductionForbidden) {
+	if _, err := imRepo.ProcessIMQueryAccessDecision(context.Background(), imAdmin, qar.ID, 0, model.IMCallbackActionApprove, "im approve attempt", imAudit, clk.Now()); !errors.Is(err, service.ErrIMCallbackProductionForbidden) {
 		t.Fatalf("IM approve agent-origin query access err = %v, want ErrIMCallbackProductionForbidden", err)
 	}
 

@@ -134,6 +134,22 @@ func registerOpsRoutes(
 			r.Post("/changes/{id}/cancel", handleCancelChange(deps.ChangeRequestService))
 		})
 	}
+	if deps.ChangePreflightService != nil {
+		fresh := requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter)
+		router.With(opsRead).Get("/changes/{id}/preflight", handleGetChangePreflight(deps.ChangePreflightService, deps.PersonalQueryBudget))
+		router.With(opsRead).Get("/changes/{id}/preflight/history", handleListChangePreflightHistory(deps.ChangePreflightService, deps.PersonalQueryBudget))
+		router.With(fresh, requireNonViewerActor(emitter)).Post("/changes/{id}/preflight", handleCreateChangePreflight(deps.ChangePreflightService))
+	}
+	if deps.ApprovalWorkflowService != nil {
+		router.Group(func(r chi.Router) {
+			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
+			r.Use(requireAdminActor(emitter))
+			r.Get("/admin/approval-workflows", handleListApprovalWorkflows(deps.ApprovalWorkflowService))
+			r.Post("/admin/approval-workflows", handleCreateApprovalWorkflow(deps.ApprovalWorkflowService))
+			r.Put("/admin/approval-workflows/{id}", handleUpdateApprovalWorkflow(deps.ApprovalWorkflowService))
+			r.Delete("/admin/approval-workflows/{id}", handleDeleteApprovalWorkflow(deps.ApprovalWorkflowService))
+		})
+	}
 	if deps.RunbookTargetService != nil {
 		router.Group(func(r chi.Router) {
 			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))

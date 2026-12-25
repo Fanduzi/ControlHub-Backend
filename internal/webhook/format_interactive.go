@@ -18,6 +18,9 @@ type interactiveApprovalMeta struct {
 	EntityType    string
 	EntityID      uint64
 	EntityVersion uint64
+	StepOrder     int
+	StageLabel    string
+	TotalStages   int
 	EntityKey     string
 	ConsolePath   string
 }
@@ -56,6 +59,9 @@ func resolveInteractiveApprovalMeta(ev model.GovernanceWebhookEvent) interactive
 		EntityType:    summaryString(ev.Summary, "entityType"),
 		EntityID:      summaryUint64(ev.Summary, "entityId"),
 		EntityVersion: entityVersion,
+		StepOrder:     int(summaryUint64(ev.Summary, "stepOrder")),
+		StageLabel:    summaryString(ev.Summary, "stageLabel"),
+		TotalStages:   int(summaryUint64(ev.Summary, "totalStages")),
 		EntityKey:     summaryString(ev.Summary, "entityKey"),
 		ConsolePath:   summaryString(ev.Summary, "consolePath"),
 	}
@@ -311,6 +317,16 @@ func extractApprovalCardHighlights(ev model.GovernanceWebhookEvent, meta interac
 		}
 		add("Reason", summaryString(ev.Summary, "reason"))
 	}
+	if meta.StepOrder > 0 {
+		stageText := fmt.Sprintf("Stage %d", meta.StepOrder)
+		if meta.TotalStages > 0 {
+			stageText = fmt.Sprintf("Stage %d/%d", meta.StepOrder, meta.TotalStages)
+		}
+		if meta.StageLabel != "" {
+			stageText += " - " + meta.StageLabel
+		}
+		add("Stage", stageText)
+	}
 	if link := buildConsoleLink(opts.ConsoleOrigin, meta.ConsolePath); link != "" {
 		add("Console", link)
 	}
@@ -341,7 +357,7 @@ func resolveRevealColumnPath(summary map[string]any) string {
 	return strings.Join(parts, ".")
 }
 
-func interactiveButtonValueJSON(entityType string, entityID, entityVersion uint64, action string) string {
+func interactiveButtonValueJSON(entityType string, entityID, entityVersion uint64, stepOrder int, action string) string {
 	payload := map[string]any{
 		"entityType": entityType,
 		"entityId":   entityID,
@@ -349,6 +365,9 @@ func interactiveButtonValueJSON(entityType string, entityID, entityVersion uint6
 	}
 	if entityVersion > 0 {
 		payload["entityVersion"] = entityVersion
+	}
+	if stepOrder > 0 {
+		payload["stepOrder"] = stepOrder
 	}
 	raw, _ := json.Marshal(payload)
 	return string(raw)
@@ -385,14 +404,14 @@ func appendSlackInteractiveBlocks(blocks []map[string]any, ev model.GovernanceWe
 				"action_id": "controlhub_approve",
 				"style":     "primary",
 				"text":      map[string]any{"type": "plain_text", "text": "Approve"},
-				"value":     interactiveButtonValueJSON(meta.EntityType, meta.EntityID, meta.EntityVersion, model.IMCallbackActionApprove),
+				"value":     interactiveButtonValueJSON(meta.EntityType, meta.EntityID, meta.EntityVersion, meta.StepOrder, model.IMCallbackActionApprove),
 			},
 			{
 				"type":      "button",
 				"action_id": "controlhub_reject",
 				"style":     "danger",
 				"text":      map[string]any{"type": "plain_text", "text": "Reject"},
-				"value":     interactiveButtonValueJSON(meta.EntityType, meta.EntityID, meta.EntityVersion, model.IMCallbackActionReject),
+				"value":     interactiveButtonValueJSON(meta.EntityType, meta.EntityID, meta.EntityVersion, meta.StepOrder, model.IMCallbackActionReject),
 			},
 		}
 		if opts.ConsoleOrigin != "" && consoleLink != "" {
@@ -445,6 +464,9 @@ func appendFeishuInteractiveElements(elements []map[string]any, ev model.Governa
 			if meta.EntityVersion > 0 {
 				v["entityVersion"] = meta.EntityVersion
 			}
+			if meta.StepOrder > 0 {
+				v["stepOrder"] = meta.StepOrder
+			}
 			return v
 		}
 		actions := []map[string]any{
@@ -489,6 +511,13 @@ func formatWeComInteractivePayload(deliveryID, occurredAt string, ev model.Gover
 	}
 	subTitle := fmt.Sprintf("Event: %s | Occurred: %s | Delivery: %s", ev.EventType, occurredAt, deliveryID)
 	wecomActionKey := func(action string) string {
+		if meta.StepOrder > 0 {
+			ver := meta.EntityVersion
+			if ver == 0 {
+				ver = 1
+			}
+			return fmt.Sprintf("ch:%s:%d:%d:%d:%s", meta.EntityType, meta.EntityID, ver, meta.StepOrder, action)
+		}
 		if meta.EntityVersion > 0 {
 			return fmt.Sprintf("ch:%s:%d:%d:%s", meta.EntityType, meta.EntityID, meta.EntityVersion, action)
 		}

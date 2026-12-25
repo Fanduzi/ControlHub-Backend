@@ -260,7 +260,55 @@ func (r *QueryAccessRequestRepository) GetByID(ctx context.Context, id uint64) (
 	if err != nil {
 		return model.QueryAccessRequest{}, fmt.Errorf("get query access request: %w", err)
 	}
-	return item, nil
+	slice := []model.QueryAccessRequest{item}
+	if err := hydrateQueryAccessApprovalWorkflows(ctx, r.db, slice); err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	return slice[0], nil
+}
+
+func hydrateQueryAccessApprovalWorkflows(ctx context.Context, q sqlQuerier, items []model.QueryAccessRequest) error {
+	if len(items) == 0 {
+		return nil
+	}
+	var actorPtr *service.AuthenticatedUser
+	if actor, ok := service.AuthenticatedActorFromContext(ctx); ok {
+		a := actor
+		actorPtr = &a
+	}
+	resIDs := make([]uint64, len(items))
+	for i := range items {
+		resIDs[i] = items[i].TargetResourceID
+	}
+	teamByRes, err := lookupResourceOwningTeamIDsBatch(ctx, q, resIDs)
+	if err != nil {
+		return err
+	}
+	metas := make([]ticketApprovalHydrationMeta, len(items))
+	for i, req := range items {
+		tier := req.TargetTier
+		var tierPtr *string
+		if tier != "" {
+			tierPtr = &tier
+		}
+		metas[i] = ticketApprovalHydrationMeta{
+			TicketID:     req.ID,
+			IsPending:    req.Status == model.QueryAccessRequestStatusPending,
+			RequesterID:  req.RequesterUserID,
+			OwningTeamID: teamByRes[req.TargetResourceID],
+			EnvTier:      tierPtr,
+		}
+	}
+	progressMap, err := hydrateApprovalWorkflowProgressBatch(ctx, q, model.ApprovalTicketKindQueryAccess, metas, actorPtr)
+	if err != nil {
+		return err
+	}
+	for i := range items {
+		if prog, ok := progressMap[items[i].ID]; ok {
+			items[i].ApprovalWorkflow = prog
+		}
+	}
+	return nil
 }
 
 // List returns up to 200 query access requests matching filter ordered newest first.
@@ -272,6 +320,15 @@ func (r *QueryAccessRequestRepository) List(ctx context.Context, filter model.Qu
 	if filter.RequesterUserID != nil {
 		conds = append(conds, "qar.requester_user_id = ?")
 		args = append(args, *filter.RequesterUserID)
+	}
+	if filter.ExcludeRequesterUserID != nil {
+		conds = append(conds, "qar.requester_user_id <> ?")
+		args = append(args, *filter.ExcludeRequesterUserID)
+	}
+	if filter.CursorCreatedAt != nil && filter.CursorID != nil && *filter.CursorID > 0 {
+		cursorTS := filter.CursorCreatedAt.UTC().Truncate(time.Millisecond)
+		conds = append(conds, "(qar.created_at < ? OR (qar.created_at = ? AND qar.id < ?))")
+		args = append(args, cursorTS, cursorTS, *filter.CursorID)
 	}
 	switch filter.Status {
 	case "":
@@ -320,6 +377,9 @@ func (r *QueryAccessRequestRepository) List(ctx context.Context, filter model.Qu
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate query access requests: %w", err)
+	}
+	if err := hydrateQueryAccessApprovalWorkflows(ctx, r.db, items); err != nil {
+		return nil, err
 	}
 	return items, nil
 }
@@ -657,6 +717,63 @@ func (r *QueryAccessRequestRepository) CreateWithAudit(
 			return model.QueryAccessRequest{}, err
 		}
 	}
+
+	// Match configurable multi-stage approval workflow policy (safe non-prod auto-approve or serial steps).
+	var envTierNull sql.NullString
+	if err := tx.QueryRowContext(ctx, `
+		SELECT e.tier
+		FROM resources r
+		LEFT JOIN environments e ON e.id = r.environment_id
+		WHERE r.id = ?
+	`, input.TargetResourceID).Scan(&envTierNull); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return model.QueryAccessRequest{}, fmt.Errorf("lookup target tier for query access workflow: %w", err)
+	}
+	matchIn := model.ApprovalWorkflowMatchInput{
+		TicketKind:      model.ApprovalTicketKindQueryAccess,
+		EnvironmentTier: nullStringToPtr(envTierNull),
+		HasPII:          input.Kind == model.QueryAccessRequestKindDisclosureReveal,
+		IsAgentOrigin:   actorMachineID != nil && *actorMachineID > 0,
+	}
+	matchedPolicy, err := matchApprovalWorkflowPolicyTx(ctx, tx, matchIn)
+	if err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	if matchedPolicy != nil {
+		if matchedPolicy.CanAutoApproveSafely(matchIn) {
+			if _, _, err := materializeApprovalWorkflowStepsTx(ctx, tx, model.ApprovalTicketKindQueryAccess, requestID, matchedPolicy, true, ts); err != nil {
+				return model.QueryAccessRequest{}, err
+			}
+			expiresTS := ts.Add(time.Duration(input.RequestedDurationMinutes) * time.Minute)
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE query_access_requests
+				SET status = 'approved',
+				    reviewer_user_id = NULL,
+				    decision_note = ?,
+				    approved_duration_minutes = ?,
+				    approved_at = ?,
+				    expires_at = ?,
+				    updated_at = ?
+				WHERE id = ?
+			`, model.ApprovalAutoApprovedDecisionNote, input.RequestedDurationMinutes, ts, expiresTS, ts, requestID); err != nil {
+				return model.QueryAccessRequest{}, fmt.Errorf("auto-approve query access request: %w", err)
+			}
+			autoAudit := []model.AuditChange{
+				{Field: "requestId", Operation: model.AuditChangeUpdate, After: requestID},
+				{Field: "status", Operation: model.AuditChangeUpdate, Before: string(model.QueryAccessRequestStatusPending), After: string(model.QueryAccessRequestStatusApproved)},
+				{Field: "approvalWorkflow.policyId", Operation: model.AuditChangeAdd, After: matchedPolicy.ID},
+				{Field: "approvalWorkflow.policyName", Operation: model.AuditChangeAdd, After: matchedPolicy.Name},
+				{Field: "approvalWorkflow.autoApproved", Operation: model.AuditChangeAdd, After: true},
+			}
+			if err := insertAuditEventWithChanges(ctx, tx, requesterUserID, input.TargetResourceID, "approval_workflow.auto_approved", "approved", autoAudit); err != nil {
+				return model.QueryAccessRequest{}, err
+			}
+		} else if len(matchedPolicy.Stages) > 0 {
+			if _, _, err := materializeApprovalWorkflowStepsTx(ctx, tx, model.ApprovalTicketKindQueryAccess, requestID, matchedPolicy, false, ts); err != nil {
+				return model.QueryAccessRequest{}, err
+			}
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		return model.QueryAccessRequest{}, fmt.Errorf("commit create query access request tx: %w", err)
 	}
@@ -678,6 +795,9 @@ func (r *QueryAccessRequestRepository) CancelWithAudit(
 	defer tx.Rollback()
 
 	ts := now.UTC().Truncate(time.Millisecond)
+	if err := skipPendingApprovalStepsTx(ctx, tx, model.ApprovalTicketKindQueryAccess, id, "query_access_canceled", ts); err != nil {
+		return model.QueryAccessRequest{}, err
+	}
 	res, err := tx.ExecContext(
 		ctx,
 		`UPDATE query_access_requests
@@ -715,6 +835,107 @@ func (r *QueryAccessRequestRepository) ApproveWithAudit(
 
 	approvedTS := approvedAt.UTC().Truncate(time.Millisecond)
 	expiresTS := expiresAt.UTC().Truncate(time.Millisecond)
+
+	var (
+		lockedRequesterID uint64
+		lockedStatus      string
+	)
+	if err := tx.QueryRowContext(ctx, `
+		SELECT requester_user_id, status
+		FROM query_access_requests
+		WHERE id = ?
+		FOR UPDATE
+	`, id).Scan(&lockedRequesterID, &lockedStatus); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return model.QueryAccessRequest{}, service.ErrQueryAccessRequestNotFound
+		}
+		return model.QueryAccessRequest{}, fmt.Errorf("lock query access request for approve: %w", err)
+	}
+	actor, hasActor := service.AuthenticatedActorFromContext(ctx)
+	if !hasActor {
+		actor = service.AuthenticatedUser{ID: reviewerUserID, Role: "admin"}
+	}
+	owningTeamID, err := lookupResourceOwningTeamIDTx(ctx, tx, targetResourceID)
+	if err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	workflowSteps, err := loadLatestApprovalStepsForUpdateTx(ctx, tx, model.ApprovalTicketKindQueryAccess, id)
+	if err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	curStep, nextStep := findCurrentPendingApprovalStep(workflowSteps)
+	if curStep == nil {
+		if actor.Role != "admin" {
+			return model.QueryAccessRequest{}, service.ErrQueryAccessForbidden
+		}
+		if lockedRequesterID == reviewerUserID {
+			return model.QueryAccessRequest{}, service.ErrQueryAccessSelfApprovalForbidden
+		}
+		if lockedStatus != string(model.QueryAccessRequestStatusPending) {
+			return model.QueryAccessRequest{}, service.ErrQueryAccessRequestConflict
+		}
+		if err := verifyExpectedWorkflowStepTx(ctx, nil, service.ErrQueryAccessRequestConflict); err != nil {
+			return model.QueryAccessRequest{}, err
+		}
+	} else {
+		if lockedRequesterID == reviewerUserID {
+			return model.QueryAccessRequest{}, service.ErrQueryAccessSelfApprovalForbidden
+		}
+		if lockedStatus != string(model.QueryAccessRequestStatusPending) {
+			return model.QueryAccessRequest{}, service.ErrQueryAccessRequestConflict
+		}
+		if err := verifyExpectedWorkflowStepTx(ctx, curStep, service.ErrQueryAccessRequestConflict); err != nil {
+			return model.QueryAccessRequest{}, err
+		}
+		if curStep.RequireDistinctApprover && actorAlreadyApprovedPriorStage(workflowSteps, reviewerUserID, curStep.StageOrder) {
+			return model.QueryAccessRequest{}, service.ErrQueryAccessSelfApprovalForbidden
+		}
+		userTeamRoles, err := lookupUserTeamRolesQ(ctx, tx, reviewerUserID)
+		if err != nil {
+			return model.QueryAccessRequest{}, err
+		}
+		if !checkStageApproverEligibility(actor, *curStep, owningTeamID, userTeamRoles) {
+			return model.QueryAccessRequest{}, service.ErrQueryAccessForbidden
+		}
+	}
+
+	if curStep != nil && nextStep != nil {
+		tsStr := formatMySQLUTC(approvedTS)
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE approval_workflow_steps
+			SET status = 'approved', decided_by_user_id = ?, decided_at = ?, decision_note = ?, updated_at = ?
+			WHERE id = ? AND status = 'pending'
+		`, reviewerUserID, tsStr, decisionNote, tsStr, curStep.ID); err != nil {
+			return model.QueryAccessRequest{}, fmt.Errorf("approve query access workflow step: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE query_access_requests SET updated_at = ? WHERE id = ?`, approvedTS, id); err != nil {
+			return model.QueryAccessRequest{}, fmt.Errorf("touch query access request on stage approve: %w", err)
+		}
+		stageAudit := []model.AuditChange{
+			{Field: "requestId", Operation: model.AuditChangeUpdate, After: id},
+			{Field: "approvalWorkflow.stageOrder", Operation: model.AuditChangeUpdate, After: curStep.StageOrder},
+			{Field: "approvalWorkflow.stageLabel", Operation: model.AuditChangeAdd, After: curStep.StageLabel},
+			{Field: "approvalWorkflow.nextStageOrder", Operation: model.AuditChangeAdd, After: nextStep.StageOrder},
+		}
+		if err := insertAuditEventWithChanges(ctx, tx, reviewerUserID, targetResourceID, "approval_workflow.stage_approved", "approved", stageAudit); err != nil {
+			return model.QueryAccessRequest{}, err
+		}
+		if err := tx.Commit(); err != nil {
+			return model.QueryAccessRequest{}, fmt.Errorf("commit stage approve query access tx: %w", err)
+		}
+		return r.GetByID(ctx, id)
+	}
+	if curStep != nil {
+		tsStr := formatMySQLUTC(approvedTS)
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE approval_workflow_steps
+			SET status = 'approved', decided_by_user_id = ?, decided_at = ?, decision_note = ?, updated_at = ?
+			WHERE id = ? AND status = 'pending'
+		`, reviewerUserID, tsStr, decisionNote, tsStr, curStep.ID); err != nil {
+			return model.QueryAccessRequest{}, fmt.Errorf("approve final query access workflow step: %w", err)
+		}
+	}
+
 	res, err := tx.ExecContext(
 		ctx,
 		`UPDATE query_access_requests
@@ -757,6 +978,81 @@ func (r *QueryAccessRequestRepository) RejectWithAudit(
 	defer tx.Rollback()
 
 	ts := now.UTC().Truncate(time.Millisecond)
+	var (
+		lockedRequesterID uint64
+		lockedStatus      string
+	)
+	if err := tx.QueryRowContext(ctx, `
+		SELECT requester_user_id, status
+		FROM query_access_requests
+		WHERE id = ?
+		FOR UPDATE
+	`, id).Scan(&lockedRequesterID, &lockedStatus); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return model.QueryAccessRequest{}, service.ErrQueryAccessRequestNotFound
+		}
+		return model.QueryAccessRequest{}, fmt.Errorf("lock query access request for reject: %w", err)
+	}
+	actor, hasActor := service.AuthenticatedActorFromContext(ctx)
+	if !hasActor {
+		actor = service.AuthenticatedUser{ID: reviewerUserID, Role: "admin"}
+	}
+	owningTeamID, err := lookupResourceOwningTeamIDTx(ctx, tx, targetResourceID)
+	if err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	workflowSteps, err := loadLatestApprovalStepsForUpdateTx(ctx, tx, model.ApprovalTicketKindQueryAccess, id)
+	if err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	curStep, _ := findCurrentPendingApprovalStep(workflowSteps)
+	if curStep == nil {
+		if actor.Role != "admin" {
+			return model.QueryAccessRequest{}, service.ErrQueryAccessForbidden
+		}
+		if lockedRequesterID == reviewerUserID {
+			return model.QueryAccessRequest{}, service.ErrQueryAccessSelfApprovalForbidden
+		}
+		if lockedStatus != string(model.QueryAccessRequestStatusPending) {
+			return model.QueryAccessRequest{}, service.ErrQueryAccessRequestConflict
+		}
+		if err := verifyExpectedWorkflowStepTx(ctx, nil, service.ErrQueryAccessRequestConflict); err != nil {
+			return model.QueryAccessRequest{}, err
+		}
+	} else {
+		if lockedRequesterID == reviewerUserID {
+			return model.QueryAccessRequest{}, service.ErrQueryAccessSelfApprovalForbidden
+		}
+		if lockedStatus != string(model.QueryAccessRequestStatusPending) {
+			return model.QueryAccessRequest{}, service.ErrQueryAccessRequestConflict
+		}
+		if err := verifyExpectedWorkflowStepTx(ctx, curStep, service.ErrQueryAccessRequestConflict); err != nil {
+			return model.QueryAccessRequest{}, err
+		}
+		userTeamRoles, err := lookupUserTeamRolesQ(ctx, tx, reviewerUserID)
+		if err != nil {
+			return model.QueryAccessRequest{}, err
+		}
+		if !checkStageApproverEligibility(actor, *curStep, owningTeamID, userTeamRoles) {
+			return model.QueryAccessRequest{}, service.ErrQueryAccessForbidden
+		}
+		tsStr := formatMySQLUTC(ts)
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE approval_workflow_steps
+			SET status = 'rejected', decided_by_user_id = ?, decided_at = ?, decision_note = ?, updated_at = ?
+			WHERE id = ? AND status = 'pending'
+		`, reviewerUserID, tsStr, decisionNote, tsStr, curStep.ID); err != nil {
+			return model.QueryAccessRequest{}, fmt.Errorf("reject query access workflow step: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE approval_workflow_steps
+			SET status = 'skipped', decision_note = 'prior_stage_rejected', decided_at = ?, updated_at = ?
+			WHERE ticket_kind = ? AND ticket_id = ? AND workflow_round = ? AND status = 'pending'
+		`, tsStr, tsStr, model.ApprovalTicketKindQueryAccess, id, curStep.WorkflowRound); err != nil {
+			return model.QueryAccessRequest{}, fmt.Errorf("skip remaining query access workflow steps: %w", err)
+		}
+	}
+
 	res, err := tx.ExecContext(
 		ctx,
 		`UPDATE query_access_requests
