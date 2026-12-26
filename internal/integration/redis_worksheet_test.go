@@ -813,17 +813,47 @@ func TestRedisWorksheetHTTP(t *testing.T) {
 			t.Fatalf("unexpected demo:order:expiring leaf metadata: %+v", l)
 		}
 
-		// 5. Dirty-socket early stop (maxKeys=5 triggers early break in SCAN reply) still returns clean pipelined TYPE/TTL.
-		smallRec := treeGet(bearer, url.Values{"prefix": {"demo:order:"}, "maxKeys": {"5"}})
-		if smallRec.Code != http.StatusOK {
-			t.Fatalf("small maxKeys tree = %d body=%s", smallRec.Code, smallRec.Body.String())
+		// 5. Dirty-socket early stop (maxKeys=5 triggers mid-batch pause & composite cursor)
+		// still returns clean pipelined TYPE/TTL and traverses all keys losslessly across pages.
+		var (
+			pagedCursor    = "0"
+			pagedLeaves    = map[string]bool{}
+			sawComposite   = false
+			pagedTruncated = false
+		)
+		for step := 0; step < 30; step++ {
+			smallRec := treeGet(bearer, url.Values{"prefix": {"demo:order:"}, "cursor": {pagedCursor}, "maxKeys": {"5"}})
+			if smallRec.Code != http.StatusOK {
+				t.Fatalf("small maxKeys tree step %d (cursor=%q) = %d body=%s", step, pagedCursor, smallRec.Code, smallRec.Body.String())
+			}
+			var smallRes service.RedisKeyTreeResult
+			if err := json.Unmarshal(smallRec.Body.Bytes(), &smallRes); err != nil {
+				t.Fatalf("decode small tree: %v", err)
+			}
+			for _, l := range smallRes.Leaves {
+				pagedLeaves[l.Key] = true
+			}
+			if step == 0 {
+				pagedTruncated = smallRes.Truncated
+			}
+			if strings.Contains(smallRes.NextCursor, ":") {
+				sawComposite = true
+			}
+			if !smallRes.Truncated {
+				if smallRes.NextCursor != "0" {
+					t.Fatalf("final page nextCursor = %q, want 0", smallRes.NextCursor)
+				}
+				break
+			}
+			pagedCursor = smallRes.NextCursor
 		}
-		var smallRes service.RedisKeyTreeResult
-		if err := json.Unmarshal(smallRec.Body.Bytes(), &smallRes); err != nil {
-			t.Fatalf("decode small tree: %v", err)
+		if !pagedTruncated || !sawComposite {
+			t.Fatalf("expected first page truncated=true and composite cursor pagination, got truncated=%v sawComposite=%v", pagedTruncated, sawComposite)
 		}
-		if !smallRes.Truncated {
-			t.Fatalf("expected truncated=true for maxKeys=5, got %+v", smallRes)
+		for _, wantLeaf := range realRes.Leaves {
+			if !pagedLeaves[wantLeaf.Key] {
+				t.Fatalf("composite-cursor pagination dropped leaf key %q (collected=%v)", wantLeaf.Key, pagedLeaves)
+			}
 		}
 
 		// 6. Revoking TYPE/TTL from reader ACL degrades gracefully to type="unknown", ttlSeconds=null (never 502).

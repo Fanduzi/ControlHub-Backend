@@ -7,6 +7,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
@@ -95,6 +96,9 @@ func (s *MongoWorksheet) ListCollections(ctx context.Context, identity model.Que
 	if err != nil {
 		return empty, err
 	}
+	if s == nil || s.execution == nil {
+		return empty, ErrQueryNotAllowed
+	}
 	attempt, cancel := context.WithTimeout(ctx, mongoCollectionsTimeout)
 	defer cancel()
 	target, err := s.execution.findTarget(attempt, targetID)
@@ -179,7 +183,7 @@ func (s *MongoWorksheet) listCollections(ctx context.Context, user uint64, targe
 			fields = append(fields, MongoCollectionFieldInfo{
 				Name:           fieldName,
 				DisclosureMode: string(mode),
-				Filterable:     mode == model.ResultDisclosureRawCopyAllowed,
+				Filterable:     mongoFieldFilterable(fieldName, approvedFields),
 			})
 		}
 
@@ -265,10 +269,23 @@ func (s *MongoWorksheet) listCollections(ctx context.Context, user uint64, targe
 	}, nil
 }
 
-// filterMongoIndexes preserves exact ordered bson.D key order, marks each key
-// filterable when it is _id or raw_copy_allowed, and omits any index that
-// references an unapproved field (incrementing hiddenUnapprovedIndexCount so
-// unapproved field names are never leaked).
+// mongoFieldFilterable aligns collection/index filterable flags strictly with
+// parseMongoFilter in mongo_worksheet_query.go: a field is filterable ONLY when
+// it matches the flat single-segment filter identifier grammar (no dotted paths
+// or operators) AND is explicitly approved with raw_copy_allowed disclosure.
+func mongoFieldFilterable(field string, approvedFields map[string]model.ResultDisclosureMode) bool {
+	if !mongoFieldNameValid(field) {
+		return false
+	}
+	mode, ok := approvedFields[field]
+	return ok && mode == model.ResultDisclosureRawCopyAllowed
+}
+
+// filterMongoIndexes preserves exact ordered bson.D key order, aligns each
+// key's filterable flag strictly with parseMongoFind (including _id), and omits
+// any index whose key fields OR partialFilterExpression reference an unapproved
+// field (or an unverified BSON shape), incrementing hiddenUnapprovedIndexCount
+// so unapproved field names and custom index names referencing them never leak.
 func filterMongoIndexes(rawSpecs []mongoRawIndexSpec, approvedFields map[string]model.ResultDisclosureMode) ([]MongoIndexInfo, int) {
 	limit := len(rawSpecs)
 	if limit > mongoMaxListedIndexesPerColl {
@@ -282,6 +299,10 @@ func filterMongoIndexes(rawSpecs []mongoRawIndexSpec, approvedFields map[string]
 			hidden++
 			continue
 		}
+		if len(spec.PartialFilterExpression) > 0 && !mongoPartialFilterExpressionApproved(spec.PartialFilterExpression, approvedFields) {
+			hidden++
+			continue
+		}
 		approved := true
 		keys := make([]MongoIndexKeyInfo, 0, len(spec.Key))
 		for _, elem := range spec.Key {
@@ -290,19 +311,18 @@ func filterMongoIndexes(rawSpecs []mongoRawIndexSpec, approvedFields map[string]
 				keys = append(keys, MongoIndexKeyInfo{
 					Field:      "_id",
 					Direction:  mongoIndexDirectionString(elem.Value),
-					Filterable: true,
+					Filterable: mongoFieldFilterable("_id", approvedFields),
 				})
 				continue
 			}
-			mode, ok := approvedFields[field]
-			if !ok {
+			if _, ok := approvedFields[field]; !ok {
 				approved = false
 				break
 			}
 			keys = append(keys, MongoIndexKeyInfo{
 				Field:      field,
 				Direction:  mongoIndexDirectionString(elem.Value),
-				Filterable: mode == model.ResultDisclosureRawCopyAllowed,
+				Filterable: mongoFieldFilterable(field, approvedFields),
 			})
 		}
 		if !approved {
@@ -327,6 +347,109 @@ func filterMongoIndexes(rawSpecs []mongoRawIndexSpec, approvedFields map[string]
 		})
 	}
 	return out, hidden
+}
+
+const mongoPartialFilterMaxDepth = 16
+
+func mongoPartialFilterExpressionApproved(expr bson.D, approvedFields map[string]model.ResultDisclosureMode) bool {
+	if len(expr) == 0 {
+		return true
+	}
+	return mongoPartialFilterDocApproved(expr, approvedFields, 0)
+}
+
+func mongoPartialFilterDocApproved(doc bson.D, approvedFields map[string]model.ResultDisclosureMode, depth int) bool {
+	if depth > mongoPartialFilterMaxDepth || len(doc) == 0 {
+		return false
+	}
+	for _, elem := range doc {
+		if elem.Key == "" {
+			return false
+		}
+		if strings.HasPrefix(elem.Key, "$") {
+			switch elem.Key {
+			case "$and", "$or", "$nor":
+				arr, ok := elem.Value.(bson.A)
+				if !ok || len(arr) == 0 {
+					return false
+				}
+				for _, item := range arr {
+					subDoc, ok := item.(bson.D)
+					if !ok || !mongoPartialFilterDocApproved(subDoc, approvedFields, depth+1) {
+						return false
+					}
+				}
+			default:
+				// Unsupported or dynamic document-level operator ($expr, $where,
+				// $jsonSchema, etc.) fails closed.
+				return false
+			}
+			continue
+		}
+		if _, ok := approvedFields[elem.Key]; !ok {
+			return false
+		}
+		if !mongoPartialFilterFieldValueSafe(elem.Value, depth+1) {
+			return false
+		}
+	}
+	return true
+}
+
+func mongoPartialFilterFieldValueSafe(v any, depth int) bool {
+	if depth > mongoPartialFilterMaxDepth {
+		return false
+	}
+	if mongoPartialFilterScalarSafe(v) {
+		return true
+	}
+	opDoc, ok := v.(bson.D)
+	if !ok || len(opDoc) == 0 {
+		return false
+	}
+	for _, op := range opDoc {
+		switch op.Key {
+		case "$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$exists", "$type":
+			if !mongoPartialFilterScalarSafe(op.Value) {
+				return false
+			}
+		case "$in", "$nin":
+			arr, ok := op.Value.(bson.A)
+			if !ok {
+				return false
+			}
+			for _, item := range arr {
+				if !mongoPartialFilterScalarSafe(item) {
+					return false
+				}
+			}
+		case "$not":
+			if _, isRegex := op.Value.(bson.Regex); isRegex {
+				continue
+			}
+			if !mongoPartialFilterFieldValueSafe(op.Value, depth+1) {
+				return false
+			}
+		default:
+			// Reject nested sub-document equality or unsupported operators ($elemMatch, etc.).
+			return false
+		}
+	}
+	return true
+}
+
+func mongoPartialFilterScalarSafe(v any) bool {
+	switch v.(type) {
+	case nil, bool,
+		int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64,
+		float32, float64,
+		string,
+		bson.ObjectID, bson.DateTime, bson.Decimal128, bson.Timestamp, bson.Binary, bson.Regex:
+		return true
+	default:
+		return false
+	}
 }
 
 func mongoIndexDirectionString(v any) string {

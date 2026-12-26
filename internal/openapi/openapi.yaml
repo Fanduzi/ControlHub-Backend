@@ -1075,10 +1075,11 @@ paths:
         - name: cursor
           in: query
           required: false
-          description: Tree-mode canonical non-negative uint64 Redis SCAN cursor.
+          description: Tree-mode stateless continuation cursor (<scanCursor> or <scanCursor>:<skipOffset>, where scanCursor is a canonical uint64 and optional skipOffset is 1..512 to resume mid-batch without dropping keys).
           schema:
             type: string
-            pattern: '^(0|[1-9][0-9]{0,19})$'
+            maxLength: 26
+            pattern: '^(0|[1-9][0-9]{0,19})(:[1-9][0-9]{0,2})?$'
             default: "0"
         - name: maxKeys
           in: query
@@ -1206,11 +1207,12 @@ paths:
       summary: Inspect deep ClickHouse MergeTree schema for approved tables
       operationId: getClickHouseWorksheetSchema
       description: >
-        Returns MergeTree engine metadata (sortingKey, partitionKey, primaryKey, totalRows,
-        totalBytes) and approved column types, defaults, sanitized comments, and live
-        disclosure modes for UUID-verified approved tables on a ClickHouse worksheet target.
-        Writes an attributed schema audit. A personally owned governed-select token acts
-        under its owner's approval.
+        Returns MergeTree engine metadata (sortingKey, partitionKey, primaryKey —
+        suppressed to empty string when referencing any unapproved column or unverified
+        expression — plus totalRows and totalBytes) and approved column types, defaults,
+        sanitized comments, and live disclosure modes for UUID-verified approved tables
+        on a ClickHouse worksheet target. Writes an attributed schema audit. A personally
+        owned governed-select token acts under its owner's approval.
       security:
         - bearerAuth: []
         - machineCredential: []
@@ -1228,7 +1230,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ClickHouseSchemaResponse'
         "400":
-          description: Invalid target identity or unexpected query parameter
+          description: Invalid target identity, unexpected query parameter, or ClickHouse metadata query exceeded configured server result limits (validation_failed)
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -1272,9 +1274,10 @@ paths:
       description: >
         Returns active partition summaries from system.parts for one UUID-verified approved
         ClickHouse table, automatically clamping LIMIT strictly within the session's
-        max_result_rows ceiling and degrading gracefully when system.parts returns 497
-        ACCESS_DENIED. Writes an attributed schema audit. A personally owned governed-select
-        token acts under its owner's approval.
+        max_result_rows ceiling and degrading gracefully (partitionsAvailable=false) when
+        system.parts returns 497 ACCESS_DENIED or when partitionKey references any masked
+        or unapproved column. Writes an attributed schema audit. A personally owned
+        governed-select token acts under its owner's approval.
       security:
         - bearerAuth: []
         - machineCredential: []
@@ -1302,7 +1305,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ClickHousePartitionsResponse'
         "400":
-          description: Invalid target identity, missing/invalid table, or invalid limit
+          description: Invalid target identity, missing/invalid table or limit, or ClickHouse partitions query exceeded configured server result limits (validation_failed)
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -23558,8 +23561,8 @@ paths:
     get:
       summary: Download encrypted governed data export ZIP archive
       description: >
-        Streams the deterministic ZIP archive (export.csv or export.ndjson plus
-        manifest.json) strictly to the original requester. Atomically increments
+        Streams the deterministic ZIP archive (export.csv, export.ndjson, or export.xlsx
+        plus manifest.json) strictly to the original requester. Atomically increments
         downloadCount, records data_export.downloaded audit evidence, and purges
         the stored ciphertext when maxDownloads is reached.
       operationId: downloadDataExport
@@ -44006,7 +44009,8 @@ components:
           enum: [":", "_", "-"]
         nextCursor:
           type: string
-          pattern: "^(0|[1-9][0-9]{0,19})$"
+          maxLength: 26
+          pattern: "^(0|[1-9][0-9]{0,19})(:[1-9][0-9]{0,2})?$"
         keys:
           type: array
           maxItems: 100

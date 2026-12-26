@@ -389,6 +389,82 @@ func TestExportArchiveBuilder_XLSXSizeLimitEnforced(t *testing.T) {
 	}
 }
 
+func TestExportArchiveBuilder_XLSXExcelCellTextLimit(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	buildSingleCell := func(format string, header string, value string) ([]byte, error) {
+		ticket := model.DataExportTicket{
+			ID: 102, TargetResourceID: 22, Engine: model.DataExportEngineMySQL,
+			DatabaseName: "shop_demo", StatementSHA256: strings.Repeat("a", 64),
+			SpecSHA256: strings.Repeat("b", 64), Format: format,
+			MaxRows: 10, MaskingMode: model.DataExportMaskingModeRedactMasked, RequesterUserID: 7,
+		}
+		b, err := newExportArchiveBuilder(ticket, []string{header}, nil, now, model.MaxDataExportArchiveBytes)
+		if err != nil {
+			return nil, err
+		}
+		if err := b.WriteRow([]*string{&value}); err != nil {
+			return nil, err
+		}
+		out, _, err := b.Finish(1, false)
+		return out, err
+	}
+
+	// 1. Exactly 32,767 ASCII characters passes and round-trips intact.
+	ascii32767 := strings.Repeat("a", 32767)
+	out, err := buildSingleCell(model.DataExportFormatXLSX, "text", ascii32767)
+	if err != nil {
+		t.Fatalf("32767 ASCII XLSX failed: %v", err)
+	}
+	_, _, sheet, _ := openXLSXFromOuterZip(t, out)
+	if got := xlsxDeref(sheet.Rows[1].Cells[0].Text); len(got) != 32767 {
+		t.Fatalf("32767 ASCII cell len = %d, want 32767", len(got))
+	}
+
+	// 2. 32,768 ASCII characters fails immediately with ErrDataExportTooLarge.
+	ascii32768 := strings.Repeat("a", 32768)
+	if _, err := buildSingleCell(model.DataExportFormatXLSX, "text", ascii32768); !errors.Is(err, ErrDataExportTooLarge) {
+		t.Fatalf("32768 ASCII XLSX err = %v, want ErrDataExportTooLarge", err)
+	}
+
+	// 3. 32,767 ASCII starting with '=' becomes 32,768 after NeutralizeCSVFormula adds leading '\'' -> fails.
+	formula32767 := "=" + strings.Repeat("a", 32766)
+	if _, err := buildSingleCell(model.DataExportFormatXLSX, "text", formula32767); !errors.Is(err, ErrDataExportTooLarge) {
+		t.Fatalf("32767 formula XLSX err = %v, want ErrDataExportTooLarge", err)
+	}
+
+	// 4. XML-invalid leading control char stripped before length check: "\x00" + 32,767 'a's -> 32,767 -> passes.
+	if _, err := buildSingleCell(model.DataExportFormatXLSX, "text", "\x00"+ascii32767); err != nil {
+		t.Fatalf("stripped control char + 32767 ASCII XLSX failed: %v", err)
+	}
+
+	// 5. Supplementary emoji surrogate pairs (U+1F600 = 2 UTF-16 code units each):
+	//    16,383 emojis + 'a' = 32,767 UTF-16 units (pass);
+	//    16,384 emojis = 32,768 UTF-16 units despite 16,384 runes (fail);
+	//    '=' + 16,383 emojis = 1 (apostrophe) + 1 ('=') + 32,766 = 32,768 UTF-16 units (fail).
+	emoji16383 := strings.Repeat("😀", 16383)
+	if _, err := buildSingleCell(model.DataExportFormatXLSX, "text", emoji16383+"a"); err != nil {
+		t.Fatalf("32767 UTF-16 emoji XLSX failed: %v", err)
+	}
+	if _, err := buildSingleCell(model.DataExportFormatXLSX, "text", strings.Repeat("😀", 16384)); !errors.Is(err, ErrDataExportTooLarge) {
+		t.Fatalf("32768 UTF-16 emoji XLSX err = %v, want ErrDataExportTooLarge", err)
+	}
+	if _, err := buildSingleCell(model.DataExportFormatXLSX, "text", "="+emoji16383); !errors.Is(err, ErrDataExportTooLarge) {
+		t.Fatalf("32768 UTF-16 formula+emoji XLSX err = %v, want ErrDataExportTooLarge", err)
+	}
+
+	// 6. Oversized header cell also fails with ErrDataExportTooLarge.
+	if _, err := buildSingleCell(model.DataExportFormatXLSX, ascii32768, "ok"); !errors.Is(err, ErrDataExportTooLarge) {
+		t.Fatalf("32768 header XLSX err = %v, want ErrDataExportTooLarge", err)
+	}
+
+	// 7. CSV and NDJSON exports remain unchanged for 32,768-char text values.
+	for _, format := range []string{model.DataExportFormatCSV, model.DataExportFormatJSON} {
+		if _, err := buildSingleCell(format, "text", ascii32768); err != nil {
+			t.Fatalf("%s export unexpectedly rejected 32768-char text: %v", format, err)
+		}
+	}
+}
+
 func xlsxDeref(p *string) string {
 	if p == nil {
 		return "<nil>"

@@ -335,7 +335,7 @@ func (s *CHPreview) sessionWithLease(ctx context.Context, lease *chTargetLease, 
 	if ready != 1 {
 		return ErrQueryNotAllowed
 	}
-	catalog, err := s.catalog(wire, conn, a)
+	catalog, err := s.catalog(wire, conn, a, serverMaxResultRows)
 	if err != nil {
 		return err
 	}
@@ -343,7 +343,7 @@ func (s *CHPreview) sessionWithLease(ctx context.Context, lease *chTargetLease, 
 	return fn(conn, a, catalog)
 }
 
-func (s *CHPreview) catalog(ctx context.Context, conn ch.Conn, a chApproval) (chCatalog, error) {
+func (s *CHPreview) catalog(ctx context.Context, conn ch.Conn, a chApproval, serverMaxResultRows uint64) (chCatalog, error) {
 	cat := chCatalog{tables: []CHPreviewTable{}, types: map[string]map[string]string{}, modes: map[string]map[string]model.ResultDisclosureMode{}}
 	policies, err := s.policies.ListByTarget(ctx, a.TargetID)
 	if err != nil {
@@ -355,33 +355,84 @@ func (s *CHPreview) catalog(ctx context.Context, conn ch.Conn, a chApproval) (ch
 		cat.modes[name] = map[string]model.ResultDisclosureMode{}
 		cat.types[name] = map[string]string{}
 	}
+	sort.Strings(names)
 	for _, p := range policies {
 		if p.TargetResourceID == a.TargetID && p.DatabaseName == a.Database && p.SchemaName == "" && cat.modes[p.ObjectName] != nil && p.Mode.Validate() == nil {
 			cat.modes[p.ObjectName][p.ColumnName] = p.Mode
 		}
 	}
-	rows, err := conn.Query(ctx, `SELECT t.name,toString(t.uuid),t.engine,c.name,c.type,c.default_kind FROM system.tables AS t INNER JOIN system.columns AS c ON (t.database,t.name)=(c.database,c.table) WHERE t.database=? AND t.name IN (?) ORDER BY t.name,c.position`, a.Database, names)
-	if err != nil {
-		return cat, ErrQueryBackendFailure
+	if len(names) == 0 {
+		return cat, nil
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var table, id, engine, col, typ, kind string
-		if err := rows.Scan(&table, &id, &engine, &col, &typ, &kind); err != nil {
-			return cat, ErrQueryBackendFailure
+	batchSize := chMetadataBatchSize(serverMaxResultRows)
+	verifiedTables := make(map[string]bool, len(names))
+	for start := 0; start < len(names); start += batchSize {
+		end := min(start+batchSize, len(names))
+		chunk := names[start:end]
+		rows, err := conn.Query(ctx, `SELECT name,toString(uuid),engine FROM system.tables WHERE database=? AND name IN (?) ORDER BY name`, a.Database, chunk)
+		if err != nil {
+			return cat, chMetadataError(err)
 		}
-		approved, ok := a.Tables[table]
-		if !ok || approved.UUID != id || engine != "MergeTree" {
-			return cat, ErrQueryDisclosureBlocked
+		for rows.Next() {
+			var table, id, engine string
+			if err := rows.Scan(&table, &id, &engine); err != nil {
+				_ = rows.Close()
+				return cat, ErrQueryBackendFailure
+			}
+			approved, ok := a.Tables[table]
+			if !ok || approved.UUID != id || engine != "MergeTree" {
+				_ = rows.Close()
+				return cat, ErrQueryDisclosureBlocked
+			}
+			verifiedTables[table] = true
 		}
-		if kind == "" && slices.Contains(approved.Columns, col) && cat.modes[table][col] != "" && (chTemporal(typ) || slices.Contains([]string{"UInt32", "UInt64", "String", "Nullable(String)"}, typ)) {
-			cat.types[table][col] = typ
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return cat, chMetadataError(err)
+		}
+		_ = rows.Close()
+	}
+	for _, name := range names {
+		if !verifiedTables[name] {
+			continue
+		}
+		approved := a.Tables[name]
+		candidateCols := make([]string, 0, len(approved.Columns))
+		seenCols := make(map[string]struct{}, len(approved.Columns))
+		for _, col := range approved.Columns {
+			if cat.modes[name][col] == "" {
+				continue
+			}
+			if _, dup := seenCols[col]; dup {
+				continue
+			}
+			seenCols[col] = struct{}{}
+			candidateCols = append(candidateCols, col)
+		}
+		for start := 0; start < len(candidateCols); start += batchSize {
+			end := min(start+batchSize, len(candidateCols))
+			colChunk := candidateCols[start:end]
+			rows, err := conn.Query(ctx, `SELECT name,type,default_kind FROM system.columns WHERE database=? AND table=? AND name IN (?) ORDER BY position`, a.Database, name, colChunk)
+			if err != nil {
+				return cat, chMetadataError(err)
+			}
+			for rows.Next() {
+				var col, typ, kind string
+				if err := rows.Scan(&col, &typ, &kind); err != nil {
+					_ = rows.Close()
+					return cat, ErrQueryBackendFailure
+				}
+				if kind == "" && slices.Contains(approved.Columns, col) && cat.modes[name][col] != "" && (chTemporal(typ) || slices.Contains([]string{"UInt32", "UInt64", "String", "Nullable(String)"}, typ)) {
+					cat.types[name][col] = typ
+				}
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return cat, chMetadataError(err)
+			}
+			_ = rows.Close()
 		}
 	}
-	if rows.Err() != nil {
-		return cat, ErrQueryBackendFailure
-	}
-	sort.Strings(names)
 	for _, name := range names {
 		table := CHPreviewTable{Name: name, Worksheet: a.Tables[name].Worksheet}
 		for _, col := range a.Tables[name].Columns {

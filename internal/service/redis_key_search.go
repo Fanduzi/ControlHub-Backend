@@ -80,6 +80,9 @@ func (s *RedisWorksheet) SearchKeys(ctx context.Context, identity model.QueryExe
 	if err != nil {
 		return empty, err
 	}
+	if s == nil || s.execution == nil {
+		return empty, ErrQueryNotAllowed
+	}
 	attempt, cancel := context.WithTimeout(ctx, redisWorksheetTimeout)
 	defer cancel()
 	target, err := s.execution.findTarget(attempt, targetID)
@@ -125,6 +128,9 @@ func (s *RedisWorksheet) SearchKeysTree(ctx context.Context, identity model.Quer
 	if err != nil {
 		return empty, err
 	}
+	if s == nil || s.execution == nil {
+		return empty, ErrQueryNotAllowed
+	}
 	attempt, cancel := context.WithTimeout(ctx, redisWorksheetTimeout)
 	defer cancel()
 	target, err := s.execution.findTarget(attempt, targetID)
@@ -161,6 +167,36 @@ func (s *RedisWorksheet) SearchKeysTree(ctx context.Context, identity model.Quer
 	return result, nil
 }
 
+// ParseRedisTreeCursor validates and parses a stateless Redis tree continuation
+// cursor formatted as "<scanCursor>" or "<scanCursor>:<skipOffset>", where
+// <scanCursor> is a canonical uint64 and <skipOffset> is a canonical positive
+// integer in 1..redisScanReplyKeys (512). Empty input normalizes to ("0", 0, "0").
+func ParseRedisTreeCursor(raw string) (scanCursor string, skipOffset int, canonical string, err error) {
+	if raw == "" {
+		return "0", 0, "0", nil
+	}
+	scanPart := raw
+	skipPart := ""
+	hasSkip := false
+	if idx := strings.IndexByte(raw, ':'); idx >= 0 {
+		scanPart = raw[:idx]
+		skipPart = raw[idx+1:]
+		hasSkip = true
+	}
+	parsedCursor, parseErr := strconv.ParseUint(scanPart, 10, 64)
+	if parseErr != nil || strconv.FormatUint(parsedCursor, 10) != scanPart {
+		return "", 0, "", ErrQueryValidationFailed
+	}
+	if !hasSkip {
+		return scanPart, 0, scanPart, nil
+	}
+	skip, parseErr := strconv.Atoi(skipPart)
+	if parseErr != nil || strconv.Itoa(skip) != skipPart || skip < 1 || skip > redisScanReplyKeys {
+		return "", 0, "", ErrQueryValidationFailed
+	}
+	return scanPart, skip, raw, nil
+}
+
 func normalizeRedisTreeRequest(req RedisKeyTreeRequest) (RedisKeyTreeRequest, error) {
 	if len(req.Prefix) > redisScanKeyMaxBytes {
 		return RedisKeyTreeRequest{}, ErrQueryValidationFailed
@@ -175,13 +211,9 @@ func normalizeRedisTreeRequest(req RedisKeyTreeRequest) (RedisKeyTreeRequest, er
 	if delim != ":" && delim != "_" && delim != "-" {
 		return RedisKeyTreeRequest{}, ErrQueryValidationFailed
 	}
-	cursor := req.Cursor
-	if cursor == "" {
-		cursor = "0"
-	}
-	parsedCursor, err := strconv.ParseUint(cursor, 10, 64)
-	if err != nil || strconv.FormatUint(parsedCursor, 10) != cursor {
-		return RedisKeyTreeRequest{}, ErrQueryValidationFailed
+	_, _, cursor, err := ParseRedisTreeCursor(req.Cursor)
+	if err != nil {
+		return RedisKeyTreeRequest{}, err
 	}
 	maxKeys := req.MaxKeys
 	if maxKeys == 0 {
@@ -482,12 +514,14 @@ func (w redisWorksheetWire) scanKeyNames(prefix string) (RedisKeySearchResult, e
 func (w redisWorksheetWire) scanKeyNamesBounded(prefix, startCursor string, maxKeys int) (keys []string, nextCursor string, truncated bool, earlyStop bool, receivedAny bool, err error) {
 	keys = []string{}
 	seen := make(map[string]struct{}, maxKeys)
-	cursor := startCursor
-	if cursor == "" {
-		cursor = "0"
+	cursor, roundSkip, _, parseErr := ParseRedisTreeCursor(startCursor)
+	if parseErr != nil {
+		return nil, "", false, false, false, ErrQueryValidationFailed
 	}
+	outCursor := cursor
 	for round := 0; round < redisScanRounds; round++ {
-		if err := w.expect("*2", "SCAN", cursor, "MATCH", prefix+"*", "COUNT", redisScanCount); err != nil {
+		batchStartCursor := cursor
+		if err := w.expect("*2", "SCAN", batchStartCursor, "MATCH", prefix+"*", "COUNT", redisScanCount); err != nil {
 			if errors.Is(err, ErrQueryNotAllowed) {
 				return nil, "", false, false, true, err
 			}
@@ -502,13 +536,18 @@ func (w redisWorksheetWire) scanKeyNamesBounded(prefix, startCursor string, maxK
 		if err != nil || strconv.FormatUint(value, 10) != next {
 			return nil, "", false, false, true, ErrQueryBackendFailure
 		}
-		cursor = next
 		n, err := w.scanLength('*')
 		if err != nil {
 			return nil, "", false, false, true, err
 		}
 		// COUNT is a hint. Cap actual decoded frames and stop reading before
-		// buffering anything outside the key-name or reply budget.
+		// buffering anything outside the key-name or reply budget. When a batch
+		// holds more valid unique keys than the remaining maxKeys budget, emit a
+		// resumable "<batchStartCursor>:<offset>" cursor so the next page drains
+		// the remainder of this batch before advancing to Redis's next cursor.
+		batchSeen := make(map[string]struct{}, min(n, redisScanReplyKeys))
+		batchValidUnique := 0
+		pausedMidBatch := false
 		for i := 0; i < n; i++ {
 			if i == redisScanReplyKeys {
 				truncated = true
@@ -524,24 +563,45 @@ func (w redisWorksheetWire) scanKeyNamesBounded(prefix, startCursor string, maxK
 			if err != nil {
 				return nil, "", false, false, true, err
 			}
-			if _, ok := seen[key]; ok || !strings.HasPrefix(key, prefix) || !redisKey.MatchString(key) {
+			if !strings.HasPrefix(key, prefix) || !redisKey.MatchString(key) {
+				continue
+			}
+			if _, dup := batchSeen[key]; dup {
+				continue
+			}
+			batchSeen[key] = struct{}{}
+			if batchValidUnique < roundSkip {
+				batchValidUnique++
+				continue
+			}
+			if _, ok := seen[key]; ok {
+				batchValidUnique++
 				continue
 			}
 			if len(keys) == maxKeys {
 				truncated = true
 				earlyStop = true
+				pausedMidBatch = true
 				break
 			}
+			batchValidUnique++
 			seen[key] = struct{}{}
 			keys = append(keys, key)
 		}
-		if truncated || cursor == "0" {
+		if pausedMidBatch {
+			outCursor = fmt.Sprintf("%s:%d", batchStartCursor, batchValidUnique)
+			break
+		}
+		cursor = next
+		outCursor = next
+		roundSkip = 0
+		if truncated || cursor == "0" || len(keys) >= maxKeys {
 			break
 		}
 	}
-	truncated = truncated || cursor != "0"
+	truncated = truncated || outCursor != "0"
 	slices.Sort(keys)
-	return keys, cursor, truncated, earlyStop, receivedAny, nil
+	return keys, outCursor, truncated, earlyStop, receivedAny, nil
 }
 
 // pipelineTypeAndTTL writes TYPE and TTL for every leaf in a single flushed

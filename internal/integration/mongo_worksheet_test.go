@@ -90,12 +90,21 @@ func TestMongoWorksheetHTTP(t *testing.T) {
 	if _, err := events.Indexes().CreateOne(ctx, mongo.IndexModel{Keys: bson.D{{Key: "orderNo", Value: 1}, {Key: "_id", Value: 1}}}); err != nil {
 		t.Fatal(err)
 	}
-	// Index referencing unapproved field "error.protected" to verify v1.25.0
-	// collection browser redacts it via hiddenUnapprovedIndexCount without
-	// leaking the field or index name.
+	// Index referencing unapproved field "error.protected" and a partial index
+	// whose partialFilterExpression references unapproved "secretRegion" to
+	// verify v1.25.0 collection browser omits both via hiddenUnapprovedIndexCount
+	// without leaking either field or index name.
 	if _, err := events.Indexes().CreateOne(ctx, mongo.IndexModel{
 		Keys:    bson.D{{Key: "orderNo", Value: 1}, {Key: "error.protected", Value: 1}},
 		Options: options.Index().SetName("orderNo_1_protected_1"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := events.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{{Key: "orderNo", Value: 1}},
+		Options: options.Index().
+			SetName("orderNo_1_partial_secretRegion").
+			SetPartialFilterExpression(bson.D{{Key: "secretRegion", Value: "east"}}),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -658,7 +667,11 @@ func TestMongoWorksheetHTTP(t *testing.T) {
 		if richRec.Code != http.StatusOK {
 			t.Fatalf("GET mongo/collections (full) = %d body=%s", richRec.Code, richRec.Body.String())
 		}
-		if strings.Contains(richRec.Body.String(), `"error.protected"`) || strings.Contains(richRec.Body.String(), "orderNo_1_protected_1") || strings.Contains(richRec.Body.String(), `"secrets"`) {
+		if strings.Contains(richRec.Body.String(), `"error.protected"`) ||
+			strings.Contains(richRec.Body.String(), "orderNo_1_protected_1") ||
+			strings.Contains(richRec.Body.String(), "orderNo_1_partial_secretRegion") ||
+			strings.Contains(richRec.Body.String(), "secretRegion") ||
+			strings.Contains(richRec.Body.String(), `"secrets"`) {
 			t.Fatalf("mongo/collections leaked unapproved field or collection: %s", richRec.Body.String())
 		}
 		var auditAfter int
@@ -690,8 +703,13 @@ func TestMongoWorksheetHTTP(t *testing.T) {
 			ordersInfo.StorageBytes == nil || *ordersInfo.StorageBytes <= 0 {
 			t.Fatalf("unexpected orders stats/availability: %+v", ordersInfo)
 		}
-		if !eventsInfo.IndexesAvailable || eventsInfo.HiddenUnapprovedIndexCount != 1 {
-			t.Fatalf("expected shipment_events hiddenUnapprovedIndexCount == 1, got %+v", eventsInfo)
+		if !eventsInfo.IndexesAvailable || eventsInfo.HiddenUnapprovedIndexCount != 2 {
+			t.Fatalf("expected shipment_events hiddenUnapprovedIndexCount == 2 (key + partial), got %+v", eventsInfo)
+		}
+		for _, f := range eventsInfo.Fields {
+			if f.Name == "error.code" && f.Filterable {
+				t.Fatalf("dotted field error.code must not advertise filterable=true: %+v", f)
+			}
 		}
 		var sawCompound, sawUnique bool
 		for _, idx := range ordersInfo.Indexes {

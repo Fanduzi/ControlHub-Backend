@@ -28,7 +28,7 @@ flowchart LR
 
 | 能力域 | `v1.25.0` 开箱即用能力 |
 | --- | --- |
-| **零信任 6 引擎查询工作台** | 统一覆盖 **MySQL、TiDB、PostgreSQL（14–17）、ClickHouse、Redis、MongoDB**；提供只读 AST 守卫、Explain 执行计划、表结构自动补全、**纯 SVG 结果图表（`表格 \| 转置 \| 图表`：柱状/折线/面积/饼图，严格屏蔽脱敏列）**、**零外部依赖流式 `.xlsx`（Excel）+ CSV + NDJSON 审批数据导出**（内置公式注入中和、64 位大整数防精度截断、12 MiB 加密 ZIP 凭证封装、工作台内原地发起）、列级默认阻断与脱敏策略 + **15m–4h 临时明文查看授权**、多副本活跃查询监控与跨节点 Kill，以及 **Redis 前缀树浏览器（含批量 `TYPE`/`TTL`）**、**MongoDB 受控集合与脱敏索引浏览器**、**ClickHouse MergeTree 深层结构与活跃分区浏览器**。 |
+| **零信任 6 引擎查询工作台** | 统一覆盖 **MySQL、TiDB、PostgreSQL（14–17）、ClickHouse、Redis、MongoDB**；提供只读 AST 守卫、Explain 执行计划、表结构自动补全、**纯 SVG 结果图表（`表格 \| 转置 \| 图表`：柱状/折线/面积/饼图，严格屏蔽脱敏列）**、面向 **MySQL / TiDB / PostgreSQL** 三类 SQL 引擎的**零外部依赖流式 `.xlsx`（Excel）+ CSV + NDJSON 审批数据导出**（内置公式注入中和、64 位大整数防精度截断、12 MiB 加密 ZIP 凭证封装、工作台内原地发起）、列级默认阻断与脱敏策略 + **15m–4h 临时明文查看授权**、多副本活跃查询监控与跨节点 Kill，以及 **Redis 前缀树浏览器（含批量 `TYPE`/`TTL`）**、**MongoDB 受控集合与脱敏索引浏览器**、**ClickHouse MergeTree 深层结构与活跃分区浏览器**。 |
 | **数据字典、ER 图、结构比对与 PII 自动发现** | 全局数据字典检索（`GET /schema-catalog/search`）、团队业务注释/标签与个人收藏表；MySQL/TiDB/PostgreSQL 库级 ER 图（物理外键 + `*_id` 推断关系与 JOIN 片段）；跨环境 **Schema Diff**（GitHub 风格 DDL 快照与合并修复 `ALTER`）；融合业务注释的 **PII 敏感列自动发现**与一键收敛脱敏。 |
 | **受控 SQL 变更、在线 DDL、归档与 GitOps 发布** | 可配置分环境 **23 条 SQL 审核规则** + 实时只读影响预检 + 3 秒并发变更预检（Pre-Flight）+ 多级审批流 + 维护窗口定时自动执行；**集群级维护互斥锁**（`db_cluster_maintenance_locks`）、受控 DML/原生在线 DDL（MySQL `INSTANT`/`INPLACE`、PG `CONCURRENTLY`、TiDB 原生 DDL）、**AIMD 自适应限流归档**（`throttled_archive`）、**`gh-ost` 残留影子表发现与清理**（`ghost_orphan_cleanup`），以及可选 Pull-Mode `controlhub-ddl-runner`（**`gh-ost`**、**`binlogviz flashback`**、**`pg_repack`**）与多阶段金丝雀 **SQL Rollout 流水线**。 |
 | **实时数据库诊断、告警自动取证与写风暴归因** | 独立最小权限只读诊断通道（MySQL/TiDB/PostgreSQL 会话、锁等待、主从复制、可选 BinlogServer/TiCDC、带生产 Step-Up TOTP 的受控会话终止）；**告警自动取证黑匣子**（9 规则确定性 RCA + 90 秒风暴冷却）；**跨引擎表级负载与 AST 写风暴归因**（精准区分写入目标表与只读关联表）；**跨引擎数据库健康画像与单表全生命周期时间线**；Top SQL 慢查询与索引变更草稿；**PostgreSQL 维护顾问**（膨胀率、Autovacuum、冗余/缺失索引、MultiXact 回卷、空闲事务深度）及每日健康日报。 |
@@ -39,8 +39,9 @@ flowchart LR
 
 | 维度 | ControlHub（`v1.25.0`） | Bytebase | Archery | Yearning |
 | --- | --- | --- | --- | --- |
+| **开源协议** | Apache-2.0 | MIT（开源版）/ 商业企业版 | Apache-2.0 | AGPL-3.0 / 商业版 |
 | **部署形态与依赖** | 单个纯 Go 静态二进制（`FROM scratch`，内嵌前端与 BFF，仅需 MySQL 8 元数据库） | Go 二进制 + Postgres 元数据（开源版 + 商业企业版） | Python/Django + Redis + Celery + MySQL + goInception | Go 二进制 + MySQL（社区版 + 商业版） |
-| **只读工作台与多引擎** | 6 引擎（**MySQL / TiDB / PostgreSQL / ClickHouse / Redis / MongoDB**），内置 SVG 图表、`.xlsx`/CSV/JSON 审批导出、Redis 树与 `TYPE`/`TTL`、Mongo 索引、CH 分区浏览器 | SQL 引擎覆盖最广（含 Oracle / SQL Server / Snowflake 等），内置 SQL Editor 与脱敏 | 引擎插件丰富（含 Oracle / MSSQL / Redis / MongoDB / ClickHouse 等） | 以 MySQL SQL 审核与查询为核心 |
+| **只读工作台与多引擎** | 6 引擎（**MySQL / TiDB / PostgreSQL / ClickHouse / Redis / MongoDB**），内置 SVG 图表、面向 **MySQL / TiDB / PostgreSQL** 的 `.xlsx`/CSV/NDJSON 审批导出、Redis 树与 `TYPE`/`TTL`、Mongo 索引、CH 分区浏览器 | SQL 引擎覆盖最广（含 Oracle / SQL Server / Snowflake 等），内置 SQL Editor 与脱敏 | 引擎插件丰富（含 Oracle / MSSQL / Redis / MongoDB / ClickHouse 等） | 以 MySQL SQL 审核与查询为核心 |
 | **列级脱敏与临时提权** | 默认阻断（Fail-Closed）披露策略、列血缘追踪、PII 自动发现、`15m–4h` 临时明文查看审批 | 支持数据脱敏与权限管控（高级合规/脱敏特性主要位于商业版） | 支持脱敏插件与查询权限管控 | 基础敏感字段脱敏 |
 | **DDL/DML 变更执行** | 23 条规则 + 3 秒预检 + 多级审批 + 集群互斥锁 + 原生在线 DDL / AIMD 归档 + 可选 `gh-ost`/`binlogviz`/`pg_repack` Pull-Runner + GitOps 灰度流水线 | GitOps CI/CD 与 200+ 审核规则非常成熟，支持批量发布与在线 DDL（企业级规则/SSO/KMS 偏向商业版） | 基于 goInception / gh-ost / pt-osc 的审批与执行工作流 | 轻量级 MySQL 内置 Go 审核与执行 |
 | **实时诊断与运维闭环** | 原生打通 CMDB 拓扑、多引擎诊断、告警自动取证 RCA、AST 写风暴归因、PG 维护顾问、健康画像、值班/事件/Runbook/状态页 | 专注数据库 DevSecOps 与 Schema CI/CD（需外接监控与事件平台） | 基础慢日志/实例监控接入，不含 CMDB/事件/值班闭环 | 专注 SQL 审核与查询，不含诊断与事件运维闭环 |

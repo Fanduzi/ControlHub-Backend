@@ -23,6 +23,25 @@ func handleSearchRedisKeys(svc *service.RedisWorksheet) http.HandlerFunc {
 			return
 		}
 		query := r.URL.Query()
+		modes, hasMode := query["mode"]
+		if !hasMode {
+			// Legacy flat mode (mode omitted): preserve backward-compatible parsing
+			// by reading only pattern and not rejecting unrelated extra parameters
+			// before authorization/service evaluation.
+			patterns := query["pattern"]
+			if len(patterns) != 1 {
+				writeQueryExecutionError(w, service.ErrQueryValidationFailed)
+				return
+			}
+			result, err := svc.SearchKeys(r.Context(), identity, targetID, patterns[0])
+			if err != nil {
+				writeQueryExecutionError(w, err)
+				return
+			}
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSON(w, http.StatusOK, result)
+			return
+		}
 		for key := range query {
 			switch key {
 			case "mode", "pattern", "prefix", "delimiter", "cursor", "maxKeys":
@@ -31,14 +50,11 @@ func handleSearchRedisKeys(svc *service.RedisWorksheet) http.HandlerFunc {
 				return
 			}
 		}
-		mode := "flat"
-		if modes, present := query["mode"]; present {
-			if len(modes) != 1 || (modes[0] != "flat" && modes[0] != "tree") {
-				writeQueryExecutionError(w, service.ErrQueryValidationFailed)
-				return
-			}
-			mode = modes[0]
+		if len(modes) != 1 || (modes[0] != "flat" && modes[0] != "tree") {
+			writeQueryExecutionError(w, service.ErrQueryValidationFailed)
+			return
 		}
+		mode := modes[0]
 		if mode == "flat" {
 			if len(query["prefix"]) > 0 || len(query["delimiter"]) > 0 || len(query["cursor"]) > 0 || len(query["maxKeys"]) > 0 {
 				writeQueryExecutionError(w, service.ErrQueryValidationFailed)
@@ -74,12 +90,12 @@ func handleSearchRedisKeys(svc *service.RedisWorksheet) http.HandlerFunc {
 			}
 			req.Prefix = prefixes[0]
 		} else if hasPattern {
-			if len(patterns) != 1 {
+			if len(patterns) != 1 || len(patterns[0]) < 2 {
 				writeQueryExecutionError(w, service.ErrQueryValidationFailed)
 				return
 			}
 			cut, hasStar := strings.CutSuffix(patterns[0], "*")
-			if !hasStar {
+			if !hasStar || cut == "" {
 				writeQueryExecutionError(w, service.ErrQueryValidationFailed)
 				return
 			}
@@ -97,12 +113,12 @@ func handleSearchRedisKeys(svc *service.RedisWorksheet) http.HandlerFunc {
 				writeQueryExecutionError(w, service.ErrQueryValidationFailed)
 				return
 			}
-			v, parseErr := strconv.ParseUint(cursors[0], 10, 64)
-			if parseErr != nil || strconv.FormatUint(v, 10) != cursors[0] {
+			_, _, canonical, parseErr := service.ParseRedisTreeCursor(cursors[0])
+			if parseErr != nil {
 				writeQueryExecutionError(w, service.ErrQueryValidationFailed)
 				return
 			}
-			req.Cursor = cursors[0]
+			req.Cursor = canonical
 		}
 		if maxKeysVals, present := query["maxKeys"]; present {
 			if len(maxKeysVals) != 1 {

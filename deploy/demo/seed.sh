@@ -574,6 +574,8 @@ DEL demo:order:events
 RPUSH demo:order:events "created:101" "paid:101" "packed:101"
 SADD demo:order:tags "vip" "fast-ship" "verified"
 ZADD demo:order:scores 98.5 "order:101" 84.0 "order:102" 71.2 "order:103"
+HSET demo:session:alpha user "alice" workspace "db-studio" theme "light"
+EXPIRE demo:session:alpha 3600
 HSET demo:session:1001 user "alice" workspace "db-studio"
 EXPIRE demo:session:1001 3600
 SET demo:session:active "42"
@@ -674,6 +676,15 @@ if [ -z "${CH_TABLE_UUID}" ]; then
   exit 1
 fi
 log "ClickHouse http_events UUID: ${CH_TABLE_UUID}"
+CH_PARTITION_KEY="$(compose exec -T demo-clickhouse clickhouse-client --secure \
+  --config-file /etc/clickhouse-server/config.d/z_demo_tls.xml \
+  --host demo-clickhouse --port 9440 --user ch_admin --password "${CH_ADMIN_PASS}" \
+  --query "SELECT partition_key FROM system.tables WHERE database='telemetry_demo' AND name='http_events'" | tr -d '\r\n')"
+if [ -z "${CH_PARTITION_KEY}" ]; then
+  warn "Existing telemetry_demo.http_events volume uses an unpartitioned schema; preserving existing demo data."
+  warn "To enable the 5-day ClickHouse partitions fixture, reset the disposable demo volume and re-run:"
+  warn "  docker compose -f \"${COMPOSE_FILE}\" --env-file \"${ENV_FILE}\" down -v && \"${SCRIPT_DIR}/seed.sh\""
+fi
 
 # ------------------------------------------------------------------------------
 # 5. Register 7 live DB targets, services, topology, Vault secrets, workbooks,
@@ -819,14 +830,19 @@ print(json.dumps({
         "region": "raw_copy_allowed",
         "customer_email": "masked_no_copy"
       },
+      "demo:session:alpha": {
+        "user": "raw_copy_allowed",
+        "workspace": "raw_copy_allowed",
+        "theme": "raw_copy_allowed"
+      },
       "demo:session:1001": {
         "user": "raw_copy_allowed",
         "workspace": "raw_copy_allowed"
       }
     },
     "searchPrefixes": ["demo:"],
-    "metadataKeys": ["demo:status", "demo:order:101", "demo:order:note:101", "demo:session:1001"],
-    "hashKeys": {"demo:order:101": "raw_copy_allowed", "demo:session:1001": "raw_copy_allowed"},
+    "metadataKeys": ["demo:status", "demo:order:101", "demo:order:note:101", "demo:session:alpha", "demo:session:1001"],
+    "hashKeys": {"demo:session:alpha": "raw_copy_allowed", "demo:session:1001": "raw_copy_allowed"},
     "listKeys": {"demo:order:events": "raw_copy_allowed"},
     "setKeys": {"demo:order:tags": "raw_copy_allowed"},
     "zsetKeys": {"demo:order:scores": "raw_copy_allowed"},

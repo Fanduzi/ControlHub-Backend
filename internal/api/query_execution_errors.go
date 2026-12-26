@@ -22,7 +22,7 @@ func writeQueryExecutionError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusForbidden, "mfa_enrollment_required", service.ErrMFAEnrollmentRequired.Error())
 	case errors.Is(err, service.ErrQueryPageOutOfRange):
 		writeJSONError(w, http.StatusBadRequest, "page_out_of_range", err.Error())
-	case errors.Is(err, service.ErrQueryValidationFailed):
+	case errors.Is(err, service.ErrQueryValidationFailed), errors.Is(err, service.ErrQueryResultTooLarge):
 		writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 	case errors.Is(err, service.ErrQueryDisclosureBlocked):
 		writeDisclosureBlockedError(w, err)
@@ -122,6 +122,7 @@ func writeNavigationError(w http.ResponseWriter, err error) {
 	case errors.Is(err, service.ErrMFAEnrollmentRequired):
 		writeJSONError(w, http.StatusForbidden, "mfa_enrollment_required", service.ErrMFAEnrollmentRequired.Error())
 	case errors.Is(err, service.ErrQueryValidationFailed),
+		errors.Is(err, service.ErrQueryResultTooLarge),
 		errors.Is(err, service.ErrNavigationSourceNotFound),
 		errors.Is(err, service.ErrNavigationValueMismatch):
 		writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())

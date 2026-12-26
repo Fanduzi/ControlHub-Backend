@@ -40,7 +40,7 @@ func testCHExplorer(t *testing.T, h http.Handler, id uint64, token, other, gener
 	if schema.Generation != generation || schema.Database != "g2" || len(schema.Tables) == 0 {
 		t.Fatalf("unexpected clickhouse/schema envelope: gen=%q db=%q tables=%d", schema.Generation, schema.Database, len(schema.Tables))
 	}
-	var foundEvents, foundLate bool
+	var foundEvents, foundLate, foundWide, foundMaskedParts bool
 	for _, tbl := range schema.Tables {
 		if tbl.Engine != "MergeTree" {
 			t.Fatalf("table %s engine = %q, want MergeTree", tbl.Name, tbl.Engine)
@@ -69,10 +69,32 @@ func testCHExplorer(t *testing.T, h http.Handler, id uint64, token, other, gener
 			if tbl.PartitionKey != "id" || tbl.SortingKey != "id" || tbl.TotalRows != 16 {
 				t.Fatalf("unexpected late table metadata: %+v", tbl)
 			}
+		case "wide_unapproved_sort":
+			foundWide = true
+			// 36 DB-visible columns with only c01 approved must succeed under max_result_rows=32
+			// AND suppress sortingKey/primaryKey because ORDER BY references unapproved c02.
+			if len(tbl.Columns) != 1 || tbl.Columns[0].Name != "c01" {
+				t.Fatalf("wide_unapproved_sort columns = %+v, want only [c01]", tbl.Columns)
+			}
+			if tbl.SortingKey != "" || tbl.PrimaryKey != "" {
+				t.Fatalf("wide_unapproved_sort leaked unapproved sort/primary key: sort=%q primary=%q", tbl.SortingKey, tbl.PrimaryKey)
+			}
+		case "masked_parts":
+			foundMaskedParts = true
+			if tbl.PartitionKey != "region" {
+				t.Fatalf("masked_parts partitionKey = %q, want region (approved column name)", tbl.PartitionKey)
+			}
 		}
 	}
-	if !foundEvents || !foundLate {
-		t.Fatalf("expected events and late in schema, got foundEvents=%v foundLate=%v", foundEvents, foundLate)
+	if !foundEvents || !foundLate || !foundWide || !foundMaskedParts {
+		t.Fatalf("missing expected tables in schema: events=%v late=%v wide=%v maskedParts=%v", foundEvents, foundLate, foundWide, foundMaskedParts)
+	}
+	tablesJSON, err := json.Marshal(schema.Tables)
+	if err != nil {
+		t.Fatalf("marshal schema.Tables: %v", err)
+	}
+	if strings.Contains(string(tablesJSON), "c02") {
+		t.Fatalf("clickhouse/schema leaked unapproved column name c02: %s", string(tablesJSON))
 	}
 
 	// Unapproved actor is refused with 403 query_not_allowed.
@@ -138,7 +160,59 @@ func testCHExplorer(t *testing.T, h http.Handler, id uint64, token, other, gener
 		t.Fatalf("unexpected truncated partitions response: %+v", truncParts)
 	}
 
-	// 5. Unapproved table returns 403 query_not_allowed.
+	// 5. Masked partition source (PARTITION BY region where region is masked_no_copy)
+	// MUST suppress partition details fail-closed so masked partition values never leak.
+	maskedRec := doBearer(t, h, http.MethodGet, fmt.Sprintf("/query-targets/%d/clickhouse/partitions?table=masked_parts&limit=30", id), token)
+	if maskedRec.Code != http.StatusOK {
+		t.Fatalf("GET clickhouse/partitions(masked_parts) = %d body=%s", maskedRec.Code, maskedRec.Body.String())
+	}
+	if strings.Contains(maskedRec.Body.String(), "secret-region") {
+		t.Fatalf("clickhouse/partitions leaked masked partition value: %s", maskedRec.Body.String())
+	}
+	var maskedParts service.CHPartitionsResponse
+	if err := json.Unmarshal(maskedRec.Body.Bytes(), &maskedParts); err != nil {
+		t.Fatalf("decode masked_parts partitions: %v", err)
+	}
+	if maskedParts.PartitionsAvailable || len(maskedParts.Partitions) != 0 ||
+		maskedParts.TotalActiveParts != 0 || maskedParts.TotalActiveRows != 0 || maskedParts.TotalActiveBytes != 0 {
+		t.Fatalf("expected fail-closed suppression on masked_parts, got %+v", maskedParts)
+	}
+
+	// 6. Table with raw DateTime partition key alongside a masked temporal column
+	// exposes partitions but keeps minTime/maxTime null.
+	timedRec := doBearer(t, h, http.MethodGet, fmt.Sprintf("/query-targets/%d/clickhouse/partitions?table=timed_masked&limit=30", id), token)
+	if timedRec.Code != http.StatusOK {
+		t.Fatalf("GET clickhouse/partitions(timed_masked) = %d body=%s", timedRec.Code, timedRec.Body.String())
+	}
+	var timedParts service.CHPartitionsResponse
+	if err := json.Unmarshal(timedRec.Body.Bytes(), &timedParts); err != nil {
+		t.Fatalf("decode timed_masked partitions: %v", err)
+	}
+	if !timedParts.PartitionsAvailable || len(timedParts.Partitions) == 0 {
+		t.Fatalf("expected available partitions on timed_masked, got %+v", timedParts)
+	}
+	for _, p := range timedParts.Partitions {
+		if p.MinTime != nil || p.MaxTime != nil {
+			t.Fatalf("expected nil minTime/maxTime when table has masked temporal column, got %+v", p)
+		}
+	}
+
+	// 7. Table with >32 active partitions (40) under max_result_rows=32 clamps cleanly
+	// without code 396 overflow, reports truncated=true, and preserves exact 40-part totals.
+	manyRec := doBearer(t, h, http.MethodGet, fmt.Sprintf("/query-targets/%d/clickhouse/partitions?table=many_parts&limit=50", id), token)
+	if manyRec.Code != http.StatusOK {
+		t.Fatalf("GET clickhouse/partitions(many_parts, limit=50) = %d body=%s", manyRec.Code, manyRec.Body.String())
+	}
+	var manyParts service.CHPartitionsResponse
+	if err := json.Unmarshal(manyRec.Body.Bytes(), &manyParts); err != nil {
+		t.Fatalf("decode many_parts partitions: %v", err)
+	}
+	if !manyParts.PartitionsAvailable || !manyParts.Truncated || len(manyParts.Partitions) != 32 ||
+		manyParts.TotalActiveParts != 40 || manyParts.TotalActiveRows != 40 {
+		t.Fatalf("unexpected many_parts response under max_result_rows=32: %+v", manyParts)
+	}
+
+	// 8. Unapproved table returns 403 query_not_allowed.
 	badTable := doBearer(t, h, http.MethodGet, fmt.Sprintf("/query-targets/%d/clickhouse/partitions?table=unapproved_secret_tbl", id), token)
 	if badTable.Code != http.StatusForbidden || !strings.Contains(badTable.Body.String(), `"query_not_allowed"`) {
 		t.Fatalf("unapproved table partitions = %d %s, want 403 query_not_allowed", badTable.Code, badTable.Body.String())

@@ -3,6 +3,7 @@ package openapi_test
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/getkin/kin-openapi/openapi3"
@@ -99,5 +100,31 @@ func TestOpenAPIV1250WorkbenchXLSXAndExplorersContract(t *testing.T) {
 		if s.Value.AdditionalProperties.Has == nil || *s.Value.AdditionalProperties.Has {
 			t.Fatalf("%s must enforce additionalProperties: false", name)
 		}
+	}
+
+	// 5. Verify Redis composite continuation cursor pattern/maxLength and XLSX download prose.
+	const wantCursorPattern = "^(0|[1-9][0-9]{0,19})(:[1-9][0-9]{0,2})?$"
+	redisOp := operationAt(t, doc, "/query-targets/{id}/redis/keys", "GET")
+	var cursorParam *openapi3.Parameter
+	for _, p := range redisOp.Parameters {
+		if p.Value != nil && p.Value.Name == "cursor" {
+			cursorParam = p.Value
+			break
+		}
+	}
+	if cursorParam == nil || cursorParam.Schema == nil || cursorParam.Schema.Value == nil ||
+		cursorParam.Schema.Value.Pattern != wantCursorPattern ||
+		cursorParam.Schema.Value.MaxLength == nil || *cursorParam.Schema.Value.MaxLength != 26 {
+		t.Fatalf("unexpected redis cursor param schema: %+v", cursorParam)
+	}
+	nextCursorProp := doc.Components.Schemas["RedisKeySearchTreeResponse"].Value.Properties["nextCursor"]
+	if nextCursorProp == nil || nextCursorProp.Value == nil ||
+		nextCursorProp.Value.Pattern != wantCursorPattern ||
+		nextCursorProp.Value.MaxLength == nil || *nextCursorProp.Value.MaxLength != 26 {
+		t.Fatalf("unexpected RedisKeySearchTreeResponse.nextCursor schema: %+v", nextCursorProp)
+	}
+	dlOp := operationAt(t, doc, "/data-exports/{id}/download", "GET")
+	if !strings.Contains(dlOp.Description, "export.xlsx") {
+		t.Fatalf("GET /data-exports/{id}/download description must mention export.xlsx: %q", dlOp.Description)
 	}
 }

@@ -18,6 +18,8 @@ const (
 	chPartitionsDefaultLimit = 30
 	chPartitionsMaxLimit     = 100
 	chSchemaCommentMaxRunes  = 256
+	chMetadataMaxBatchSize   = 256
+	chKeyExprMaxBytes        = 1024
 )
 
 // CHSchemaColumn describes one approved ClickHouse column enriched with type,
@@ -82,6 +84,9 @@ func (s *CHPreview) GetSchema(ctx context.Context, identity model.QueryExecution
 	if err != nil {
 		return nil, err
 	}
+	if s == nil || s.execution == nil || s.execution.access == nil {
+		return nil, ErrQueryNotAllowed
+	}
 	attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	target, err := s.execution.access.findTarget(attempt, targetID)
@@ -106,7 +111,7 @@ func (s *CHPreview) GetSchema(ctx context.Context, identity model.QueryExecution
 	outcome := "success"
 	if err != nil {
 		outcome = "failed"
-		if errors.Is(err, ErrQueryNotAllowed) || errors.Is(err, ErrQueryValidationFailed) || errors.Is(err, ErrQueryRateLimited) || errors.Is(err, ErrQueryDisclosureBlocked) {
+		if errors.Is(err, ErrQueryNotAllowed) || errors.Is(err, ErrQueryValidationFailed) || errors.Is(err, ErrQueryResultTooLarge) || errors.Is(err, ErrQueryRateLimited) || errors.Is(err, ErrQueryDisclosureBlocked) {
 			outcome = "rejected"
 		}
 	}
@@ -151,6 +156,7 @@ func (s *CHPreview) readSchema(ctx context.Context, target model.QueryTarget, us
 		}
 
 		wire := chQueryContext{ctx}
+		batchSize := chMetadataBatchSize(c.serverMaxResultRows)
 		type chTableMeta struct {
 			engine       string
 			sortingKey   string
@@ -160,38 +166,45 @@ func (s *CHPreview) readSchema(ctx context.Context, target model.QueryTarget, us
 			totalBytes   uint64
 		}
 		tableMeta := make(map[string]chTableMeta, len(approvedNames))
-		tRows, err := conn.Query(wire,
-			`SELECT name, toString(uuid), engine, sorting_key, partition_key, primary_key,
-			        ifNull(total_rows, toUInt64(0)), ifNull(total_bytes, toUInt64(0))
-			 FROM system.tables
-			 WHERE database = ? AND name IN (?)
-			 ORDER BY name`,
-			a.Database, approvedNames)
-		if err != nil {
-			return chMetadataError(err)
-		}
-		defer tRows.Close()
-		for tRows.Next() {
-			var name, id, engine, sortKey, partKey, primKey string
-			var totalRows, totalBytes uint64
-			if err := tRows.Scan(&name, &id, &engine, &sortKey, &partKey, &primKey, &totalRows, &totalBytes); err != nil {
-				return ErrQueryBackendFailure
+		for start := 0; start < len(approvedNames); start += batchSize {
+			end := min(start+batchSize, len(approvedNames))
+			chunk := approvedNames[start:end]
+			tRows, err := conn.Query(wire,
+				`SELECT name, toString(uuid), engine, sorting_key, partition_key, primary_key,
+				        ifNull(total_rows, toUInt64(0)), ifNull(total_bytes, toUInt64(0))
+				 FROM system.tables
+				 WHERE database = ? AND name IN (?)
+				 ORDER BY name`,
+				a.Database, chunk)
+			if err != nil {
+				return chMetadataError(err)
 			}
-			approved, ok := a.Tables[name]
-			if !ok || approved.UUID != id || engine != "MergeTree" {
-				return ErrQueryDisclosureBlocked
+			for tRows.Next() {
+				var name, id, engine, sortKey, partKey, primKey string
+				var totalRows, totalBytes uint64
+				if err := tRows.Scan(&name, &id, &engine, &sortKey, &partKey, &primKey, &totalRows, &totalBytes); err != nil {
+					_ = tRows.Close()
+					return ErrQueryBackendFailure
+				}
+				approved, ok := a.Tables[name]
+				if !ok || approved.UUID != id || engine != "MergeTree" {
+					_ = tRows.Close()
+					return ErrQueryDisclosureBlocked
+				}
+				tableMeta[name] = chTableMeta{
+					engine:       engine,
+					sortingKey:   sortKey,
+					partitionKey: partKey,
+					primaryKey:   primKey,
+					totalRows:    totalRows,
+					totalBytes:   totalBytes,
+				}
 			}
-			tableMeta[name] = chTableMeta{
-				engine:       engine,
-				sortingKey:   sortKey,
-				partitionKey: partKey,
-				primaryKey:   primKey,
-				totalRows:    totalRows,
-				totalBytes:   totalBytes,
+			if err := tRows.Err(); err != nil {
+				_ = tRows.Close()
+				return chMetadataError(err)
 			}
-		}
-		if err := tRows.Err(); err != nil {
-			return chMetadataError(err)
+			_ = tRows.Close()
 		}
 
 		type chColExtra struct {
@@ -199,34 +212,45 @@ func (s *CHPreview) readSchema(ctx context.Context, target model.QueryTarget, us
 			comment     string
 		}
 		colExtras := make(map[string]map[string]chColExtra, len(approvedNames))
-		cRows, err := conn.Query(wire,
-			`SELECT table, name, default_kind, comment
-			 FROM system.columns
-			 WHERE database = ? AND table IN (?)
-			 ORDER BY table, position`,
-			a.Database, approvedNames)
-		if err != nil {
-			return chMetadataError(err)
-		}
-		defer cRows.Close()
-		for cRows.Next() {
-			var tblName, colName, defKind, comment string
-			if err := cRows.Scan(&tblName, &colName, &defKind, &comment); err != nil {
-				return ErrQueryBackendFailure
-			}
-			if c.types[tblName][colName] == "" {
+		for _, tbl := range c.tables {
+			if _, ok := tableMeta[tbl.Name]; !ok || len(tbl.Columns) == 0 {
 				continue
 			}
-			if colExtras[tblName] == nil {
-				colExtras[tblName] = make(map[string]chColExtra)
+			for start := 0; start < len(tbl.Columns); start += batchSize {
+				end := min(start+batchSize, len(tbl.Columns))
+				colChunk := tbl.Columns[start:end]
+				cRows, err := conn.Query(wire,
+					`SELECT name, default_kind, comment
+					 FROM system.columns
+					 WHERE database = ? AND table = ? AND name IN (?)
+					 ORDER BY position`,
+					a.Database, tbl.Name, colChunk)
+				if err != nil {
+					return chMetadataError(err)
+				}
+				for cRows.Next() {
+					var colName, defKind, comment string
+					if err := cRows.Scan(&colName, &defKind, &comment); err != nil {
+						_ = cRows.Close()
+						return ErrQueryBackendFailure
+					}
+					if c.types[tbl.Name][colName] == "" {
+						continue
+					}
+					if colExtras[tbl.Name] == nil {
+						colExtras[tbl.Name] = make(map[string]chColExtra)
+					}
+					colExtras[tbl.Name][colName] = chColExtra{
+						defaultKind: defKind,
+						comment:     sanitizeCHSchemaComment(comment),
+					}
+				}
+				if err := cRows.Err(); err != nil {
+					_ = cRows.Close()
+					return chMetadataError(err)
+				}
+				_ = cRows.Close()
 			}
-			colExtras[tblName][colName] = chColExtra{
-				defaultKind: defKind,
-				comment:     sanitizeCHSchemaComment(comment),
-			}
-		}
-		if err := cRows.Err(); err != nil {
-			return chMetadataError(err)
 		}
 
 		tables := make([]CHSchemaTable, 0, len(c.tables))
@@ -235,6 +259,7 @@ func (s *CHPreview) readSchema(ctx context.Context, target model.QueryTarget, us
 			if !ok {
 				continue
 			}
+			approvedCols := c.types[tbl.Name]
 			cols := make([]CHSchemaColumn, 0, len(tbl.Columns))
 			for _, colName := range tbl.Columns {
 				extra := colExtras[tbl.Name][colName]
@@ -249,9 +274,9 @@ func (s *CHPreview) readSchema(ctx context.Context, target model.QueryTarget, us
 			tables = append(tables, CHSchemaTable{
 				Name:         tbl.Name,
 				Engine:       meta.engine,
-				SortingKey:   meta.sortingKey,
-				PartitionKey: meta.partitionKey,
-				PrimaryKey:   meta.primaryKey,
+				SortingKey:   sanitizeCHKeyExpression(meta.sortingKey, approvedCols),
+				PartitionKey: sanitizeCHKeyExpression(meta.partitionKey, approvedCols),
+				PrimaryKey:   sanitizeCHKeyExpression(meta.primaryKey, approvedCols),
 				TotalRows:    meta.totalRows,
 				TotalBytes:   meta.totalBytes,
 				Worksheet:    tbl.Worksheet,
@@ -286,6 +311,9 @@ func (s *CHPreview) ListPartitions(ctx context.Context, identity model.QueryExec
 	if limit < 1 || limit > chPartitionsMaxLimit {
 		return nil, ErrQueryValidationFailed
 	}
+	if s == nil || s.execution == nil || s.execution.access == nil {
+		return nil, ErrQueryNotAllowed
+	}
 	attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	target, err := s.execution.access.findTarget(attempt, targetID)
@@ -310,7 +338,7 @@ func (s *CHPreview) ListPartitions(ctx context.Context, identity model.QueryExec
 	outcome := "success"
 	if err != nil {
 		outcome = "failed"
-		if errors.Is(err, ErrQueryNotAllowed) || errors.Is(err, ErrQueryValidationFailed) || errors.Is(err, ErrQueryRateLimited) || errors.Is(err, ErrQueryDisclosureBlocked) {
+		if errors.Is(err, ErrQueryNotAllowed) || errors.Is(err, ErrQueryValidationFailed) || errors.Is(err, ErrQueryResultTooLarge) || errors.Is(err, ErrQueryRateLimited) || errors.Is(err, ErrQueryDisclosureBlocked) {
 			outcome = "rejected"
 		}
 	}
@@ -354,6 +382,75 @@ func (s *CHPreview) readPartitions(ctx context.Context, target model.QueryTarget
 		defer releaseLimit()
 
 		wire := chQueryContext{ctx}
+		suppressedPartitions := func() *CHPartitionsResponse {
+			return &CHPartitionsResponse{
+				Generation:          a.generation,
+				Database:            a.Database,
+				Table:               table,
+				PartitionsAvailable: false,
+				Truncated:           false,
+				TotalActiveParts:    0,
+				TotalActiveRows:     0,
+				TotalActiveBytes:    0,
+				Partitions:          []CHPartitionInfo{},
+			}
+		}
+
+		// Verify table identity and partition_key disclosure eligibility BEFORE
+		// reading system.parts so masked or unapproved partition sources can
+		// never leak values through partition_id / any(partition).
+		var tableUUID, tableEngine, partitionKey string
+		if err := conn.QueryRow(wire,
+			`SELECT toString(uuid), engine, partition_key
+			 FROM system.tables
+			 WHERE database = ? AND name = ?`,
+			a.Database, table).Scan(&tableUUID, &tableEngine, &partitionKey); err != nil {
+			return chMetadataError(err)
+		}
+		approvedTable := a.Tables[table]
+		if approvedTable.UUID != tableUUID || tableEngine != "MergeTree" {
+			return ErrQueryDisclosureBlocked
+		}
+		partKeyRawOK, hasPartKey := chPartitionKeyRawApproved(partitionKey, c.types[table], c.modes[table])
+		if !partKeyRawOK {
+			resp = suppressedPartitions()
+			return nil
+		}
+
+		// Only emit minTime/maxTime when partitionKey is verified raw-approved
+		// AND the table has no masked or unapproved temporal columns.
+		allowTimeBounds := false
+		if hasPartKey {
+			rawApprovedCols := make([]string, 0, len(c.types[table]))
+			for colName, typ := range c.types[table] {
+				if typ != "" && c.modes[table][colName] == model.ResultDisclosureRawCopyAllowed {
+					rawApprovedCols = append(rawApprovedCols, colName)
+				}
+			}
+			var hiddenTemporalCount uint64
+			var tempErr error
+			if len(rawApprovedCols) > 0 {
+				tempErr = conn.QueryRow(wire,
+					`SELECT toUInt64(count())
+					 FROM system.columns
+					 WHERE database = ? AND table = ?
+					   AND (positionCaseInsensitive(type, 'Date') > 0 OR positionCaseInsensitive(type, 'Time') > 0)
+					   AND name NOT IN (?)`,
+					a.Database, table, rawApprovedCols).Scan(&hiddenTemporalCount)
+			} else {
+				tempErr = conn.QueryRow(wire,
+					`SELECT toUInt64(count())
+					 FROM system.columns
+					 WHERE database = ? AND table = ?
+					   AND (positionCaseInsensitive(type, 'Date') > 0 OR positionCaseInsensitive(type, 'Time') > 0)`,
+					a.Database, table).Scan(&hiddenTemporalCount)
+			}
+			if tempErr != nil {
+				return chMetadataError(tempErr)
+			}
+			allowTimeBounds = hiddenTemporalCount == 0
+		}
+
 		var totalParts, totalRows, totalBytes uint64
 		err := conn.QueryRow(wire,
 			`SELECT toUInt64(count()), toUInt64(ifNull(sum(rows), 0)), toUInt64(ifNull(sum(bytes_on_disk), 0))
@@ -362,14 +459,7 @@ func (s *CHPreview) readPartitions(ctx context.Context, target model.QueryTarget
 			a.Database, table).Scan(&totalParts, &totalRows, &totalBytes)
 		if err != nil {
 			if isCHAccessDenied(err) {
-				resp = &CHPartitionsResponse{
-					Generation:          a.generation,
-					Database:            a.Database,
-					Table:               table,
-					PartitionsAvailable: false,
-					Truncated:           false,
-					Partitions:          []CHPartitionInfo{},
-				}
+				resp = suppressedPartitions()
 				return nil
 			}
 			return chMetadataError(err)
@@ -393,14 +483,7 @@ func (s *CHPreview) readPartitions(ctx context.Context, target model.QueryTarget
 			a.Database, table, uint64(queryLimit))
 		if err != nil {
 			if isCHAccessDenied(err) {
-				resp = &CHPartitionsResponse{
-					Generation:          a.generation,
-					Database:            a.Database,
-					Table:               table,
-					PartitionsAvailable: false,
-					Truncated:           false,
-					Partitions:          []CHPartitionInfo{},
-				}
+				resp = suppressedPartitions()
 				return nil
 			}
 			return chMetadataError(err)
@@ -415,6 +498,11 @@ func (s *CHPreview) readPartitions(ctx context.Context, target model.QueryTarget
 			if err := pRows.Scan(&partID, &partExpr, &partCount, &rowsCount, &bytesOnDisk, &uncompressed, &minT, &maxT); err != nil {
 				return ErrQueryBackendFailure
 			}
+			var minTimeStr, maxTimeStr *string
+			if allowTimeBounds {
+				minTimeStr = formatCHPartitionTime(minT)
+				maxTimeStr = formatCHPartitionTime(maxT)
+			}
 			partitions = append(partitions, CHPartitionInfo{
 				PartitionID:       partID,
 				Partition:         partExpr,
@@ -422,20 +510,13 @@ func (s *CHPreview) readPartitions(ctx context.Context, target model.QueryTarget
 				Rows:              rowsCount,
 				BytesOnDisk:       bytesOnDisk,
 				UncompressedBytes: uncompressed,
-				MinTime:           formatCHPartitionTime(minT),
-				MaxTime:           formatCHPartitionTime(maxT),
+				MinTime:           minTimeStr,
+				MaxTime:           maxTimeStr,
 			})
 		}
 		if err := pRows.Err(); err != nil {
 			if isCHAccessDenied(err) {
-				resp = &CHPartitionsResponse{
-					Generation:          a.generation,
-					Database:            a.Database,
-					Table:               table,
-					PartitionsAvailable: false,
-					Truncated:           false,
-					Partitions:          []CHPartitionInfo{},
-				}
+				resp = suppressedPartitions()
 				return nil
 			}
 			return chMetadataError(err)
@@ -532,6 +613,325 @@ func sanitizeCHSchemaComment(raw string) string {
 func isCHAccessDenied(err error) bool {
 	var ex *ch.Exception
 	return errors.As(err, &ex) && ex.Code == 497
+}
+
+func chMetadataBatchSize(serverMaxResultRows uint64) int {
+	if serverMaxResultRows == 0 || serverMaxResultRows > chMetadataMaxBatchSize {
+		return chMetadataMaxBatchSize
+	}
+	return int(serverMaxResultRows)
+}
+
+// sanitizeCHKeyExpression returns expr unchanged (trimmed) ONLY when every
+// column identifier referenced by the ClickHouse sorting/primary/partition key
+// expression parses cleanly and exists in approvedCols. Any unapproved column
+// reference or unverified syntax is suppressed to "" fail-closed.
+func sanitizeCHKeyExpression(expr string, approvedCols map[string]string) string {
+	trimmed := strings.TrimSpace(expr)
+	if trimmed == "" {
+		return ""
+	}
+	cols, ok := parseCHKeyExpressionColumns(trimmed)
+	if !ok {
+		return ""
+	}
+	for _, col := range cols {
+		if approvedCols[col] == "" {
+			return ""
+		}
+	}
+	return trimmed
+}
+
+// chPartitionKeyRawApproved reports whether a table's partition_key expression
+// can be safely exposed in GET /clickhouse/partitions. Empty expressions allow
+// partition inspection without time bounds; non-empty expressions require every
+// referenced column to be both approved and raw_copy_allowed.
+func chPartitionKeyRawApproved(expr string, approvedCols map[string]string, modes map[string]model.ResultDisclosureMode) (ok bool, hasExpr bool) {
+	trimmed := strings.TrimSpace(expr)
+	if trimmed == "" {
+		return true, false
+	}
+	cols, parsed := parseCHKeyExpressionColumns(trimmed)
+	if !parsed {
+		return false, true
+	}
+	for _, col := range cols {
+		if approvedCols[col] == "" || modes[col] != model.ResultDisclosureRawCopyAllowed {
+			return false, true
+		}
+	}
+	return true, true
+}
+
+type chKeyTokKind int
+
+const (
+	chTokEOF chKeyTokKind = iota
+	chTokIdent
+	chTokQuotedIdent
+	chTokNumber
+	chTokString
+	chTokLParen
+	chTokRParen
+	chTokComma
+	chTokOp
+)
+
+type chKeyTok struct {
+	kind chKeyTokKind
+	val  string
+}
+
+type chKeyExprParser struct {
+	tokens []chKeyTok
+	pos    int
+	cols   []string
+}
+
+// parseCHKeyExpressionColumns strictly tokenizes and parses a ClickHouse
+// MergeTree key expression (comma-separated expressions, tuples, pure function
+// calls, literals, and simple arithmetic operators) and returns all referenced
+// column identifiers. Any unrecognized syntax fails closed (ok=false).
+func parseCHKeyExpressionColumns(expr string) ([]string, bool) {
+	trimmed := strings.TrimSpace(expr)
+	if trimmed == "" {
+		return nil, true
+	}
+	if len(trimmed) > chKeyExprMaxBytes {
+		return nil, false
+	}
+	tokens, ok := tokenizeCHKeyExpr(trimmed)
+	if !ok || len(tokens) == 0 {
+		return nil, false
+	}
+	p := chKeyExprParser{tokens: tokens}
+	if !p.parseExprList(0) || p.peek().kind != chTokEOF {
+		return nil, false
+	}
+	return p.cols, true
+}
+
+func tokenizeCHKeyExpr(s string) ([]chKeyTok, bool) {
+	var out []chKeyTok
+	i := 0
+	for i < len(s) {
+		c := s[i]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+			i++
+			continue
+		}
+		switch c {
+		case '(':
+			out = append(out, chKeyTok{kind: chTokLParen, val: "("})
+			i++
+		case ')':
+			out = append(out, chKeyTok{kind: chTokRParen, val: ")"})
+			i++
+		case ',':
+			out = append(out, chKeyTok{kind: chTokComma, val: ","})
+			i++
+		case '+', '-', '*', '/', '%':
+			// Reject SQL comments like -- or /*.
+			if c == '-' && i+1 < len(s) && s[i+1] == '-' {
+				return nil, false
+			}
+			if c == '/' && i+1 < len(s) && s[i+1] == '*' {
+				return nil, false
+			}
+			out = append(out, chKeyTok{kind: chTokOp, val: s[i : i+1]})
+			i++
+		case '\'':
+			i++
+			closed := false
+			for i < len(s) {
+				if s[i] == '\\' {
+					if i+1 >= len(s) {
+						return nil, false
+					}
+					i += 2
+					continue
+				}
+				if s[i] == '\'' {
+					if i+1 < len(s) && s[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return nil, false
+			}
+			out = append(out, chKeyTok{kind: chTokString})
+		case '`', '"':
+			quote := c
+			i++
+			start := i
+			for i < len(s) && s[i] != quote {
+				if s[i] == '\\' {
+					return nil, false
+				}
+				i++
+			}
+			if i >= len(s) || i == start {
+				return nil, false
+			}
+			ident := s[start:i]
+			if !chIdentifier.MatchString(ident) {
+				return nil, false
+			}
+			i++
+			out = append(out, chKeyTok{kind: chTokQuotedIdent, val: ident})
+		default:
+			if c >= '0' && c <= '9' {
+				start := i
+				for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+					i++
+				}
+				if i < len(s) && s[i] == '.' {
+					i++
+					fracStart := i
+					for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+						i++
+					}
+					if i == fracStart {
+						return nil, false
+					}
+				}
+				// Reject trailing identifier characters directly attached to numbers.
+				if i < len(s) && ((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') || s[i] == '_') {
+					return nil, false
+				}
+				out = append(out, chKeyTok{kind: chTokNumber, val: s[start:i]})
+				continue
+			}
+			if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' {
+				start := i
+				i++
+				for i < len(s) && ((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') || (s[i] >= '0' && s[i] <= '9') || s[i] == '_') {
+					i++
+				}
+				ident := s[start:i]
+				if !chIdentifier.MatchString(ident) {
+					return nil, false
+				}
+				out = append(out, chKeyTok{kind: chTokIdent, val: ident})
+				continue
+			}
+			return nil, false
+		}
+	}
+	return out, true
+}
+
+func (p *chKeyExprParser) peek() chKeyTok {
+	if p.pos >= len(p.tokens) {
+		return chKeyTok{kind: chTokEOF}
+	}
+	return p.tokens[p.pos]
+}
+
+func (p *chKeyExprParser) parseExprList(depth int) bool {
+	if depth > 16 {
+		return false
+	}
+	if !p.parseExpr(depth) {
+		return false
+	}
+	for p.peek().kind == chTokComma {
+		p.pos++
+		if !p.parseExpr(depth) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *chKeyExprParser) parseExpr(depth int) bool {
+	if depth > 16 {
+		return false
+	}
+	if !p.parseTerm(depth) {
+		return false
+	}
+	for p.peek().kind == chTokOp {
+		p.pos++
+		if !p.parseTerm(depth) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *chKeyExprParser) parseTerm(depth int) bool {
+	if depth > 16 {
+		return false
+	}
+	if tok := p.peek(); tok.kind == chTokOp && (tok.val == "+" || tok.val == "-") {
+		p.pos++
+		return p.parseTerm(depth + 1)
+	}
+	return p.parsePrimary(depth)
+}
+
+func (p *chKeyExprParser) parsePrimary(depth int) bool {
+	if depth > 16 {
+		return false
+	}
+	tok := p.peek()
+	switch tok.kind {
+	case chTokNumber, chTokString:
+		p.pos++
+		return true
+	case chTokQuotedIdent:
+		p.pos++
+		// Quoted identifiers are strictly column references, never function names.
+		if p.peek().kind == chTokLParen {
+			return false
+		}
+		p.cols = append(p.cols, tok.val)
+		return true
+	case chTokIdent:
+		p.pos++
+		if p.peek().kind == chTokLParen {
+			// Function call: fnName(arg1, arg2, ...) or tuple()
+			p.pos++ // consume '('
+			if p.peek().kind == chTokRParen {
+				p.pos++
+				return true
+			}
+			if !p.parseExprList(depth + 1) {
+				return false
+			}
+			if p.peek().kind != chTokRParen {
+				return false
+			}
+			p.pos++
+			return true
+		}
+		p.cols = append(p.cols, tok.val)
+		return true
+	case chTokLParen:
+		p.pos++
+		if p.peek().kind == chTokRParen {
+			p.pos++
+			return true
+		}
+		if !p.parseExprList(depth + 1) {
+			return false
+		}
+		if p.peek().kind != chTokRParen {
+			return false
+		}
+		p.pos++
+		return true
+	default:
+		return false
+	}
 }
 
 func chMetadataError(err error) error {

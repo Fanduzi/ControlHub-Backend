@@ -14,6 +14,9 @@ import (
 )
 
 const (
+	// Excel cell text hard limit (UTF-16 code units, matching Excel specifications).
+	xlsxMaxCellUTF16Units = 32767
+
 	xlsxContentTypesXML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
 		`<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
 		`<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
@@ -166,6 +169,9 @@ func (w *xlsxStreamWriter) writeSheetHeader() error {
 		w.rowBuf.WriteString(`<cols>`)
 		for i, col := range w.columns {
 			safe := NeutralizeCSVFormula(sanitizeXML10String(col))
+			if utf16CodeUnitLen(safe) > xlsxMaxCellUTF16Units {
+				return ErrDataExportTooLarge
+			}
 			safeHeaders[i] = safe
 			width := utf8.RuneCountInString(safe) + 4
 			if width < 14 {
@@ -220,6 +226,9 @@ func (w *xlsxStreamWriter) WriteRow(cells []*string, cellNumeric []bool) error {
 		// Strip illegal XML 1.0 control chars BEFORE NeutralizeCSVFormula so leading
 		// control characters (e.g. "\x00=HYPERLINK(...)") cannot hide a formula trigger.
 		safe := NeutralizeCSVFormula(sanitizeXML10String(raw))
+		if utf16CodeUnitLen(safe) > xlsxMaxCellUTF16Units {
+			return ErrDataExportTooLarge
+		}
 		w.rowBuf.WriteString(`<c r="`)
 		w.rowBuf.WriteString(w.colRefs[i])
 		w.rowBuf.WriteString(rowStr)
@@ -271,6 +280,21 @@ func excelColumnName(col1Based int) string {
 		n /= 26
 	}
 	return string(buf[pos:])
+}
+
+// utf16CodeUnitLen counts the UTF-16 code units required to represent s.
+// Supplementary Unicode runes (> U+FFFF) encode as a surrogate pair (2 units),
+// matching Microsoft Excel's 32,767-character cell text limit.
+func utf16CodeUnitLen(s string) int {
+	n := 0
+	for _, r := range s {
+		if r > 0xFFFF {
+			n += 2
+		} else {
+			n++
+		}
+	}
+	return n
 }
 
 // sanitizeXML10String strips characters illegal in XML 1.0 documents

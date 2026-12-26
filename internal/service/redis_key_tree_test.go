@@ -150,10 +150,18 @@ func TestRedisKeyTreeRequestValidation(t *testing.T) {
 	}{
 		{name: "defaults", req: RedisKeyTreeRequest{}, ok: true},
 		{name: "valid custom", req: RedisKeyTreeRequest{Prefix: "demo:order:", Delimiter: "_", Cursor: "42", MaxKeys: 100}, ok: true},
+		{name: "valid composite cursor", req: RedisKeyTreeRequest{Prefix: "demo:order:", Cursor: "0:2", MaxKeys: 2}, ok: true},
+		{name: "valid composite cursor max offset", req: RedisKeyTreeRequest{Prefix: "demo:order:", Cursor: "17:512", MaxKeys: 50}, ok: true},
 		{name: "bad prefix star", req: RedisKeyTreeRequest{Prefix: "demo:*"}, ok: false},
 		{name: "bad delimiter", req: RedisKeyTreeRequest{Delimiter: "/"}, ok: false},
 		{name: "non-canonical cursor", req: RedisKeyTreeRequest{Cursor: "01"}, ok: false},
 		{name: "negative cursor", req: RedisKeyTreeRequest{Cursor: "-1"}, ok: false},
+		{name: "composite cursor zero skip", req: RedisKeyTreeRequest{Cursor: "0:0"}, ok: false},
+		{name: "composite cursor leading zero skip", req: RedisKeyTreeRequest{Cursor: "0:01"}, ok: false},
+		{name: "composite cursor over max skip", req: RedisKeyTreeRequest{Cursor: "0:513"}, ok: false},
+		{name: "composite cursor negative skip", req: RedisKeyTreeRequest{Cursor: "0:-1"}, ok: false},
+		{name: "composite cursor extra colon", req: RedisKeyTreeRequest{Cursor: "0:1:2"}, ok: false},
+		{name: "composite cursor non-canonical scan part", req: RedisKeyTreeRequest{Cursor: "01:2"}, ok: false},
 		{name: "maxKeys over 100", req: RedisKeyTreeRequest{MaxKeys: 101}, ok: false},
 		{name: "maxKeys negative", req: RedisKeyTreeRequest{MaxKeys: -5}, ok: false},
 	} {
@@ -275,7 +283,7 @@ func TestRedisKeyTreeWire_EarlyStopDiscardsDirtySocketAndOpensFreshWire(t *testi
 	if err != nil {
 		t.Fatalf("searchRedisKeyTree early-stop: %v", err)
 	}
-	if !res.Truncated || res.NextCursor != "17" || len(res.Leaves) != 2 {
+	if !res.Truncated || res.NextCursor != "0:2" || !slices.Equal(res.Keys, []string{"demo:a", "demo:b"}) || len(res.Leaves) != 2 {
 		t.Fatalf("unexpected truncated result: %+v", res)
 	}
 	for _, leaf := range res.Leaves {
@@ -292,6 +300,144 @@ func TestRedisKeyTreeWire_EarlyStopDiscardsDirtySocketAndOpensFreshWire(t *testi
 	}
 	if names1 := commandNames(conns[1]); !slices.Equal(names1, []string{"AUTH", "TYPE", "TTL", "TYPE", "TTL"}) {
 		t.Fatalf("conn 1 commands = %v, want [AUTH TYPE TTL TYPE TTL]", names1)
+	}
+
+	// Page 2 resumes from "0:2", drains demo:c and demo:d, and ONLY THEN advances to "17".
+	res2, err := searchRedisKeyTree(ctx, server.listener.Addr().String(), "reader", "secret", server.clientTLSConfig(t), RedisKeyTreeRequest{
+		Prefix:    "demo:",
+		Delimiter: ":",
+		Cursor:    res.NextCursor,
+		MaxKeys:   2,
+	})
+	if err != nil {
+		t.Fatalf("searchRedisKeyTree page 2: %v", err)
+	}
+	if !res2.Truncated || res2.NextCursor != "17" || !slices.Equal(res2.Keys, []string{"demo:c", "demo:d"}) {
+		t.Fatalf("unexpected page 2 result: %+v", res2)
+	}
+}
+
+func TestRedisKeyTreeWire_FinalOversizedReplyNeverDropsKeys(t *testing.T) {
+	server := startMultiConnFakeRedisServer(t, func(_ int, args []string) (string, bool) {
+		switch strings.ToUpper(args[0]) {
+		case "AUTH":
+			return "+OK\r\n", true
+		case "SCAN":
+			if args[1] != "0" {
+				return "-ERR unexpected cursor\r\n", false
+			}
+			return "*2\r\n$1\r\n0\r\n*3\r\n$6\r\ndemo:a\r\n$6\r\ndemo:b\r\n$6\r\ndemo:c\r\n", true
+		case "TYPE":
+			return "+string\r\n", true
+		case "TTL":
+			return ":-1\r\n", true
+		default:
+			return "", false
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	p1, err := searchRedisKeyTree(ctx, server.listener.Addr().String(), "reader", "secret", server.clientTLSConfig(t), RedisKeyTreeRequest{
+		Prefix: "demo:", Delimiter: ":", Cursor: "0", MaxKeys: 2,
+	})
+	if err != nil {
+		t.Fatalf("page 1: %v", err)
+	}
+	if !slices.Equal(p1.Keys, []string{"demo:a", "demo:b"}) || !p1.Truncated || p1.NextCursor != "0:2" {
+		t.Fatalf("page 1 = %+v, want keys=[demo:a demo:b] truncated=true nextCursor=0:2", p1)
+	}
+
+	p2, err := searchRedisKeyTree(ctx, server.listener.Addr().String(), "reader", "secret", server.clientTLSConfig(t), RedisKeyTreeRequest{
+		Prefix: "demo:", Delimiter: ":", Cursor: p1.NextCursor, MaxKeys: 2,
+	})
+	if err != nil {
+		t.Fatalf("page 2: %v", err)
+	}
+	if !slices.Equal(p2.Keys, []string{"demo:c"}) || p2.Truncated || p2.NextCursor != "0" {
+		t.Fatalf("page 2 = %+v, want keys=[demo:c] truncated=false nextCursor=0", p2)
+	}
+}
+
+func TestRedisKeyTreeWire_IntermediateMultiRoundOversizedTraversal(t *testing.T) {
+	// Simulate 3 Redis SCAN batches where batches are oversized and also contain
+	// intra-batch & cross-batch duplicates:
+	//   cursor "0"  -> next "11", keys [demo:k1, demo:k1, demo:k2, demo:k3, demo:k4, demo:k5]
+	//   cursor "11" -> next "22", keys [demo:k6]
+	//   cursor "22" -> next "0",  keys [demo:k6, demo:k7, demo:k8, demo:k9]
+	// With maxKeys=2, traversing via nextCursor until !truncated MUST collect all 9 unique keys losslessly.
+	server := startMultiConnFakeRedisServer(t, func(_ int, args []string) (string, bool) {
+		switch strings.ToUpper(args[0]) {
+		case "AUTH":
+			return "+OK\r\n", true
+		case "SCAN":
+			switch args[1] {
+			case "0":
+				return "*2\r\n$2\r\n11\r\n*6\r\n" +
+					"$7\r\ndemo:k1\r\n$7\r\ndemo:k1\r\n$7\r\ndemo:k2\r\n" +
+					"$7\r\ndemo:k3\r\n$7\r\ndemo:k4\r\n$7\r\ndemo:k5\r\n", true
+			case "11":
+				return "*2\r\n$2\r\n22\r\n*1\r\n$7\r\ndemo:k6\r\n", true
+			case "22":
+				return "*2\r\n$1\r\n0\r\n*4\r\n" +
+					"$7\r\ndemo:k6\r\n$7\r\ndemo:k7\r\n$7\r\ndemo:k8\r\n$7\r\ndemo:k9\r\n", true
+			default:
+				return "-ERR bad cursor\r\n", false
+			}
+		case "TYPE":
+			return "+string\r\n", true
+		case "TTL":
+			return ":-1\r\n", true
+		default:
+			return "", false
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cursor := "0"
+	collected := map[string]bool{}
+	var pages [][]string
+	var cursors []string
+	for step := 0; step < 10; step++ {
+		page, err := searchRedisKeyTree(ctx, server.listener.Addr().String(), "reader", "secret", server.clientTLSConfig(t), RedisKeyTreeRequest{
+			Prefix: "demo:", Delimiter: ":", Cursor: cursor, MaxKeys: 2,
+		})
+		if err != nil {
+			t.Fatalf("step %d (cursor=%q): %v", step, cursor, err)
+		}
+		pages = append(pages, page.Keys)
+		cursors = append(cursors, page.NextCursor)
+		for _, k := range page.Keys {
+			collected[k] = true
+		}
+		if !page.Truncated {
+			if page.NextCursor != "0" {
+				t.Fatalf("final page nextCursor = %q, want 0", page.NextCursor)
+			}
+			break
+		}
+		cursor = page.NextCursor
+	}
+
+	wantAll := []string{"demo:k1", "demo:k2", "demo:k3", "demo:k4", "demo:k5", "demo:k6", "demo:k7", "demo:k8", "demo:k9"}
+	gotAll := make([]string, 0, len(collected))
+	for k := range collected {
+		gotAll = append(gotAll, k)
+	}
+	slices.Sort(gotAll)
+	if !slices.Equal(gotAll, wantAll) {
+		t.Fatalf("lossless traversal mismatch:\ngot  = %v\nwant = %v\npages=%v cursors=%v", gotAll, wantAll, pages, cursors)
+	}
+	// Verify exact cursor progression across mid-batch pauses and multi-round merge:
+	// P1: cursor 0    -> [k1, k2], next "0:2"
+	// P2: cursor 0:2  -> [k3, k4], next "0:4"
+	// P3: cursor 0:4  -> [k5, k6] (drains batch 0 + batch 11), next "22"
+	// P4: cursor 22   -> [k6, k7] (batch 22 starts fresh page; k6 was cross-batch dup in Redis), next "22:2"
+	// P5: cursor 22:2 -> [k8, k9], next "0", truncated=false
+	wantCursors := []string{"0:2", "0:4", "22", "22:2", "0"}
+	if !slices.Equal(cursors, wantCursors) {
+		t.Fatalf("cursors = %v, want %v (pages=%v)", cursors, wantCursors, pages)
 	}
 }
 
