@@ -54,13 +54,22 @@ An objective comparison with widely used open-source database governance tools:
 
 ## Visual Showcase
 
-> Screenshots are stored under `docs/screenshots/` and reflect the live `v1.25.0` Console & 6-Engine Local Playground:
->
-> - **Dual Workspaces (Database Studio & SRE Ops)**: `docs/screenshots/workspace-studio.png`
-> - **6-Engine Query Workbench, Pure-SVG Charts & Governed `.xlsx` Export**: `docs/screenshots/workbench-chart-xlsx.png`
-> - **Multi-Engine Explorers (Redis Prefix Tree, MongoDB Indexes, ClickHouse Partitions)**: `docs/screenshots/workbench-explorers.png`
-> - **Cross-Target Schema Diff & SQL Change 3s Pre-Flight**: `docs/screenshots/schema-diff-preflight.png`
-> - **Live Database Health Profile, Workload Attribution & Maintenance Advisor**: `docs/screenshots/db-diagnostics-health.png`
+Live `v1.25.0` Console captures from the 6-engine local playground (`1440×900`):
+
+| Dual Workspaces & Database Fleet | Query Workbench Pure-SVG Chart & Footer-Aware AI Trigger |
+| --- | --- |
+| ![Dual Workspaces & Database Fleet](docs/screenshots/workspace-studio.png) | ![Query Workbench Pure-SVG Chart](docs/screenshots/workbench-chart-xlsx.png) |
+| Dedicated `Database` and `SRE & Ops` workspace switcher with health score pills across MySQL, PG, TiDB, Redis, MongoDB, and ClickHouse. | Zero-dependency inline SVG Bar/Line/Area/Pie chart with governed column filtering, aggregation, and footer-aware floating AI trigger. |
+
+| In-Workbench Governed `.xlsx` Export Dialog | Cross-Target Schema Diff Workbench |
+| --- | --- |
+| ![In-Workbench Governed XLSX Export Dialog](docs/screenshots/workbench-export-xlsx.png) | ![Cross-Target Schema Diff](docs/screenshots/schema-diff.png) |
+| Submit governed Excel (`.xlsx` with frozen header, AutoFilter, formula neutralization) / CSV / NDJSON export tickets in-place without losing SQL context. | Live zero-row-read MySQL/TiDB/PostgreSQL schema drift comparison with side-by-side DDL synthesis and SHA-256 fingerprint. |
+
+| SQL Change 3-Second Pre-Flight & Impact Precheck | Database Health Profile & Capacity Forecast |
+| --- | --- |
+| ![SQL Change 3-Second Pre-Flight](docs/screenshots/change-preflight.png) | ![Database Health Profile](docs/screenshots/db-diagnostics-health.png) |
+| Concurrent 6-check pre-flight (SQL lint, maintenance windows, incidents, runtime health, cluster lock, blast radius) alongside immutable precheck evidence. | 5-dimension 0–100 health scoring, check availability matrix, linear capacity runway forecast, and 24h diurnal workload heat strip. |
 
 > **Rolling out ControlHub across your company?** Follow the **[Day-1 Company Onboarding Playbook](docs/company-onboarding.md)** for production deployment, OIDC/KMS hardening, Kubernetes/Cloud/Host CMDB discovery, 6-engine DB onboarding, IM interactive approvals, and BYOA AI rollout.
 

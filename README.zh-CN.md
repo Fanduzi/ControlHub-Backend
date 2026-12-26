@@ -50,13 +50,22 @@ flowchart LR
 
 ## 界面导览
 
-> 以下截图路径位于 `docs/screenshots/`，对应 `v1.25.0` 实时 6 引擎本地体验环境：
->
-> - **双工作区切换（数据库工作台 / SRE 运维中心）**：`docs/screenshots/workspace-studio.png`
-> - **6 引擎查询工作台、纯 SVG 结果图表与受控 `.xlsx` 导出**：`docs/screenshots/workbench-chart-xlsx.png`
-> - **多引擎对象浏览器（Redis 前缀树 / MongoDB 索引 / ClickHouse 分区）**：`docs/screenshots/workbench-explorers.png`
-> - **跨库 Schema Diff 与 3 秒变更预检**：`docs/screenshots/schema-diff-preflight.png`
-> - **数据库健康画像、写风暴负载归因与 PG 维护顾问**：`docs/screenshots/db-diagnostics-health.png`
+以下实拍图均截取自 `v1.25.0` 实时 6 引擎本地体验环境（`1440×900`）：
+
+| 双工作区切换与数据库资产大盘 | 查询工作台纯 SVG 图表与防遮挡 AI 浮标 |
+| --- | --- |
+| ![双工作区切换与数据库资产大盘](docs/screenshots/workspace-studio.png) | ![查询工作台纯 SVG 图表](docs/screenshots/workbench-chart-xlsx.png) |
+| 一键切换「数据库」与「运维 SRE」工作区，集中呈现六大引擎状态与综合健康评分。 | 零第三方依赖内联纯 SVG 柱状/折线/面积/饼图，严格剔除脱敏列并自动避让底部分页栏。 |
+
+| 工作台内受控 `.xlsx` 导出弹窗 | 跨库 Schema Diff 结构比对 |
+| --- | --- |
+| ![工作台内受控 XLSX 导出弹窗](docs/screenshots/workbench-export-xlsx.png) | ![跨库 Schema Diff 结构比对](docs/screenshots/schema-diff.png) |
+| 在当前工作表内直接提交 Excel（`.xlsx` 冻结表头/自动筛选/防公式注入）/ CSV / NDJSON 导出审批单，保留现场 SQL 与结果上下文。 | 零业务行读取的跨库结构漂移比对，展示逐行 DDL 差异、Diff SHA-256 与单表生命周期联动。 |
+
+| SQL 变更 3 秒安全预检与影响评估 | 数据库 5 维健康画像与容量预测 |
+| --- | --- |
+| ![SQL 变更 3 秒安全预检](docs/screenshots/change-preflight.png) | ![数据库 5 维健康画像](docs/screenshots/db-diagnostics-health.png) |
+| 并行执行 6 项上线前体检（SQL 审核、维护窗、活跃事件、健康分、集群互斥锁、爆炸半径）与不可变预检留痕。 | 0–100 五维健康评分、检查项可用性矩阵、容量剩余天数预测与 24 小时读写负载潮汐分布。 |
 
 ## 5 分钟本地体验（6 引擎 Playground）
 
