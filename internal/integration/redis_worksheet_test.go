@@ -745,13 +745,28 @@ func TestRedisWorksheetHTTP(t *testing.T) {
 	})
 
 	t.Run("v1250_tree_browser_and_noperm", func(t *testing.T) {
+		// Use a dedicated user so this subtest has a fresh per-user rate-limit
+		// bucket even after the Chromium browser throttle scenario drains `user`.
+		treeUser := insertAuthzTestUser(t, db, "redis-worksheet-tree@example.com", "editor")
+		t.Cleanup(func() { deleteAuthzTestUser(t, db, treeUser) })
+		treeBearer := mustLogin(t, h, "redis-worksheet-tree@example.com", "secret123")
+		prevUsers := manifest["users"]
+		manifest["users"] = []uint64{user, treeUser}
+		if err := publish(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			manifest["users"] = prevUsers
+			_ = publish()
+		})
+
 		treeGet := func(tok string, vals url.Values) *httptest.ResponseRecorder {
 			vals.Set("mode", "tree")
 			return doBearer(t, h, http.MethodGet, path+"/redis/keys?"+vals.Encode(), tok)
 		}
 
 		// 1. Empty prefix synthesizes scope-safe virtual root folder (never SCAN *).
-		rootRec := treeGet(bearer, url.Values{})
+		rootRec := treeGet(treeBearer, url.Values{})
 		if rootRec.Code != http.StatusOK {
 			t.Fatalf("virtual root = %d body=%s", rootRec.Code, rootRec.Body.String())
 		}
@@ -767,7 +782,7 @@ func TestRedisWorksheetHTTP(t *testing.T) {
 		}
 
 		// 2. Intermediate prefix drills into next virtual segment ("demo:order:").
-		midRec := treeGet(bearer, url.Values{"prefix": {"demo:"}})
+		midRec := treeGet(treeBearer, url.Values{"prefix": {"demo:"}})
 		if midRec.Code != http.StatusOK {
 			t.Fatalf("mid virtual = %d body=%s", midRec.Code, midRec.Body.String())
 		}
@@ -780,13 +795,13 @@ func TestRedisWorksheetHTTP(t *testing.T) {
 		}
 
 		// 3. Unapproved prefix is rejected with 403 query_not_allowed.
-		badRec := treeGet(bearer, url.Values{"prefix": {"demo:private:"}})
+		badRec := treeGet(treeBearer, url.Values{"prefix": {"demo:private:"}})
 		if badRec.Code != http.StatusForbidden || !strings.Contains(badRec.Body.String(), `"query_not_allowed"`) {
 			t.Fatalf("unapproved prefix = %d body=%s, want 403 query_not_allowed", badRec.Code, badRec.Body.String())
 		}
 
 		// 4. Approved prefix runs bounded SCAN + grouping + pipelined TYPE/TTL without echoing values.
-		realRec := treeGet(bearer, url.Values{"prefix": {"demo:order:"}, "maxKeys": {"100"}})
+		realRec := treeGet(treeBearer, url.Values{"prefix": {"demo:order:"}, "maxKeys": {"100"}})
 		if realRec.Code != http.StatusOK {
 			t.Fatalf("real tree browse = %d body=%s", realRec.Code, realRec.Body.String())
 		}
@@ -822,7 +837,7 @@ func TestRedisWorksheetHTTP(t *testing.T) {
 			pagedTruncated = false
 		)
 		for step := 0; step < 30; step++ {
-			smallRec := treeGet(bearer, url.Values{"prefix": {"demo:order:"}, "cursor": {pagedCursor}, "maxKeys": {"5"}})
+			smallRec := treeGet(treeBearer, url.Values{"prefix": {"demo:order:"}, "cursor": {pagedCursor}, "maxKeys": {"5"}})
 			if smallRec.Code != http.StatusOK {
 				t.Fatalf("small maxKeys tree step %d (cursor=%q) = %d body=%s", step, pagedCursor, smallRec.Code, smallRec.Body.String())
 			}
@@ -861,7 +876,7 @@ func TestRedisWorksheetHTTP(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = redis.expect("+OK", "ACL", "SETUSER", "reader", "+type", "+ttl") })
-		nopermRec := treeGet(bearer, url.Values{"prefix": {"demo:order:"}, "maxKeys": {"100"}})
+		nopermRec := treeGet(treeBearer, url.Values{"prefix": {"demo:order:"}, "maxKeys": {"100"}})
 		if nopermRec.Code != http.StatusOK {
 			t.Fatalf("noperm tree browse = %d body=%s, want 200 graceful degradation", nopermRec.Code, nopermRec.Body.String())
 		}
