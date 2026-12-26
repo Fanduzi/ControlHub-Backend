@@ -80,9 +80,9 @@ jobs:
           echo "Resolved DeltaScope audit scope: files='${files}' git_diff='${git_diff:-<none>}'"
 
       - name: Audit Goose migrations with DeltaScope
-        uses: Fanduzi/DeltaScope@v1.2.0
+        uses: Fanduzi/DeltaScope@v1.2.1
         with:
-          version: 'v1.2.0'
+          version: 'v1.2.1'
           dialect: mysql
           preset: safety
           target-version: '8.0.40'
