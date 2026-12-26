@@ -23,6 +23,7 @@ import (
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/repository/mysql"
 	"github.com/fan/controlhub/internal/serverboot"
+	"github.com/fan/controlhub/internal/service"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -87,6 +88,15 @@ func TestMongoWorksheetHTTP(t *testing.T) {
 		}
 	}
 	if _, err := events.Indexes().CreateOne(ctx, mongo.IndexModel{Keys: bson.D{{Key: "orderNo", Value: 1}, {Key: "_id", Value: 1}}}); err != nil {
+		t.Fatal(err)
+	}
+	// Index referencing unapproved field "error.protected" to verify v1.25.0
+	// collection browser redacts it via hiddenUnapprovedIndexCount without
+	// leaking the field or index name.
+	if _, err := events.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys:    bson.D{{Key: "orderNo", Value: 1}, {Key: "error.protected", Value: 1}},
+		Options: options.Index().SetName("orderNo_1_protected_1"),
+	}); err != nil {
 		t.Fatal(err)
 	}
 	var shipmentDocs []any
@@ -590,6 +600,119 @@ func TestMongoWorksheetHTTP(t *testing.T) {
 			t.Fatal(err)
 		}
 		run(h, bearer, statement(`db.orders.aggregate([{"$match":{"orderNo":100}}])`), 403, "query_not_allowed")
+	})
+
+	t.Run("v1250_collections_browser_and_degradation", func(t *testing.T) {
+		collPath := fmt.Sprintf("/query-targets/%d/mongo/collections", target.ID)
+
+		// 1. find-only role degrades cleanly on Mongo Code 13 (indexesAvailable=false, statsAvailable=false).
+		degradedRec := doBearer(t, h, http.MethodGet, collPath, bearer)
+		if degradedRec.Code != http.StatusOK {
+			t.Fatalf("GET mongo/collections (find-only) = %d body=%s", degradedRec.Code, degradedRec.Body.String())
+		}
+		if strings.Contains(degradedRec.Body.String(), `"secrets"`) {
+			t.Fatal("mongo/collections leaked unapproved collection secrets")
+		}
+		var degraded service.MongoCollectionsResult
+		if err := json.Unmarshal(degradedRec.Body.Bytes(), &degraded); err != nil {
+			t.Fatalf("decode degraded mongo/collections: %v", err)
+		}
+		if degraded.Database != "demo" || len(degraded.Collections) != 2 {
+			t.Fatalf("unexpected degraded response: %+v", degraded)
+		}
+		for _, c := range degraded.Collections {
+			if c.IndexesAvailable || len(c.Indexes) != 0 || c.StatsAvailable || c.EstimatedDocuments != nil || c.StorageBytes != nil {
+				t.Fatalf("expected Code 13 graceful degradation for %s: %+v", c.Name, c)
+			}
+		}
+
+		// 2. Grant listIndexes+collStats on the approved collections and verify
+		// ordered compound index metadata, storage stats, and redaction of
+		// orderNo_1_protected_1 (which references unapproved field error.protected).
+		richPriv := func(coll string) bson.D {
+			return bson.D{
+				{Key: "resource", Value: bson.D{{Key: "db", Value: "demo"}, {Key: "collection", Value: coll}}},
+				{Key: "actions", Value: bson.A{"find", "listIndexes", "collStats"}},
+			}
+		}
+		if err := demo.RunCommand(ctx, bson.D{
+			{Key: "updateRole", Value: "worksheetReader"},
+			{Key: "privileges", Value: bson.A{richPriv("orders"), richPriv("shipment_events")}},
+			{Key: "roles", Value: bson.A{}},
+		}).Err(); err != nil {
+			t.Fatalf("upgrade worksheetReader role: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = demo.RunCommand(context.Background(), bson.D{
+				{Key: "updateRole", Value: "worksheetReader"},
+				{Key: "privileges", Value: bson.A{findPrivilege("orders"), findPrivilege("shipment_events")}},
+				{Key: "roles", Value: bson.A{}},
+			}).Err()
+		})
+
+		var auditBefore int
+		if err := db.QueryRow(`SELECT count(*) FROM audit_events WHERE target_resource_id=? AND event_type='query.schema.mongo_collections.listed' AND result='success'`, target.ID).Scan(&auditBefore); err != nil {
+			t.Fatal(err)
+		}
+		richRec := doBearer(t, h, http.MethodGet, collPath, bearer)
+		if richRec.Code != http.StatusOK {
+			t.Fatalf("GET mongo/collections (full) = %d body=%s", richRec.Code, richRec.Body.String())
+		}
+		if strings.Contains(richRec.Body.String(), `"error.protected"`) || strings.Contains(richRec.Body.String(), "orderNo_1_protected_1") || strings.Contains(richRec.Body.String(), `"secrets"`) {
+			t.Fatalf("mongo/collections leaked unapproved field or collection: %s", richRec.Body.String())
+		}
+		var auditAfter int
+		if err := db.QueryRow(`SELECT count(*) FROM audit_events WHERE target_resource_id=? AND event_type='query.schema.mongo_collections.listed' AND result='success'`, target.ID).Scan(&auditAfter); err != nil {
+			t.Fatal(err)
+		}
+		if auditAfter != auditBefore+1 {
+			t.Fatalf("expected mongo_collections audit increment, before=%d after=%d", auditBefore, auditAfter)
+		}
+
+		var rich service.MongoCollectionsResult
+		if err := json.Unmarshal(richRec.Body.Bytes(), &rich); err != nil {
+			t.Fatalf("decode rich mongo/collections: %v", err)
+		}
+		var ordersInfo, eventsInfo *service.MongoCollectionInfo
+		for i := range rich.Collections {
+			switch rich.Collections[i].Name {
+			case "orders":
+				ordersInfo = &rich.Collections[i]
+			case "shipment_events":
+				eventsInfo = &rich.Collections[i]
+			}
+		}
+		if ordersInfo == nil || eventsInfo == nil {
+			t.Fatalf("missing orders or shipment_events collection in %+v", rich.Collections)
+		}
+		if !ordersInfo.IndexesAvailable || !ordersInfo.StatsAvailable ||
+			ordersInfo.EstimatedDocuments == nil || *ordersInfo.EstimatedDocuments < 300000 ||
+			ordersInfo.StorageBytes == nil || *ordersInfo.StorageBytes <= 0 {
+			t.Fatalf("unexpected orders stats/availability: %+v", ordersInfo)
+		}
+		if !eventsInfo.IndexesAvailable || eventsInfo.HiddenUnapprovedIndexCount != 1 {
+			t.Fatalf("expected shipment_events hiddenUnapprovedIndexCount == 1, got %+v", eventsInfo)
+		}
+		var sawCompound, sawUnique bool
+		for _, idx := range ordersInfo.Indexes {
+			if idx.Name == "orderNo_1" && idx.Unique && len(idx.Keys) == 1 && idx.Keys[0].Field == "orderNo" && idx.Keys[0].Filterable {
+				sawUnique = true
+			}
+			if idx.Name == "status_1_amount_-1" && idx.Compound && len(idx.Keys) == 2 &&
+				idx.Keys[0].Field == "status" && idx.Keys[0].Direction == "1" &&
+				idx.Keys[1].Field == "amount" && idx.Keys[1].Direction == "-1" {
+				sawCompound = true
+			}
+		}
+		if !sawUnique || !sawCompound {
+			t.Fatalf("missing expected approved indexes (unique=%v compound=%v): %+v", sawUnique, sawCompound, ordersInfo.Indexes)
+		}
+
+		// 3. Unapproved user gets 403 query_not_allowed.
+		deniedRec := doBearer(t, h, http.MethodGet, collPath, otherBearer)
+		if deniedRec.Code != http.StatusForbidden || !strings.Contains(deniedRec.Body.String(), `"query_not_allowed"`) {
+			t.Fatalf("other user mongo/collections = %d %s, want 403 query_not_allowed", deniedRec.Code, deniedRec.Body.String())
+		}
 	})
 
 	dropTrigger := func() error {

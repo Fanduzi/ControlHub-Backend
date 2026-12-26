@@ -14,6 +14,7 @@ func TestRegistry_DataExportMetrics(t *testing.T) {
 	r.RecordDataExport("tidb", "consumed")
 	r.RecordDataExportDownload("postgresql", "csv")
 	r.RecordDataExportDownload("mysql", "json")
+	r.RecordDataExportDownload("tidb", "xlsx")
 
 	rec := httptest.NewRecorder()
 	r.Handler("").ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
@@ -27,6 +28,7 @@ func TestRegistry_DataExportMetrics(t *testing.T) {
 		`controlhub_data_exports_total{engine="tidb",outcome="consumed"} 1`,
 		`controlhub_data_export_downloads_total{engine="postgresql",format="csv"} 1`,
 		`controlhub_data_export_downloads_total{engine="mysql",format="json"} 1`,
+		`controlhub_data_export_downloads_total{engine="tidb",format="xlsx"} 1`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("metrics output missing %q", want)

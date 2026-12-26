@@ -18,8 +18,8 @@ func TestOpenAPIV1180IMDigestAndPIIDiscoveryContract(t *testing.T) {
 	if err := doc.Validate(loader.Context); err != nil {
 		t.Fatalf("openapi validation failed: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.24.0" {
-		t.Fatalf("info.version = %v, want 1.24.0", doc.Info)
+	if doc.Info == nil || doc.Info.Version != "1.25.0" {
+		t.Fatalf("info.version = %v, want 1.25.0", doc.Info)
 	}
 
 	// 1. GET /ops/db-health-digest/preview must exist and be strictly operator-session-only.

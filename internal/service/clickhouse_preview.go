@@ -166,9 +166,10 @@ type chPreviewResult struct {
 }
 
 type chCatalog struct {
-	tables []CHPreviewTable
-	types  map[string]map[string]string
-	modes  map[string]map[string]model.ResultDisclosureMode
+	tables              []CHPreviewTable
+	types               map[string]map[string]string
+	modes               map[string]map[string]model.ResultDisclosureMode
+	serverMaxResultRows uint64
 }
 
 var chDateTimeZone = regexp.MustCompile(`^DateTime\('[A-Za-z0-9_+./-]+'\)$`)
@@ -316,13 +317,15 @@ func (s *CHPreview) sessionWithLease(ctx context.Context, lease *chTargetLease, 
 	defer release()
 	wire := chQueryContext{ctx}
 	var ready uint8
+	var serverMaxResultRows uint64
 	// Refuse accounts without server-side query budgets before reading any table data.
 	err = conn.QueryRow(wire, `SELECT toUInt8(currentUser()=? AND currentDatabase()=? AND getSetting('readonly') = 1
         AND getSetting('allow_ddl') = 0 AND getSetting('max_execution_time') BETWEEN 0.001 AND 5
         AND getSetting('max_result_rows') BETWEEN 1 AND 4096 AND getSetting('max_result_bytes') BETWEEN 1 AND 1048576
         AND getSetting('max_rows_to_read') BETWEEN 1 AND 100000 AND getSetting('max_memory_usage') BETWEEN 1 AND 134217728
         AND getSetting('result_overflow_mode') = 'throw' AND getSetting('read_overflow_mode') = 'throw'
-        AND getSetting('timeout_overflow_mode') = 'throw')`, a.User, a.Database).Scan(&ready)
+        AND getSetting('timeout_overflow_mode') = 'throw'),
+        toUInt64(getSetting('max_result_rows'))`, a.User, a.Database).Scan(&ready, &serverMaxResultRows)
 	if err != nil {
 		if s.poolCache != nil {
 			s.poolCache.EvictClickHouse(a.Address, a.Database, a.User, password, serverName, ca)
@@ -336,6 +339,7 @@ func (s *CHPreview) sessionWithLease(ctx context.Context, lease *chTargetLease, 
 	if err != nil {
 		return err
 	}
+	catalog.serverMaxResultRows = serverMaxResultRows
 	return fn(conn, a, catalog)
 }
 

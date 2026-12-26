@@ -17,8 +17,8 @@ func TestOpenAPIV1140SQLAuditRuleEngineContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse openapi.yaml: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.24.0" {
-		t.Fatalf("info.version = %v, want 1.24.0", doc.Info)
+	if doc.Info == nil || doc.Info.Version != "1.25.0" {
+		t.Fatalf("info.version = %v, want 1.25.0", doc.Info)
 	}
 
 	// Verify all 3 new routes are strictly human-operator-session-only (bearerAuth only, no machineCredential).

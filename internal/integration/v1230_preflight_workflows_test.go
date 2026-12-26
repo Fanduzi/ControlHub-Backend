@@ -37,7 +37,7 @@ func setupV1230TestServer(t *testing.T, dbPrefix string) (*sql.DB, http.Handler,
 	keyRaw := bytes.Repeat([]byte{0x4b, 0x19}, 16)
 	cfg := config.Config{
 		JWTSecret:                 "v1230-integration-jwt-secret-0123456789abcdef",
-		BuildVersion:              "1.24.0",
+		BuildVersion:              "1.25.0",
 		CredentialEncryptionKey:   keyRaw,
 		CredentialEncryptionKeyID: "k1",
 		PersonalQueryTokens:       true,

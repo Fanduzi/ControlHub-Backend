@@ -353,6 +353,20 @@ func TestClickHousePreviewHTTP(t *testing.T) {
 	t.Run("saved_query", func(t *testing.T) {
 		testCHSavedQuery(t, h, target.ID, token, otherToken, adminToken, catalog.Generation, db)
 	})
+	t.Run("v1250_schema_and_partitions", func(t *testing.T) {
+		switchToPartsReader := func() {
+			manifest["User"] = "parts_reader"
+			publish()
+			t.Setenv("CONTROLHUB_QUERY_CREDENTIAL_G3_FIXTURE", "clickhouses://parts_reader:"+remote.Password+"@"+remote.Addr+"/g2")
+		}
+		restorePreviewReader := func() {
+			manifest["User"] = "preview_reader"
+			publish()
+			t.Setenv("CONTROLHUB_QUERY_CREDENTIAL_G3_FIXTURE", dsn)
+		}
+		t.Cleanup(restorePreviewReader)
+		testCHExplorer(t, h, target.ID, token, otherToken, catalog.Generation, db, switchToPartsReader)
+	})
 	if front := os.Getenv("CONTROLHUB_CH_BROWSER_CHECKOUT"); front != "" && !t.Failed() {
 		srv := newBrowserTestServer(t, front, h)
 		defer srv.Close()

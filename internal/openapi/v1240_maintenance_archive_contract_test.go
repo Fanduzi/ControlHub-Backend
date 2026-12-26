@@ -20,8 +20,8 @@ func TestOpenAPIV1240ClusterLockArchiveAndGhostCleanupContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load openapi.yaml: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.24.0" {
-		t.Fatalf("info.version = %v, want 1.24.0", doc.Info)
+	if doc.Info == nil || doc.Info.Version != "1.25.0" {
+		t.Fatalf("info.version = %v, want 1.25.0", doc.Info)
 	}
 
 	// 1. Controlled error code count remains closed at exactly 215 (0 new error codes).

@@ -289,6 +289,8 @@ func (r *DefaultDataExportRunner) executeMySQL(ctx context.Context, ticket model
 
 	colNames := make([]string, len(colTypes))
 	colModes := make([]model.ResultDisclosureMode, len(plan.Columns))
+	colMasked := make([]bool, len(colTypes))
+	colNumeric := make([]bool, len(colTypes))
 	maskedCols := make([]string, 0)
 	for i, cd := range plan.Columns {
 		if err := validateWildcardColumnName(i, cd, colTypes[i].Name()); err != nil {
@@ -309,12 +311,14 @@ func (r *DefaultDataExportRunner) executeMySQL(ctx context.Context, ticket model
 		}
 		colNames[i] = name
 		colModes[i] = cd.Mode
+		colNumeric[i] = isMySQLNumericDatabaseType(colTypes[i].DatabaseTypeName())
 		if cd.Mode == model.ResultDisclosureMaskedNoCopy {
+			colMasked[i] = true
 			maskedCols = append(maskedCols, name)
 		}
 	}
 
-	writer, err := newExportArchiveBuilder(ticket, colNames, maskedCols, generatedAt, r.archiveLimit())
+	writer, err := newExportArchiveBuilderWithMeta(ticket, colNames, maskedCols, colMasked, colNumeric, generatedAt, r.archiveLimit())
 	if err != nil {
 		return DataExportExecutionResult{}, err
 	}
@@ -349,6 +353,7 @@ func (r *DefaultDataExportRunner) executeMySQL(ctx context.Context, ticket model
 			return DataExportExecutionResult{}, classifyExportExecErr(ctx, err)
 		}
 		cells := make([]*string, len(colTypes))
+		rowNumeric := make([]bool, len(colTypes))
 		for i, v := range rawVals {
 			if v == nil {
 				continue
@@ -358,13 +363,14 @@ func (r *DefaultDataExportRunner) executeMySQL(ctx context.Context, ticket model
 				cells[i] = &m
 				continue
 			}
+			rowNumeric[i] = colNumeric[i] || isNativeGoNumeric(v)
 			s, fErr := formatExportCellValue(v)
 			if fErr != nil {
 				return DataExportExecutionResult{}, fErr
 			}
 			cells[i] = &s
 		}
-		if err := writer.WriteRow(cells); err != nil {
+		if err := writer.WriteRowTyped(cells, rowNumeric); err != nil {
 			return DataExportExecutionResult{}, err
 		}
 		exportedRows++
@@ -564,6 +570,8 @@ func (r *DefaultDataExportRunner) executePostgreSQL(ctx context.Context, ticket 
 	}
 
 	colNames := make([]string, len(publicPositions))
+	colMasked := make([]bool, len(publicPositions))
+	colNumeric := make([]bool, len(publicPositions))
 	maskedCols := make([]string, 0)
 	for i, pos := range publicPositions {
 		name := fds[pos].Name
@@ -574,12 +582,14 @@ func (r *DefaultDataExportRunner) executePostgreSQL(ctx context.Context, ticket 
 			name = fmt.Sprintf("col_%d", i+1)
 		}
 		colNames[i] = name
+		colNumeric[i] = isPGNumericOID(fds[pos].DataTypeOID)
 		if plan.columns[i].mode == model.ResultDisclosureMaskedNoCopy {
+			colMasked[i] = true
 			maskedCols = append(maskedCols, name)
 		}
 	}
 
-	writer, err := newExportArchiveBuilder(ticket, colNames, maskedCols, generatedAt, r.archiveLimit())
+	writer, err := newExportArchiveBuilderWithMeta(ticket, colNames, maskedCols, colMasked, colNumeric, generatedAt, r.archiveLimit())
 	if err != nil {
 		_, _ = rr.Close()
 		return DataExportExecutionResult{}, err
@@ -860,8 +870,8 @@ func classifyExportExecErr(ctx context.Context, err error) error {
 	return ErrQueryBackendFailure
 }
 
-// exportArchiveBuilder streams rows directly into a deflate-compressed,
-// 12 MiB-bounded deterministic ZIP archive (export.csv or export.ndjson +
+// exportArchiveBuilder streams rows directly into a 12 MiB-bounded
+// deterministic ZIP archive (export.csv, export.ndjson, or export.xlsx +
 // manifest.json) without buffering raw uncompressed export data in memory.
 type exportArchiveBuilder struct {
 	ticket       model.DataExportTicket
@@ -879,6 +889,7 @@ type exportArchiveBuilder struct {
 	dataHasher  hash.Hash
 	dataBytes   int64
 	entryWriter io.Writer
+	xlsxWriter  *xlsxStreamWriter
 }
 
 type boundedExportWriter struct {
@@ -915,12 +926,38 @@ func newExportArchiveBuilder(
 	generatedAt time.Time,
 	maxBytes int,
 ) (*exportArchiveBuilder, error) {
+	maskedSet := make(map[string]bool, len(maskedCols))
+	for _, name := range maskedCols {
+		maskedSet[name] = true
+	}
+	colMasked := make([]bool, len(columns))
+	for i, col := range columns {
+		colMasked[i] = maskedSet[col]
+	}
+	return newExportArchiveBuilderWithMeta(ticket, columns, maskedCols, colMasked, nil, generatedAt, maxBytes)
+}
+
+func newExportArchiveBuilderWithMeta(
+	ticket model.DataExportTicket,
+	columns []string,
+	maskedCols []string,
+	colMasked []bool,
+	colNumeric []bool,
+	generatedAt time.Time,
+	maxBytes int,
+) (*exportArchiveBuilder, error) {
 	if maxBytes <= 0 {
 		maxBytes = model.MaxDataExportArchiveBytes
 	}
 	dataFileName := "export.csv"
-	if ticket.Format == model.DataExportFormatJSON {
+	outerMethod := zip.Deflate
+	switch ticket.Format {
+	case model.DataExportFormatJSON:
 		dataFileName = "export.ndjson"
+	case model.DataExportFormatXLSX:
+		dataFileName = "export.xlsx"
+		// Inner OOXML entries are already deflate-compressed; store outer entry directly.
+		outerMethod = zip.Store
 	}
 	b := &exportArchiveBuilder{
 		ticket:       ticket,
@@ -938,7 +975,7 @@ func newExportArchiveBuilder(
 
 	fh := &zip.FileHeader{
 		Name:     dataFileName,
-		Method:   zip.Deflate,
+		Method:   outerMethod,
 		Modified: b.modTime,
 	}
 	fh.SetMode(0o644)
@@ -949,7 +986,8 @@ func newExportArchiveBuilder(
 	}
 	b.entryWriter = &countingHashWriter{dst: ew, h: b.dataHasher, total: &b.dataBytes}
 
-	if ticket.Format == model.DataExportFormatCSV {
+	switch ticket.Format {
+	case model.DataExportFormatCSV:
 		safeHeader := make([]string, len(columns))
 		for i, col := range columns {
 			safeHeader[i] = NeutralizeCSVFormula(col)
@@ -958,6 +996,13 @@ func newExportArchiveBuilder(
 			_ = b.zw.Close()
 			return nil, mapArchiveWriteErr(err)
 		}
+	case model.DataExportFormatXLSX:
+		xw, err := newXLSXStreamWriter(b.entryWriter, columns, colMasked, colNumeric, b.modTime)
+		if err != nil {
+			_ = b.zw.Close()
+			return nil, mapArchiveWriteErr(err)
+		}
+		b.xlsxWriter = xw
 	}
 	return b, nil
 }
@@ -994,6 +1039,16 @@ func writeRFC4180Record(w io.Writer, record []string) error {
 }
 
 func (b *exportArchiveBuilder) WriteRow(cells []*string) error {
+	return b.WriteRowTyped(cells, nil)
+}
+
+func (b *exportArchiveBuilder) WriteRowTyped(cells []*string, cellNumeric []bool) error {
+	if b.ticket.Format == model.DataExportFormatXLSX {
+		if b.xlsxWriter == nil {
+			return ErrQueryBackendFailure
+		}
+		return b.xlsxWriter.WriteRow(cells, cellNumeric)
+	}
 	if b.ticket.Format == model.DataExportFormatCSV {
 		record := make([]string, len(cells))
 		for i, cell := range cells {
@@ -1040,6 +1095,12 @@ func (b *exportArchiveBuilder) WriteRow(cells []*string) error {
 }
 
 func (b *exportArchiveBuilder) Finish(rowCount uint64, truncated bool) ([]byte, string, error) {
+	if b.xlsxWriter != nil {
+		if err := b.xlsxWriter.Close(); err != nil {
+			_ = b.zw.Close()
+			return nil, "", mapArchiveWriteErr(err)
+		}
+	}
 	var reviewerID uint64
 	if b.ticket.ReviewerUserID != nil {
 		reviewerID = *b.ticket.ReviewerUserID
