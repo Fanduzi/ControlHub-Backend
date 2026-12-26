@@ -10,7 +10,7 @@ import (
 var (
 	dataExportEngines  = []string{"mysql", "postgresql", "tidb"}
 	dataExportOutcomes = []string{"approved", "cancelled", "consumed", "expired", "failed", "ready", "rejected", "revoked", "submitted"}
-	dataExportFormats  = []string{"csv", "json"}
+	dataExportFormats  = []string{"csv", "json", "xlsx"}
 )
 
 type dataExportMetrics struct {

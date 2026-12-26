@@ -103,6 +103,37 @@ func TestClickHousePreviewHTTP(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Wide table (36 DB-visible columns, only c01 approved; ORDER BY (c01, c02)).
+	tables["wide_unapproved_sort"] = map[string]any{"Worksheet": true, "UUID": "cb200000-0000-4000-8000-000000000011", "Columns": []string{"c01"}}
+	if _, err := policies.Insert(ctx, model.ResultDisclosurePolicyUpsertRequest{TargetResourceID: target.ID, DatabaseName: "g2", ObjectName: "wide_unapproved_sort", ColumnName: "c01", Mode: model.ResultDisclosureRawCopyAllowed}); err != nil {
+		t.Fatal(err)
+	}
+	// Masked partition source (PARTITION BY region where region is masked_no_copy).
+	tables["masked_parts"] = map[string]any{"Worksheet": true, "UUID": "cb200000-0000-4000-8000-000000000012", "Columns": []string{"id", "region", "event_time"}}
+	for col, mode := range map[string]model.ResultDisclosureMode{
+		"id":         model.ResultDisclosureRawCopyAllowed,
+		"region":     model.ResultDisclosureMaskedNoCopy,
+		"event_time": model.ResultDisclosureMaskedNoCopy,
+	} {
+		if _, err := policies.Insert(ctx, model.ResultDisclosurePolicyUpsertRequest{TargetResourceID: target.ID, DatabaseName: "g2", ObjectName: "masked_parts", ColumnName: col, Mode: mode}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Raw DateTime partition key alongside a masked temporal column -> partitions visible, minTime/maxTime null.
+	tables["timed_masked"] = map[string]any{"Worksheet": true, "UUID": "cb200000-0000-4000-8000-000000000013", "Columns": []string{"event_time", "secret_time"}}
+	for col, mode := range map[string]model.ResultDisclosureMode{
+		"event_time":  model.ResultDisclosureRawCopyAllowed,
+		"secret_time": model.ResultDisclosureMaskedNoCopy,
+	} {
+		if _, err := policies.Insert(ctx, model.ResultDisclosurePolicyUpsertRequest{TargetResourceID: target.ID, DatabaseName: "g2", ObjectName: "timed_masked", ColumnName: col, Mode: mode}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 40 active partitions under max_result_rows=32 -> must clamp cleanly without code 396.
+	tables["many_parts"] = map[string]any{"Worksheet": true, "UUID": "cb200000-0000-4000-8000-000000000014", "Columns": []string{"id"}}
+	if _, err := policies.Insert(ctx, model.ResultDisclosurePolicyUpsertRequest{TargetResourceID: target.ID, DatabaseName: "g2", ObjectName: "many_parts", ColumnName: "id", Mode: model.ResultDisclosureRawCopyAllowed}); err != nil {
+		t.Fatal(err)
+	}
 	manifest := map[string]any{"TargetID": target.ID, "Environment": "Staging", "Address": remote.Addr, "Database": "g2", "User": "preview_reader", "CredentialRef": "G3_FIXTURE", "Users": []uint64{editor}, "Tables": tables}
 	publish := func() {
 		b, _ := json.Marshal(manifest)
@@ -352,6 +383,20 @@ func TestClickHousePreviewHTTP(t *testing.T) {
 	t.Run("explain", func(t *testing.T) { testCHExplain(t, h, target.ID, token, otherToken, catalog.Generation, db) })
 	t.Run("saved_query", func(t *testing.T) {
 		testCHSavedQuery(t, h, target.ID, token, otherToken, adminToken, catalog.Generation, db)
+	})
+	t.Run("v1250_schema_and_partitions", func(t *testing.T) {
+		switchToPartsReader := func() {
+			manifest["User"] = "parts_reader"
+			publish()
+			t.Setenv("CONTROLHUB_QUERY_CREDENTIAL_G3_FIXTURE", "clickhouses://parts_reader:"+remote.Password+"@"+remote.Addr+"/g2")
+		}
+		restorePreviewReader := func() {
+			manifest["User"] = "preview_reader"
+			publish()
+			t.Setenv("CONTROLHUB_QUERY_CREDENTIAL_G3_FIXTURE", dsn)
+		}
+		t.Cleanup(restorePreviewReader)
+		testCHExplorer(t, h, target.ID, token, otherToken, catalog.Generation, db, switchToPartsReader)
 	})
 	if front := os.Getenv("CONTROLHUB_CH_BROWSER_CHECKOUT"); front != "" && !t.Failed() {
 		srv := newBrowserTestServer(t, front, h)

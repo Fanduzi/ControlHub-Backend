@@ -28,7 +28,9 @@ HTTP handlers, chi routing, the login rate limiter, and fake-repo test infrastru
 | machine_credential_middleware.go | Independent opaque machine authentication, shared user-or-machine scope guard, and personal-only `requireUserOrPersonalCredential` scope guard |
 | machine_principal_handler.go | Administrator machine-principal lifecycle and owner-only `/me` list, issue and revoke handlers. Issue responses carry `Cache-Control: no-store`. |
 | dictionary_handler.go | Dictionary list handlers (environments, owners, roles, resource-types, relation-types, lifecycle-statuses, health-statuses) |
-| redis_key_search_handler.go | Fresh-User Redis key discovery by approved prefix |
+| redis_key_search_handler.go | Fresh-User and personal `governed-select` Redis key discovery (`mode=flat` legacy pattern search and `mode=tree` delimiter-grouped prefix browser with pipelined `TYPE`/`TTL`) |
+| mongo_collections_handler.go | Fresh-User and personal `governed-select` MongoDB governed collection, redacted index, and optional `collStats` browser (`GET /query-targets/{id}/mongo/collections`) |
+| clickhouse_explorer_handler.go | Fresh-User and personal `governed-select` ClickHouse deep MergeTree schema (`GET /query-targets/{id}/clickhouse/schema`) and active partition explorer (`GET /query-targets/{id}/clickhouse/partitions`) |
 | personal_execution_history_handler.go | Fresh-user review of terminal executions made by personally owned query principals |
 | active_query_handler.go | Fresh operator-session-only `GET /query-executions/active` and `POST /query-executions/active/{activeId}/kill` handlers with bounded strict optional JSON decoding (`reason` ≤ 200 runes) and closed controlled error codes |
 | active_query_handler_test.go | Real-router handler tests for active query list and kill (admin vs editor visibility, personal MCP ownership, machine-bearer 403, unauthenticated 401, invalid body/ID 400, unknown/foreign 404, and end-to-end live blocked query kill) |
@@ -90,7 +92,7 @@ HTTP handlers, chi routing, the login rate limiter, and fake-repo test infrastru
 | GET | /resources and inventory dictionaries | `inventory:read` machine scope or authenticated user |
 | GET | /resources/{id}/relations, relation-rules, members, topology | `relations:read` machine scope or authenticated user |
 | GET | /query-targets | `governed-select` machine scope or authenticated user |
-| GET | /query-targets/{id}/redis/keys, /query-targets/{id}/clickhouse-preview | `governed-select` machine scope acts for its owner's approval and writes machine-attributed metadata evidence; the ClickHouse preview POST stays user-only |
+| GET | /query-targets/{id}/redis/keys, /query-targets/{id}/mongo/collections, /query-targets/{id}/clickhouse-preview, /query-targets/{id}/clickhouse/schema, /query-targets/{id}/clickhouse/partitions | `governed-select` machine scope acts for its owner's approval and writes machine-attributed metadata evidence; the ClickHouse preview POST stays user-only |
 | GET | /query-targets/{id}/personal-table-schema | Personally owned `governed-select` token, exact column privileges and disclosure policy |
 | POST | /query-targets/{id}/execute | `governed-select` machine scope or fresh authenticated user; records principal identity, never credential identity/material |
 | GET | /audit-events and /resources/{id}/audit-events | `audit:read` machine scope or admin user |

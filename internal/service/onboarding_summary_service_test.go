@@ -238,7 +238,7 @@ func TestOnboardingSummaryService_GetSummary(t *testing.T) {
 	}
 
 	svc := NewOnboardingSummaryService(store, OnboardingSummaryConfig{
-		ServerVersion:   "v1.24.0",
+		ServerVersion:   "v1.25.0",
 		EnvironmentMode: model.EnvironmentModeNonProduction,
 		RuntimeFlags: model.OnboardingRuntimeFlags{
 			PGHTTPEntries:              true,
@@ -255,8 +255,8 @@ func TestOnboardingSummaryService_GetSummary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetSummary: %v", err)
 	}
-	if got.ServerVersion != "v1.24.0" {
-		t.Fatalf("ServerVersion = %q, want v1.24.0", got.ServerVersion)
+	if got.ServerVersion != "v1.25.0" {
+		t.Fatalf("ServerVersion = %q, want v1.25.0", got.ServerVersion)
 	}
 	if got.EnvironmentMode != model.EnvironmentModeNonProduction {
 		t.Fatalf("EnvironmentMode = %q, want nonproduction", got.EnvironmentMode)
@@ -281,7 +281,7 @@ func TestOnboardingSummaryService_GetSummary(t *testing.T) {
 
 	// When PGHTTPEntries is false, PostgreSQL bindings MUST be excluded from readySqlQueryTargets.
 	svcNoPG := NewOnboardingSummaryService(store, OnboardingSummaryConfig{
-		ServerVersion:   "v1.24.0",
+		ServerVersion:   "v1.25.0",
 		EnvironmentMode: model.EnvironmentModeProduction,
 		RuntimeFlags: model.OnboardingRuntimeFlags{
 			PGHTTPEntries: false,
@@ -320,8 +320,8 @@ func TestOnboardingSummaryService_NormalizesDefaultsAndErrors(t *testing.T) {
 	}{
 		{"empty defaults", "", "", DefaultOnboardingServerVersion, model.EnvironmentModeProduction},
 		{"dev build falls back to release version", "dev", "production", DefaultOnboardingServerVersion, model.EnvironmentModeProduction},
-		{"unknown environment fails closed to production", "v1.24.0-rc1", "staging", "v1.24.0-rc1", model.EnvironmentModeProduction},
-		{"explicit nonproduction preserved", "v1.24.0", "nonproduction", "v1.24.0", model.EnvironmentModeNonProduction},
+		{"unknown environment fails closed to production", "v1.25.0-rc1", "staging", "v1.25.0-rc1", model.EnvironmentModeProduction},
+		{"explicit nonproduction preserved", "v1.25.0", "nonproduction", "v1.25.0", model.EnvironmentModeNonProduction},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc := NewOnboardingSummaryService(store, OnboardingSummaryConfig{

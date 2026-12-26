@@ -1,6 +1,6 @@
 # Upgrading & Operations Recovery Guide
 
-This document defines ControlHub's `v1.x` General Availability (GA) compatibility policy, zero-downtime rolling upgrade procedure (`v0.8.0 -> ... -> v1.22.1 -> v1.23.0 -> v1.24.0`), and break-glass operator recovery runbooks.
+This document defines ControlHub's `v1.x` General Availability (GA) compatibility policy, zero-downtime rolling upgrade procedure (`v0.8.0 -> ... -> v1.23.0 -> v1.24.0 -> v1.25.0`), and break-glass operator recovery runbooks.
 
 ## 1. GA Compatibility Policy (`v1.x`)
 
@@ -27,9 +27,17 @@ Starting with `v1.0.0`, ControlHub adheres strictly to [Semantic Versioning 2.0.
 
 ---
 
-## 2. Zero-Downtime Rolling Upgrade Runbook (`v1.23.0 -> v1.24.0`)
+## 2. Zero-Downtime Rolling Upgrade Runbook (`v1.24.0 -> v1.25.0`)
 
-### What Changes in `v1.24.0` (`00076` — Schema Advances `75 -> 76`)
+### What Changes in `v1.25.0` (`00077` — Schema Advances `76 -> 77`)
+- **Pre-Upgrade Backup Requirement (Non-Transactional MySQL DDL)**: Migration `00077_data_export_xlsx_format.sql` widens `data_export_requests.chk_data_exp_format` from `('csv', 'json')` to `('csv', 'json', 'xlsx')`, seeds zero rows, and includes guarded rollback procedure `guard_v125_down` (refusing downgrade while any `format = 'xlsx'` row exists). Take a consistent logical/snapshot backup (`mysqldump --single-transaction --routines --triggers`) before running `controlhub migrate up`.
+- **Safe Rolling-Upgrade Ordering (`v1.24.0 -> v1.25.0`)**:
+  - `00077` is strictly backward-compatible with running `v1.24.0` replicas while no `xlsx` export tickets are submitted. Wait until all API and worker replicas are on `v1.25.0` before submitting `xlsx` export tickets so every worker replica streams OOXML `.xlsx` artifacts natively.
+  - **Guarded Rollback (`00077 -> 00076`)**: Before rolling application replicas back to `v1.24.0`, freeze new `xlsx` export submissions and resolve, cancel, or drain **all** `pending`, `approved`, and `running` `xlsx` export tickets (a `v1.24.0` worker cannot stream OOXML `.xlsx` if a pending `xlsx` ticket is approved after rollback). Roll all replicas back to `v1.24.0`, and retain the `v1.25.0` binary to run `controlhub migrate down-one` (`77 -> 76`) because the `v1.24.0` binary only embeds migrations through `00076` and cannot resolve `00077`; `guard_v125_down` refuses rollback while any `data_export_requests` row has `format = 'xlsx'`.
+- **Governed `.xlsx` Data Export & Pure-SVG Result Charts**: Adds zero-dependency streaming OOXML `.xlsx` export artifacts (`export.xlsx` + `manifest.json` inside the deterministic 12 MiB Vault-sealed ZIP) with formula neutralization, XML 1.0 control-char stripping, SQL `NULL` omission, and 64-bit integer losslessness, plus lazy pure-SVG result charting (`Table | Transposed | Chart`) in the Console workbench.
+- **Multi-Engine Object Explorers**: Extends `GET /query-targets/{id}/redis/keys` with `mode=tree` (scope-safe virtual roots + clean-socket pipelined `TYPE`/`TTL` with `-NOPERM` degradation) and adds `GET /query-targets/{id}/mongo/collections` (filtered ordered indexes + best-effort `collStats`), `GET /query-targets/{id}/clickhouse/schema`, and `GET /query-targets/{id}/clickhouse/partitions` (`max_result_rows`-clamped active `system.parts` summaries).
+
+### Historical Notes: `v1.24.0` (`00076` — Schema Advanced `75 -> 76`)
 - **Pre-Upgrade Backup Requirement (Non-Transactional MySQL DDL)**: Migration `00076_cluster_locks_archive_and_ghost_cleanup.sql` creates one purely additive InnoDB table (`db_cluster_maintenance_locks` with `ON DELETE RESTRICT` FKs and `CHECK` constraints) and widens `execution_mode` `CHECK` constraints on `change_sql_execution_plans`, `change_sql_executions`, `sql_rollout_pipeline_stage_targets`, and `sql_rollout_run_targets` to 10 modes (adding `throttled_archive` and `ghost_orphan_cleanup`), seeds zero rows, and includes guarded rollback procedure `guard_v124_down`. Take a consistent logical/snapshot backup (`mysqldump --single-transaction --routines --triggers`) before running `controlhub migrate up`.
 - **Safe Rolling-Upgrade Ordering (`v1.23.0 -> v1.24.0`)**:
   - `v1.24.0` acquires `db_cluster_maintenance_locks` for **all** managed SQL execution modes (all 8 existing `v1.23.0` native/runner modes, scheduled auto-executions, rollbacks/flashbacks, and the 2 new maintenance modes), whereas `v1.23.0` API/worker replicas do not read, insert, or delete `db_cluster_maintenance_locks` rows and do not claim `throttled_archive` / `ghost_orphan_cleanup` plans.
@@ -223,16 +231,16 @@ ControlHub supports direct sequential schema upgrades across versions (`v0.8.0` 
 
 ```bash
 # Verify GHCR container image SLSA provenance, SPDX SBOM, and keyless Cosign signature
-gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.24.0 --repo Fanduzi/ControlHub-Backend
-gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.24.0 \
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.25.0 --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.25.0 \
   --repo Fanduzi/ControlHub-Backend \
   --predicate-type https://spdx.dev/Document/v2.3
-cosign verify ghcr.io/fanduzi/controlhub:v1.24.0 \
+cosign verify ghcr.io/fanduzi/controlhub:v1.25.0 \
   --certificate-identity-regexp='^https://github\.com/Fanduzi/ControlHub-Backend/\.github/workflows/release\.yml@' \
   --certificate-oidc-issuer='https://token.actions.githubusercontent.com'
 
 # Verify OCI Helm chart SLSA provenance
-gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.24.0 --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.25.0 --repo Fanduzi/ControlHub-Backend
 ```
 
 ### Step 2: Back Up the ControlHub Metadata MySQL Database
@@ -249,13 +257,13 @@ controlhub doctor
 controlhub doctor --json
 ```
 
-When upgrading from `v1.23.0` (or an earlier `v1.x` release) to `v1.24.0`, `doctor` reports `schema` as `FAIL` (`applied=75 expected=76` or `applied=<old> expected=76`) until `00076_cluster_locks_archive_and_ghost_cleanup.sql` is applied. Fix any non-schema configuration errors (e.g., `jwt_secret`, `credential_vault`, `console_bff`) before proceeding.
+When upgrading from `v1.24.0` (or an earlier `v1.x` release) to `v1.25.0`, `doctor` reports `schema` as `FAIL` (`applied=76 expected=77` or `applied=<old> expected=77`) until `00077_data_export_xlsx_format.sql` is applied. Fix any non-schema configuration errors (e.g., `jwt_secret`, `credential_vault`, `console_bff`) before proceeding.
 
 > **Multi-replica HA note:** Set a unique `CONTROLHUB_REPLICA_ID` per pod/instance (the Helm chart injects the pod name automatically when configured, or falls back to an ephemeral replica ID with a `WARN` in `doctor`).
 
 ### Step 4: Verify or Apply Explicit Schema Migrations
 
-Apply pending additive migrations through `00076_cluster_locks_archive_and_ghost_cleanup.sql` while existing `v1.23.0` replicas remain online:
+Apply pending additive migrations through `00077_data_export_xlsx_format.sql` while existing `v1.24.0` replicas remain online:
 
 ```bash
 controlhub migrate status
@@ -281,13 +289,14 @@ controlhub migrate up
 - `00073` adds `db_table_workload_snapshots` and `incident_forensics_snapshots` with guarded rollback procedure `guard_v121_down`.
 - `00074` adds `db_health_scoring_policies`, `db_health_profile_snapshots`, `db_table_size_snapshots`, and `db_table_schema_snapshots` with guarded rollback procedure `guard_v122_down`.
 - `00075` adds `change_preflight_reports`, `approval_workflow_policies`, `approval_workflow_steps`, and `change_requests` scheduled execution columns (`idx_cr_scheduled_due`) with guarded rollback procedure `guard_v123_down`.
-- `00076` adds `db_cluster_maintenance_locks` and widens `execution_mode` CHECK constraints on `change_sql_execution_plans`, `change_sql_executions`, `sql_rollout_pipeline_stage_targets`, and `sql_rollout_run_targets` to 10 modes (`throttled_archive`, `ghost_orphan_cleanup`) with guarded rollback procedure `guard_v124_down` (current migration head: `00076_cluster_locks_archive_and_ghost_cleanup.sql`).
+- `00076` adds `db_cluster_maintenance_locks` and widens `execution_mode` CHECK constraints on `change_sql_execution_plans`, `change_sql_executions`, `sql_rollout_pipeline_stage_targets`, and `sql_rollout_run_targets` to 10 modes (`throttled_archive`, `ghost_orphan_cleanup`) with guarded rollback procedure `guard_v124_down`.
+- `00077` widens `data_export_requests.chk_data_exp_format` to admit `xlsx` alongside `csv` and `json` with guarded rollback procedure `guard_v125_down` (current migration head: `00077_data_export_xlsx_format.sql`).
 
 All prior tables and encrypted ciphertexts (`users`, `query_credential_secrets`, `audit_events`, `governance_webhooks`, `user_mfa_totp`, `user_mfa_recovery_codes`, `active_query_leases`) remain untouched.
 
-### Step 5: Roll Out `v1.24.0` Application Replicas
+### Step 5: Roll Out `v1.25.0` Application Replicas
 
-> **Mixed-version execution guard:** Do **not** compile or admit `throttled_archive` or `ghost_orphan_cleanup` plans until **all** API/worker replicas have finished rolling to `v1.24.0+`. Legacy `v1.23.0` replicas do not acquire or inspect `db_cluster_maintenance_locks` and cannot claim `throttled_archive` or `ghost_orphan_cleanup` executions.
+> **Mixed-version execution guard:** Do **not** submit `xlsx` governed data export tickets until **all** API and HA worker replicas have finished rolling to `v1.25.0+`.
 
 #### Kubernetes (OCI Helm Chart — Recommended)
 
@@ -295,7 +304,7 @@ The default `migrationJob.enabled=true` runs `/controlhub migrate up` as a `pre-
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.24.0 \
+  --version 1.25.0 \
   --namespace controlhub --create-namespace \
   --set existingSecret=controlhub-secrets \
   --set env.CONTROLHUB_BFF_CONSOLE_ORIGIN=https://controlhub.example.com
@@ -303,20 +312,20 @@ helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
 
 #### Docker Compose / Single Binary (`systemd`)
 
-Update `CONTROLHUB_IMAGE=ghcr.io/fanduzi/controlhub:v1.24.0` (and `CONTROLHUB_DDL_RUNNER_IMAGE=ghcr.io/fanduzi/controlhub-ddl-runner:v1.24.0` when using `--profile ddl-runner`) in `deploy/compose/.env` (or replace `/usr/local/bin/controlhub` for `deploy/systemd/`), restart replicas one by one, and wait for readiness on each node.
+Update `CONTROLHUB_IMAGE=ghcr.io/fanduzi/controlhub:v1.25.0` (and `CONTROLHUB_DDL_RUNNER_IMAGE=ghcr.io/fanduzi/controlhub-ddl-runner:v1.25.0` when using `--profile ddl-runner`) in `deploy/compose/.env` (or replace `/usr/local/bin/controlhub` for `deploy/systemd/`), restart replicas one by one, and wait for readiness on each node.
 
 ### Step 6: Verify Post-Upgrade Health
 
-1. Confirm `GET /readyz` returns `200 OK` with `"status": "ready"` and matching `schemaVersion: 76` / `expectedSchemaVersion: 76`.
+1. Confirm `GET /readyz` returns `200 OK` with `"status": "ready"` and matching `schemaVersion: 77` / `expectedSchemaVersion: 77`.
 2. Re-run `controlhub doctor` (or `controlhub doctor --json`) and verify exit code `0` across all checks (`schema`, `credential_vault` covering all 10 secret tables, `ha_readiness`, `security_policy`, `kms_provider`, and `builtin_scheduler` reporting `OK`).
 3. Run `controlhub vault rewrap` (or invoke `POST /admin/security/vault/rewrap` as a fresh global administrator) to re-encrypt any secrets sealed under legacy vault keys across all 10 secret tables.
 4. Apply the updated observability rules (`deploy/observability/prometheus-alerts.yaml` / `deploy/observability/prometheus-rules.yml`, 11 groups / 35 rules) and import `deploy/observability/grafana-dashboard.json` (`version: 7`, 39 panels).
 
-### Application Rollback Procedure (`v1.24.0 -> v1.23.0`)
+### Application Rollback Procedure (`v1.25.0 -> v1.24.0`)
 
-1. **Before a binary-only rollback on schema `76`**, wait for or cancel/reconcile all active/unknown maintenance locks in `db_cluster_maintenance_locks` and ensure no queued/running `throttled_archive` or `ghost_orphan_cleanup` executions remain.
-2. Once no active `v1.24.0`-only executions remain, roll the `Deployment`, Compose image, or Linux binary back to `v1.23.0` (`helm rollback controlhub <revision>` or pin `ghcr.io/fanduzi/controlhub:v1.23.0` / chart `1.23.0`).
-3. If you explicitly revert schema `76 -> 75` via `controlhub migrate down-one`, note that `guard_v124_down` refuses rollback with `SQLSTATE '45000'` while any row exists in `db_cluster_maintenance_locks`, while any row in `change_sql_execution_plans`, `change_sql_executions`, `sql_rollout_pipeline_stage_targets`, or `sql_rollout_run_targets` uses `throttled_archive`/`ghost_orphan_cleanup`, or while any `db_execution_credentials`/`db_ddl_runners` row authorizes those modes; reconcile or restore from your pre-upgrade backup instead.
+1. **Before a binary rollback on schema `77`**, freeze new `xlsx` export submissions and resolve, cancel, or drain **all** `pending`, `approved`, and `running` `xlsx` data export tickets so no `v1.24.0` replica can later approve or claim a `format = 'xlsx'` ticket.
+2. **Retain the `v1.25.0` `controlhub` binary (or container image)** if you plan to revert the schema after application rollback, then roll the `Deployment`, Compose image, or Linux binary back to `v1.24.0` (`helm rollback controlhub <revision>` or pin `ghcr.io/fanduzi/controlhub:v1.24.0` / chart `1.24.0`).
+3. If you explicitly revert schema `77 -> 76`, run `controlhub migrate down-one` using the **retained `v1.25.0` binary** (the `v1.24.0` binary only embeds migrations through `00076` and cannot resolve `00077`). Note that `guard_v125_down` refuses rollback with `SQLSTATE '45000'` while any row in `data_export_requests` has `format = 'xlsx'`; reconcile or restore from your pre-upgrade backup instead.
 
 ---
 

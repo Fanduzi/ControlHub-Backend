@@ -165,7 +165,7 @@ func (s *DataExportService) Submit(ctx context.Context, actor AuthenticatedUser,
 	}
 	format := strings.ToLower(strings.TrimSpace(req.Format))
 	if !model.IsValidDataExportFormat(format) {
-		return model.DataExportTicket{}, fmt.Errorf("%w: format must be csv or json", ErrValidationFailed)
+		return model.DataExportTicket{}, fmt.Errorf("%w: format must be csv, json, or xlsx", ErrValidationFailed)
 	}
 	stmt := strings.TrimSpace(req.Statement)
 	if stmt == "" {

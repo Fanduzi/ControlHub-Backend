@@ -1,21 +1,75 @@
 # ControlHub
 
-**Single-binary zero-trust CMDB, 6-engine read-only query workbench, and BYOA (Bring Your Own Agent) troubleshooting control plane.**
+**English** | [简体中文](README.zh-CN.md)
 
-ControlHub ships as a single static pure-Go binary (`CGO_ENABLED=0`) and non-root `FROM scratch` Docker image (`ghcr.io/fanduzi/controlhub`) that embeds the Vite + React 19 Console SPA (`go:embed`), built-in Go Console BFF, and Goose SQL migrations — **zero Node.js runtime in production**.
+**Single-binary zero-trust CMDB, 6-engine read-only query workbench, governed SQL change control plane, and BYOA (Bring Your Own Agent) database troubleshooting platform.**
 
-## Key Capabilities (`v1.24.0`)
+ControlHub ships as a single static pure-Go binary (`CGO_ENABLED=0`) and non-root `FROM scratch` Docker image (`ghcr.io/fanduzi/controlhub`) that embeds the Vite 8 + React 19 Console SPA (`go:embed`), built-in Go Console BFF, and Goose SQL migrations — **zero Node.js runtime in production**.
 
-| Area | What ships in `v1.24.0` |
+## Closed-Loop Architecture
+
+```mermaid
+flowchart LR
+    OP["Operators (Console / CLI / IM)"] --> BFF["Single-Binary Go Server + Embedded SPA & BFF"]
+    AI["Local AI Assistants (BYOA Bridge / 42-Tool MCP)"] --> BFF
+    BFF --> VAULT["10-Table AES-256-GCM Vault + External KMS"]
+    BFF --> WB["6-Engine Governed Workbench (SQL / Charts / XLSX / Explorers)"]
+    BFF --> CHG["SQL Lint + 3s Pre-Flight + Multi-Stage Approval + Cluster Lock"]
+    BFF --> DIAG["Live DB Diagnostics + Auto-Forensics + Health Profile"]
+    WB --> DB6["MySQL / TiDB / PostgreSQL / ClickHouse / Redis / MongoDB"]
+    CHG --> RUNNER["Native Online DDL / AIMD Archive / Pull-Mode DDL Runner"]
+    RUNNER --> DB6
+    DIAG --> DB6
+    DB6 --> OBS["Zero-DB-Scrape Metrics + Immutable Audit + Compliance Packs"]
+    OBS --> OP
+```
+
+## Key Capabilities (`v1.25.0`)
+
+| Area | What ships in `v1.25.0` |
 | --- | --- |
-| **Zero-Trust 6-Engine Query Workbench** | Governed read-only execution, Explain, schema autocomplete, selection statistics, column-level disclosure masking with provenance & time-boxed **Temporary Plaintext Reveal Grants** (`15m–4h`), multi-replica active-query monitoring & cross-replica Kill Query, governed asynchronous ZIP data export tickets, saved templates & team SQL snippets, and atomic history/audit across **MySQL, TiDB, PostgreSQL (14–17)**, **ClickHouse** (local & remote TLS, worksheet SQL, `IN`/`IS NULL`/aggregations, daily counts), **Redis** (TLS + ACL `GET`/`HGET`/`TYPE`/`TTL`/`SCAN`/`LRANGE`/bounded `HSCAN`+`SSCAN`/`ZRANGE`/redacted `SLOWLOG GET`), and **MongoDB** (TLS + index-gated `find` & bounded `aggregate`). |
+| **Zero-Trust 6-Engine Query Workbench** | Governed read-only execution, Explain, schema autocomplete, **Pure-SVG Result Charts (`Table \| Transposed \| Chart`: Bar, Line, Area, Pie)** with masking/truncation guards, **Governed Zero-Dependency Streaming `.xlsx` (Excel) + CSV + NDJSON Data Exports** for **MySQL, TiDB, and PostgreSQL** (formula-neutralized, 64-bit integer lossless, 12 MiB deterministic Vault-sealed ZIPs, launchable in-place from the workbench), column-level disclosure masking with provenance & time-boxed **Temporary Plaintext Reveal Grants** (`15m–4h`), multi-replica active-query monitoring & cross-replica Kill Query, **Redis Prefix Tree Key Browser + Batch `TYPE`/`TTL`**, **MongoDB Governed Collection & Filtered Index Browser**, **ClickHouse Deep MergeTree Schema & Active Partition Explorer**, saved templates & team SQL snippets, and atomic history/audit across **MySQL, TiDB, PostgreSQL (14–17), ClickHouse, Redis, and MongoDB**. |
 | **Data Dictionary, ER Diagram, Schema Diff & PII Discovery** | Global Data Dictionary search (`GET /schema-catalog/search`) with team business notes, tags, and personal favorite tables; live MySQL/TiDB & PostgreSQL database-wide ER diagrams with physical FK + inferred `*_id` edges and dialect-quoted JOIN snippets; cross-target **Schema Diff** with GitHub-style DDL snapshots & combined repair `ALTER` generation; and dictionary-enriched **PII Auto-Discovery** with one-click bulk `masked_no_copy` tightening. |
 | **Governed SQL Changes, Pull-Runner DDL, Archiving & GitOps Rollouts** | Configurable per-environment **23-rule SQL Audit Engine** (`default`/`dev_relaxed`/`staging_standard`/`prod_strict`) + live two-tier read-only impact prechecks + 3-second concurrent Change Pre-Flight + multi-stage approval workflows + scheduled maintenance auto-execution; **Cluster-Wide Maintenance Mutex** (`db_cluster_maintenance_locks` with fail-safe `unknown_held` retention), managed SQL execution engine (bounded single-tx & batched throttled DML, **AIMD Throttled Data Archiving** `throttled_archive`, MySQL `INSTANT`/`INPLACE`, **`gh-ost` Orphan Shadow Table Discovery & Cleanup** `ghost_orphan_cleanup`, PG `CONCURRENTLY`/two-phase constraints, TiDB native DDL) + pull-mode `controlhub-ddl-runner` (**`gh-ost`**, **`binlogviz flashback`**, and **`pg_repack`**); GitOps SQL PR intake (`github_actions`/`gitlab_ci`/`generic`) and progressive multi-stage **SQL Rollout Pipelines** with canary gates & production Step-Up TOTP. |
-| **Live DB Diagnostics, Alert Auto-Forensics & Write-Storm Attribution** | Isolated least-privilege live diagnostics across MySQL, TiDB, and PostgreSQL (sessions, locks, replication, optional BinlogServer & TiCDC feeds, controlled Step-Up kill remediation), **Alert Auto-Forensics Black Box** (`GET /incidents/{id}/forensics`, `POST /incidents/{id}/forensics/capture`) with deterministic 9-rule RCA & 90s storm cooldown, **Cross-Engine Table Workload & AST Write-Storm Attribution** (`GET /databases/{id}/workload` distinguishing write targets from read-only joined tables), **Top SQL Slow Query Digest** & index-change drafting, **PostgreSQL Maintenance Advisor** (table bloat, autovacuum, unused/missing indexes, **MultiXact wraparound**, per-table freeze age, and **`idle in transaction` depth**), and scheduled **Daily DB Health Digest** (`db_health_digest`). |
+| **Live DB Diagnostics, Alert Auto-Forensics & Write-Storm Attribution** | Isolated least-privilege live diagnostics across MySQL, TiDB, and PostgreSQL (sessions, locks, replication, optional BinlogServer & TiCDC feeds, controlled Step-Up kill remediation), **Alert Auto-Forensics Black Box** (`GET /incidents/{id}/forensics`, `POST /incidents/{id}/forensics/capture`) with deterministic 9-rule RCA & 90s storm cooldown, **Cross-Engine Table Workload & AST Write-Storm Attribution** (`GET /databases/{id}/workload` distinguishing write targets from read-only joined tables), **Cross-Engine Health Profile & Table Lifecycle Timeline**, **Top SQL Slow Query Digest** & index-change drafting, **PostgreSQL Maintenance Advisor** (table bloat, autovacuum, unused/missing indexes, **MultiXact wraparound**, per-table freeze age, and **`idle in transaction` depth**), and scheduled **Daily DB Health Digest** (`db_health_digest`). |
 | **Enterprise Auth, Governance & SRE Operations** | Local Argon2id + RFC 6238 TOTP MFA (8 recovery codes, enforceable admin/prod MFA policy, `controlhub reset-mfa`), OIDC/SSO (PKCE `S256` + JWKS + group-to-role & group-to-team sync), `admin`/`editor`/`viewer` + Teams Scoped RBAC, **10-table AES-256-GCM Credential Vault & External Envelope KMS** (`vault_transit`/`aws_kms`/`http_kms`), SOC2/ISO27001 Compliance Posture & signed Evidence Pack ZIP exports, SSRF-protected outbound webhooks & signed **IM Interactive Approval Cards** (Feishu, DingTalk, WeCom, Slack), built-in HA Scheduler, pure-Go TLS Cert Scanner & **Expiry Radar**, authenticated Internal Status Page, On-Call rotations, Escalations, Incidents, Change Freeze/Maintenance Windows, and Governed Runbooks. |
 | **CMDB, Auto-Discovery & Investigations** | Typed CI profiles (8 types), directed topology & blast-radius graph, bulk mutation preview/confirm, built-in read-only discovery collectors (`controlhub collect k8s`, `controlhub collect cloud` AWS/Aliyun/TencentCloud, `controlhub collect host`, `controlhub-catalog-sync`), deployment receipts, Prometheus latency/error-rate investigation runs, and admin Onboarding Hub readiness summary (`GET /admin/onboarding/summary`). |
 | **BYOA Local Agent Bridge & 42-Tool MCP** | Full-stack **42-tool `controlhub-mcp`** governed read-only/draft MCP server (including `get_incident_forensics`, `get_db_workload_attribution`, `get_db_health_profile`, `get_table_lifecycle_timeline`, `run_change_preflight`, and `get_db_maintenance_status`) + loopback-only **`controlhub-agent-bridge` 2.1** connecting Console directly to local Codex, Pi Coding Agent, or ACP runtimes with one-click macOS/Linux/Windows installers and hot-reloadable MCP config — zero server-hosted LLMs and zero DB credentials exposed to models. |
-| **Production Delivery & Observability** | Single binary + `FROM scratch` image (`controlhub init`, `controlhub doctor`, `controlhub healthcheck`, `/health`, `/readyz`, authenticated zero-DB-scrape Prometheus `/metrics`), 5-minute **6-Engine Local Playground** ([deploy/demo](deploy/demo/)), turnkey Zero-K8s Production Compose stack ([deploy/compose](deploy/compose/)) with Caddy TLS and `--profile observability`, hardened Linux VM `systemd` ([deploy/systemd](deploy/systemd/)), OCI Helm chart (`oci://ghcr.io/fanduzi/charts/controlhub:1.24.0`, [charts/controlhub](charts/controlhub/)), ready-to-import Prometheus alerts + Grafana dashboard ([deploy/observability](deploy/observability/)), and SLSA Build Provenance + SPDX SBOM + keyless Cosign attestations. |
+| **Production Delivery & Observability** | Single binary + `FROM scratch` image (`controlhub init`, `controlhub doctor`, `controlhub healthcheck`, `/health`, `/readyz`, authenticated zero-DB-scrape Prometheus `/metrics`), 5-minute **6-Engine Local Playground** ([deploy/demo](deploy/demo/)), turnkey Zero-K8s Production Compose stack ([deploy/compose](deploy/compose/)) with Caddy TLS and `--profile observability`, hardened Linux VM `systemd` ([deploy/systemd](deploy/systemd/)), OCI Helm chart (`oci://ghcr.io/fanduzi/charts/controlhub:1.25.0`, [charts/controlhub](charts/controlhub/)), ready-to-import Prometheus alerts + Grafana dashboard ([deploy/observability](deploy/observability/)), and SLSA Build Provenance + SPDX SBOM + keyless Cosign attestations. |
+
+## Feature Comparison
+
+An objective comparison with widely used open-source database governance tools:
+
+| Dimension | ControlHub (`v1.25.0`) | Bytebase | Archery | Yearning |
+| --- | --- | --- | --- | --- |
+| **License** | Apache-2.0 | MIT (OSS) / Enterprise (Commercial) | Apache-2.0 | AGPL-3.0 / Commercial |
+| **Deployment & Runtime** | Single pure-Go static binary (`FROM scratch`, embedded SPA + BFF, MySQL 8 metadata only) | Go binary + Postgres metadata (OSS + paid Enterprise tiers) | Python/Django + Redis + Celery + MySQL + Inception/goInception | Go binary + MySQL (community & commercial editions) |
+| **Read-Only Workbench & Engines** | 6 engines (**MySQL, TiDB, PostgreSQL, ClickHouse, Redis, MongoDB**) with AST/index/prefix guards, inline SVG charts, governed `.xlsx`/CSV/NDJSON export tickets (MySQL / TiDB / PostgreSQL), Redis tree + `TYPE`/`TTL`, Mongo index browser, CH partition explorer | Broad SQL engine catalog (MySQL, PG, Oracle, SQL Server, Snowflake, ClickHouse, etc.); SQL Editor with masking | Broad plugin catalog (MySQL, PG, Oracle, MSSQL, Redis, MongoDB, ClickHouse, etc.) | Primarily MySQL-focused SQL query & audit |
+| **Column Masking & Reveal Governance** | Fail-closed default-blocked disclosure policies, column provenance, PII auto-discovery, time-boxed `15m–4h` temporary plaintext reveal grants | Data masking & access control (advanced governance in Enterprise tier) | Data masking plugins (Inception/dynamic masking) | Basic sensitive field masking |
+| **DDL/DML Change Execution** | 23-rule SQL audit, 3s concurrent pre-flight, multi-stage workflows, cluster maintenance mutex, native `INSTANT`/`INPLACE`/PG `CONCURRENTLY`/TiDB DDL, AIMD throttled archiving, optional pull-mode `gh-ost` + `binlogviz flashback` + `pg_repack`, GitOps rollout pipelines | Mature GitOps CI/CD, 200+ SQL lint rules, batch rollouts, gh-ost/online DDL (many enterprise rules & SSO/KMS in paid tiers) | goInception/gh-ost/pt-osc execution + approval workflow | Built-in Go SQL audit & execution for MySQL |
+| **Live Diagnostics & Incident Closed Loop** | Built-in CMDB topology, live MySQL/PG/TiDB diagnostics, Alert Auto-Forensics RCA, AST write-storm attribution, PG Maintenance Advisor, Health Profile, On-Call/Incidents/Runbooks/Status Page | Focuses on Database DevSecOps / schema CI/CD (external APM/incident stack needed) | Basic instance diagnostics/slow-log integration (no CMDB/incident/on-call loop) | Focuses on SQL audit & query (no diagnostics/incident loop) |
+| **AI / MCP Security Model** | Zero server-hosted LLM keys; loopback **BYOA Agent Bridge** + **42-tool governed `controlhub-mcp`** with per-user scopes, budgets & zero DB credentials exposed | SQL Copilot / AI assistant integrations | Limited / community extensions | Limited / third-party LLM hooks |
+| **Honest Trade-Offs** | No Oracle/SQL Server/Snowflake; newer ecosystem; non-SQL engines focus on governed read-only inspection rather than write migrations | Largest SQL engine matrix & GitOps maturity, but advanced enterprise governance/SSO/masking/KMS are commercial | Rich legacy engine coverage (Oracle/MSSQL), heavier Python/Celery ops footprint & weaker modern zero-trust/RBAC | Lightweight MySQL workflow, narrow engine breadth & limited SRE/diagnostic capabilities |
+
+## Visual Showcase
+
+Live `v1.25.0` Console captures from the 6-engine local playground (`1440×900`):
+
+| Dual Workspaces & Database Fleet | Query Workbench Pure-SVG Chart & Footer-Aware AI Trigger |
+| --- | --- |
+| ![Dual Workspaces & Database Fleet](docs/screenshots/workspace-studio.png) | ![Query Workbench Pure-SVG Chart](docs/screenshots/workbench-chart-xlsx.png) |
+| Dedicated `Database` and `SRE & Ops` workspace switcher with health score pills across MySQL, PG, TiDB, Redis, MongoDB, and ClickHouse. | Zero-dependency inline SVG Bar/Line/Area/Pie chart with governed column filtering, aggregation, and footer-aware floating AI trigger. |
+
+| In-Workbench Governed `.xlsx` Export Dialog | Cross-Target Schema Diff Workbench |
+| --- | --- |
+| ![In-Workbench Governed XLSX Export Dialog](docs/screenshots/workbench-export-xlsx.png) | ![Cross-Target Schema Diff](docs/screenshots/schema-diff.png) |
+| Submit governed Excel (`.xlsx` with frozen header, AutoFilter, formula neutralization) / CSV / NDJSON export tickets in-place without losing SQL context. | Live zero-row-read MySQL/TiDB/PostgreSQL schema drift comparison with side-by-side DDL synthesis and SHA-256 fingerprint. |
+
+| SQL Change 3-Second Pre-Flight & Impact Precheck | Database Health Profile & Capacity Forecast |
+| --- | --- |
+| ![SQL Change 3-Second Pre-Flight](docs/screenshots/change-preflight.png) | ![Database Health Profile](docs/screenshots/db-diagnostics-health.png) |
+| Concurrent 6-check pre-flight (SQL lint, maintenance windows, incidents, runtime health, cluster lock, blast radius) alongside immutable precheck evidence. | 5-dimension 0–100 health scoring, check availability matrix, linear capacity runway forecast, and 24h diurnal workload heat strip. |
 
 > **Rolling out ControlHub across your company?** Follow the **[Day-1 Company Onboarding Playbook](docs/company-onboarding.md)** for production deployment, OIDC/KMS hardening, Kubernetes/Cloud/Host CMDB discovery, 6-engine DB onboarding, IM interactive approvals, and BYOA AI rollout.
 
@@ -43,7 +97,7 @@ Use the turnkey hardened Compose kit under [deploy/compose](deploy/compose/) (`m
 cd deploy/compose
 # Generate 0600 CSPRNG secrets & prometheus-metrics.token (never prints secrets)
 docker run --rm -u "$(id -u):$(id -g)" -v "$(pwd):/out" \
-  ghcr.io/fanduzi/controlhub:v1.24.0 \
+  ghcr.io/fanduzi/controlhub:v1.25.0 \
   init --mode compose --out /out --console-origin https://controlhub.example.com
 
 # Core stack (or add `--profile observability` for Prometheus + Alertmanager + Grafana;
@@ -67,7 +121,7 @@ See [deploy/compose/README.md](deploy/compose/README.md) for local `localhost` e
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.24.0 \
+  --version 1.25.0 \
   --namespace controlhub --create-namespace \
   --set existingSecret=controlhub-secrets \
   --set env.CONTROLHUB_BFF_CONSOLE_ORIGIN=https://controlhub.example.com
@@ -81,10 +135,10 @@ Download the release tarball for `linux`/`darwin` (`amd64`/`arm64`) from [GitHub
 
 ```bash
 # Verify SLSA provenance & SPDX SBOM attestation (binary archive, OCI Helm chart, or GHCR image)
-gh attestation verify controlhub_v1.24.0_linux_amd64.tar.gz --repo Fanduzi/ControlHub-Backend
-gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.24.0 --repo Fanduzi/ControlHub-Backend
-gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.24.0 --repo Fanduzi/ControlHub-Backend
-cosign verify ghcr.io/fanduzi/controlhub:v1.24.0 \
+gh attestation verify controlhub_v1.25.0_linux_amd64.tar.gz --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.25.0 --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.25.0 --repo Fanduzi/ControlHub-Backend
+cosign verify ghcr.io/fanduzi/controlhub:v1.25.0 \
   --certificate-identity-regexp='^https://github\.com/Fanduzi/ControlHub-Backend/\.github/workflows/release\.yml@' \
   --certificate-oidc-issuer='https://token.actions.githubusercontent.com'
 
@@ -469,7 +523,7 @@ ControlHub is a read-heavy resource management backend exposing dictionary-drive
 |--------|-------------|-----|
 | cmd/server | Application entry point, dependency wiring, graceful shutdown drain (Issue #37) | [README](cmd/server/README.md) |
 | cmd/controlhub-agent-bridge | Loopback-only BYOA agent bridge CLI connecting the Console to local Codex/ACP runtimes | [README](cmd/controlhub-agent-bridge/README.md) |
-| cmd/controlhub-mcp | Full-stack 41-tool ControlHub MCP stdio server (`controlhub`, including `get_incident_forensics`, `get_db_workload_attribution`, `get_db_health_profile`, `get_table_lifecycle_timeline` & `run_change_preflight`) | [README](cmd/controlhub-mcp/README.md) |
+| cmd/controlhub-mcp | Full-stack 42-tool ControlHub MCP stdio server (`controlhub`, including `get_incident_forensics`, `get_db_workload_attribution`, `get_db_health_profile`, `get_table_lifecycle_timeline`, `run_change_preflight` & `get_db_maintenance_status`) | [README](cmd/controlhub-mcp/README.md) |
 | cmd/controlhub-query-mcp | Backward-compatible 5-tool personal query MCP stdio server (`controlhub-query`) | [README](cmd/controlhub-query-mcp/README.md) |
 | cmd/controlhub-catalog-sync | One-shot committed Git declaration collector for the Staging service | [README](cmd/controlhub-catalog-sync/README.md) |
 | cmd/e2e-fixture-bootstrap | TEST/CI-ONLY admin+editor fixture provisioning for isolated E2E runs; refuses the retired 0002 seed identities | [README](cmd/e2e-fixture-bootstrap/README.md) |

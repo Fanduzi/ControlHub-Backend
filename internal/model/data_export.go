@@ -17,6 +17,7 @@ const (
 
 	DataExportFormatCSV  = "csv"
 	DataExportFormatJSON = "json"
+	DataExportFormatXLSX = "xlsx"
 
 	DataExportMaskingModeRedactMasked = "redact_masked"
 
@@ -71,9 +72,9 @@ func IsValidDataExportStatus(status string) bool {
 	}
 }
 
-// IsValidDataExportFormat reports whether format is in the closed {csv, json} set.
+// IsValidDataExportFormat reports whether format is in the closed {csv, json, xlsx} set.
 func IsValidDataExportFormat(format string) bool {
-	return format == DataExportFormatCSV || format == DataExportFormatJSON
+	return format == DataExportFormatCSV || format == DataExportFormatJSON || format == DataExportFormatXLSX
 }
 
 // ComputeDataExportSpecSHA256 produces the canonical anti-TOCTOU approval pin

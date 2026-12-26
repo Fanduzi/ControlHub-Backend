@@ -744,6 +744,144 @@ func TestRedisWorksheetHTTP(t *testing.T) {
 		runMulti("SLOWLOG GET 5", 403, "query_not_allowed")
 	})
 
+	t.Run("v1250_tree_browser_and_noperm", func(t *testing.T) {
+		treeGet := func(tok string, vals url.Values) *httptest.ResponseRecorder {
+			vals.Set("mode", "tree")
+			return doBearer(t, h, http.MethodGet, path+"/redis/keys?"+vals.Encode(), tok)
+		}
+
+		// 1. Empty prefix synthesizes scope-safe virtual root folder (never SCAN *).
+		rootRec := treeGet(bearer, url.Values{})
+		if rootRec.Code != http.StatusOK {
+			t.Fatalf("virtual root = %d body=%s", rootRec.Code, rootRec.Body.String())
+		}
+		var rootRes service.RedisKeyTreeResult
+		if err := json.Unmarshal(rootRec.Body.Bytes(), &rootRes); err != nil {
+			t.Fatalf("decode virtual root: %v", err)
+		}
+		if rootRes.Mode != "tree" || rootRes.Prefix != "" || rootRes.Delimiter != ":" || rootRes.Truncated || rootRes.NextCursor != "0" || len(rootRes.Leaves) != 0 {
+			t.Fatalf("unexpected virtual root: %+v", rootRes)
+		}
+		if len(rootRes.Folders) != 1 || rootRes.Folders[0].Prefix != "demo:" || rootRes.Folders[0].Name != "demo" || !rootRes.Folders[0].Virtual || rootRes.Folders[0].KeyCount != nil {
+			t.Fatalf("unexpected virtual root folders: %+v", rootRes.Folders)
+		}
+
+		// 2. Intermediate prefix drills into next virtual segment ("demo:order:").
+		midRec := treeGet(bearer, url.Values{"prefix": {"demo:"}})
+		if midRec.Code != http.StatusOK {
+			t.Fatalf("mid virtual = %d body=%s", midRec.Code, midRec.Body.String())
+		}
+		var midRes service.RedisKeyTreeResult
+		if err := json.Unmarshal(midRec.Body.Bytes(), &midRes); err != nil {
+			t.Fatalf("decode mid virtual: %v", err)
+		}
+		if len(midRes.Folders) != 1 || midRes.Folders[0].Prefix != "demo:order:" || midRes.Folders[0].Name != "order" || !midRes.Folders[0].Virtual {
+			t.Fatalf("unexpected mid virtual folders: %+v", midRes.Folders)
+		}
+
+		// 3. Unapproved prefix is rejected with 403 query_not_allowed.
+		badRec := treeGet(bearer, url.Values{"prefix": {"demo:private:"}})
+		if badRec.Code != http.StatusForbidden || !strings.Contains(badRec.Body.String(), `"query_not_allowed"`) {
+			t.Fatalf("unapproved prefix = %d body=%s, want 403 query_not_allowed", badRec.Code, badRec.Body.String())
+		}
+
+		// 4. Approved prefix runs bounded SCAN + grouping + pipelined TYPE/TTL without echoing values.
+		realRec := treeGet(bearer, url.Values{"prefix": {"demo:order:"}, "maxKeys": {"100"}})
+		if realRec.Code != http.StatusOK {
+			t.Fatalf("real tree browse = %d body=%s", realRec.Code, realRec.Body.String())
+		}
+		for _, secretVal := range []string{"never-echo-this-value", "fixture-mask-secret", "fixture-open", "fixture-private"} {
+			if strings.Contains(realRec.Body.String(), secretVal) {
+				t.Fatalf("redis tree leaked value %q", secretVal)
+			}
+		}
+		var realRes service.RedisKeyTreeResult
+		if err := json.Unmarshal(realRec.Body.Bytes(), &realRes); err != nil {
+			t.Fatalf("decode real tree: %v", err)
+		}
+		if len(realRes.Folders) == 0 || len(realRes.Leaves) == 0 {
+			t.Fatalf("expected non-empty folders and leaves: %+v", realRes)
+		}
+		leafByKey := make(map[string]service.RedisKeyTreeLeaf, len(realRes.Leaves))
+		for _, l := range realRes.Leaves {
+			leafByKey[l.Key] = l
+		}
+		if l, ok := leafByKey["demo:order:101"]; !ok || l.Type != "hash" || l.TTLSeconds == nil || *l.TTLSeconds != -1 {
+			t.Fatalf("unexpected demo:order:101 leaf metadata: %+v", l)
+		}
+		if l, ok := leafByKey["demo:order:expiring"]; !ok || l.Type != "string" || l.TTLSeconds == nil || *l.TTLSeconds <= 0 || *l.TTLSeconds > 600 {
+			t.Fatalf("unexpected demo:order:expiring leaf metadata: %+v", l)
+		}
+
+		// 5. Dirty-socket early stop (maxKeys=5 triggers mid-batch pause & composite cursor)
+		// still returns clean pipelined TYPE/TTL and traverses all keys losslessly across pages.
+		var (
+			pagedCursor    = "0"
+			pagedLeaves    = map[string]bool{}
+			sawComposite   = false
+			pagedTruncated = false
+		)
+		for step := 0; step < 30; step++ {
+			smallRec := treeGet(bearer, url.Values{"prefix": {"demo:order:"}, "cursor": {pagedCursor}, "maxKeys": {"5"}})
+			if smallRec.Code != http.StatusOK {
+				t.Fatalf("small maxKeys tree step %d (cursor=%q) = %d body=%s", step, pagedCursor, smallRec.Code, smallRec.Body.String())
+			}
+			var smallRes service.RedisKeyTreeResult
+			if err := json.Unmarshal(smallRec.Body.Bytes(), &smallRes); err != nil {
+				t.Fatalf("decode small tree: %v", err)
+			}
+			for _, l := range smallRes.Leaves {
+				pagedLeaves[l.Key] = true
+			}
+			if step == 0 {
+				pagedTruncated = smallRes.Truncated
+			}
+			if strings.Contains(smallRes.NextCursor, ":") {
+				sawComposite = true
+			}
+			if !smallRes.Truncated {
+				if smallRes.NextCursor != "0" {
+					t.Fatalf("final page nextCursor = %q, want 0", smallRes.NextCursor)
+				}
+				break
+			}
+			pagedCursor = smallRes.NextCursor
+		}
+		if !pagedTruncated || !sawComposite {
+			t.Fatalf("expected first page truncated=true and composite cursor pagination, got truncated=%v sawComposite=%v", pagedTruncated, sawComposite)
+		}
+		for _, wantLeaf := range realRes.Leaves {
+			if !pagedLeaves[wantLeaf.Key] {
+				t.Fatalf("composite-cursor pagination dropped leaf key %q (collected=%v)", wantLeaf.Key, pagedLeaves)
+			}
+		}
+
+		// 6. Revoking TYPE/TTL from reader ACL degrades gracefully to type="unknown", ttlSeconds=null (never 502).
+		if err := redis.expect("+OK", "ACL", "SETUSER", "reader", "-type", "-ttl"); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = redis.expect("+OK", "ACL", "SETUSER", "reader", "+type", "+ttl") })
+		nopermRec := treeGet(bearer, url.Values{"prefix": {"demo:order:"}, "maxKeys": {"100"}})
+		if nopermRec.Code != http.StatusOK {
+			t.Fatalf("noperm tree browse = %d body=%s, want 200 graceful degradation", nopermRec.Code, nopermRec.Body.String())
+		}
+		var nopermRes service.RedisKeyTreeResult
+		if err := json.Unmarshal(nopermRec.Body.Bytes(), &nopermRes); err != nil {
+			t.Fatalf("decode noperm tree: %v", err)
+		}
+		if len(nopermRes.Leaves) == 0 {
+			t.Fatalf("expected leaves even under -NOPERM: %+v", nopermRes)
+		}
+		for _, l := range nopermRes.Leaves {
+			if l.Type != "unknown" || l.TTLSeconds != nil {
+				t.Fatalf("expected type=unknown, ttlSeconds=nil under -NOPERM, got %+v", l)
+			}
+		}
+		if err := redis.expect("+OK", "ACL", "SETUSER", "reader", "+type", "+ttl"); err != nil {
+			t.Fatal(err)
+		}
+	})
+
 	var privateEvidence int
 	if err := db.QueryRow(`SELECT count(*) FROM query_executions WHERE target_resource_id=? AND (statement_preview LIKE '%demo:%' OR full_statement IS NOT NULL OR error_message LIKE '%fixture-%' OR statement_digest<>'')`, target.ID).Scan(&privateEvidence); err != nil || privateEvidence != 0 {
 		t.Fatalf("Redis persisted protected evidence: %d: %v", privateEvidence, err)

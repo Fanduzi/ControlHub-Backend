@@ -27,7 +27,7 @@ kubectl create secret generic controlhub-secrets \
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.24.0 \
+  --version 1.25.0 \
   --namespace controlhub --create-namespace \
   --set existingSecret=controlhub-secrets \
   --set env.CONTROLHUB_BFF_CONSOLE_ORIGIN=https://controlhub.example.com \
@@ -40,7 +40,7 @@ helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
 Or install directly from a local checkout (`./charts/controlhub`). Verify OCI chart SLSA provenance before deploying:
 
 ```bash
-gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.24.0 \
+gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.25.0 \
   --repo Fanduzi/ControlHub-Backend
 ```
 
@@ -49,7 +49,7 @@ gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.24.0 \
 | Value | Default | Description |
 |-------|---------|-------------|
 | `image.repository` | `ghcr.io/fanduzi/controlhub` | Container image repository |
-| `image.tag` | `""` (`v<appVersion>`) | Container image tag override (defaults to `v1.24.0` matching GHCR release tags) |
+| `image.tag` | `""` (`v<appVersion>`) | Container image tag override (defaults to `v1.25.0` matching GHCR release tags) |
 | `replicaCount` | `2` | Static replica count when HPA is disabled |
 | `existingSecret` | `""` | Kubernetes Secret loaded via `envFrom` |
 | `extraVolumes` / `extraVolumeMounts` | `[]` | Optional custom volumes and container mounts (for example KMS CA bundles or mTLS client cert/key Secrets) |
@@ -110,7 +110,7 @@ To schedule read-only TCP reachability probes for all active `database_instance`
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.24.0 \
+  --version 1.25.0 \
   --namespace controlhub \
   --set existingSecret=controlhub-secrets \
   --set healthCollector.enabled=true
@@ -126,7 +126,7 @@ To continuously reconcile Kubernetes nodes (`host`), Deployments/StatefulSets (`
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.24.0 \
+  --version 1.25.0 \
   --namespace controlhub \
   --set existingSecret=controlhub-secrets \
   --set k8sDiscoveryCollector.enabled=true \
@@ -141,7 +141,7 @@ ControlHub supports envelope-encrypted data keys (`ev1.`) backed by HashiCorp Va
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.24.0 \
+  --version 1.25.0 \
   --namespace controlhub \
   --set existingSecret=controlhub-secrets \
   --set kms.provider=vault_transit \
@@ -170,7 +170,7 @@ kubectl create secret generic controlhub-ddl-runner-secret \
   --from-literal=CONTROLHUB_DDL_RUNNER_TOKEN='chdr_<64-hex>'
 
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.24.0 \
+  --version 1.25.0 \
   --namespace controlhub \
   --set existingSecret=controlhub-secrets \
   --set sqlExecution.deltascope.enabled=true \

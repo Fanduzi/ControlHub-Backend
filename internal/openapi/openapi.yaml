@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ControlHub API
-  version: 1.24.0
+  version: 1.25.0
   description: >
     The Operator Access Boundary requires a Backend Bearer Credential for all
     operational APIs. Authenticated editors can read Inventory and use governed
@@ -1027,14 +1027,16 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
   /query-targets/{id}/redis/keys:
     get:
-      summary: Search approved Redis key names
+      summary: Search or browse approved Redis key names
       operationId: searchRedisWorksheetKeys
       description: >
-        Uses bounded Redis SCAN for an approved literal prefix on a non-production
-        Redis worksheet target. Results are deduplicated and limited to 50 key names.
-        A truncated result means search stopped at a scan or result bound.
-        Search writes an attributed schema audit and has no execution-history row.
-        A personally owned governed-select token searches under its owner's approval.
+        Supports legacy flat prefix search (mode omitted or flat, requiring pattern)
+        and delimiter-grouped prefix tree browsing with clean-socket pipelined TYPE
+        and TTL metadata (mode=tree). Tree mode synthesizes scope-safe virtual root
+        folders when prefix is empty or outside an approved searchPrefix (never
+        issuing SCAN *). Both modes write an attributed schema audit and never
+        return key values. A personally owned governed-select token acts under its
+        owner's approval.
       security:
         - bearerAuth: []
         - machineCredential: []
@@ -1044,26 +1046,61 @@ paths:
           in: path
           required: true
           schema: {type: integer, format: int64, minimum: 1}
+        - name: mode
+          in: query
+          required: false
+          description: Search mode; omit or set to flat for legacy flat list, or set to tree for prefix tree + TYPE/TTL metadata.
+          schema:
+            type: string
+            enum: [flat, tree]
+            default: flat
         - name: pattern
           in: query
-          required: true
+          required: false
+          description: Required in flat mode; optional alternative to prefix in tree mode (must end with a single trailing *).
           schema: {type: string, minLength: 2, maxLength: 129, pattern: '^[A-Za-z0-9:_-]{1,128}\*$'}
+        - name: prefix
+          in: query
+          required: false
+          description: Tree-mode prefix to inspect; omit or pass empty string for scope-safe virtual roots.
+          schema: {type: string, minLength: 0, maxLength: 128, pattern: '^[A-Za-z0-9:_-]*$'}
+        - name: delimiter
+          in: query
+          required: false
+          description: Tree-mode folder delimiter character.
+          schema:
+            type: string
+            enum: [":", "_", "-"]
+            default: ":"
+        - name: cursor
+          in: query
+          required: false
+          description: Tree-mode stateless continuation cursor (<scanCursor> or <scanCursor>:<skipOffset>, where scanCursor is a canonical uint64 and optional skipOffset is 1..512 to resume mid-batch without dropping keys).
+          schema:
+            type: string
+            maxLength: 26
+            pattern: '^(0|[1-9][0-9]{0,19})(:[1-9][0-9]{0,2})?$'
+            default: "0"
+        - name: maxKeys
+          in: query
+          required: false
+          description: Tree-mode maximum unique keys collected per SCAN request.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
       responses:
         "200":
-          description: Approved key names and completion status
+          description: Approved key names (flat mode) or prefix tree folders and leaves with TYPE/TTL metadata (tree mode)
           content:
             application/json:
               schema:
-                type: object
-                required: [keys, truncated]
-                properties:
-                  keys:
-                    type: array
-                    maxItems: 50
-                    items: {type: string}
-                  truncated: {type: boolean}
+                oneOf:
+                  - $ref: '#/components/schemas/RedisKeySearchFlatResponse'
+                  - $ref: '#/components/schemas/RedisKeySearchTreeResponse'
         "400":
-          description: Invalid pattern or target identity
+          description: Invalid pattern, mode, tree parameters, or target identity
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -1097,6 +1134,211 @@ paths:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
         "502":
           description: Redis or audit storage failed
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+  /query-targets/{id}/mongo/collections:
+    get:
+      summary: Inspect approved MongoDB collections, filtered indexes, and storage stats
+      operationId: listMongoWorksheetCollections
+      description: >
+        Lists strictly approved collections and fields for a MongoDB worksheet target,
+        enriched with bounded listIndexes (preserving ordered key order and omitting any
+        index referencing an unapproved field) and best-effort collStats. Degrades
+        gracefully when the bound role lacks listIndexes or collStats privileges (Mongo
+        Code 13). Writes an attributed schema audit. A personally owned governed-select
+        token acts under its owner's approval.
+      security:
+        - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: governed-select
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: integer, format: int64, minimum: 1}
+      responses:
+        "200":
+          description: Governed MongoDB collections, approved fields, redacted indexes, and optional stats
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MongoCollectionsResponse'
+        "400":
+          description: Invalid target identity or unexpected query parameter
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "401":
+          description: A fresh user session or an active personal token is required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "403":
+          description: Target is outside the approved MongoDB worksheet scope
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "404":
+          description: Target not found
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "408":
+          description: MongoDB collection metadata inspection timed out
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "429":
+          description: MongoDB worksheet rate limit or personal owner budget reached
+          headers:
+            Retry-After:
+              schema: {type: integer}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "502":
+          description: MongoDB or audit storage failed
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+  /query-targets/{id}/clickhouse/schema:
+    get:
+      summary: Inspect deep ClickHouse MergeTree schema for approved tables
+      operationId: getClickHouseWorksheetSchema
+      description: >
+        Returns MergeTree engine metadata (sortingKey, partitionKey, primaryKey —
+        suppressed to empty string when referencing any unapproved column or unverified
+        expression — plus totalRows and totalBytes) and approved column types, defaults,
+        sanitized comments, and live disclosure modes for UUID-verified approved tables
+        on a ClickHouse worksheet target. Writes an attributed schema audit. A personally
+        owned governed-select token acts under its owner's approval.
+      security:
+        - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: governed-select
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: integer, format: int64, minimum: 1}
+      responses:
+        "200":
+          description: Deep ClickHouse MergeTree schema for approved tables
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClickHouseSchemaResponse'
+        "400":
+          description: Invalid target identity, unexpected query parameter, or ClickHouse metadata query exceeded configured server result limits (validation_failed)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "401":
+          description: A fresh user session or an active personal token is required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "403":
+          description: Target or disclosure policy denied access
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "404":
+          description: Target not found
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "408":
+          description: ClickHouse schema read timed out
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "429":
+          description: ClickHouse worksheet rate limit or personal owner budget reached
+          headers:
+            Retry-After:
+              schema: {type: integer}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "502":
+          description: ClickHouse or audit storage failed
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+  /query-targets/{id}/clickhouse/partitions:
+    get:
+      summary: List active ClickHouse MergeTree partitions for one approved table
+      operationId: listClickHouseWorksheetPartitions
+      description: >
+        Returns active partition summaries from system.parts for one UUID-verified approved
+        ClickHouse table, automatically clamping LIMIT strictly within the session's
+        max_result_rows ceiling and degrading gracefully (partitionsAvailable=false) when
+        system.parts returns 497 ACCESS_DENIED or when partitionKey references any masked
+        or unapproved column. Writes an attributed schema audit. A personally owned
+        governed-select token acts under its owner's approval.
+      security:
+        - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: governed-select
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: integer, format: int64, minimum: 1}
+        - name: table
+          in: query
+          required: true
+          description: Approved ClickHouse MergeTree table name.
+          schema: {type: string, minLength: 1, maxLength: 128}
+        - name: limit
+          in: query
+          required: false
+          description: Maximum partitions returned (clamped to server max_result_rows).
+          schema: {type: integer, minimum: 1, maximum: 100, default: 30}
+      responses:
+        "200":
+          description: Active partition summaries for the approved ClickHouse table
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClickHousePartitionsResponse'
+        "400":
+          description: Invalid target identity, missing/invalid table or limit, or ClickHouse partitions query exceeded configured server result limits (validation_failed)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "401":
+          description: A fresh user session or an active personal token is required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "403":
+          description: Target or table is outside the approved ClickHouse scope
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "404":
+          description: Target not found
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "408":
+          description: ClickHouse partitions read timed out
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "429":
+          description: ClickHouse worksheet rate limit or personal owner budget reached
+          headers:
+            Retry-After:
+              schema: {type: integer}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "502":
+          description: ClickHouse or audit storage failed
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -23319,8 +23561,8 @@ paths:
     get:
       summary: Download encrypted governed data export ZIP archive
       description: >
-        Streams the deterministic ZIP archive (export.csv or export.ndjson plus
-        manifest.json) strictly to the original requester. Atomically increments
+        Streams the deterministic ZIP archive (export.csv, export.ndjson, or export.xlsx
+        plus manifest.json) strictly to the original requester. Atomically increments
         downloadCount, records data_export.downloaded audit evidence, and purges
         the stored ciphertext when maxDownloads is reached.
       operationId: downloadDataExport
@@ -40515,6 +40757,7 @@ components:
       enum:
         - csv
         - json
+        - xlsx
     DataExportCreateRequest:
       type: object
       additionalProperties: false
@@ -43706,3 +43949,319 @@ components:
           type: integer
           format: int64
           minimum: 0
+    RedisKeySearchFlatResponse:
+      type: object
+      additionalProperties: false
+      required: [keys, truncated]
+      properties:
+        keys:
+          type: array
+          maxItems: 50
+          items:
+            type: string
+        truncated:
+          type: boolean
+    RedisKeyTreeFolder:
+      type: object
+      additionalProperties: false
+      required: [prefix, name, keyCount, virtual]
+      properties:
+        prefix:
+          type: string
+        name:
+          type: string
+        keyCount:
+          oneOf:
+            - type: integer
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        virtual:
+          type: boolean
+    RedisKeyTreeLeaf:
+      type: object
+      additionalProperties: false
+      required: [key, name, type, ttlSeconds]
+      properties:
+        key:
+          type: string
+        name:
+          type: string
+        type:
+          type: string
+        ttlSeconds:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: -2
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    RedisKeySearchTreeResponse:
+      type: object
+      additionalProperties: false
+      required: [mode, prefix, delimiter, nextCursor, keys, truncated, folders, leaves]
+      properties:
+        mode:
+          type: string
+          enum: [tree]
+        prefix:
+          type: string
+        delimiter:
+          type: string
+          enum: [":", "_", "-"]
+        nextCursor:
+          type: string
+          maxLength: 26
+          pattern: "^(0|[1-9][0-9]{0,19})(:[1-9][0-9]{0,2})?$"
+        keys:
+          type: array
+          maxItems: 100
+          items:
+            type: string
+        truncated:
+          type: boolean
+        folders:
+          type: array
+          items:
+            $ref: "#/components/schemas/RedisKeyTreeFolder"
+        leaves:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/RedisKeyTreeLeaf"
+    MongoCollectionFieldInfo:
+      type: object
+      additionalProperties: false
+      required: [name, disclosureMode, filterable]
+      properties:
+        name:
+          type: string
+        disclosureMode:
+          type: string
+          enum: [raw_copy_allowed, masked_no_copy]
+        filterable:
+          type: boolean
+    MongoIndexKeyInfo:
+      type: object
+      additionalProperties: false
+      required: [field, direction, filterable]
+      properties:
+        field:
+          type: string
+        direction:
+          type: string
+        filterable:
+          type: boolean
+    MongoIndexInfo:
+      type: object
+      additionalProperties: false
+      required: [name, keys, unique, sparse, compound, partial, ttlSeconds]
+      properties:
+        name:
+          type: string
+        keys:
+          type: array
+          items:
+            $ref: "#/components/schemas/MongoIndexKeyInfo"
+        unique:
+          type: boolean
+        sparse:
+          type: boolean
+        compound:
+          type: boolean
+        partial:
+          type: boolean
+        ttlSeconds:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    MongoCollectionInfo:
+      type: object
+      additionalProperties: false
+      required:
+        - name
+        - fields
+        - indexesAvailable
+        - hiddenUnapprovedIndexCount
+        - indexes
+        - statsAvailable
+        - estimatedDocuments
+        - storageBytes
+      properties:
+        name:
+          type: string
+        fields:
+          type: array
+          items:
+            $ref: "#/components/schemas/MongoCollectionFieldInfo"
+        indexesAvailable:
+          type: boolean
+        hiddenUnapprovedIndexCount:
+          type: integer
+          minimum: 0
+        indexes:
+          type: array
+          items:
+            $ref: "#/components/schemas/MongoIndexInfo"
+        statsAvailable:
+          type: boolean
+        estimatedDocuments:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        storageBytes:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    MongoCollectionsResponse:
+      type: object
+      additionalProperties: false
+      required: [database, allowAggregate, collections]
+      properties:
+        database:
+          type: string
+        allowAggregate:
+          type: boolean
+        collections:
+          type: array
+          items:
+            $ref: "#/components/schemas/MongoCollectionInfo"
+    ClickHouseSchemaColumn:
+      type: object
+      additionalProperties: false
+      required: [name, type, defaultKind, comment, disclosureMode]
+      properties:
+        name:
+          type: string
+        type:
+          type: string
+        defaultKind:
+          type: string
+        comment:
+          type: string
+        disclosureMode:
+          type: string
+          enum: [raw_copy_allowed, masked_no_copy]
+    ClickHouseSchemaTable:
+      type: object
+      additionalProperties: false
+      required: [name, engine, sortingKey, partitionKey, primaryKey, totalRows, totalBytes, worksheet, columns]
+      properties:
+        name:
+          type: string
+        engine:
+          type: string
+        sortingKey:
+          type: string
+        partitionKey:
+          type: string
+        primaryKey:
+          type: string
+        totalRows:
+          type: integer
+          format: int64
+          minimum: 0
+        totalBytes:
+          type: integer
+          format: int64
+          minimum: 0
+        worksheet:
+          type: boolean
+        columns:
+          type: array
+          items:
+            $ref: "#/components/schemas/ClickHouseSchemaColumn"
+    ClickHouseSchemaResponse:
+      type: object
+      additionalProperties: false
+      required: [generation, database, tables]
+      properties:
+        generation:
+          type: string
+          pattern: "^[a-f0-9]{64}$"
+        database:
+          type: string
+        tables:
+          type: array
+          items:
+            $ref: "#/components/schemas/ClickHouseSchemaTable"
+    ClickHousePartitionInfo:
+      type: object
+      additionalProperties: false
+      required: [partitionId, partition, partCount, rows, bytesOnDisk, uncompressedBytes, minTime, maxTime]
+      properties:
+        partitionId:
+          type: string
+        partition:
+          type: string
+        partCount:
+          type: integer
+          format: int64
+          minimum: 0
+        rows:
+          type: integer
+          format: int64
+          minimum: 0
+        bytesOnDisk:
+          type: integer
+          format: int64
+          minimum: 0
+        uncompressedBytes:
+          type: integer
+          format: int64
+          minimum: 0
+        minTime:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        maxTime:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    ClickHousePartitionsResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - generation
+        - database
+        - table
+        - partitionsAvailable
+        - truncated
+        - totalActiveParts
+        - totalActiveRows
+        - totalActiveBytes
+        - partitions
+      properties:
+        generation:
+          type: string
+          pattern: "^[a-f0-9]{64}$"
+        database:
+          type: string
+        table:
+          type: string
+        partitionsAvailable:
+          type: boolean
+        truncated:
+          type: boolean
+        totalActiveParts:
+          type: integer
+          format: int64
+          minimum: 0
+        totalActiveRows:
+          type: integer
+          format: int64
+          minimum: 0
+        totalActiveBytes:
+          type: integer
+          format: int64
+          minimum: 0
+        partitions:
+          type: array
+          items:
+            $ref: "#/components/schemas/ClickHousePartitionInfo"

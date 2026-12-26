@@ -39,3 +39,35 @@ CREATE TABLE g2.http_log UUID 'cb200000-0000-4000-8000-000000000008'
 (request_date Date, service String, private_label String) ENGINE = MergeTree ORDER BY (request_date, service);
 INSERT INTO g2.http_log VALUES ('2026-11-12','api','test'), ('2026-11-13','api','test'),
  ('2026-11-13','worker','test'), ('2026-11-19','api','test'), ('2026-11-20','worker','test');
+
+-- v1.25.0 explorer hygiene & budget fixtures (wide >32 cols + unapproved sort col,
+-- masked partition source, masked temporal column, and >32 active partitions).
+CREATE TABLE g2.wide_unapproved_sort UUID 'cb200000-0000-4000-8000-000000000011'
+(
+  c01 UInt32, c02 UInt32, c03 UInt32, c04 UInt32, c05 UInt32, c06 UInt32,
+  c07 UInt32, c08 UInt32, c09 UInt32, c10 UInt32, c11 UInt32, c12 UInt32,
+  c13 UInt32, c14 UInt32, c15 UInt32, c16 UInt32, c17 UInt32, c18 UInt32,
+  c19 UInt32, c20 UInt32, c21 UInt32, c22 UInt32, c23 UInt32, c24 UInt32,
+  c25 UInt32, c26 UInt32, c27 UInt32, c28 UInt32, c29 UInt32, c30 UInt32,
+  c31 UInt32, c32 UInt32, c33 UInt32, c34 UInt32, c35 UInt32, c36 UInt32
+) ENGINE = MergeTree ORDER BY (c01, c02);
+INSERT INTO g2.wide_unapproved_sort (c01, c02) VALUES (1, 10), (2, 20);
+
+CREATE TABLE g2.masked_parts UUID 'cb200000-0000-4000-8000-000000000012'
+(id UInt32, region String, event_time DateTime)
+ENGINE = MergeTree PARTITION BY region ORDER BY (id, event_time);
+INSERT INTO g2.masked_parts VALUES
+  (1, 'secret-region-alpha', '2026-12-20 01:00:00'),
+  (2, 'secret-region-beta', '2026-12-21 02:00:00');
+
+CREATE TABLE g2.timed_masked UUID 'cb200000-0000-4000-8000-000000000013'
+(event_time DateTime, secret_time DateTime)
+ENGINE = MergeTree PARTITION BY toYYYYMM(event_time) ORDER BY event_time;
+INSERT INTO g2.timed_masked VALUES
+  ('2026-12-20 01:00:00', '2026-12-25 09:00:00'),
+  ('2026-12-21 02:00:00', '2026-12-26 10:00:00');
+
+CREATE TABLE g2.many_parts UUID 'cb200000-0000-4000-8000-000000000014'
+(id UInt32)
+ENGINE = MergeTree PARTITION BY id ORDER BY id;
+INSERT INTO g2.many_parts SELECT number + 1 FROM numbers(40);

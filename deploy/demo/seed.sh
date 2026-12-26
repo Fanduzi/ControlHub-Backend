@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# ControlHub v1.24.0 — 6-Engine Local Playground Bootstrap & Seeder
+# ControlHub v1.25.0 — 6-Engine Local Playground Bootstrap & Seeder
 #
 # WARNING: LOCAL PLAYGROUND / DEMO ONLY — NOT FOR PRODUCTION.
 # Generates ephemeral local TLS certificates and local demo secrets under
@@ -213,6 +213,7 @@ EOF
       <networks><ip>::/0</ip></networks>
       <grants>
         <query>GRANT SELECT ON telemetry_demo.*</query>
+        <query>GRANT SELECT ON system.parts</query>
       </grants>
     </ch_ro>
   </users>
@@ -231,7 +232,7 @@ fi
 # 2. Boot all containers and wait for readiness
 # ------------------------------------------------------------------------------
 prepare_state
-log "Starting ControlHub v1.24.0 + all 6 database engines via Docker Compose..."
+log "Starting ControlHub v1.25.0 + all 6 database engines via Docker Compose..."
 compose up -d --wait
 
 wait_http() {
@@ -563,7 +564,8 @@ SQL
 
 log "Seeding Engine 4/6: Redis 8 TLS + least-privilege ACL ch_ro..."
 compose exec -T demo-redis redis-cli --tls --cacert /demo-ca/ca.crt -p 6379 -a "${REDIS_ADMIN_PASS}" --no-auth-warning <<REDIS >/dev/null
-ACL SETUSER ch_ro on >${REDIS_RO_PASS} -@all +multi +exec +discard +watch +unwatch +exists +getrange +hstrlen +hget +type +ttl +lrange +hscan +sscan +zrange +slowlog|get %R~demo:*
+ACL SETUSER ch_ro on >${REDIS_RO_PASS} -@all +multi +exec +discard +watch +unwatch +exists +getrange +hstrlen +hget +type +ttl +scan +lrange +hscan +sscan +zrange +slowlog|get %R~demo:*
+SET demo:status "ready"
 SET demo:order:note:101 "priority-enterprise-order"
 SET demo:order:note:102 "pii-masked-delivery-note"
 HSET demo:order:101 status "paid" region "us-east" customer_email "alice.chen@acme.test"
@@ -572,6 +574,12 @@ DEL demo:order:events
 RPUSH demo:order:events "created:101" "paid:101" "packed:101"
 SADD demo:order:tags "vip" "fast-ship" "verified"
 ZADD demo:order:scores 98.5 "order:101" 84.0 "order:102" 71.2 "order:103"
+HSET demo:session:alpha user "alice" workspace "db-studio" theme "light"
+EXPIRE demo:session:alpha 3600
+HSET demo:session:1001 user "alice" workspace "db-studio"
+EXPIRE demo:session:1001 3600
+SET demo:session:active "42"
+EXPIRE demo:session:active 1800
 REDIS
 
 log "Seeding Engine 5/6: MongoDB 8 TLS + indexed collections + mongo_ro..."
@@ -604,13 +612,19 @@ dbRef.orders.updateOne(
   { upsert: true }
 );
 
+const demoRolePrivileges = [
+  { resource: { db: "catalog_demo", collection: "products" }, actions: ["find", "listIndexes", "collStats"] },
+  { resource: { db: "catalog_demo", collection: "orders" }, actions: ["find", "listIndexes", "collStats"] }
+];
 if (!dbRef.getRole("controlhub_demo_find_ro")) {
   dbRef.createRole({
     role: "controlhub_demo_find_ro",
-    privileges: [
-      { resource: { db: "catalog_demo", collection: "products" }, actions: ["find"] },
-      { resource: { db: "catalog_demo", collection: "orders" }, actions: ["find"] }
-    ],
+    privileges: demoRolePrivileges,
+    roles: []
+  });
+} else {
+  dbRef.updateRole("controlhub_demo_find_ro", {
+    privileges: demoRolePrivileges,
     roles: []
   });
 }
@@ -637,6 +651,7 @@ CREATE TABLE IF NOT EXISTS telemetry_demo.http_events (
   latency_ms UInt32,
   caller_email String
 ) ENGINE = MergeTree()
+PARTITION BY event_date
 ORDER BY (event_date, service, event_time);
 
 INSERT INTO telemetry_demo.http_events
@@ -661,6 +676,15 @@ if [ -z "${CH_TABLE_UUID}" ]; then
   exit 1
 fi
 log "ClickHouse http_events UUID: ${CH_TABLE_UUID}"
+CH_PARTITION_KEY="$(compose exec -T demo-clickhouse clickhouse-client --secure \
+  --config-file /etc/clickhouse-server/config.d/z_demo_tls.xml \
+  --host demo-clickhouse --port 9440 --user ch_admin --password "${CH_ADMIN_PASS}" \
+  --query "SELECT partition_key FROM system.tables WHERE database='telemetry_demo' AND name='http_events'" | tr -d '\r\n')"
+if [ -z "${CH_PARTITION_KEY}" ]; then
+  warn "Existing telemetry_demo.http_events volume uses an unpartitioned schema; preserving existing demo data."
+  warn "To enable the 5-day ClickHouse partitions fixture, reset the disposable demo volume and re-run:"
+  warn "  docker compose -f \"${COMPOSE_FILE}\" --env-file \"${ENV_FILE}\" down -v && \"${SCRIPT_DIR}/seed.sh\""
+fi
 
 # ------------------------------------------------------------------------------
 # 5. Register 7 live DB targets, services, topology, Vault secrets, workbooks,
@@ -795,17 +819,30 @@ print(json.dumps({
     "caPem": ca_pem,
     "users": users,
     "keys": {
+      "demo:status": "raw_copy_allowed",
       "demo:order:note:101": "raw_copy_allowed",
-      "demo:order:note:102": "masked_no_copy"
+      "demo:order:note:102": "masked_no_copy",
+      "demo:session:active": "raw_copy_allowed"
     },
     "hashFields": {
       "demo:order:101": {
         "status": "raw_copy_allowed",
         "region": "raw_copy_allowed",
         "customer_email": "masked_no_copy"
+      },
+      "demo:session:alpha": {
+        "user": "raw_copy_allowed",
+        "workspace": "raw_copy_allowed",
+        "theme": "raw_copy_allowed"
+      },
+      "demo:session:1001": {
+        "user": "raw_copy_allowed",
+        "workspace": "raw_copy_allowed"
       }
     },
-    "metadataKeys": ["demo:order:101", "demo:order:note:101"],
+    "searchPrefixes": ["demo:"],
+    "metadataKeys": ["demo:status", "demo:order:101", "demo:order:note:101", "demo:session:alpha", "demo:session:1001"],
+    "hashKeys": {"demo:session:alpha": "raw_copy_allowed", "demo:session:1001": "raw_copy_allowed"},
     "listKeys": {"demo:order:events": "raw_copy_allowed"},
     "setKeys": {"demo:order:tags": "raw_copy_allowed"},
     "zsetKeys": {"demo:order:scores": "raw_copy_allowed"},
@@ -2909,7 +2946,7 @@ if not any(s.get("name") == "Platform Primary On-Call" for s in items):
 cat <<SUMMARY
 
 ================================================================================
- ControlHub v1.24.0 — 6-Engine Local Playground Ready! (DEMO ONLY)
+ ControlHub v1.25.0 — 6-Engine Local Playground Ready! (DEMO ONLY)
 ================================================================================
  Console URL:   http://localhost:${CONTROLHUB_PORT}
  Admin login:   ${ADMIN_EMAIL}  /  ${ADMIN_PASSWORD}
