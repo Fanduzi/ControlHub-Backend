@@ -17,8 +17,8 @@ func TestOpenAPIV1250WorkbenchXLSXAndExplorersContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load openapi.yaml: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.25.1" {
-		t.Fatalf("info.version = %v, want 1.25.1", doc.Info)
+	if doc.Info == nil || doc.Info.Version != "1.25.2" {
+		t.Fatalf("info.version = %v, want 1.25.2", doc.Info)
 	}
 
 	// 1. Controlled error code count remains closed at strictly 215 (0 new error codes).
@@ -126,5 +126,28 @@ func TestOpenAPIV1250WorkbenchXLSXAndExplorersContract(t *testing.T) {
 	dlOp := operationAt(t, doc, "/data-exports/{id}/download", "GET")
 	if !strings.Contains(dlOp.Description, "export.xlsx") {
 		t.Fatalf("GET /data-exports/{id}/download description must mention export.xlsx: %q", dlOp.Description)
+	}
+
+	// 6. Verify v1.25.2 optional per-leaf Redis command authority properties on RedisKeyTreeLeaf.
+	leafSchema := doc.Components.Schemas["RedisKeyTreeLeaf"].Value
+	if slices.Contains(leafSchema.Required, "allowedCommands") || slices.Contains(leafSchema.Required, "defaultHashField") {
+		t.Fatalf("RedisKeyTreeLeaf allowedCommands and defaultHashField must remain optional, required=%v", leafSchema.Required)
+	}
+	allowedCmdsProp := leafSchema.Properties["allowedCommands"]
+	if allowedCmdsProp == nil || allowedCmdsProp.Value == nil ||
+		!allowedCmdsProp.Value.Type.Is("array") ||
+		allowedCmdsProp.Value.Items == nil || allowedCmdsProp.Value.Items.Value == nil ||
+		!allowedCmdsProp.Value.Items.Value.Type.Is("string") {
+		t.Fatalf("unexpected RedisKeyTreeLeaf.allowedCommands schema: %+v", allowedCmdsProp)
+	}
+	wantRedisCmds := []any{"GET", "HGET", "HGETALL", "LRANGE", "SMEMBERS", "ZRANGE", "TTL", "TYPE"}
+	if !slices.Equal(allowedCmdsProp.Value.Items.Value.Enum, wantRedisCmds) {
+		t.Fatalf("RedisKeyTreeLeaf.allowedCommands items enum = %v, want %v", allowedCmdsProp.Value.Items.Value.Enum, wantRedisCmds)
+	}
+	defaultHashFieldProp := leafSchema.Properties["defaultHashField"]
+	if defaultHashFieldProp == nil || defaultHashFieldProp.Value == nil ||
+		!defaultHashFieldProp.Value.Type.Is("string") ||
+		defaultHashFieldProp.Value.MaxLength == nil || *defaultHashFieldProp.Value.MaxLength != 128 {
+		t.Fatalf("unexpected RedisKeyTreeLeaf.defaultHashField schema: %+v", defaultHashFieldProp)
 	}
 }

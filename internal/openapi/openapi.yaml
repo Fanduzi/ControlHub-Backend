@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ControlHub API
-  version: 1.25.1
+  version: 1.25.2
   description: >
     The Operator Access Boundary requires a Backend Bearer Credential for all
     operational APIs. Authenticated editors can read Inventory and use governed
@@ -43994,6 +43994,14 @@ components:
               format: int64
               minimum: -2
             - $ref: "#/components/schemas/QueryAccessNullableValue"
+        allowedCommands:
+          type: array
+          items:
+            type: string
+            enum: [GET, HGET, HGETALL, LRANGE, SMEMBERS, ZRANGE, TTL, TYPE]
+        defaultHashField:
+          type: string
+          maxLength: 128
     RedisKeySearchTreeResponse:
       type: object
       additionalProperties: false

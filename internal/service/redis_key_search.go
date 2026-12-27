@@ -52,12 +52,15 @@ type RedisKeyTreeFolder struct {
 }
 
 // RedisKeyTreeLeaf represents one key directly under the requested prefix with
-// pipelined TYPE and TTL metadata (never key values).
+// pipelined TYPE and TTL metadata (never key values) and optional
+// caller-approved read-only command authority for that exact key.
 type RedisKeyTreeLeaf struct {
-	Key        string `json:"key"`
-	Name       string `json:"name"`
-	Type       string `json:"type"`
-	TTLSeconds *int64 `json:"ttlSeconds"`
+	Key              string   `json:"key"`
+	Name             string   `json:"name"`
+	Type             string   `json:"type"`
+	TTLSeconds       *int64   `json:"ttlSeconds"`
+	AllowedCommands  []string `json:"allowedCommands,omitempty"`
+	DefaultHashField string   `json:"defaultHashField,omitempty"`
 }
 
 // RedisKeyTreeResult is the mode=tree response for GET /query-targets/{id}/redis/keys.
@@ -306,7 +309,72 @@ func (s *RedisWorksheet) searchKeysTree(ctx context.Context, user uint64, target
 		}, nil
 	}
 
-	return searchRedisKeyTreePooled(ctx, s.poolCache, a.Address, a.User, password, []byte(a.CAPEM), tlsConfig, norm)
+	result, err := searchRedisKeyTreePooled(ctx, s.poolCache, a.Address, a.User, password, []byte(a.CAPEM), tlsConfig, norm)
+	if err != nil {
+		return empty, err
+	}
+	annotateRedisTreeLeaves(result.Leaves, a)
+	return result, nil
+}
+
+// annotateRedisTreeLeaves attaches strictly authority-scoped read-only command
+// capabilities and a deterministic default approved hash field for each exact
+// leaf key based solely on the caller's already-resolved redisApproval.
+func annotateRedisTreeLeaves(leaves []RedisKeyTreeLeaf, a redisApproval) {
+	for i := range leaves {
+		key := leaves[i].Key
+		var cmds []string
+		var defaultHashField string
+
+		if _, ok := a.Keys[key]; ok {
+			cmds = append(cmds, "GET")
+		}
+		if fields, ok := a.HashFields[key]; ok && len(fields) > 0 {
+			if chosen := selectDefaultApprovedHashField(fields); chosen != "" {
+				cmds = append(cmds, "HGET")
+				defaultHashField = chosen
+			}
+		}
+		if _, ok := a.HashKeys[key]; ok {
+			cmds = append(cmds, "HGETALL")
+		}
+		if _, ok := a.ListKeys[key]; ok {
+			cmds = append(cmds, "LRANGE")
+		}
+		if _, ok := a.SetKeys[key]; ok {
+			cmds = append(cmds, "SMEMBERS")
+		}
+		if _, ok := a.ZSetKeys[key]; ok {
+			cmds = append(cmds, "ZRANGE")
+		}
+		if slices.Contains(a.MetadataKeys, key) {
+			cmds = append(cmds, "TTL", "TYPE")
+		}
+
+		leaves[i].AllowedCommands = cmds
+		leaves[i].DefaultHashField = defaultHashField
+	}
+}
+
+func selectDefaultApprovedHashField(fields map[string]model.ResultDisclosureMode) string {
+	var bestRaw, bestAny string
+	for field, mode := range fields {
+		if field == "" {
+			continue
+		}
+		if mode == model.ResultDisclosureRawCopyAllowed {
+			if bestRaw == "" || field < bestRaw {
+				bestRaw = field
+			}
+		}
+		if bestAny == "" || field < bestAny {
+			bestAny = field
+		}
+	}
+	if bestRaw != "" {
+		return bestRaw
+	}
+	return bestAny
 }
 
 func sortedDedupRedisStrings(in []string) []string {

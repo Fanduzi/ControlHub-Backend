@@ -1137,7 +1137,7 @@ type boundaryOnboardingSummaryStub struct{}
 
 func (*boundaryOnboardingSummaryStub) GetSummary(context.Context) (model.OnboardingSummaryResponse, error) {
 	return model.OnboardingSummaryResponse{
-		ServerVersion:   "v1.25.1",
+		ServerVersion:   "v1.25.2",
 		EnvironmentMode: model.EnvironmentModeProduction,
 	}, nil
 }
