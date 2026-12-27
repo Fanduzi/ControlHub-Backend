@@ -24,9 +24,9 @@ flowchart LR
     OBS --> OP
 ```
 
-## 核心能力（`v1.25.0`）
+## 核心能力（`v1.25.1`）
 
-| 能力域 | `v1.25.0` 开箱即用能力 |
+| 能力域 | `v1.25.1` 开箱即用能力 |
 | --- | --- |
 | **零信任 6 引擎查询工作台** | 统一覆盖 **MySQL、TiDB、PostgreSQL（14–17）、ClickHouse、Redis、MongoDB**；提供只读 AST 守卫、Explain 执行计划、表结构自动补全、**纯 SVG 结果图表（`表格 \| 转置 \| 图表`：柱状/折线/面积/饼图，严格屏蔽脱敏列）**、面向 **MySQL / TiDB / PostgreSQL** 三类 SQL 引擎的**零外部依赖流式 `.xlsx`（Excel）+ CSV + NDJSON 审批数据导出**（内置公式注入中和、64 位大整数防精度截断、12 MiB 加密 ZIP 凭证封装、工作台内原地发起）、列级默认阻断与脱敏策略 + **15m–4h 临时明文查看授权**、多副本活跃查询监控与跨节点 Kill，以及 **Redis 前缀树浏览器（含批量 `TYPE`/`TTL`）**、**MongoDB 受控集合与脱敏索引浏览器**、**ClickHouse MergeTree 深层结构与活跃分区浏览器**。 |
 | **数据字典、ER 图、结构比对与 PII 自动发现** | 全局数据字典检索（`GET /schema-catalog/search`）、团队业务注释/标签与个人收藏表；MySQL/TiDB/PostgreSQL 库级 ER 图（物理外键 + `*_id` 推断关系与 JOIN 片段）；跨环境 **Schema Diff**（GitHub 风格 DDL 快照与合并修复 `ALTER`）；融合业务注释的 **PII 敏感列自动发现**与一键收敛脱敏。 |
@@ -37,7 +37,7 @@ flowchart LR
 
 ## 开源方案客观对比
 
-| 维度 | ControlHub（`v1.25.0`） | Bytebase | Archery | Yearning |
+| 维度 | ControlHub（`v1.25.1`） | Bytebase | Archery | Yearning |
 | --- | --- | --- | --- | --- |
 | **开源协议** | Apache-2.0 | MIT（开源版）/ 商业企业版 | Apache-2.0 | AGPL-3.0 / 商业版 |
 | **部署形态与依赖** | 单个纯 Go 静态二进制（`FROM scratch`，内嵌前端与 BFF，仅需 MySQL 8 元数据库） | Go 二进制 + Postgres 元数据（开源版 + 商业企业版） | Python/Django + Redis + Celery + MySQL + goInception | Go 二进制 + MySQL（社区版 + 商业版） |
@@ -50,7 +50,7 @@ flowchart LR
 
 ## 界面导览
 
-以下实拍图均截取自 `v1.25.0` 实时 6 引擎本地体验环境（`1440×900`）：
+以下实拍图均截取自 `v1.25.1` 实时 6 引擎本地体验环境（`1440×900`）：
 
 | 双工作区切换与数据库资产大盘 | 查询工作台纯 SVG 图表与防遮挡 AI 浮标 |
 | --- | --- |
@@ -90,7 +90,7 @@ cd deploy/demo
 ```bash
 cd deploy/compose
 docker run --rm -u "$(id -u):$(id -g)" -v "$(pwd):/out" \
-  ghcr.io/fanduzi/controlhub:v1.25.0 \
+  ghcr.io/fanduzi/controlhub:v1.25.1 \
   init --mode compose --out /out --console-origin https://controlhub.example.com
 
 docker compose up -d
@@ -107,7 +107,7 @@ docker compose exec controlhub /controlhub doctor --json
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.25.0 \
+  --version 1.25.1 \
   --namespace controlhub --create-namespace \
   --set existingSecret=controlhub-secrets \
   --set env.CONTROLHUB_BFF_CONSOLE_ORIGIN=https://controlhub.example.com

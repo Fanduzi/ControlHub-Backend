@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# ControlHub v1.25.0 — 6-Engine Local Playground Bootstrap & Seeder
+# ControlHub v1.25.1 — 6-Engine Local Playground Bootstrap & Seeder
 #
 # WARNING: LOCAL PLAYGROUND / DEMO ONLY — NOT FOR PRODUCTION.
 # Generates ephemeral local TLS certificates and local demo secrets under
@@ -232,7 +232,7 @@ fi
 # 2. Boot all containers and wait for readiness
 # ------------------------------------------------------------------------------
 prepare_state
-log "Starting ControlHub v1.25.0 + all 6 database engines via Docker Compose..."
+log "Starting ControlHub v1.25.1 + all 6 database engines via Docker Compose..."
 compose up -d --wait
 
 wait_http() {
@@ -566,20 +566,28 @@ log "Seeding Engine 4/6: Redis 8 TLS + least-privilege ACL ch_ro..."
 compose exec -T demo-redis redis-cli --tls --cacert /demo-ca/ca.crt -p 6379 -a "${REDIS_ADMIN_PASS}" --no-auth-warning <<REDIS >/dev/null
 ACL SETUSER ch_ro on >${REDIS_RO_PASS} -@all +multi +exec +discard +watch +unwatch +exists +getrange +hstrlen +hget +type +ttl +scan +lrange +hscan +sscan +zrange +slowlog|get %R~demo:*
 SET demo:status "ready"
+PERSIST demo:status
 SET demo:order:note:101 "priority-enterprise-order"
+PERSIST demo:order:note:101
 SET demo:order:note:102 "pii-masked-delivery-note"
+PERSIST demo:order:note:102
 HSET demo:order:101 status "paid" region "us-east" customer_email "alice.chen@acme.test"
-EXPIRE demo:order:101 86400
+PERSIST demo:order:101
 DEL demo:order:events
 RPUSH demo:order:events "created:101" "paid:101" "packed:101"
+PERSIST demo:order:events
 SADD demo:order:tags "vip" "fast-ship" "verified"
+PERSIST demo:order:tags
 ZADD demo:order:scores 98.5 "order:101" 84.0 "order:102" 71.2 "order:103"
+PERSIST demo:order:scores
 HSET demo:session:alpha user "alice" workspace "db-studio" theme "light"
-EXPIRE demo:session:alpha 3600
+PERSIST demo:session:alpha
 HSET demo:session:1001 user "alice" workspace "db-studio"
-EXPIRE demo:session:1001 3600
+PERSIST demo:session:1001
+HSET demo:order:102 status "shipped" region "eu-west" customer_email "bob.martinez@acme.test"
+EXPIRE demo:order:102 2592000
 SET demo:session:active "42"
-EXPIRE demo:session:active 1800
+EXPIRE demo:session:active 2592000
 REDIS
 
 log "Seeding Engine 5/6: MongoDB 8 TLS + indexed collections + mongo_ro..."
@@ -830,6 +838,11 @@ print(json.dumps({
         "region": "raw_copy_allowed",
         "customer_email": "masked_no_copy"
       },
+      "demo:order:102": {
+        "status": "raw_copy_allowed",
+        "region": "raw_copy_allowed",
+        "customer_email": "masked_no_copy"
+      },
       "demo:session:alpha": {
         "user": "raw_copy_allowed",
         "workspace": "raw_copy_allowed",
@@ -841,7 +854,7 @@ print(json.dumps({
       }
     },
     "searchPrefixes": ["demo:"],
-    "metadataKeys": ["demo:status", "demo:order:101", "demo:order:note:101", "demo:session:alpha", "demo:session:1001"],
+    "metadataKeys": ["demo:status", "demo:order:101", "demo:order:102", "demo:order:note:101", "demo:order:note:102", "demo:order:events", "demo:order:tags", "demo:order:scores", "demo:session:alpha", "demo:session:1001", "demo:session:active"],
     "hashKeys": {"demo:session:alpha": "raw_copy_allowed", "demo:session:1001": "raw_copy_allowed"},
     "listKeys": {"demo:order:events": "raw_copy_allowed"},
     "setKeys": {"demo:order:tags": "raw_copy_allowed"},
@@ -2946,7 +2959,7 @@ if not any(s.get("name") == "Platform Primary On-Call" for s in items):
 cat <<SUMMARY
 
 ================================================================================
- ControlHub v1.25.0 — 6-Engine Local Playground Ready! (DEMO ONLY)
+ ControlHub v1.25.1 — 6-Engine Local Playground Ready! (DEMO ONLY)
 ================================================================================
  Console URL:   http://localhost:${CONTROLHUB_PORT}
  Admin login:   ${ADMIN_EMAIL}  /  ${ADMIN_PASSWORD}
