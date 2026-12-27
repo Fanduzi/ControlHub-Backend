@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# ControlHub v1.25.1 — 6-Engine Local Playground Bootstrap & Seeder
+# ControlHub v1.25.2 — 6-Engine Local Playground Bootstrap & Seeder
 #
 # WARNING: LOCAL PLAYGROUND / DEMO ONLY — NOT FOR PRODUCTION.
 # Generates ephemeral local TLS certificates and local demo secrets under
@@ -232,7 +232,7 @@ fi
 # 2. Boot all containers and wait for readiness
 # ------------------------------------------------------------------------------
 prepare_state
-log "Starting ControlHub v1.25.1 + all 6 database engines via Docker Compose..."
+log "Starting ControlHub v1.25.2 + all 6 database engines via Docker Compose..."
 compose up -d --wait
 
 wait_http() {
@@ -2959,7 +2959,7 @@ if not any(s.get("name") == "Platform Primary On-Call" for s in items):
 cat <<SUMMARY
 
 ================================================================================
- ControlHub v1.25.1 — 6-Engine Local Playground Ready! (DEMO ONLY)
+ ControlHub v1.25.2 — 6-Engine Local Playground Ready! (DEMO ONLY)
 ================================================================================
  Console URL:   http://localhost:${CONTROLHUB_PORT}
  Admin login:   ${ADMIN_EMAIL}  /  ${ADMIN_PASSWORD}

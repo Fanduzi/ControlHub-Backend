@@ -821,11 +821,17 @@ func TestRedisWorksheetHTTP(t *testing.T) {
 		for _, l := range realRes.Leaves {
 			leafByKey[l.Key] = l
 		}
-		if l, ok := leafByKey["demo:order:101"]; !ok || l.Type != "hash" || l.TTLSeconds == nil || *l.TTLSeconds != -1 {
-			t.Fatalf("unexpected demo:order:101 leaf metadata: %+v", l)
+		if l, ok := leafByKey["demo:order:101"]; !ok || l.Type != "hash" || l.TTLSeconds == nil || *l.TTLSeconds != -1 ||
+			!slices.Equal(l.AllowedCommands, []string{"GET", "HGET", "TTL", "TYPE"}) || l.DefaultHashField != "binary" {
+			t.Fatalf("unexpected demo:order:101 leaf metadata/authority: %+v", l)
 		}
-		if l, ok := leafByKey["demo:order:expiring"]; !ok || l.Type != "string" || l.TTLSeconds == nil || *l.TTLSeconds <= 0 || *l.TTLSeconds > 600 {
-			t.Fatalf("unexpected demo:order:expiring leaf metadata: %+v", l)
+		if l, ok := leafByKey["demo:order:expiring"]; !ok || l.Type != "string" || l.TTLSeconds == nil || *l.TTLSeconds <= 0 || *l.TTLSeconds > 600 ||
+			!slices.Equal(l.AllowedCommands, []string{"TTL", "TYPE"}) || l.DefaultHashField != "" {
+			t.Fatalf("unexpected demo:order:expiring leaf metadata/authority: %+v", l)
+		}
+		if l, ok := leafByKey["demo:order:empty"]; !ok || l.Type != "string" ||
+			!slices.Equal(l.AllowedCommands, []string{"GET"}) || l.DefaultHashField != "" {
+			t.Fatalf("unexpected demo:order:empty leaf metadata/authority: %+v", l)
 		}
 
 		// 5. Dirty-socket early stop (maxKeys=5 triggers mid-batch pause & composite cursor)
@@ -894,6 +900,136 @@ func TestRedisWorksheetHTTP(t *testing.T) {
 		}
 		if err := redis.expect("+OK", "ACL", "SETUSER", "reader", "+type", "+ttl"); err != nil {
 			t.Fatal(err)
+		}
+
+		// 7. Per-leaf read-only command authority matches exact caller approval across
+		// string, field-scoped hash (raw vs masked-only, never HGETALL), whole-key hash,
+		// list, set, zset, and unapproved keys (omitted in JSON).
+		const authPrefix = "demo:order:treeauth:"
+		const (
+			authStr        = authPrefix + "str"
+			authHashField  = authPrefix + "hashfield"
+			authHashMasked = authPrefix + "hashmasked"
+			authHashWhole  = authPrefix + "hashwhole"
+			authList       = authPrefix + "list"
+			authSet        = authPrefix + "set"
+			authZSet       = authPrefix + "zset"
+			authUnapproved = authPrefix + "unapproved"
+		)
+		if err := redis.expect("+OK", "SET", authStr, "fixture-auth-str"); err != nil {
+			t.Fatal(err)
+		}
+		if err := redis.expect(":4", "HSET", authHashField, "z_raw", "ok", "a_masked", "fixture-secret-masked", "b_raw", "ok", "unapproved_secret_field", "fixture-secret-unapproved"); err != nil {
+			t.Fatal(err)
+		}
+		if err := redis.expect(":2", "HSET", authHashMasked, "z_masked", "s1", "a_masked", "s2"); err != nil {
+			t.Fatal(err)
+		}
+		if err := redis.expect(":1", "HSET", authHashWhole, "k1", "v1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := redis.expect(":1", "RPUSH", authList, "item-1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := redis.expect(":1", "SADD", authSet, "member-1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := redis.expect(":1", "ZADD", authZSet, "1", "zmember-1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := redis.expect("+OK", "SET", authUnapproved, "fixture-unapproved-val"); err != nil {
+			t.Fatal(err)
+		}
+
+		masked := model.ResultDisclosureMaskedNoCopy
+		keys[authStr] = raw
+		hashFields[authHashField] = map[string]model.ResultDisclosureMode{"a_masked": masked, "z_raw": raw, "b_raw": raw}
+		hashFields[authHashMasked] = map[string]model.ResultDisclosureMode{"z_masked": masked, "a_masked": masked}
+		prevMeta := manifest["metadataKeys"]
+		manifest["metadataKeys"] = append(append([]string(nil), metadataKeys...), authStr, authHashField)
+		manifest["hashKeys"] = map[string]model.ResultDisclosureMode{authHashWhole: raw}
+		manifest["listKeys"] = map[string]model.ResultDisclosureMode{authList: raw}
+		manifest["setKeys"] = map[string]model.ResultDisclosureMode{authSet: raw}
+		manifest["zsetKeys"] = map[string]model.ResultDisclosureMode{authZSet: raw}
+		if err := publish(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			delete(keys, authStr)
+			delete(hashFields, authHashField)
+			delete(hashFields, authHashMasked)
+			manifest["metadataKeys"] = prevMeta
+			delete(manifest, "hashKeys")
+			delete(manifest, "listKeys")
+			delete(manifest, "setKeys")
+			delete(manifest, "zsetKeys")
+			_ = publish()
+		})
+
+		authRec := treeGet(treeBearer, url.Values{"prefix": {authPrefix}, "maxKeys": {"50"}})
+		if authRec.Code != http.StatusOK {
+			t.Fatalf("treeauth browse = %d body=%s", authRec.Code, authRec.Body.String())
+		}
+		if strings.Contains(authRec.Body.String(), "unapproved_secret_field") || strings.Contains(authRec.Body.String(), "fixture-unapproved-val") {
+			t.Fatalf("treeauth response leaked unapproved field or value: %s", authRec.Body.String())
+		}
+		var authRes service.RedisKeyTreeResult
+		if err := json.Unmarshal(authRec.Body.Bytes(), &authRes); err != nil {
+			t.Fatalf("decode treeauth: %v", err)
+		}
+		authByKey := make(map[string]service.RedisKeyTreeLeaf, len(authRes.Leaves))
+		for _, l := range authRes.Leaves {
+			authByKey[l.Key] = l
+		}
+		for _, tc := range []struct {
+			key      string
+			keyType  string
+			cmds     []string
+			defField string
+		}{
+			{key: authStr, keyType: "string", cmds: []string{"GET", "TTL", "TYPE"}},
+			{key: authHashField, keyType: "hash", cmds: []string{"HGET", "TTL", "TYPE"}, defField: "b_raw"},
+			{key: authHashMasked, keyType: "hash", cmds: []string{"HGET"}, defField: "a_masked"},
+			{key: authHashWhole, keyType: "hash", cmds: []string{"HGETALL"}},
+			{key: authList, keyType: "list", cmds: []string{"LRANGE"}},
+			{key: authSet, keyType: "set", cmds: []string{"SMEMBERS"}},
+			{key: authZSet, keyType: "zset", cmds: []string{"ZRANGE"}},
+			{key: authUnapproved, keyType: "string", cmds: nil, defField: ""},
+		} {
+			got, ok := authByKey[tc.key]
+			if !ok {
+				t.Fatalf("missing expected leaf %q in %+v", tc.key, authRes.Leaves)
+			}
+			if got.Type != tc.keyType {
+				t.Fatalf("%s type = %q, want %q", tc.key, got.Type, tc.keyType)
+			}
+			if tc.cmds == nil {
+				if got.AllowedCommands != nil {
+					t.Fatalf("%s AllowedCommands = %#v, want nil", tc.key, got.AllowedCommands)
+				}
+			} else if !slices.Equal(got.AllowedCommands, tc.cmds) {
+				t.Fatalf("%s AllowedCommands = %v, want %v", tc.key, got.AllowedCommands, tc.cmds)
+			}
+			if got.DefaultHashField != tc.defField {
+				t.Fatalf("%s DefaultHashField = %q, want %q", tc.key, got.DefaultHashField, tc.defField)
+			}
+		}
+		// Verify unapproved leaf omits optional authority keys in raw JSON wire payload.
+		var rawAuthPayload struct {
+			Leaves []map[string]any `json:"leaves"`
+		}
+		if err := json.Unmarshal(authRec.Body.Bytes(), &rawAuthPayload); err != nil {
+			t.Fatalf("decode raw treeauth leaves: %v", err)
+		}
+		for _, rawLeaf := range rawAuthPayload.Leaves {
+			if rawLeaf["key"] == authUnapproved {
+				if _, hasCmds := rawLeaf["allowedCommands"]; hasCmds {
+					t.Fatalf("unapproved leaf JSON must omit allowedCommands: %+v", rawLeaf)
+				}
+				if _, hasDef := rawLeaf["defaultHashField"]; hasDef {
+					t.Fatalf("unapproved leaf JSON must omit defaultHashField: %+v", rawLeaf)
+				}
+			}
 		}
 	})
 

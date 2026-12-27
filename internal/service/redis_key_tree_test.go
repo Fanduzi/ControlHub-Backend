@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"math/big"
@@ -16,6 +17,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/fan/controlhub/internal/model"
 )
 
 // multiConnFakeRedisServer accepts multiple sequential TLS RESP2 connections so
@@ -465,5 +468,124 @@ func TestRedisKeyTreeWire_ProtocolErrorFailsClosed(t *testing.T) {
 	})
 	if !errors.Is(err, ErrQueryBackendFailure) {
 		t.Fatalf("err = %v, want ErrQueryBackendFailure", err)
+	}
+}
+
+func TestAnnotateRedisTreeLeaves(t *testing.T) {
+	raw := model.ResultDisclosureRawCopyAllowed
+	masked := model.ResultDisclosureMaskedNoCopy
+
+	approval := redisApproval{
+		Keys: map[string]model.ResultDisclosureMode{
+			"demo:str":   raw,
+			"demo:multi": masked,
+		},
+		HashFields: map[string]map[string]model.ResultDisclosureMode{
+			"demo:hash:field_scoped": {
+				"a_masked": masked,
+				"z_raw":    raw,
+				"b_raw":    raw,
+			},
+			"demo:hash:masked_only": {
+				"z_secret": masked,
+				"a_email":  masked,
+				"m_phone":  masked,
+			},
+			"demo:multi": {
+				"status": raw,
+			},
+		},
+		HashKeys: map[string]model.ResultDisclosureMode{
+			"demo:hash:whole": raw,
+			"demo:multi":      raw,
+		},
+		ListKeys: map[string]model.ResultDisclosureMode{
+			"demo:list":  raw,
+			"demo:multi": raw,
+		},
+		SetKeys: map[string]model.ResultDisclosureMode{
+			"demo:set":   raw,
+			"demo:multi": raw,
+		},
+		ZSetKeys: map[string]model.ResultDisclosureMode{
+			"demo:zset":  raw,
+			"demo:multi": raw,
+		},
+		MetadataKeys: []string{
+			"demo:hash:field_scoped",
+			"demo:meta_only",
+			"demo:multi",
+			"demo:multi", // duplicate entry must not emit duplicate TTL/TYPE
+		},
+	}
+
+	leaves := []RedisKeyTreeLeaf{
+		{Key: "demo:str", Name: "str", Type: "string"},
+		{Key: "demo:hash:field_scoped", Name: "field_scoped", Type: "hash"},
+		{Key: "demo:hash:masked_only", Name: "masked_only", Type: "hash"},
+		{Key: "demo:hash:whole", Name: "whole", Type: "hash"},
+		{Key: "demo:list", Name: "list", Type: "list"},
+		{Key: "demo:set", Name: "set", Type: "set"},
+		{Key: "demo:zset", Name: "zset", Type: "zset"},
+		{Key: "demo:meta_only", Name: "meta_only", Type: "string"},
+		{Key: "demo:multi", Name: "multi", Type: "hash"},
+		{Key: "demo:unapproved", Name: "unapproved", Type: "string", AllowedCommands: []string{"GET"}, DefaultHashField: "stale"},
+	}
+
+	annotateRedisTreeLeaves(leaves, approval)
+
+	want := []struct {
+		key      string
+		cmds     []string
+		defField string
+	}{
+		{key: "demo:str", cmds: []string{"GET"}},
+		// Field-scoped hash MUST NOT emit HGETALL and MUST prefer lexicographically smallest raw_copy_allowed field over masked_no_copy.
+		{key: "demo:hash:field_scoped", cmds: []string{"HGET", "TTL", "TYPE"}, defField: "b_raw"},
+		// Masked-only field-scoped hash deterministically picks lexicographically first approved field.
+		{key: "demo:hash:masked_only", cmds: []string{"HGET"}, defField: "a_email"},
+		// Whole-key hash emits HGETALL without setting DefaultHashField.
+		{key: "demo:hash:whole", cmds: []string{"HGETALL"}},
+		{key: "demo:list", cmds: []string{"LRANGE"}},
+		{key: "demo:set", cmds: []string{"SMEMBERS"}},
+		{key: "demo:zset", cmds: []string{"ZRANGE"}},
+		{key: "demo:meta_only", cmds: []string{"TTL", "TYPE"}},
+		{key: "demo:multi", cmds: []string{"GET", "HGET", "HGETALL", "LRANGE", "SMEMBERS", "ZRANGE", "TTL", "TYPE"}, defField: "status"},
+		{key: "demo:unapproved", cmds: nil, defField: ""},
+	}
+
+	for i, tc := range want {
+		got := leaves[i]
+		if got.Key != tc.key {
+			t.Fatalf("leaves[%d].Key = %q, want %q", i, got.Key, tc.key)
+		}
+		if tc.cmds == nil {
+			if got.AllowedCommands != nil {
+				t.Fatalf("%s AllowedCommands = %#v, want nil", tc.key, got.AllowedCommands)
+			}
+		} else if !slices.Equal(got.AllowedCommands, tc.cmds) {
+			t.Fatalf("%s AllowedCommands = %v, want %v", tc.key, got.AllowedCommands, tc.cmds)
+		}
+		if got.DefaultHashField != tc.defField {
+			t.Fatalf("%s DefaultHashField = %q, want %q", tc.key, got.DefaultHashField, tc.defField)
+		}
+	}
+
+	// Verify omitempty JSON behavior for unapproved leaves vs annotated leaves.
+	unapprovedJSON, err := json.Marshal(leaves[len(leaves)-1])
+	if err != nil {
+		t.Fatalf("marshal unapproved leaf: %v", err)
+	}
+	if strings.Contains(string(unapprovedJSON), "allowedCommands") || strings.Contains(string(unapprovedJSON), "defaultHashField") {
+		t.Fatalf("unapproved leaf JSON must omit optional authority fields, got %s", unapprovedJSON)
+	}
+	fieldScopedJSON, err := json.Marshal(leaves[1])
+	if err != nil {
+		t.Fatalf("marshal field-scoped leaf: %v", err)
+	}
+	if !strings.Contains(string(fieldScopedJSON), `"allowedCommands":["HGET","TTL","TYPE"]`) ||
+		!strings.Contains(string(fieldScopedJSON), `"defaultHashField":"b_raw"`) ||
+		strings.Contains(string(fieldScopedJSON), "HGETALL") {
+		t.Fatalf("unexpected field-scoped leaf JSON: %s", fieldScopedJSON)
 	}
 }

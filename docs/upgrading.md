@@ -1,6 +1,6 @@
 # Upgrading & Operations Recovery Guide
 
-This document defines ControlHub's `v1.x` General Availability (GA) compatibility policy, zero-downtime rolling upgrade procedure (`v0.8.0 -> ... -> v1.23.0 -> v1.24.0 -> v1.25.0 -> v1.25.1`), and break-glass operator recovery runbooks.
+This document defines ControlHub's `v1.x` General Availability (GA) compatibility policy, zero-downtime rolling upgrade procedure (`v0.8.0 -> ... -> v1.23.0 -> v1.24.0 -> v1.25.0 -> v1.25.1 -> v1.25.2`), and break-glass operator recovery runbooks.
 
 ## 1. GA Compatibility Policy (`v1.x`)
 
@@ -27,11 +27,15 @@ Starting with `v1.0.0`, ControlHub adheres strictly to [Semantic Versioning 2.0.
 
 ---
 
-## 2. Zero-Downtime Rolling Upgrade Runbook (`v1.25.0 -> v1.25.1`)
+## 2. Zero-Downtime Rolling Upgrade Runbook (`v1.25.1 -> v1.25.2`)
 
-### What Changes in `v1.25.1` (Zero New Schema Migrations — Schema Remains `77`)
-- **Drop-In Rolling Upgrade from `v1.25.0`**: `v1.25.1` introduces **zero new SQL migrations** (`schemaVersion` stays at `77`), zero new error codes (`215` total), and zero breaking API, CLI, or Helm value changes. Replicas can roll forward or back cleanly between `v1.25.0` and `v1.25.1` without schema changes. (Upgrades from `v1.24.0` or earlier still apply `00077_data_export_xlsx_format.sql` as documented below.)
-- **Dogfood UX Polish & Local Playground Redis Persistence**: Fixes `deploy/demo/seed.sh` Redis demo key expiry by persisting core demo keys (`PERSIST`) while assigning a 30-day TTL (`EXPIRE ... 2592000`) to 2 dedicated TTL-showcase keys (`demo:order:102` and `demo:session:active`) so the Redis Prefix Tree stays populated across days, and pairs single-binary release packaging with ControlHub Frontend `v1.25.1` UX polish.
+### What Changes in `v1.25.2` (Zero New Schema Migrations — Schema Remains `77`)
+- **Drop-In Rolling Upgrade from `v1.25.0` / `v1.25.1`**: `v1.25.2` introduces **zero new SQL migrations** (`schemaVersion` stays at `77`), zero new error codes (`215` total), and zero breaking API, CLI, or Helm value changes. Replicas can roll forward or back cleanly across `v1.25.0`, `v1.25.1`, and `v1.25.2` without schema changes. (Upgrades from `v1.24.0` or earlier still apply `00077_data_export_xlsx_format.sql` as documented below.)
+- **Per-Leaf Redis Read-Only Command Authority & UX Polish Closure**: Extends `RedisKeyTreeLeaf` on `GET /query-targets/{id}/redis/keys?mode=tree` with strictly authority-scoped optional `allowedCommands` and `defaultHashField` fields derived solely from the caller's resolved Redis approval (never leaking unapproved keys, commands, or hash fields), and pairs single-binary release packaging with ControlHub Frontend `v1.25.2` UX polish.
+
+### Historical Notes: `v1.25.1` (Zero New Schema Migrations — Schema Remained `77`)
+- **Drop-In Rolling Upgrade from `v1.25.0`**: `v1.25.1` introduced **zero new SQL migrations** (`schemaVersion` stayed at `77`), zero new error codes (`215` total), and zero breaking API, CLI, or Helm value changes.
+- **Dogfood UX Polish & Local Playground Redis Persistence**: Fixed `deploy/demo/seed.sh` Redis demo key expiry by persisting core demo keys (`PERSIST`) while assigning a 30-day TTL (`EXPIRE ... 2592000`) to 2 dedicated TTL-showcase keys (`demo:order:102` and `demo:session:active`) so the Redis Prefix Tree stays populated across days, and paired single-binary release packaging with ControlHub Frontend `v1.25.1` UX polish.
 
 ### Historical Notes: `v1.25.0` (`00077` — Schema Advanced `76 -> 77`)
 - **Pre-Upgrade Backup Requirement (Non-Transactional MySQL DDL)**: Migration `00077_data_export_xlsx_format.sql` widens `data_export_requests.chk_data_exp_format` from `('csv', 'json')` to `('csv', 'json', 'xlsx')`, seeds zero rows, and includes guarded rollback procedure `guard_v125_down` (refusing downgrade while any `format = 'xlsx'` row exists). Take a consistent logical/snapshot backup (`mysqldump --single-transaction --routines --triggers`) before running `controlhub migrate up`.
@@ -235,16 +239,16 @@ ControlHub supports direct sequential schema upgrades across versions (`v0.8.0` 
 
 ```bash
 # Verify GHCR container image SLSA provenance, SPDX SBOM, and keyless Cosign signature
-gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.25.1 --repo Fanduzi/ControlHub-Backend
-gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.25.1 \
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.25.2 --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.25.2 \
   --repo Fanduzi/ControlHub-Backend \
   --predicate-type https://spdx.dev/Document/v2.3
-cosign verify ghcr.io/fanduzi/controlhub:v1.25.1 \
+cosign verify ghcr.io/fanduzi/controlhub:v1.25.2 \
   --certificate-identity-regexp='^https://github\.com/Fanduzi/ControlHub-Backend/\.github/workflows/release\.yml@' \
   --certificate-oidc-issuer='https://token.actions.githubusercontent.com'
 
 # Verify OCI Helm chart SLSA provenance
-gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.25.1 --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.25.2 --repo Fanduzi/ControlHub-Backend
 ```
 
 ### Step 2: Back Up the ControlHub Metadata MySQL Database
@@ -261,7 +265,7 @@ controlhub doctor
 controlhub doctor --json
 ```
 
-When upgrading from `v1.25.0` to `v1.25.1`, `schema` reports `OK` immediately (`applied=77 expected=77`). When upgrading from `v1.24.0` (or an earlier `v1.x` release) to `v1.25.1`, `doctor` reports `schema` as `FAIL` (`applied=76 expected=77` or `applied=<old> expected=77`) until `00077_data_export_xlsx_format.sql` is applied. Fix any non-schema configuration errors (e.g., `jwt_secret`, `credential_vault`, `console_bff`) before proceeding.
+When upgrading from `v1.25.0` or `v1.25.1` to `v1.25.2`, `schema` reports `OK` immediately (`applied=77 expected=77`). When upgrading from `v1.24.0` (or an earlier `v1.x` release) to `v1.25.2`, `doctor` reports `schema` as `FAIL` (`applied=76 expected=77` or `applied=<old> expected=77`) until `00077_data_export_xlsx_format.sql` is applied. Fix any non-schema configuration errors (e.g., `jwt_secret`, `credential_vault`, `console_bff`) before proceeding.
 
 > **Multi-replica HA note:** Set a unique `CONTROLHUB_REPLICA_ID` per pod/instance (the Helm chart injects the pod name automatically when configured, or falls back to an ephemeral replica ID with a `WARN` in `doctor`).
 
@@ -298,7 +302,7 @@ controlhub migrate up
 
 All prior tables and encrypted ciphertexts (`users`, `query_credential_secrets`, `audit_events`, `governance_webhooks`, `user_mfa_totp`, `user_mfa_recovery_codes`, `active_query_leases`) remain untouched.
 
-### Step 5: Roll Out `v1.25.1` Application Replicas
+### Step 5: Roll Out `v1.25.2` Application Replicas
 
 > **Mixed-version execution guard (when upgrading from `v1.24.0` or earlier):** Do **not** submit `xlsx` governed data export tickets until **all** API and HA worker replicas have finished rolling to `v1.25.0+`.
 
@@ -308,7 +312,7 @@ The default `migrationJob.enabled=true` runs `/controlhub migrate up` as a `pre-
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.25.1 \
+  --version 1.25.2 \
   --namespace controlhub --create-namespace \
   --set existingSecret=controlhub-secrets \
   --set env.CONTROLHUB_BFF_CONSOLE_ORIGIN=https://controlhub.example.com
@@ -316,7 +320,7 @@ helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
 
 #### Docker Compose / Single Binary (`systemd`)
 
-Update `CONTROLHUB_IMAGE=ghcr.io/fanduzi/controlhub:v1.25.1` (and `CONTROLHUB_DDL_RUNNER_IMAGE=ghcr.io/fanduzi/controlhub-ddl-runner:v1.25.1` when using `--profile ddl-runner`) in `deploy/compose/.env` (or replace `/usr/local/bin/controlhub` for `deploy/systemd/`), restart replicas one by one, and wait for readiness on each node.
+Update `CONTROLHUB_IMAGE=ghcr.io/fanduzi/controlhub:v1.25.2` (and `CONTROLHUB_DDL_RUNNER_IMAGE=ghcr.io/fanduzi/controlhub-ddl-runner:v1.25.2` when using `--profile ddl-runner`) in `deploy/compose/.env` (or replace `/usr/local/bin/controlhub` for `deploy/systemd/`), restart replicas one by one, and wait for readiness on each node.
 
 ### Step 6: Verify Post-Upgrade Health
 
@@ -325,9 +329,9 @@ Update `CONTROLHUB_IMAGE=ghcr.io/fanduzi/controlhub:v1.25.1` (and `CONTROLHUB_DD
 3. Run `controlhub vault rewrap` (or invoke `POST /admin/security/vault/rewrap` as a fresh global administrator) to re-encrypt any secrets sealed under legacy vault keys across all 10 secret tables.
 4. Apply the updated observability rules (`deploy/observability/prometheus-alerts.yaml` / `deploy/observability/prometheus-rules.yml`, 11 groups / 35 rules) and import `deploy/observability/grafana-dashboard.json` (`version: 7`, 39 panels).
 
-### Application Rollback Procedure (`v1.25.1 -> v1.25.0` / `v1.24.0`)
+### Application Rollback Procedure (`v1.25.2 -> v1.25.1` / `v1.25.0` / `v1.24.0`)
 
-1. **Rolling back `v1.25.1 -> v1.25.0`**: Roll the `Deployment`, Compose image, or Linux binary back to `v1.25.0` (`helm rollback controlhub <revision>` or pin `ghcr.io/fanduzi/controlhub:v1.25.0` / chart `1.25.0`). **Do NOT run `controlhub migrate down-one` when rolling back `v1.25.1 -> v1.25.0`**: both releases share identical schema version `77` (`00077_data_export_xlsx_format.sql`).
+1. **Rolling back `v1.25.2 -> v1.25.1` (or `v1.25.0`)**: Roll the `Deployment`, Compose image, or Linux binary back to `v1.25.1` (`helm rollback controlhub <revision>` or pin `ghcr.io/fanduzi/controlhub:v1.25.1` / chart `1.25.1`). **Do NOT run `controlhub migrate down-one` when rolling back across `v1.25.x`**: all `v1.25.x` releases share identical schema version `77` (`00077_data_export_xlsx_format.sql`).
 2. **Rolling further back to `v1.24.0` on schema `77`**: Before rolling application replicas back to `v1.24.0`, freeze new `xlsx` export submissions and resolve, cancel, or drain **all** `pending`, `approved`, and `running` `xlsx` data export tickets so no `v1.24.0` replica can later approve or claim a `format = 'xlsx'` ticket.
 3. **Retain a `v1.25.x` `controlhub` binary (or container image)** if you plan to revert schema `77 -> 76` after rolling back to `v1.24.0` (`helm rollback controlhub <revision>` or pin `ghcr.io/fanduzi/controlhub:v1.24.0` / chart `1.24.0`). Run `controlhub migrate down-one` using the **retained `v1.25.x` binary** (the `v1.24.0` binary only embeds migrations through `00076` and cannot resolve `00077`). Note that `guard_v125_down` refuses rollback with `SQLSTATE '45000'` while any row in `data_export_requests` has `format = 'xlsx'`; reconcile or restore from your pre-upgrade backup instead.
 
