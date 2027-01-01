@@ -446,7 +446,7 @@ func TestRunGhostJobPostponeFlagInvariants(t *testing.T) {
 		}()
 
 		// Wait until gh-ost reports awaiting_cutover.
-		waitDeadline := time.Now().Add(12 * time.Second)
+		waitDeadline := time.Now().Add(15 * time.Second)
 		for time.Now().Before(waitDeadline) {
 			if lease.BuildLeaseRequest("tok", 1).Status == model.SQLExecStatusAwaitingCutover {
 				break
@@ -454,6 +454,8 @@ func TestRunGhostJobPostponeFlagInvariants(t *testing.T) {
 			time.Sleep(25 * time.Millisecond)
 		}
 		if got := lease.BuildLeaseRequest("tok", 1).Status; got != model.SQLExecStatusAwaitingCutover {
+			cancel()
+			<-doneCh
 			t.Fatalf("status = %q, want awaiting_cutover", got)
 		}
 
@@ -507,12 +509,17 @@ func TestRunGhostJobPostponeFlagInvariants(t *testing.T) {
 			})
 		}()
 
-		waitDeadline := time.Now().Add(12 * time.Second)
+		waitDeadline := time.Now().Add(15 * time.Second)
 		for time.Now().Before(waitDeadline) {
 			if lease.BuildLeaseRequest("tok", 1).Status == model.SQLExecStatusAwaitingCutover {
 				break
 			}
 			time.Sleep(25 * time.Millisecond)
+		}
+		if got := lease.BuildLeaseRequest("tok", 1).Status; got != model.SQLExecStatusAwaitingCutover {
+			cancel()
+			<-doneCh
+			t.Fatalf("status = %q, want awaiting_cutover", got)
 		}
 
 		// Simulate lease loss + split-brain context cancellation.
@@ -556,12 +563,17 @@ func TestRunGhostJobPostponeFlagInvariants(t *testing.T) {
 			})
 		}()
 
-		waitDeadline := time.Now().Add(12 * time.Second)
+		waitDeadline := time.Now().Add(15 * time.Second)
 		for time.Now().Before(waitDeadline) {
 			if lease.BuildLeaseRequest("tok", 1).Status == model.SQLExecStatusAwaitingCutover {
 				break
 			}
 			time.Sleep(25 * time.Millisecond)
+		}
+		if got := lease.BuildLeaseRequest("tok", 1).Status; got != model.SQLExecStatusAwaitingCutover {
+			cancel()
+			<-doneCh
+			t.Fatalf("status = %q, want awaiting_cutover", got)
 		}
 
 		lease.ApplyLeaseResponse(model.DDLRunnerLeaseResponse{
@@ -645,13 +657,10 @@ func (c *hangingRenewClient) Complete(_ context.Context, execID uint64, req mode
 }
 
 func TestRunnerLeaseWatchdogCancelsEvenWhenRenewHangs(t *testing.T) {
-	t.Parallel()
 	workDir := t.TempDir()
-	exp := time.Now().UTC().Add(500 * time.Millisecond)
 	job := baseGhostClaimedJob("exec_hang")
 	job.LeaseToken = "tok-hang"
 	job.AttemptEpoch = 1
-	job.LeaseExpiresAt = &exp
 
 	client := &hangingRenewClient{job: job, blockCh: make(chan struct{})}
 	defer close(client.blockCh)
@@ -664,6 +673,11 @@ func TestRunnerLeaseWatchdogCancelsEvenWhenRenewHangs(t *testing.T) {
 		SocketPollInterval: 30 * time.Millisecond,
 		GhostPrecheck:      func(context.Context, model.DDLRunnerClaimedJob) error { return nil },
 	})
+
+	// Set lease expiry after NewRunner's binary version probes complete so
+	// subprocess probe latency never consumes the watchdog window before RunOnce.
+	exp := time.Now().UTC().Add(500 * time.Millisecond)
+	client.job.LeaseExpiresAt = &exp
 
 	start := time.Now()
 	claimed, err := r.RunOnce(context.Background())

@@ -20,6 +20,7 @@ const (
 	defaultHeartbeatInterval  = 25 * time.Second
 	defaultLeaseRenewInterval = 20 * time.Second
 	defaultLeaseSafetyMargin  = 15 * time.Second
+	defaultBinaryProbeTimeout = 10 * time.Second
 )
 
 // RunnerConfig configures the pull-mode controlhub-ddl-runner daemon.
@@ -578,7 +579,7 @@ func buildSanitizedProbeEnv() []string {
 }
 
 func probeBinaryVersion(binary, flag string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), defaultBinaryProbeTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binary, flag)
 	cmd.Env = buildSanitizedProbeEnv()
