@@ -8,18 +8,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/getkin/kin-openapi/openapi3"
-
 	"github.com/fan/controlhub/internal/model"
-	"github.com/fan/controlhub/internal/openapi"
 )
 
 func TestOpenAPIV1240ClusterLockArchiveAndGhostCleanupContract(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("load openapi.yaml: %v", err)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 	if doc.Info == nil || doc.Info.Version != "1.25.2" {
 		t.Fatalf("info.version = %v, want 1.25.2", doc.Info)
 	}

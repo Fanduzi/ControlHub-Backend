@@ -7,7 +7,6 @@ import (
 
 	"github.com/getkin/kin-openapi/openapi3"
 
-	"github.com/fan/controlhub/internal/openapi"
 	"github.com/fan/controlhub/internal/testsupport/operatoraccess"
 )
 
@@ -18,11 +17,7 @@ import (
 // fresh-any-role operations must not document a role-only 403 (a fresh-any-role
 // 403 is allowed only for non-role policy blocks like guard/disclosure denial).
 func TestOpenAPIUsesTheOperatorAccessBoundary(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("failed to parse openapi.yaml: %v", err)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 
 	if len(doc.Security) != 1 {
 		t.Fatalf("expected bearerAuth to protect operations by default, got %#v", doc.Security)

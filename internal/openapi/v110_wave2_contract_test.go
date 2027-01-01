@@ -3,21 +3,10 @@ package openapi_test
 import (
 	"slices"
 	"testing"
-
-	"github.com/getkin/kin-openapi/openapi3"
-
-	"github.com/fan/controlhub/internal/openapi"
 )
 
 func TestOpenAPIContractV110Wave2GitOpsAndRollouts(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("parse openapi.yaml: %v", err)
-	}
-	if err := doc.Validate(loader.Context); err != nil {
-		t.Fatalf("openapi validation failed: %v", err)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 
 	// Preserve info.version 1.9.0 during Wave 2 (bumped to 1.10.0 in Wave 4).
 	if doc.Info.Version != "1.25.2" {

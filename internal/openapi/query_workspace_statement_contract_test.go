@@ -3,17 +3,10 @@ package openapi_test
 
 import (
 	"testing"
-
-	"github.com/getkin/kin-openapi/openapi3"
-
-	"github.com/fan/controlhub/internal/openapi"
 )
 
 func TestOpenAPIQueryWorkspaceAndStatementContract(t *testing.T) {
-	doc, err := openapi3.NewLoader().LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("load OpenAPI: %v", err)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 	workspacePath := doc.Paths.Value("/query-workspace")
 	if workspacePath == nil || workspacePath.Get == nil || workspacePath.Put == nil {
 		t.Fatal("/query-workspace must expose GET and PUT")

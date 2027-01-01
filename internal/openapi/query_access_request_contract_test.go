@@ -4,18 +4,10 @@ package openapi_test
 import (
 	"slices"
 	"testing"
-
-	"github.com/getkin/kin-openapi/openapi3"
-
-	"github.com/fan/controlhub/internal/openapi"
 )
 
 func TestOpenAPIQueryAccessRequestContract(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("load OpenAPI: %v", err)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 
 	// v1.10.0 Wave 3: POST/GET /query-access-requests admit bearerAuth and personal machineCredential (query_access:request);
 	// cancel/approve/reject/revoke remain strictly operator-session-only (never machineCredential).

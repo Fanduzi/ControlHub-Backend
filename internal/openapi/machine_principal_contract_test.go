@@ -6,16 +6,10 @@ import (
 	"testing"
 
 	"github.com/getkin/kin-openapi/openapi3"
-
-	"github.com/fan/controlhub/internal/openapi"
 )
 
 func TestOpenAPIMachineCredentialContract(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("load OpenAPI: %v", err)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 
 	scheme := doc.Components.SecuritySchemes["machineCredential"]
 	if scheme == nil || scheme.Value == nil || scheme.Value.Type != "http" || scheme.Value.Scheme != "bearer" {
@@ -303,11 +297,7 @@ func TestOpenAPIMachineCredentialContract(t *testing.T) {
 }
 
 func TestOpenAPIMachinePrincipalListLifecycleContract(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("load OpenAPI: %v", err)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 	list := doc.Components.Schemas["MachinePrincipalListItem"]
 	if list == nil || list.Value == nil || list.Value.Properties["credentials"] == nil {
 		t.Fatal("MachinePrincipalListItem must document credential lifecycle metadata")

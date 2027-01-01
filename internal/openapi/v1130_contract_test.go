@@ -1,4 +1,4 @@
-package openapi
+package openapi_test
 
 import (
 	"slices"
@@ -10,11 +10,7 @@ import (
 )
 
 func TestV1130OpenAPIContract(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(YAML)
-	if err != nil {
-		t.Fatalf("parse openapi.yaml: %v", err)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 	if doc.Info == nil || doc.Info.Version != "1.25.2" {
 		t.Fatalf("info.version = %v, want 1.25.2", doc.Info)
 	}
