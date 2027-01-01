@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -44,6 +45,18 @@ func (r *ChangeRequestRepository) ApproveChangeRequestWithAudit(
 		return model.ChangeRequest{}, service.ErrChangeSpecChanged
 	}
 
+	effectiveTier := cur.EnvironmentTier
+	if cur.ResourceID != nil && *cur.ResourceID > 0 {
+		liveRes, err := lockLiveResourceScopeAndTierForShareTx(ctx, tx, *cur.ResourceID)
+		if err != nil {
+			return model.ChangeRequest{}, err
+		}
+		if liveRes.Exists && !liveRes.InScope {
+			return model.ChangeRequest{}, service.ErrChangeRequestNotFound
+		}
+		effectiveTier = conservativeEffectiveTier(cur.EnvironmentTier, liveRes.EnvironmentTier)
+	}
+
 	// Lock any materialized multi-stage workflow steps for the latest round.
 	workflowSteps, err := loadLatestApprovalStepsForUpdateTx(ctx, tx, model.ApprovalTicketKindChangeRequest, cur.ID)
 	if err != nil {
@@ -57,8 +70,8 @@ func (r *ChangeRequestRepository) ApproveChangeRequestWithAudit(
 		if curStep.RequireDistinctApprover && actorAlreadyApprovedPriorStage(workflowSteps, actor.ID, curStep.StageOrder) {
 			return model.ChangeRequest{}, service.ErrSelfApprovalForbidden
 		}
-		if isProdOrGlobalTier(cur.EnvironmentTier) {
-			if err := service.RequireMFAForProductionTier(ctx, cur.EnvironmentTier); err != nil {
+		if isProdOrGlobalTier(effectiveTier) {
+			if err := service.RequireMFAForProductionTier(ctx, effectiveTier); err != nil {
 				return model.ChangeRequest{}, err
 			}
 		}
@@ -70,7 +83,7 @@ func (r *ChangeRequestRepository) ApproveChangeRequestWithAudit(
 			return model.ChangeRequest{}, service.ErrQueryCredentialForbidden
 		}
 	} else {
-		if err := authorizeChangeReviewer(ctx, actor, cur); err != nil {
+		if err := authorizeChangeReviewerWithTier(ctx, actor, cur, effectiveTier); err != nil {
 			return model.ChangeRequest{}, err
 		}
 	}
@@ -171,11 +184,11 @@ func (r *ChangeRequestRepository) ApproveChangeRequestWithAudit(
 			return model.ChangeRequest{}, err
 		}
 		envTier := ""
-		if cur.EnvironmentTier != nil {
-			envTier = *cur.EnvironmentTier
+		if effectiveTier != nil {
+			envTier = *effectiveTier
 		}
 		imEligible := cur.ScopeEnvironmentID != nil &&
-			model.IsNonProductionEnvironmentTier(cur.EnvironmentTier) &&
+			model.IsNonProductionEnvironmentTier(effectiveTier) &&
 			(cur.RiskLevel == model.ChangeRiskLow || cur.RiskLevel == model.ChangeRiskMedium) &&
 			cur.ExecutionKind != model.ChangeExecutionKindManagedSQL &&
 			cur.ActorMachinePrincipalID == nil &&
@@ -356,6 +369,18 @@ func (r *ChangeRequestRepository) RejectChangeRequestWithAudit(
 		return model.ChangeRequest{}, service.ErrSelfApprovalForbidden
 	}
 
+	effectiveTier := cur.EnvironmentTier
+	if cur.ResourceID != nil && *cur.ResourceID > 0 {
+		liveRes, err := lockLiveResourceScopeAndTierForShareTx(ctx, tx, *cur.ResourceID)
+		if err != nil {
+			return model.ChangeRequest{}, err
+		}
+		if liveRes.Exists && !liveRes.InScope {
+			return model.ChangeRequest{}, service.ErrChangeRequestNotFound
+		}
+		effectiveTier = conservativeEffectiveTier(cur.EnvironmentTier, liveRes.EnvironmentTier)
+	}
+
 	// Separation of duties: the author of the latest SQL precheck or managed SQL
 	// execution plan cannot decide (approve OR reject) their own SQL payload at
 	// any stage.
@@ -383,8 +408,8 @@ func (r *ChangeRequestRepository) RejectChangeRequestWithAudit(
 		return model.ChangeRequest{}, err
 	}
 	if curStep != nil {
-		if isProdOrGlobalTier(cur.EnvironmentTier) {
-			if err := service.RequireMFAForProductionTier(ctx, cur.EnvironmentTier); err != nil {
+		if isProdOrGlobalTier(effectiveTier) {
+			if err := service.RequireMFAForProductionTier(ctx, effectiveTier); err != nil {
 				return model.ChangeRequest{}, err
 			}
 		}
@@ -396,7 +421,7 @@ func (r *ChangeRequestRepository) RejectChangeRequestWithAudit(
 			return model.ChangeRequest{}, service.ErrQueryCredentialForbidden
 		}
 	} else {
-		if err := authorizeChangeReviewer(ctx, actor, cur); err != nil {
+		if err := authorizeChangeReviewerWithTier(ctx, actor, cur, effectiveTier); err != nil {
 			return model.ChangeRequest{}, err
 		}
 	}
@@ -489,7 +514,20 @@ func (r *ChangeRequestRepository) StartChangeRequestWithAudit(
 	if cur.ApprovalExpiresAt != nil && !cur.ApprovalExpiresAt.UTC().After(dbNow) {
 		return model.ChangeRequest{}, service.ErrChangeApprovalExpired
 	}
-	if err := service.RequireMFAForProductionTier(ctx, cur.EnvironmentTier); err != nil {
+
+	effectiveTier := cur.EnvironmentTier
+	var liveRes liveResourceScopeTier
+	if cur.ResourceID != nil && *cur.ResourceID > 0 {
+		liveRes, err = lockLiveResourceScopeAndTierForShareTx(ctx, tx, *cur.ResourceID)
+		if err != nil {
+			return model.ChangeRequest{}, err
+		}
+		if liveRes.Exists && !liveRes.InScope {
+			return model.ChangeRequest{}, service.ErrChangeRequestNotFound
+		}
+		effectiveTier = conservativeEffectiveTier(cur.EnvironmentTier, liveRes.EnvironmentTier)
+	}
+	if err := service.RequireMFAForProductionTier(ctx, effectiveTier); err != nil {
 		return model.ChangeRequest{}, err
 	}
 
@@ -498,6 +536,9 @@ func (r *ChangeRequestRepository) StartChangeRequestWithAudit(
 		return model.ChangeRequest{}, err
 	}
 	blocking := findBlockingChangeFreezes(freezes, cur.Scope())
+	if cur.ResourceID != nil && *cur.ResourceID > 0 && liveRes.Exists {
+		blocking = mergeBlockingFreezes(blocking, findBlockingChangeFreezes(freezes, liveRes.Scope))
+	}
 
 	var (
 		usedOverride   bool
@@ -835,14 +876,132 @@ func (r *ChangeRequestRepository) WithdrawChangeRequestWithAudit(
 	return updated, nil
 }
 
+type liveResourceScopeTier struct {
+	Exists          bool
+	Archived        bool
+	InScope         bool
+	EnvironmentID   *uint64
+	OwnerID         *uint64
+	OwningTeamID    *uint64
+	EnvironmentTier *string
+	Scope           model.ScopeTuple
+}
+
+// lockLiveResourceScopeAndTierForShareTx locks the bound resource row under
+// FOR SHARE OF r and then its live environment row under FOR SHARE inside an
+// active READ COMMITTED transaction. Acquiring ticket (FOR UPDATE) -> resources
+// (FOR SHARE) -> environments (FOR SHARE) strictly preserves the acyclic lock
+// order with UpdateResourceWithAudit (which locks resources FOR UPDATE only).
+func lockLiveResourceScopeAndTierForShareTx(ctx context.Context, tx *sql.Tx, resourceID uint64) (liveResourceScopeTier, error) {
+	if resourceID == 0 {
+		return liveResourceScopeTier{}, nil
+	}
+	var (
+		envID      sql.Null[uint64]
+		ownerID    sql.Null[uint64]
+		archivedAt sql.NullTime
+	)
+	if err := tx.QueryRowContext(ctx, `
+		SELECT r.environment_id, r.owner_id, r.archived_at
+		FROM resources r
+		WHERE r.id = ?
+		FOR SHARE OF r
+	`, resourceID).Scan(&envID, &ownerID, &archivedAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return liveResourceScopeTier{Exists: false}, nil
+		}
+		return liveResourceScopeTier{}, fmt.Errorf("lock live resource %d for share: %w", resourceID, err)
+	}
+
+	out := liveResourceScopeTier{
+		Exists:        true,
+		Archived:      archivedAt.Valid,
+		InScope:       true,
+		EnvironmentID: nullUint64ToPtr(envID),
+		OwnerID:       nullUint64ToPtr(ownerID),
+	}
+
+	if envID.Valid {
+		var tierNull sql.NullString
+		if err := tx.QueryRowContext(ctx, `
+			SELECT tier
+			FROM environments
+			WHERE id = ?
+			FOR SHARE
+		`, envID.V).Scan(&tierNull); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return liveResourceScopeTier{}, fmt.Errorf("lock live resource environment %d for share: %w", envID.V, err)
+		}
+		if tierNull.Valid {
+			if t := strings.ToLower(strings.TrimSpace(tierNull.String)); t != "" {
+				out.EnvironmentTier = &t
+			}
+		}
+	}
+
+	if !out.Archived {
+		owningTeamID, err := lookupResourceOwningTeamIDTx(ctx, tx, resourceID)
+		if err != nil {
+			return liveResourceScopeTier{}, err
+		}
+		out.OwningTeamID = owningTeamID
+	}
+
+	resID := resourceID
+	out.Scope = model.ScopeTuple{
+		EnvironmentID: out.EnvironmentID,
+		OwnerID:       out.OwnerID,
+		TeamID:        out.OwningTeamID,
+		ResourceID:    &resID,
+	}
+
+	if scope, ok := model.AccessScopeFromContext(ctx); ok && scope.IsRestricted() {
+		out.InScope = scope.AllowsExplicitScopeDimensions(out.EnvironmentID, out.OwnerID)
+	}
+
+	return out, nil
+}
+
+// conservativeEffectiveTier combines a ticket's denormalized scope tier with
+// its bound resource's live environment tier, failing closed whenever either
+// side is production, unknown, empty, or nil.
+func conservativeEffectiveTier(changeTier, liveResourceTier *string) *string {
+	normalize := func(t *string) (string, bool) {
+		if t == nil {
+			return "", false
+		}
+		v := strings.ToLower(strings.TrimSpace(*t))
+		if v == "" {
+			return "", false
+		}
+		return v, true
+	}
+	cVal, cOK := normalize(changeTier)
+	lVal, lOK := normalize(liveResourceTier)
+	if cVal == model.EnvironmentTierProduction || lVal == model.EnvironmentTierProduction {
+		prod := model.EnvironmentTierProduction
+		return &prod
+	}
+	if !cOK || !lOK {
+		return nil
+	}
+	if !model.IsNonProductionEnvironmentTier(&cVal) || !model.IsNonProductionEnvironmentTier(&lVal) {
+		return nil
+	}
+	return &cVal
+}
+
 func authorizeChangeReviewer(ctx context.Context, actor service.AuthenticatedUser, cur model.ChangeRequest) error {
-	isProdOrGlobal := cur.EnvironmentTier == nil || *cur.EnvironmentTier == "" || *cur.EnvironmentTier == model.EnvironmentTierProduction
+	return authorizeChangeReviewerWithTier(ctx, actor, cur, cur.EnvironmentTier)
+}
+
+func authorizeChangeReviewerWithTier(ctx context.Context, actor service.AuthenticatedUser, cur model.ChangeRequest, effectiveTier *string) error {
+	isProdOrGlobal := isProdOrGlobalTier(effectiveTier)
 	isHighRisk := cur.RiskLevel == model.ChangeRiskHigh || cur.RiskLevel == model.ChangeRiskCritical
 	if (isProdOrGlobal || isHighRisk) && actor.Role != "admin" {
 		return service.ErrQueryCredentialForbidden
 	}
 	if isProdOrGlobal {
-		if err := service.RequireMFAForProductionTier(ctx, cur.EnvironmentTier); err != nil {
+		if err := service.RequireMFAForProductionTier(ctx, effectiveTier); err != nil {
 			return err
 		}
 	}

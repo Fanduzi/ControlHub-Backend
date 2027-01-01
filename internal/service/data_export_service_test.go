@@ -70,11 +70,13 @@ func (f *fakeDataExportRunner) Execute(_ context.Context, _ model.DataExportTick
 }
 
 type memDataExportRepo struct {
-	nextID    uint64
-	tickets   map[uint64]model.DataExportTicket
-	artifacts map[uint64][]byte
-	artSHA    map[uint64]string
-	lease     map[uint64]string
+	nextID            uint64
+	tickets           map[uint64]model.DataExportTicket
+	artifacts         map[uint64][]byte
+	artSHA            map[uint64]string
+	lease             map[uint64]string
+	lastApproveStepUp bool
+	promoteOnGetByID  map[uint64]string
 }
 
 func newMemDataExportRepo() *memDataExportRepo {
@@ -121,13 +123,28 @@ func (m *memDataExportRepo) GetByID(_ context.Context, id uint64) (model.DataExp
 	if !ok {
 		return model.DataExportTicket{}, ErrDataExportNotFound
 	}
+	if nextTier, promote := m.promoteOnGetByID[id]; promote {
+		updated := t
+		updated.TargetTier = nextTier
+		updated.TargetEnvironment = nextTier
+		m.tickets[id] = updated
+		delete(m.promoteOnGetByID, id)
+	}
 	return t, nil
 }
 
-func (m *memDataExportRepo) ApproveWithAudit(_ context.Context, actor AuthenticatedUser, id uint64, expectedSpec, note string, now time.Time) (model.DataExportTicket, error) {
+func (m *memDataExportRepo) ApproveWithAudit(ctx context.Context, actor AuthenticatedUser, id uint64, expectedSpec, note string, stepUpVerified bool, now time.Time) (model.DataExportTicket, error) {
+	m.lastApproveStepUp = stepUpVerified
 	t, ok := m.tickets[id]
 	if !ok {
 		return model.DataExportTicket{}, ErrDataExportNotFound
+	}
+	tier := t.TargetTier
+	if err := RequireMFAForProductionTier(ctx, &tier); err != nil {
+		return model.DataExportTicket{}, err
+	}
+	if isProductionOrUnknownTier(nil, t.TargetTier) && !stepUpVerified {
+		return model.DataExportTicket{}, ErrDataExportStepUpRequired
 	}
 	if t.SpecSHA256 != expectedSpec || t.Status != model.DataExportStatusPendingApproval {
 		return model.DataExportTicket{}, ErrDataExportConflict
@@ -890,6 +907,104 @@ func TestDataExportWorker_SweepNotStarvedAndRenewCancelsAndTooLargePersists(t *t
 		}
 		if _, hasArt := repo.artifacts[1]; hasArt {
 			t.Fatal("oversize failed ticket must not persist any artifact")
+		}
+	})
+}
+
+func TestDataExportService_StepUpVerifiedPropagationAndConcurrentPromotionTOCTOU(t *testing.T) {
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	clk := &stubDataExportClock{now: now}
+	kr, err := credvault.NewKeyring("k1", bytes.Repeat([]byte{0x5b}, credvault.KeySizeBytes), nil)
+	if err != nil {
+		t.Fatalf("NewKeyring: %v", err)
+	}
+	admin := AuthenticatedUser{ID: 20, Role: "admin", Email: "admin@example.com"}
+	ctx := WithActorMFAState(context.Background(), true, true)
+	spec := strings.Repeat("a", 64)
+
+	t.Run("staging approval passes stepUpVerified=false and succeeds when still staging", func(t *testing.T) {
+		repo := newMemDataExportRepo()
+		repo.tickets[1] = model.DataExportTicket{
+			ID: 1, TargetResourceID: 22, TargetEnvironment: "staging", TargetTier: model.EnvironmentTierStaging,
+			Engine: model.DataExportEngineMySQL, DatabaseName: "orders",
+			SpecSHA256: spec, Status: model.DataExportStatusPendingApproval,
+			RequesterUserID: 10, Version: 1, CreatedAt: now, UpdatedAt: now,
+		}
+		stepUp := &fakeDataExportStepUp{wantCode: "654321", enrolled: true}
+		svc := NewDataExportService(repo, &fakeDataExportRunner{}, kr, stepUp, clk)
+
+		approved, err := svc.Approve(ctx, admin, 1, model.DataExportApproveRequest{
+			ExpectedSpecSHA256: spec,
+			Note:               "staging ok",
+		})
+		if err != nil {
+			t.Fatalf("Approve staging: %v", err)
+		}
+		if approved.Status != model.DataExportStatusApproved {
+			t.Fatalf("status = %q, want approved", approved.Status)
+		}
+		if repo.lastApproveStepUp {
+			t.Fatal("staging approval without TOTP must pass stepUpVerified=false")
+		}
+		if stepUp.calls != 0 {
+			t.Fatalf("staging approval should not invoke stepUp verifier, got %d calls", stepUp.calls)
+		}
+	})
+
+	t.Run("production approval verifies TOTP and passes stepUpVerified=true", func(t *testing.T) {
+		repo := newMemDataExportRepo()
+		repo.tickets[2] = model.DataExportTicket{
+			ID: 2, TargetResourceID: 22, TargetEnvironment: "production", TargetTier: model.EnvironmentTierProduction,
+			Engine: model.DataExportEngineMySQL, DatabaseName: "orders",
+			SpecSHA256: spec, Status: model.DataExportStatusPendingApproval,
+			RequesterUserID: 10, Version: 1, CreatedAt: now, UpdatedAt: now,
+		}
+		stepUp := &fakeDataExportStepUp{wantCode: "654321", enrolled: true}
+		svc := NewDataExportService(repo, &fakeDataExportRunner{}, kr, stepUp, clk)
+
+		approved, err := svc.Approve(ctx, admin, 2, model.DataExportApproveRequest{
+			ExpectedSpecSHA256: spec,
+			TOTPCode:           "654321",
+		})
+		if err != nil {
+			t.Fatalf("Approve prod: %v", err)
+		}
+		if approved.Status != model.DataExportStatusApproved {
+			t.Fatalf("status = %q, want approved", approved.Status)
+		}
+		if !repo.lastApproveStepUp {
+			t.Fatal("production approval with valid TOTP must pass stepUpVerified=true")
+		}
+		if stepUp.calls != 1 {
+			t.Fatalf("stepUp.calls = %d, want 1", stepUp.calls)
+		}
+	})
+
+	t.Run("concurrent staging-to-production promotion after GetByID preflight fails closed", func(t *testing.T) {
+		repo := newMemDataExportRepo()
+		repo.tickets[3] = model.DataExportTicket{
+			ID: 3, TargetResourceID: 22, TargetEnvironment: "staging", TargetTier: model.EnvironmentTierStaging,
+			Engine: model.DataExportEngineMySQL, DatabaseName: "orders",
+			SpecSHA256: spec, Status: model.DataExportStatusPendingApproval,
+			RequesterUserID: 10, Version: 1, CreatedAt: now, UpdatedAt: now,
+		}
+		repo.promoteOnGetByID = map[uint64]string{3: model.EnvironmentTierProduction}
+		stepUp := &fakeDataExportStepUp{wantCode: "654321", enrolled: true}
+		svc := NewDataExportService(repo, &fakeDataExportRunner{}, kr, stepUp, clk)
+
+		// Preflight GetByID sees staging (so no TOTP is verified), then target flips to
+		// production before ApproveWithAudit executes inside the transaction.
+		_, err := svc.Approve(ctx, admin, 3, model.DataExportApproveRequest{
+			ExpectedSpecSHA256: spec,
+		})
+		if !errors.Is(err, ErrDataExportStepUpRequired) {
+			t.Fatalf("concurrent promotion Approve err = %v, want ErrDataExportStepUpRequired", err)
+		}
+		if repo.lastApproveStepUp {
+			t.Fatal("expected stepUpVerified=false on staging preflight path")
+		}
+		if repo.tickets[3].Status != model.DataExportStatusPendingApproval {
+			t.Fatalf("ticket status mutated to %q despite TOCTOU rejection", repo.tickets[3].Status)
 		}
 	})
 }

@@ -49,11 +49,66 @@ const dataExportBaseJoins = `
 `
 
 func (r *DataExportRepository) CreateWithAudit(ctx context.Context, rec service.DataExportCreateRecord, now time.Time) (model.DataExportTicket, error) {
-	tx, err := r.db.BeginTx(ctx, nil)
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return model.DataExportTicket{}, fmt.Errorf("begin create data export tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	resQuery := `
+		SELECT COALESCE(r.display_name, ''),
+		       r.environment_id,
+		       r.archived_at
+		  FROM resources r
+		 WHERE r.id = ?
+	`
+	resArgs := []any{rec.TargetResourceID}
+	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
+		resQuery += " AND (" + pred + ")"
+		resArgs = append(resArgs, predArgs...)
+	}
+	resQuery += ` FOR SHARE OF r`
+
+	var (
+		targetDisplayName string
+		envID             sql.Null[uint64]
+		archivedAt        sql.NullTime
+	)
+	if err := tx.QueryRowContext(ctx, resQuery, resArgs...).Scan(&targetDisplayName, &envID, &archivedAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return model.DataExportTicket{}, service.ErrQueryTargetNotFound
+		}
+		return model.DataExportTicket{}, fmt.Errorf("lock target resource for data export create: %w", err)
+	}
+	if archivedAt.Valid {
+		return model.DataExportTicket{}, service.ErrQueryTargetNotFound
+	}
+
+	var envTierNull sql.NullString
+	if envID.Valid {
+		if err := tx.QueryRowContext(ctx, `
+			SELECT tier
+			  FROM environments
+			 WHERE id = ?
+			 FOR SHARE
+		`, envID.V).Scan(&envTierNull); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return model.DataExportTicket{}, fmt.Errorf("lock target environment for data export create: %w", err)
+		}
+	}
+	var envTierPtr *string
+	envTierStr := ""
+	if envTierNull.Valid {
+		if t := strings.ToLower(strings.TrimSpace(envTierNull.String)); t != "" {
+			envTierStr = t
+			envTierPtr = &t
+		}
+	}
+	if err := service.RequireMFAForProductionTier(ctx, envTierPtr); err != nil {
+		return model.DataExportTicket{}, err
+	}
+	if isProdOrGlobalTier(envTierPtr) && rec.MaxRows > model.MaxDataExportMaxRowsProd {
+		return model.DataExportTicket{}, fmt.Errorf("%w: maxRows for production targets must be between 1 and %d", service.ErrValidationFailed, model.MaxDataExportMaxRowsProd)
+	}
 
 	projJSON, err := marshalStringSliceJSON(rec.ProjectedColumns)
 	if err != nil {
@@ -102,45 +157,30 @@ func (r *DataExportRepository) CreateWithAudit(ctx context.Context, rec service.
 		return model.DataExportTicket{}, err
 	}
 
-	var (
-		targetDisplayName string
-		envTierNull       sql.NullString
-		owningTeamNull    sql.Null[uint64]
-		requesterName     string
-	)
-	if err := tx.QueryRowContext(ctx, `
-		SELECT COALESCE(r.display_name, ''),
-		       env.tier,
-		       (SELECT tm.id FROM teams tm WHERE tm.owner_id = r.owner_id AND tm.archived_at IS NULL ORDER BY tm.id ASC LIMIT 1),
-		       COALESCE((SELECT u.display_name FROM users u WHERE u.id = ? LIMIT 1), '')
-		FROM resources r
-		LEFT JOIN environments env ON env.id = r.environment_id
-		WHERE r.id = ?
-	`, rec.RequesterUserID, rec.TargetResourceID).Scan(&targetDisplayName, &envTierNull, &owningTeamNull, &requesterName); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return model.DataExportTicket{}, fmt.Errorf("lookup data export outbox metadata: %w", err)
+	owningTeamID, err := lookupResourceOwningTeamIDTx(ctx, tx, rec.TargetResourceID)
+	if err != nil {
+		return model.DataExportTicket{}, err
 	}
-	envTierPtr := nullStringToPtr(envTierNull)
-	envTierStr := ""
-	if envTierPtr != nil {
-		envTierStr = *envTierPtr
-	}
-	var owningTeamID *uint64
-	if owningTeamNull.Valid {
-		v := owningTeamNull.V
-		owningTeamID = &v
+	var requesterName string
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(display_name, '') FROM users WHERE id = ? LIMIT 1`, rec.RequesterUserID).Scan(&requesterName); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return model.DataExportTicket{}, fmt.Errorf("lookup data export requester name: %w", err)
 	}
 
 	matchIn := model.ApprovalWorkflowMatchInput{
-		TicketKind:      model.ApprovalTicketKindDataExport,
-		EnvironmentTier: envTierPtr,
-		HasPII:          len(rec.MaskedColumns) > 0,
-		IsAgentOrigin:   false,
+		TicketKind:            model.ApprovalTicketKindDataExport,
+		EnvironmentTier:       envTierPtr,
+		HasTargetResource:     true,
+		TargetEnvironmentTier: envTierPtr,
+		HasPII:                len(rec.MaskedColumns) > 0,
+		IsAgentOrigin:         false,
 	}
 	matchedPolicy, err := matchApprovalWorkflowPolicyTx(ctx, tx, matchIn)
 	if err != nil {
 		return model.DataExportTicket{}, err
 	}
-	autoApproved := matchedPolicy != nil && matchedPolicy.CanAutoApproveSafely(matchIn)
+	autoApproved := matchedPolicy != nil &&
+		model.IsNonProductionEnvironmentTier(envTierPtr) &&
+		matchedPolicy.CanAutoApproveSafely(matchIn)
 
 	var (
 		firstStepOrder int
@@ -416,8 +456,8 @@ func (r *DataExportRepository) getByIDQuery(ctx context.Context, q rowQuerier, i
 	return item, nil
 }
 
-func (r *DataExportRepository) ApproveWithAudit(ctx context.Context, actor service.AuthenticatedUser, id uint64, expectedSpecSHA256, note string, now time.Time) (model.DataExportTicket, error) {
-	tx, err := r.db.BeginTx(ctx, nil)
+func (r *DataExportRepository) ApproveWithAudit(ctx context.Context, actor service.AuthenticatedUser, id uint64, expectedSpecSHA256, note string, stepUpVerified bool, now time.Time) (model.DataExportTicket, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return model.DataExportTicket{}, fmt.Errorf("begin approve data export tx: %w", err)
 	}
@@ -426,6 +466,13 @@ func (r *DataExportRepository) ApproveWithAudit(ctx context.Context, actor servi
 	locked, err := r.lockScopedTicketForUpdate(ctx, tx, id)
 	if err != nil {
 		return model.DataExportTicket{}, err
+	}
+	tier := locked.TargetTier
+	if err := service.RequireMFAForProductionTier(ctx, &tier); err != nil {
+		return model.DataExportTicket{}, err
+	}
+	if isProdOrGlobalTier(&tier) && !stepUpVerified {
+		return model.DataExportTicket{}, service.ErrDataExportStepUpRequired
 	}
 
 	owningTeamID, err := lookupResourceOwningTeamIDTx(ctx, tx, locked.TargetResourceID)
@@ -608,7 +655,7 @@ func (r *DataExportRepository) ApproveWithAudit(ctx context.Context, actor servi
 }
 
 func (r *DataExportRepository) RejectWithAudit(ctx context.Context, actor service.AuthenticatedUser, id uint64, note string, now time.Time) (model.DataExportTicket, error) {
-	tx, err := r.db.BeginTx(ctx, nil)
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return model.DataExportTicket{}, fmt.Errorf("begin reject data export tx: %w", err)
 	}
@@ -616,6 +663,10 @@ func (r *DataExportRepository) RejectWithAudit(ctx context.Context, actor servic
 
 	locked, err := r.lockScopedTicketForUpdate(ctx, tx, id)
 	if err != nil {
+		return model.DataExportTicket{}, err
+	}
+	tier := locked.TargetTier
+	if err := service.RequireMFAForProductionTier(ctx, &tier); err != nil {
 		return model.DataExportTicket{}, err
 	}
 
@@ -712,7 +763,7 @@ func (r *DataExportRepository) RejectWithAudit(ctx context.Context, actor servic
 }
 
 func (r *DataExportRepository) CancelWithAudit(ctx context.Context, actor service.AuthenticatedUser, id uint64, note string, now time.Time) (model.DataExportTicket, error) {
-	tx, err := r.db.BeginTx(ctx, nil)
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return model.DataExportTicket{}, fmt.Errorf("begin cancel data export tx: %w", err)
 	}
@@ -720,6 +771,10 @@ func (r *DataExportRepository) CancelWithAudit(ctx context.Context, actor servic
 
 	locked, err := r.lockScopedTicketForUpdate(ctx, tx, id)
 	if err != nil {
+		return model.DataExportTicket{}, err
+	}
+	tier := locked.TargetTier
+	if err := service.RequireMFAForProductionTier(ctx, &tier); err != nil {
 		return model.DataExportTicket{}, err
 	}
 	if actor.Role != "admin" && locked.RequesterUserID != actor.ID {
@@ -765,7 +820,7 @@ func (r *DataExportRepository) CancelWithAudit(ctx context.Context, actor servic
 }
 
 func (r *DataExportRepository) RevokeWithAudit(ctx context.Context, actor service.AuthenticatedUser, id uint64, note string, now time.Time) (model.DataExportTicket, error) {
-	tx, err := r.db.BeginTx(ctx, nil)
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return model.DataExportTicket{}, fmt.Errorf("begin revoke data export tx: %w", err)
 	}
@@ -773,6 +828,10 @@ func (r *DataExportRepository) RevokeWithAudit(ctx context.Context, actor servic
 
 	locked, err := r.lockScopedTicketForUpdate(ctx, tx, id)
 	if err != nil {
+		return model.DataExportTicket{}, err
+	}
+	tier := locked.TargetTier
+	if err := service.RequireMFAForProductionTier(ctx, &tier); err != nil {
 		return model.DataExportTicket{}, err
 	}
 	if actor.Role != "admin" && locked.RequesterUserID != actor.ID {
@@ -824,7 +883,7 @@ func (r *DataExportRepository) ConsumeDownloadWithAudit(
 	now time.Time,
 	decryptFn service.DataExportArtifactDecryptFunc,
 ) (model.DataExportTicket, []byte, error) {
-	tx, err := r.db.BeginTx(ctx, nil)
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return model.DataExportTicket{}, nil, fmt.Errorf("begin download data export tx: %w", err)
 	}
@@ -832,6 +891,10 @@ func (r *DataExportRepository) ConsumeDownloadWithAudit(
 
 	locked, err := r.lockScopedTicketForUpdate(ctx, tx, id)
 	if err != nil {
+		return model.DataExportTicket{}, nil, err
+	}
+	tier := locked.TargetTier
+	if err := service.RequireMFAForProductionTier(ctx, &tier); err != nil {
 		return model.DataExportTicket{}, nil, err
 	}
 	if locked.RequesterUserID != actor.ID {
@@ -1398,6 +1461,55 @@ func (r *DataExportRepository) lockScopedTicketForUpdate(ctx context.Context, tx
 		}
 		return model.DataExportTicket{}, fmt.Errorf("lock data export %d: %w", id, err)
 	}
+
+	// Lock order: data_export_requests (FOR UPDATE) -> resources (FOR SHARE OF r)
+	// -> environments (FOR SHARE). Re-reads committed target scope & tier under
+	// READ COMMITTED so concurrent UpdateResourceWithAudit promotions cannot
+	// race past MFA or Step-Up TOTP enforcement.
+	resQuery := `
+		SELECT r.environment_id, r.archived_at, COALESCE(r.display_name, '')
+		  FROM resources r
+		 WHERE r.id = ?
+	`
+	resArgs := []any{item.TargetResourceID}
+	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
+		resQuery += " AND (" + pred + ")"
+		resArgs = append(resArgs, predArgs...)
+	}
+	resQuery += ` FOR SHARE OF r`
+
+	var (
+		envID             sql.Null[uint64]
+		archivedAt        sql.NullTime
+		targetDisplayName string
+	)
+	if err := tx.QueryRowContext(ctx, resQuery, resArgs...).Scan(&envID, &archivedAt, &targetDisplayName); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return model.DataExportTicket{}, service.ErrDataExportNotFound
+		}
+		return model.DataExportTicket{}, fmt.Errorf("lock target resource %d for data export %d: %w", item.TargetResourceID, id, err)
+	}
+	if archivedAt.Valid {
+		return model.DataExportTicket{}, service.ErrDataExportNotFound
+	}
+
+	var (
+		envSlug string
+		envTier string
+	)
+	if envID.Valid {
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COALESCE(slug, ''), COALESCE(tier, '')
+			  FROM environments
+			 WHERE id = ?
+			 FOR SHARE
+		`, envID.V).Scan(&envSlug, &envTier); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return model.DataExportTicket{}, fmt.Errorf("lock target environment %d for data export %d: %w", envID.V, id, err)
+		}
+	}
+	item.TargetDisplayName = targetDisplayName
+	item.TargetEnvironment = strings.TrimSpace(envSlug)
+	item.TargetTier = strings.ToLower(strings.TrimSpace(envTier))
 	return item, nil
 }
 
