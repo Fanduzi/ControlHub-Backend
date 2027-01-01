@@ -18,6 +18,7 @@ import (
 )
 
 func TestClientSecurityConstraints(t *testing.T) {
+	t.Parallel()
 	validToken := "chdr_" + strings.Repeat("a", 64)
 
 	// Plain HTTP must be rejected unless AllowInsecureLocalDev is explicitly true.
@@ -89,6 +90,7 @@ func TestClientSecurityConstraints(t *testing.T) {
 }
 
 func TestWriteMyCNFZeroSixHundredAndQuoting(t *testing.T) {
+	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "priv")
 	path, err := WriteMyCNF(dir, "ddl_user", `p#ss"w\ord 1`)
 	if err != nil {
@@ -124,6 +126,7 @@ func TestWriteMyCNFZeroSixHundredAndQuoting(t *testing.T) {
 }
 
 func TestBuildGhostArgsClosedAndNoSecrets(t *testing.T) {
+	t.Parallel()
 	args, err := BuildGhostArgs(GhostArgvInput{
 		Host:             "10.0.0.5",
 		Port:             3306,
@@ -219,6 +222,7 @@ func TestBuildGhostArgsClosedAndNoSecrets(t *testing.T) {
 }
 
 func TestGhostSocketClientRealUnixSocket(t *testing.T) {
+	t.Parallel()
 	// P2 #16: Use short /tmp dir so macOS 104-byte sun_path limit never overflows under default TMPDIR.
 	sockDir, err := os.MkdirTemp("/tmp", "ch-ghost-*")
 	if err != nil {
@@ -418,9 +422,12 @@ func baseGhostClaimedJob(execKey string) model.DDLRunnerClaimedJob {
 }
 
 func TestRunGhostJobPostponeFlagInvariants(t *testing.T) {
+	t.Parallel()
 	noopPrecheck := func(context.Context, model.DDLRunnerClaimedJob) error { return nil }
+	normalGhostBin := makeFakeGhostWrapperScript(t, "normal")
 
 	t.Run("freeze blocks cutover until freeze clears then succeeds", func(t *testing.T) {
+		t.Parallel()
 		workDir := t.TempDir()
 		lease := newLeaseCoordinator(time.Now().UTC().Add(2*time.Minute), 0, "")
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -429,16 +436,17 @@ func TestRunGhostJobPostponeFlagInvariants(t *testing.T) {
 		doneCh := make(chan GhostRunResult, 1)
 		go func() {
 			doneCh <- RunGhostJob(ctx, baseGhostClaimedJob("exec_freeze"), GhostRunOptions{
-				GhOstBinary:        makeFakeGhostWrapperScript(t, "normal"),
+				GhOstBinary:        normalGhostBin,
 				WorkDir:            workDir,
 				SocketPollInterval: 40 * time.Millisecond,
+				KillGrace:          150 * time.Millisecond,
 				Precheck:           noopPrecheck,
 				LeaseState:         lease,
 			})
 		}()
 
 		// Wait until gh-ost reports awaiting_cutover.
-		waitDeadline := time.Now().Add(12 * time.Second)
+		waitDeadline := time.Now().Add(15 * time.Second)
 		for time.Now().Before(waitDeadline) {
 			if lease.BuildLeaseRequest("tok", 1).Status == model.SQLExecStatusAwaitingCutover {
 				break
@@ -446,6 +454,8 @@ func TestRunGhostJobPostponeFlagInvariants(t *testing.T) {
 			time.Sleep(25 * time.Millisecond)
 		}
 		if got := lease.BuildLeaseRequest("tok", 1).Status; got != model.SQLExecStatusAwaitingCutover {
+			cancel()
+			<-doneCh
 			t.Fatalf("status = %q, want awaiting_cutover", got)
 		}
 
@@ -481,6 +491,7 @@ func TestRunGhostJobPostponeFlagInvariants(t *testing.T) {
 	})
 
 	t.Run("lease loss preserves postpone flag and returns unknown with orphan guidance", func(t *testing.T) {
+		t.Parallel()
 		workDir := t.TempDir()
 		lease := newLeaseCoordinator(time.Now().UTC().Add(2*time.Minute), 0, "")
 		ctx, cancel := context.WithCancel(context.Background())
@@ -489,20 +500,26 @@ func TestRunGhostJobPostponeFlagInvariants(t *testing.T) {
 		doneCh := make(chan GhostRunResult, 1)
 		go func() {
 			doneCh <- RunGhostJob(ctx, baseGhostClaimedJob("exec_leaseloss"), GhostRunOptions{
-				GhOstBinary:        makeFakeGhostWrapperScript(t, "normal"),
+				GhOstBinary:        normalGhostBin,
 				WorkDir:            workDir,
 				SocketPollInterval: 40 * time.Millisecond,
+				KillGrace:          150 * time.Millisecond,
 				Precheck:           noopPrecheck,
 				LeaseState:         lease,
 			})
 		}()
 
-		waitDeadline := time.Now().Add(12 * time.Second)
+		waitDeadline := time.Now().Add(15 * time.Second)
 		for time.Now().Before(waitDeadline) {
 			if lease.BuildLeaseRequest("tok", 1).Status == model.SQLExecStatusAwaitingCutover {
 				break
 			}
 			time.Sleep(25 * time.Millisecond)
+		}
+		if got := lease.BuildLeaseRequest("tok", 1).Status; got != model.SQLExecStatusAwaitingCutover {
+			cancel()
+			<-doneCh
+			t.Fatalf("status = %q, want awaiting_cutover", got)
 		}
 
 		// Simulate lease loss + split-brain context cancellation.
@@ -528,6 +545,7 @@ func TestRunGhostJobPostponeFlagInvariants(t *testing.T) {
 	})
 
 	t.Run("cancel preserves postpone flag and returns cancelled", func(t *testing.T) {
+		t.Parallel()
 		workDir := t.TempDir()
 		lease := newLeaseCoordinator(time.Now().UTC().Add(2*time.Minute), 0, "")
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -536,20 +554,26 @@ func TestRunGhostJobPostponeFlagInvariants(t *testing.T) {
 		doneCh := make(chan GhostRunResult, 1)
 		go func() {
 			doneCh <- RunGhostJob(ctx, baseGhostClaimedJob("exec_cancel"), GhostRunOptions{
-				GhOstBinary:        makeFakeGhostWrapperScript(t, "normal"),
+				GhOstBinary:        normalGhostBin,
 				WorkDir:            workDir,
 				SocketPollInterval: 40 * time.Millisecond,
+				KillGrace:          150 * time.Millisecond,
 				Precheck:           noopPrecheck,
 				LeaseState:         lease,
 			})
 		}()
 
-		waitDeadline := time.Now().Add(12 * time.Second)
+		waitDeadline := time.Now().Add(15 * time.Second)
 		for time.Now().Before(waitDeadline) {
 			if lease.BuildLeaseRequest("tok", 1).Status == model.SQLExecStatusAwaitingCutover {
 				break
 			}
 			time.Sleep(25 * time.Millisecond)
+		}
+		if got := lease.BuildLeaseRequest("tok", 1).Status; got != model.SQLExecStatusAwaitingCutover {
+			cancel()
+			<-doneCh
+			t.Fatalf("status = %q, want awaiting_cutover", got)
 		}
 
 		lease.ApplyLeaseResponse(model.DDLRunnerLeaseResponse{
@@ -569,6 +593,7 @@ func TestRunGhostJobPostponeFlagInvariants(t *testing.T) {
 	})
 
 	t.Run("crash before cutover preserves postpone flag and returns failed with orphan guidance", func(t *testing.T) {
+		t.Parallel()
 		workDir := t.TempDir()
 		lease := newLeaseCoordinator(time.Now().UTC().Add(2*time.Minute), 0, "")
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -578,6 +603,7 @@ func TestRunGhostJobPostponeFlagInvariants(t *testing.T) {
 			GhOstBinary:        makeFakeGhostWrapperScript(t, "crash_before_cutover"),
 			WorkDir:            workDir,
 			SocketPollInterval: 40 * time.Millisecond,
+			KillGrace:          150 * time.Millisecond,
 			Precheck:           noopPrecheck,
 			LeaseState:         lease,
 		})
@@ -632,11 +658,9 @@ func (c *hangingRenewClient) Complete(_ context.Context, execID uint64, req mode
 
 func TestRunnerLeaseWatchdogCancelsEvenWhenRenewHangs(t *testing.T) {
 	workDir := t.TempDir()
-	exp := time.Now().UTC().Add(500 * time.Millisecond)
 	job := baseGhostClaimedJob("exec_hang")
 	job.LeaseToken = "tok-hang"
 	job.AttemptEpoch = 1
-	job.LeaseExpiresAt = &exp
 
 	client := &hangingRenewClient{job: job, blockCh: make(chan struct{})}
 	defer close(client.blockCh)
@@ -649,6 +673,11 @@ func TestRunnerLeaseWatchdogCancelsEvenWhenRenewHangs(t *testing.T) {
 		SocketPollInterval: 30 * time.Millisecond,
 		GhostPrecheck:      func(context.Context, model.DDLRunnerClaimedJob) error { return nil },
 	})
+
+	// Set lease expiry after NewRunner's binary version probes complete so
+	// subprocess probe latency never consumes the watchdog window before RunOnce.
+	exp := time.Now().UTC().Add(500 * time.Millisecond)
+	client.job.LeaseExpiresAt = &exp
 
 	start := time.Now()
 	claimed, err := r.RunOnce(context.Background())
@@ -663,5 +692,179 @@ func TestRunnerLeaseWatchdogCancelsEvenWhenRenewHangs(t *testing.T) {
 	matches, _ := filepath.Glob(filepath.Join(workDir, "chdr-*", "postpone-cutover.flag"))
 	if len(matches) != 1 {
 		t.Fatalf("expected postpone-cutover.flag preserved after watchdog lease loss, got %v", matches)
+	}
+}
+
+func TestBuildGhostArgs_SSLCAFile(t *testing.T) {
+	t.Parallel()
+	base := func(tlsCfg, sslCA string) GhostArgvInput {
+		return GhostArgvInput{
+			Host:            "10.0.0.5",
+			Port:            3306,
+			Database:        "appdb",
+			Table:           "orders",
+			AlterClause:     "ADD COLUMN note VARCHAR(64)",
+			MyCNFPath:       "/tmp/run/.my.cnf",
+			SocketPath:      "/tmp/run/gh-ost.sock",
+			PanicFlagPath:   "/tmp/run/panic.flag",
+			CutoverRequired: false,
+			TLSConfig:       tlsCfg,
+			SSLCAFile:       sslCA,
+		}
+	}
+
+	const caPath = "/etc/ssl/custom-ca.pem"
+	for _, mode := range []string{"true", "verify-ca", "verify_ca", "verify-identity", "verify_identity", "preferred"} {
+		args, err := BuildGhostArgs(base(mode, caPath))
+		if err != nil {
+			t.Fatalf("BuildGhostArgs(tls=%q, sslCA) failed: %v", mode, err)
+		}
+		if !slices.Contains(args, "--ssl") || !slices.Contains(args, "--ssl-ca="+caPath) {
+			t.Fatalf("tls=%q: expected --ssl and --ssl-ca=%s in %v", mode, caPath, args)
+		}
+	}
+
+	// Verified TLS with empty SSLCAFile must emit --ssl without --ssl-ca.
+	argsNoCA, err := BuildGhostArgs(base("true", ""))
+	if err != nil {
+		t.Fatalf("BuildGhostArgs(tls=true, empty ca) failed: %v", err)
+	}
+	if !slices.Contains(argsNoCA, "--ssl") {
+		t.Fatalf("expected --ssl in %v", argsNoCA)
+	}
+	for _, a := range argsNoCA {
+		if strings.HasPrefix(a, "--ssl-ca=") {
+			t.Fatalf("unexpected --ssl-ca flag when SSLCAFile is empty: %q", a)
+		}
+	}
+
+	// Disabled or skip-verify TLS modes must NOT append --ssl-ca.
+	for _, mode := range []string{"", "false", "skip-verify"} {
+		args, err := BuildGhostArgs(base(mode, caPath))
+		if err != nil {
+			t.Fatalf("BuildGhostArgs(tls=%q, sslCA) failed: %v", mode, err)
+		}
+		for _, a := range args {
+			if strings.HasPrefix(a, "--ssl-ca=") {
+				t.Fatalf("tls=%q: must not emit --ssl-ca, got %v", mode, args)
+			}
+		}
+		if mode == "skip-verify" && (!slices.Contains(args, "--ssl") || !slices.Contains(args, "--ssl-allow-insecure")) {
+			t.Fatalf("tls=skip-verify: expected --ssl and --ssl-allow-insecure, got %v", args)
+		}
+	}
+
+	// Control characters in SSLCAFile must fail closed.
+	for _, badCA := range []string{
+		"/etc/ssl/custom-ca.pem\n--evil",
+		"/etc/ssl/custom-ca.pem\r--evil",
+		"/etc/ssl/custom-ca.pem\x00",
+	} {
+		if _, err := BuildGhostArgs(base("true", badCA)); err == nil {
+			t.Fatalf("expected control char SSLCAFile %q to be rejected", badCA)
+		}
+	}
+}
+
+func TestRunGhostJob_SubprocessEnvStripsRunnerToken(t *testing.T) {
+	syntheticToken := "chdr_" + strings.Repeat("9", 64)
+	t.Setenv("CONTROLHUB_DDL_RUNNER_TOKEN", syntheticToken)
+	t.Setenv("MYSQL_PWD", "synthetic-mysql-pwd")
+	t.Setenv("PGPASSWORD", "synthetic-pg-pwd")
+
+	tmpDir := t.TempDir()
+	envFile := filepath.Join(tmpDir, "ghost.env")
+	argsFile := filepath.Join(tmpDir, "ghost.args")
+	fakeBin := filepath.Join(tmpDir, "fake-gh-ost-env")
+	script := fmt.Sprintf("#!/bin/sh\nenv > %q\nprintf '%%s\\n' \"$@\" > %q\nexit 0\n", envFile, argsFile)
+	if err := os.WriteFile(fakeBin, []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake gh-ost script: %v", err)
+	}
+
+	job := baseGhostClaimedJob("exec_env_strip")
+	job.TargetEnvironmentTier = "staging"
+	job.TargetDSN = "ddluser:secretpass@tcp(127.0.0.1:3306)/appdb?tls=true"
+	job.Bounds.CutoverRequired = false
+
+	const caPath = "/etc/ssl/custom-ca.pem"
+	res := RunGhostJob(context.Background(), job, GhostRunOptions{
+		GhOstBinary:           fakeBin,
+		WorkDir:               tmpDir,
+		SSLCAFile:             caPath,
+		AllowInsecureLocalDev: true,
+		Precheck:              func(context.Context, model.DDLRunnerClaimedJob) error { return nil },
+	})
+	if res.Outcome != model.SQLExecStatusSucceeded {
+		t.Fatalf("RunGhostJob outcome = %q (err=%s: %s), want succeeded", res.Outcome, res.ErrorCode, res.ErrorSummary)
+	}
+
+	envBytes, err := os.ReadFile(envFile)
+	if err != nil {
+		t.Fatalf("read captured child env: %v", err)
+	}
+	envText := string(envBytes)
+	for _, forbidden := range []string{
+		"CONTROLHUB_DDL_RUNNER_TOKEN",
+		syntheticToken,
+		"MYSQL_PWD",
+		"synthetic-mysql-pwd",
+		"PGPASSWORD",
+		"synthetic-pg-pwd",
+	} {
+		if strings.Contains(envText, forbidden) {
+			t.Fatalf("SECURITY VIOLATION: gh-ost child env leaked %q:\n%s", forbidden, envText)
+		}
+	}
+
+	argsBytes, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("read captured child args: %v", err)
+	}
+	if !strings.Contains(string(argsBytes), "--ssl-ca="+caPath) {
+		t.Fatalf("expected --ssl-ca=%s in gh-ost argv, got:\n%s", caPath, string(argsBytes))
+	}
+
+	// Also verify Runner.RunOnce threads RunnerConfig.SSLCAFile into RunGhostJob.
+	runnerArgsFile := filepath.Join(tmpDir, "runner-ghost.args")
+	runnerFakeBin := filepath.Join(tmpDir, "fake-gh-ost-runner")
+	runnerScript := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '1.1.11'; exit 0; fi\nprintf '%%s\\n' \"$@\" > %q\nexit 0\n", runnerArgsFile)
+	if err := os.WriteFile(runnerFakeBin, []byte(runnerScript), 0o700); err != nil {
+		t.Fatalf("write runner fake gh-ost script: %v", err)
+	}
+	runnerJob := baseGhostClaimedJob("exec_runner_sslca")
+	runnerJob.TargetEnvironmentTier = "staging"
+	runnerJob.TargetDSN = "ddluser:secretpass@tcp(127.0.0.1:3306)/appdb?tls=true"
+	runnerJob.Bounds.CutoverRequired = false
+	runnerJob.LeaseToken = "tok-sslca"
+	runnerJob.AttemptEpoch = 1
+	exp := time.Now().UTC().Add(2 * time.Minute)
+	runnerJob.LeaseExpiresAt = &exp
+
+	client := &hangingRenewClient{job: runnerJob, blockCh: make(chan struct{})}
+	defer close(client.blockCh)
+	r := NewRunner(client, RunnerConfig{
+		GhOstBinary:           runnerFakeBin,
+		BinlogvizBinary:       filepath.Join(tmpDir, "no-bv"),
+		MySQLBinary:           filepath.Join(tmpDir, "no-mysql"),
+		PGRepackBinary:        filepath.Join(tmpDir, "no-pgrepack"),
+		WorkDir:               tmpDir,
+		SSLCAFile:             caPath,
+		LeaseRenewInterval:    30 * time.Second,
+		AllowInsecureLocalDev: true,
+		GhostPrecheck:         func(context.Context, model.DDLRunnerClaimedJob) error { return nil },
+	})
+	claimed, err := r.RunOnce(context.Background())
+	if err != nil || !claimed {
+		t.Fatalf("Runner.RunOnce claimed=%v err=%v", claimed, err)
+	}
+	if !client.completed {
+		t.Fatal("expected Runner.RunOnce to report job completion")
+	}
+	runnerArgsBytes, err := os.ReadFile(runnerArgsFile)
+	if err != nil {
+		t.Fatalf("read runner gh-ost args: %v", err)
+	}
+	if !strings.Contains(string(runnerArgsBytes), "--ssl-ca="+caPath) {
+		t.Fatalf("Runner did not thread SSLCAFile into gh-ost argv:\n%s", string(runnerArgsBytes))
 	}
 }

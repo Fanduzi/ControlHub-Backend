@@ -9,11 +9,12 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/fan/controlhub/internal/version"
 )
 
 const (
 	ProtocolVersion        = "controlhub.agent-bridge/v1"
-	BridgeVersion          = "v1.25.2"
 	ContextSchemaV1        = "controlhub.agent-context/v1"
 	ControlHubMCPToolCount = 42
 
@@ -31,6 +32,8 @@ const (
 	MaxPairBodyBytes    = 4 << 10  // 4 KiB
 	MaxSessionBodyBytes = 64 << 10 // 64 KiB
 )
+
+var BridgeVersion = version.Tag()
 
 var DefaultAllowedOrigins = []string{
 	"http://localhost:3000",

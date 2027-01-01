@@ -63,7 +63,7 @@ type DataExportRepository interface {
 	CreateWithAudit(ctx context.Context, rec DataExportCreateRecord, now time.Time) (model.DataExportTicket, error)
 	List(ctx context.Context, q model.DataExportListQuery, actorUserID uint64, excludeProduction bool) ([]model.DataExportTicket, int, error)
 	GetByID(ctx context.Context, id uint64) (model.DataExportTicket, error)
-	ApproveWithAudit(ctx context.Context, actor AuthenticatedUser, id uint64, expectedSpecSHA256, note string, now time.Time) (model.DataExportTicket, error)
+	ApproveWithAudit(ctx context.Context, actor AuthenticatedUser, id uint64, expectedSpecSHA256, note string, stepUpVerified bool, now time.Time) (model.DataExportTicket, error)
 	RejectWithAudit(ctx context.Context, actor AuthenticatedUser, id uint64, note string, now time.Time) (model.DataExportTicket, error)
 	CancelWithAudit(ctx context.Context, actor AuthenticatedUser, id uint64, note string, now time.Time) (model.DataExportTicket, error)
 	RevokeWithAudit(ctx context.Context, actor AuthenticatedUser, id uint64, note string, now time.Time) (model.DataExportTicket, error)
@@ -439,6 +439,7 @@ func (s *DataExportService) Approve(ctx context.Context, actor AuthenticatedUser
 	}
 
 	isProd := isProductionOrUnknownTier(nil, ticket.TargetTier)
+	stepUpVerified := false
 	if isProd || strings.TrimSpace(req.TOTPCode) != "" {
 		if s.stepUp == nil {
 			return model.DataExportTicket{}, ErrDataExportStepUpRequired
@@ -449,10 +450,11 @@ func (s *DataExportService) Approve(ctx context.Context, actor AuthenticatedUser
 			}
 			return model.DataExportTicket{}, err
 		}
+		stepUpVerified = true
 	}
 
 	now := s.clock.Now().UTC()
-	updated, err := s.repo.ApproveWithAudit(ctx, actor, id, expectedSpec, note, now)
+	updated, err := s.repo.ApproveWithAudit(ctx, actor, id, expectedSpec, note, stepUpVerified, now)
 	if err != nil {
 		return model.DataExportTicket{}, err
 	}

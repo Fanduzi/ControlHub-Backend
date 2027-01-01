@@ -477,6 +477,9 @@ func (c *MySQLCollector) CollectTableWorkload(
 	if info.Flavor == model.DBDiagFlavorTiDB {
 		return TableWorkloadCollectResult{}, ErrUnsupportedEngine
 	}
+	if _, err := enforceMySQLProductionLeastPrivilege(ctx, db, policy); err != nil {
+		return TableWorkloadCollectResult{}, err
+	}
 
 	res, err := CollectMySQLTableWorkload(ctx, db, now)
 	if err != nil || ctx.Err() != nil {
@@ -931,6 +934,9 @@ func (c *TiDBCollector) CollectTableWorkload(
 	}
 	if info.Flavor != model.DBDiagFlavorTiDB {
 		return TableWorkloadCollectResult{}, ErrUnsupportedEngine
+	}
+	if _, err := enforceMySQLProductionLeastPrivilege(ctx, db, policy); err != nil {
+		return TableWorkloadCollectResult{}, err
 	}
 
 	res, err := CollectTiDBTableWorkload(ctx, db, now)

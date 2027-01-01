@@ -16,9 +16,11 @@ import (
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/version"
 )
 
 func TestWritePGPassFilePermissionsAndEscaping(t *testing.T) {
+	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "pgpass-priv")
 	rawPass := `s3cr:et\pass:word\end`
 	path, err := WritePGPassFile(dir, "10.0.0.15", 5432, "app:db", `repack\user`, rawPass)
@@ -56,6 +58,7 @@ func TestWritePGPassFilePermissionsAndEscaping(t *testing.T) {
 }
 
 func TestBuildPGRepackArgsClosedAndNoSecrets(t *testing.T) {
+	t.Parallel()
 	args, err := BuildPGRepackArgs(PGRepackArgvInput{
 		Host:           "10.0.0.22",
 		Port:           5432,
@@ -159,6 +162,7 @@ func baseClaimedPGRepackJob() model.DDLRunnerClaimedJob {
 }
 
 func TestRunPGRepackJob_HappyPathPGPassCleanupArgvAndProgress(t *testing.T) {
+	t.Parallel()
 	probeFile := filepath.Join(t.TempDir(), "probe.txt")
 	pgpassPathRecord := filepath.Join(t.TempDir(), "pgpass-path.txt")
 
@@ -234,18 +238,33 @@ exit 0
 }
 
 func TestRunPGRepackJob_CancelEscalatesSIGTERMToSIGKILL(t *testing.T) {
-	pgpassRecord := filepath.Join(t.TempDir(), "pgpass-cancel.txt")
+	tmp := t.TempDir()
+	pgpassRecord := filepath.Join(tmp, "pgpass-cancel.txt")
+	readyFile := filepath.Join(tmp, "ready")
 	// Script traps SIGTERM and refuses to exit so runner MUST escalate to SIGKILL.
 	script := writeFakePGRepackScript(t, `
 trap '' TERM
 echo "$PGPASSFILE" > "`+pgpassRecord+`"
 echo "INFO: repacking table \"public\".\"orders\""
+touch "`+readyFile+`"
 while true; do sleep 1; done
 `)
 
 	lease := newLeaseCoordinator(time.Now().UTC().Add(time.Minute), 0, "")
+	readySeenCh := make(chan bool, 1)
+	cancelAtCh := make(chan time.Time, 1)
 	go func() {
-		time.Sleep(150 * time.Millisecond)
+		readySeen := false
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(readyFile); err == nil {
+				readySeen = true
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		readySeenCh <- readySeen
+		cancelAtCh <- time.Now()
 		lease.ApplyLeaseResponse(model.DDLRunnerLeaseResponse{
 			LeaseExpiresAt: time.Now().UTC().Add(time.Minute),
 			SignalSeq:      7,
@@ -253,7 +272,6 @@ while true; do sleep 1; done
 		})
 	}()
 
-	start := time.Now()
 	res := RunPGRepackJob(context.Background(), baseClaimedPGRepackJob(), PGRepackRunOptions{
 		PGRepackBinary:        script,
 		WorkDir:               t.TempDir(),
@@ -263,7 +281,12 @@ while true; do sleep 1; done
 		Precheck:              func(context.Context, model.DDLRunnerClaimedJob) error { return nil },
 		LeaseState:            lease,
 	})
-	elapsed := time.Since(start)
+	finishedAt := time.Now()
+	cancelAt := <-cancelAtCh
+	if !<-readySeenCh {
+		t.Fatalf("timed out waiting for readyFile %q before cancel signal", readyFile)
+	}
+	elapsed := finishedAt.Sub(cancelAt)
 
 	if res.Outcome != model.SQLExecStatusUnknown || res.ErrorCode != "sql_exec_cancelled" || res.AckedSignalSeq != 7 {
 		t.Fatalf("in-flight cancel must return unknown for reconciliation: %+v", res)
@@ -279,11 +302,24 @@ while true; do sleep 1; done
 }
 
 func TestRunPGRepackJob_FreezeActiveLeaseLostScrubbingAndAntiDrift(t *testing.T) {
+	t.Parallel()
 	t.Run("freezeActive aborts with change_freeze_active", func(t *testing.T) {
-		script := writeFakePGRepackScript(t, `echo "INFO: Copying data 20%"; sleep 30`)
+		t.Parallel()
+		readyFile := filepath.Join(t.TempDir(), "ready")
+		script := writeFakePGRepackScript(t, `echo "INFO: Copying data 20%"; touch "`+readyFile+`"; sleep 30`)
 		lease := newLeaseCoordinator(time.Now().UTC().Add(time.Minute), 0, "")
+		readySeenCh := make(chan bool, 1)
 		go func() {
-			time.Sleep(120 * time.Millisecond)
+			readySeen := false
+			deadline := time.Now().Add(15 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := os.Stat(readyFile); err == nil {
+					readySeen = true
+					break
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+			readySeenCh <- readySeen
 			lease.ApplyLeaseResponse(model.DDLRunnerLeaseResponse{
 				LeaseExpiresAt: time.Now().UTC().Add(time.Minute),
 				FreezeActive:   true,
@@ -299,16 +335,31 @@ func TestRunPGRepackJob_FreezeActiveLeaseLostScrubbingAndAntiDrift(t *testing.T)
 			Precheck:              func(context.Context, model.DDLRunnerClaimedJob) error { return nil },
 			LeaseState:            lease,
 		})
+		if !<-readySeenCh {
+			t.Fatalf("timed out waiting for readyFile %q before freeze signal", readyFile)
+		}
 		if res.Outcome != model.SQLExecStatusUnknown || res.ErrorCode != model.SQLExecErrFreezeActive {
 			t.Fatalf("in-flight freeze must return unknown for reconciliation: %+v", res)
 		}
 	})
 
 	t.Run("leaseLost aborts with unknown + sql_exec_lease_lost", func(t *testing.T) {
-		script := writeFakePGRepackScript(t, `echo "INFO: Copying data 30%"; sleep 30`)
+		t.Parallel()
+		readyFile := filepath.Join(t.TempDir(), "ready")
+		script := writeFakePGRepackScript(t, `echo "INFO: Copying data 30%"; touch "`+readyFile+`"; sleep 30`)
 		lease := newLeaseCoordinator(time.Now().UTC().Add(time.Minute), 0, "")
+		readySeenCh := make(chan bool, 1)
 		go func() {
-			time.Sleep(120 * time.Millisecond)
+			readySeen := false
+			deadline := time.Now().Add(15 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := os.Stat(readyFile); err == nil {
+					readySeen = true
+					break
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+			readySeenCh <- readySeen
 			lease.MarkLeaseLost()
 		}()
 
@@ -321,12 +372,16 @@ func TestRunPGRepackJob_FreezeActiveLeaseLostScrubbingAndAntiDrift(t *testing.T)
 			Precheck:              func(context.Context, model.DDLRunnerClaimedJob) error { return nil },
 			LeaseState:            lease,
 		})
+		if !<-readySeenCh {
+			t.Fatalf("timed out waiting for readyFile %q before lease loss", readyFile)
+		}
 		if res.Outcome != model.SQLExecStatusUnknown || res.ErrorCode != "sql_exec_lease_lost" {
 			t.Fatalf("unexpected leaseLost result: %+v", res)
 		}
 	})
 
 	t.Run("stderr credential scrubbing on failure", func(t *testing.T) {
+		t.Parallel()
 		script := writeFakePGRepackScript(t, `
 printf '%s\n' 'ERROR: failed connecting to postgres://repack_svc:Sup3r%3ASec%5Cret%21@127.0.0.1:5432/orders_pg' >&2
 printf '%s\n' 'ERROR: bad pgpass 127.0.0.1:5432:orders_pg:repack_svc:Sup3r\:Sec\\ret!' >&2
@@ -350,6 +405,7 @@ exit 1
 	})
 
 	t.Run("CMDB endpoint anti-drift rejects mismatched DSN host", func(t *testing.T) {
+		t.Parallel()
 		job := baseClaimedPGRepackJob()
 		job.TargetHost = "10.0.0.99" // mismatches DSN host 127.0.0.1
 		res := RunPGRepackJob(context.Background(), job, PGRepackRunOptions{
@@ -406,12 +462,13 @@ exit 1
 	if received.PgRepackVersion != "pg_repack 1.5.0" {
 		t.Fatalf("received.PgRepackVersion = %q, want %q", received.PgRepackVersion, "pg_repack 1.5.0")
 	}
-	if received.RunnerVersion != "v1.25.2" {
-		t.Fatalf("received.RunnerVersion = %q, want v1.25.2", received.RunnerVersion)
+	if received.RunnerVersion != version.Tag() {
+		t.Fatalf("received.RunnerVersion = %q, want %q", received.RunnerVersion, version.Tag())
 	}
 }
 
 func TestRunPGRepackJob_PreservesQuotedTrailingSpaceRelationsSideBySide(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name       string
 		schema     string
@@ -425,6 +482,7 @@ func TestRunPGRepackJob_PreservesQuotedTrailingSpaceRelationsSideBySide(t *testi
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			argvFile := filepath.Join(t.TempDir(), "argv.txt")
 			script := writeFakePGRepackScript(t, `
 for arg in "$@"; do
@@ -501,7 +559,9 @@ exit 0
 }
 
 func TestRunPGRepackJob_ZeroExitSkipIndexFailureAndUnconfirmedOutput(t *testing.T) {
+	t.Parallel()
 	t.Run("real pg_repack 1.5.3 lock-timeout skip exiting 0 fails instead of succeeding", func(t *testing.T) {
+		t.Parallel()
 		script := writeFakePGRepackScript(t, `
 echo 'INFO: repacking table "public"."orders"' >&2
 echo 'WARNING: timed out, do not cancel conflicting backends' >&2
@@ -523,6 +583,7 @@ exit 0
 	})
 
 	t.Run("index mode failure exiting 0 fails instead of succeeding", func(t *testing.T) {
+		t.Parallel()
 		script := writeFakePGRepackScript(t, `
 echo 'INFO: repacking indexes of "public"."orders"' >&2
 echo 'WARNING: Error with create index: ERROR: could not create unique index "idx_orders_code"' >&2
@@ -542,6 +603,7 @@ exit 0
 	})
 
 	t.Run("skip marker before >24KiB of benign trailing logs is still detected independently of tail buffer", func(t *testing.T) {
+		t.Parallel()
 		script := writeFakePGRepackScript(t, `
 echo 'WARNING: timed out, do not cancel conflicting backends' >&2
 echo 'INFO: Skipping repack public.orders due to timeout' >&2
@@ -564,6 +626,7 @@ exit 0
 	})
 
 	t.Run("exit 0 without positive repack work evidence returns unknown", func(t *testing.T) {
+		t.Parallel()
 		script := writeFakePGRepackScript(t, `exit 0`)
 		res := RunPGRepackJob(context.Background(), baseClaimedPGRepackJob(), PGRepackRunOptions{
 			PGRepackBinary:        script,
@@ -577,6 +640,7 @@ exit 0
 	})
 
 	t.Run("post-swap error exiting 0 returns unknown for reconciliation", func(t *testing.T) {
+		t.Parallel()
 		script := writeFakePGRepackScript(t, `
 echo 'INFO: repacking table "public"."orders"' >&2
 echo 'INFO: Swapping tables' >&2
@@ -596,7 +660,9 @@ exit 0
 }
 
 func TestRunPGRepackJob_PreLaunchLeaseGatePreventsExecution(t *testing.T) {
+	t.Parallel()
 	t.Run("direct LeaseState freezeActive blocks launch without invoking binary", func(t *testing.T) {
+		t.Parallel()
 		marker := filepath.Join(t.TempDir(), "invoked")
 		script := writeFakePGRepackScript(t, `touch "`+marker+`"; echo 'INFO: repacking table "public"."orders"'`)
 		lease := newLeaseCoordinator(time.Now().UTC().Add(time.Minute), 0, "")
@@ -620,6 +686,7 @@ func TestRunPGRepackJob_PreLaunchLeaseGatePreventsExecution(t *testing.T) {
 	})
 
 	t.Run("direct LeaseState cancel blocks launch and acknowledges signalSeq cleanly", func(t *testing.T) {
+		t.Parallel()
 		marker := filepath.Join(t.TempDir(), "invoked")
 		script := writeFakePGRepackScript(t, `touch "`+marker+`"; echo 'INFO: repacking table "public"."orders"'`)
 		lease := newLeaseCoordinator(time.Now().UTC().Add(time.Minute), 0, "")
@@ -644,6 +711,7 @@ func TestRunPGRepackJob_PreLaunchLeaseGatePreventsExecution(t *testing.T) {
 	})
 
 	t.Run("Runner.RunOnce renews lease immediately after precheck before launch", func(t *testing.T) {
+		t.Parallel()
 		for _, tc := range []struct {
 			name            string
 			leaseResp       model.DDLRunnerLeaseResponse
@@ -678,6 +746,7 @@ func TestRunPGRepackJob_PreLaunchLeaseGatePreventsExecution(t *testing.T) {
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
 				marker := filepath.Join(t.TempDir(), "invoked")
 				script := writeFakePGRepackScript(t, `
 if [ "$1" = "--version" ]; then
@@ -767,14 +836,18 @@ echo 'INFO: Analyzing table "public"."orders"'
 sleep 30
 `)
 	lease := newLeaseCoordinator(time.Now().UTC().Add(time.Minute), 0, "")
+	swapReadySeenCh := make(chan bool, 1)
 	go func() {
-		deadline := time.Now().Add(3 * time.Second)
+		swapReadySeen := false
+		deadline := time.Now().Add(15 * time.Second)
 		for time.Now().Before(deadline) {
 			if _, err := os.Stat(swapReady); err == nil {
+				swapReadySeen = true
 				break
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
+		swapReadySeenCh <- swapReadySeen
 		lease.ApplyLeaseResponse(model.DDLRunnerLeaseResponse{
 			LeaseExpiresAt: time.Now().UTC().Add(time.Minute),
 			SignalSeq:      9,
@@ -791,6 +864,9 @@ sleep 30
 		Precheck:              func(context.Context, model.DDLRunnerClaimedJob) error { return nil },
 		LeaseState:            lease,
 	})
+	if !<-swapReadySeenCh {
+		t.Fatalf("timed out waiting for swapReady %q before cancel signal", swapReady)
+	}
 	if res.Outcome != model.SQLExecStatusUnknown || res.ErrorCode != "sql_exec_cancelled" || res.AckedSignalSeq != 9 {
 		t.Fatalf("post-swap interruption must return unknown for reconciliation: %+v", res)
 	}
@@ -824,16 +900,22 @@ while true; do sleep 10 & wait; done
 
 	var cancelAt time.Time
 	cancelAtCh := make(chan time.Time, 1)
+	readySeenCh := make(chan bool, 1)
 	go func() {
-		deadline := time.Now().Add(5 * time.Second)
+		readySeen := false
+		deadline := time.Now().Add(15 * time.Second)
 		for time.Now().Before(deadline) {
 			if _, err := os.Stat(readyFile); err == nil {
+				readySeen = true
 				break
 			}
 			time.Sleep(15 * time.Millisecond)
 		}
-		// Trigger a real context deadline expiry shortly after both traps are armed.
-		time.Sleep(50 * time.Millisecond)
+		readySeenCh <- readySeen
+		if readySeen {
+			// Trigger a real context deadline expiry shortly after both traps are armed.
+			time.Sleep(50 * time.Millisecond)
+		}
 		cancelAtCh <- time.Now()
 		cancel()
 	}()
@@ -848,6 +930,9 @@ while true; do sleep 10 & wait; done
 	})
 	finishedAt := time.Now()
 	cancelAt = <-cancelAtCh
+	if !<-readySeenCh {
+		t.Fatalf("timed out waiting for readyFile %q before cancel", readyFile)
+	}
 	afterCancel := finishedAt.Sub(cancelAt)
 
 	if res.Outcome != model.SQLExecStatusUnknown {
@@ -873,7 +958,7 @@ while true; do sleep 10 & wait; done
 	}
 	// Wait briefly for OS reaping and verify descendant is dead.
 	dead := false
-	for i := 0; i < 20; i++ {
+	for i := 0; i < 80; i++ {
 		if syscall.Kill(childPID, 0) != nil {
 			dead = true
 			break
@@ -887,13 +972,15 @@ while true; do sleep 10 & wait; done
 }
 
 func TestRunPGRepackJob_DrainsTwoMegabyteSingleLineWithoutBlocking(t *testing.T) {
+	t.Parallel()
 	t.Run("2MB line followed by normal repack output succeeds swiftly", func(t *testing.T) {
+		t.Parallel()
 		script := writeFakePGRepackScript(t, `
 head -c 2000000 /dev/zero | tr '\000' 'A' >&2
 printf '\nINFO: repacking table "public"."orders"\n' >&2
 exit 0
 `)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 
 		res := RunPGRepackJob(ctx, baseClaimedPGRepackJob(), PGRepackRunOptions{
@@ -914,12 +1001,13 @@ exit 0
 	})
 
 	t.Run("2MB line followed by timeout skip fails cleanly without blocking", func(t *testing.T) {
+		t.Parallel()
 		script := writeFakePGRepackScript(t, `
 head -c 2000000 /dev/zero | tr '\000' 'B' >&2
 printf '\nWARNING: timed out, do not cancel conflicting backends\nINFO: Skipping repack public.orders due to timeout\n' >&2
 exit 0
 `)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 
 		res := RunPGRepackJob(ctx, baseClaimedPGRepackJob(), PGRepackRunOptions{

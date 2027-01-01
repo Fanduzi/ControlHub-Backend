@@ -1,6 +1,6 @@
 # Review PostgreSQL lock waits
 
-Enable `CONTROLHUB_PG_LOCK_EVIDENCE=on` alongside `CONTROLHUB_ENVIRONMENT=nonproduction` and `CONTROLHUB_PG_HTTP_ENTRIES=on`. Apply migration 00037 before starting the instance. The feature observes eligible ControlHub executions against authorized development and staging PostgreSQL connections.
+Enable `CONTROLHUB_PG_LOCK_EVIDENCE=on` alongside `CONTROLHUB_PG_HTTP_ENTRIES=on` (graduated to production mode in `v1.1.0` per [ADR 2026-12-10](decisions/2026-12-10-company-ops-platform-architecture.md); leave `CONTROLHUB_ENVIRONMENT` unset or `production` on production instances). Apply migration 00037 before starting the instance. Runtime guards still restrict lock-wait sampling exclusively to eligible ControlHub executions against authorized development and staging (`non-production`) PostgreSQL connections.
 
 Run a governed query and select its terminal row under **Query history**. **My AI queries** shows the same evidence for an exact execution ID from a personal query token. Supply that decimal ID to the personal stdio MCP tool `get_pg_lock_evidence` to review the persisted sample. A timed-out query is available in its existing history after it finalizes.
 

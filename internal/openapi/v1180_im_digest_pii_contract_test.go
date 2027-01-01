@@ -3,24 +3,10 @@ package openapi_test
 import (
 	"slices"
 	"testing"
-
-	"github.com/getkin/kin-openapi/openapi3"
-
-	"github.com/fan/controlhub/internal/openapi"
 )
 
 func TestOpenAPIV1180IMDigestAndPIIDiscoveryContract(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("parse openapi.yaml: %v", err)
-	}
-	if err := doc.Validate(loader.Context); err != nil {
-		t.Fatalf("openapi validation failed: %v", err)
-	}
-	if doc.Info == nil || doc.Info.Version != "1.25.2" {
-		t.Fatalf("info.version = %v, want 1.25.2", doc.Info)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 
 	// 1. GET /ops/db-health-digest/preview must exist and be strictly operator-session-only.
 	previewOp := operationAt(t, doc, "/ops/db-health-digest/preview", "GET")

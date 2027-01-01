@@ -10,6 +10,7 @@ import (
 
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/netprobe"
+	"github.com/fan/controlhub/internal/version"
 )
 
 // BuiltinSchedulerObserver is the observer identifier written into
@@ -237,7 +238,7 @@ func (e *SchedulerExecutors) runActiveHealthProbe(ctx context.Context, job model
 		Now:       func() time.Time { return e.clock.Now().UTC() },
 		RootCAs:   e.tlsRootCAs,
 		Limiter:   e.hostLimiter,
-		UserAgent: "ControlHub-Builtin-Scheduler/1.25.2",
+		UserAgent: version.UserAgent("ControlHub-Builtin-Scheduler"),
 	}
 
 	workers := e.concurrency

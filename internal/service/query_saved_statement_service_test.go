@@ -37,12 +37,14 @@ func (f *fakeSavedStatementReader) GetByID(_ context.Context, _, _ uint64) (mode
 
 // fakeSavedStatementWriter implements QuerySavedStatementWriter for testing.
 type fakeSavedStatementWriter struct {
-	createResp model.QuerySavedStatement
-	createErr  error
-	createReq  model.QuerySavedStatementCreateRequest
-	updateErr  error
-	updateReq  model.QuerySavedStatementUpdateRequest
-	deleteErr  error
+	createResp   model.QuerySavedStatement
+	createErr    error
+	createReq    model.QuerySavedStatementCreateRequest
+	updateErr    error
+	updateReq    model.QuerySavedStatementUpdateRequest
+	updateCalled bool
+	deleteErr    error
+	deleteCalled bool
 }
 
 func (f *fakeSavedStatementWriter) CreateWithAudit(_ context.Context, _, _ uint64, req model.QuerySavedStatementCreateRequest) (model.QuerySavedStatement, error) {
@@ -51,11 +53,13 @@ func (f *fakeSavedStatementWriter) CreateWithAudit(_ context.Context, _, _ uint6
 }
 
 func (f *fakeSavedStatementWriter) UpdateWithAudit(_ context.Context, _, _, _ uint64, req model.QuerySavedStatementUpdateRequest, _ bool) error {
+	f.updateCalled = true
 	f.updateReq = req
 	return f.updateErr
 }
 
 func (f *fakeSavedStatementWriter) DeleteWithAudit(_ context.Context, _, _, _ uint64, _ bool) error {
+	f.deleteCalled = true
 	return f.deleteErr
 }
 
@@ -551,6 +555,35 @@ func TestQuerySavedStatementServiceUpdate(t *testing.T) {
 			t.Fatalf("expected nil error for owner updating own personal, got %v", err)
 		}
 	})
+
+	t.Run("rejects demoted viewer updating own personal statement", func(t *testing.T) {
+		writer := &fakeSavedStatementWriter{}
+		readerCalled := false
+		svc := NewQuerySavedStatementService(
+			&fakeSavedStatementReader{
+				getResp: model.QuerySavedStatement{
+					ID:          1,
+					OwnerUserID: 43,
+					Scope:       model.QuerySavedStatementPersonal,
+				},
+				getHook: func() { readerCalled = true },
+			},
+			writer,
+			fakeTargetRepo{targets: []model.QueryTarget{{ResourceID: 22}}},
+			&fakeSavedStatementGuard{},
+		)
+
+		err := svc.Update(context.Background(), AuthenticatedUser{ID: 43, Role: "viewer"}, 22, 1, model.QuerySavedStatementUpdateRequest{
+			Name:      "Viewer edit",
+			Statement: "SELECT 2",
+		})
+		if !errors.Is(err, ErrQueryForbidden) {
+			t.Fatalf("expected ErrQueryForbidden for viewer update, got %v", err)
+		}
+		if readerCalled || writer.updateCalled {
+			t.Fatalf("viewer update must fail before reader/writer: readerCalled=%v updateCalled=%v", readerCalled, writer.updateCalled)
+		}
+	})
 }
 
 func TestQuerySavedStatementServiceDelete(t *testing.T) {
@@ -689,6 +722,32 @@ func TestQuerySavedStatementServiceDelete(t *testing.T) {
 		// Then: delete succeeds.
 		if err != nil {
 			t.Fatalf("expected nil error for owner deleting own personal, got %v", err)
+		}
+	})
+
+	t.Run("rejects demoted viewer deleting own personal statement", func(t *testing.T) {
+		writer := &fakeSavedStatementWriter{}
+		readerCalled := false
+		svc := NewQuerySavedStatementService(
+			&fakeSavedStatementReader{
+				getResp: model.QuerySavedStatement{
+					ID:          1,
+					OwnerUserID: 43,
+					Scope:       model.QuerySavedStatementPersonal,
+				},
+				getHook: func() { readerCalled = true },
+			},
+			writer,
+			fakeTargetRepo{targets: []model.QueryTarget{{ResourceID: 22}}},
+			&fakeSavedStatementGuard{},
+		)
+
+		err := svc.Delete(context.Background(), AuthenticatedUser{ID: 43, Role: "viewer"}, 22, 1)
+		if !errors.Is(err, ErrQueryForbidden) {
+			t.Fatalf("expected ErrQueryForbidden for viewer delete, got %v", err)
+		}
+		if readerCalled || writer.deleteCalled {
+			t.Fatalf("viewer delete must fail before reader/writer: readerCalled=%v deleteCalled=%v", readerCalled, writer.deleteCalled)
 		}
 	})
 }

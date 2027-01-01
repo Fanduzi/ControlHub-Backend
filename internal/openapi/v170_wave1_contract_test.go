@@ -4,21 +4,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
-
-	"github.com/getkin/kin-openapi/openapi3"
-
-	"github.com/fan/controlhub/internal/openapi"
 )
 
 func TestOpenAPIV170Wave1SQLPrecheckAndTeamSnippetsContract(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("load openapi.yaml: %v", err)
-	}
-	if doc.Info == nil || doc.Info.Version != "1.25.2" {
-		t.Fatalf("info.version = %v, want 1.25.2", doc.Info)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 
 	// v1.10.0 Wave 3: POST /changes/sql-lint and POST /changes/{id}/sql-prechecks admit bearerAuth
 	// and personal machineCredential (sql_change:draft); GET prechecks & team snippets stay strictly human-only.

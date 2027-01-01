@@ -277,6 +277,9 @@ func (c *MySQLCollector) CollectSlowQueries(
 	if info.Flavor == model.DBDiagFlavorTiDB {
 		return SlowQueryCollectResult{}, ErrUnsupportedEngine
 	}
+	if _, err := enforceMySQLProductionLeastPrivilege(ctx, db, policy); err != nil {
+		return SlowQueryCollectResult{}, err
+	}
 
 	summary, err := CollectMySQLSlowDigestsWithOptions(ctx, db, opts)
 	if err != nil || ctx.Err() != nil {
@@ -617,6 +620,9 @@ func (c *TiDBCollector) CollectSlowQueries(
 	}
 	if info.Flavor != model.DBDiagFlavorTiDB {
 		return SlowQueryCollectResult{}, ErrUnsupportedEngine
+	}
+	if _, err := enforceMySQLProductionLeastPrivilege(ctx, db, policy); err != nil {
+		return SlowQueryCollectResult{}, err
 	}
 
 	summary, err := CollectTiDBSlowDigestsWithOptions(ctx, db, opts)

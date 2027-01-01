@@ -4,18 +4,10 @@ package openapi_test
 import (
 	"slices"
 	"testing"
-
-	"github.com/getkin/kin-openapi/openapi3"
-
-	"github.com/fan/controlhub/internal/openapi"
 )
 
 func TestOpenAPIUserAdminAndReadinessContract(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("load OpenAPI: %v", err)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 
 	// GET /readyz must stay public and document 200 and 503 with ReadinessResponse.
 	readyz := operationAt(t, doc, "/readyz", "GET")

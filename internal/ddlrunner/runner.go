@@ -12,14 +12,17 @@ import (
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/version"
 )
 
+var defaultRunnerVersion = version.Tag()
+
 const (
-	defaultRunnerVersion      = "v1.25.2"
 	defaultPollInterval       = 3 * time.Second
 	defaultHeartbeatInterval  = 25 * time.Second
 	defaultLeaseRenewInterval = 20 * time.Second
 	defaultLeaseSafetyMargin  = 15 * time.Second
+	defaultBinaryProbeTimeout = 10 * time.Second
 )
 
 // RunnerConfig configures the pull-mode controlhub-ddl-runner daemon.
@@ -194,6 +197,7 @@ func (r *Runner) executeClaimedJob(ctx context.Context, job model.DDLRunnerClaim
 		res := RunGhostJob(runCtx, job, GhostRunOptions{
 			GhOstBinary:           r.cfg.GhOstBinary,
 			WorkDir:               r.cfg.WorkDir,
+			SSLCAFile:             r.cfg.SSLCAFile,
 			SocketPollInterval:    r.cfg.SocketPollInterval,
 			AllowInsecureLocalDev: r.cfg.AllowInsecureLocalDev,
 			Precheck:              r.cfg.GhostPrecheck,
@@ -564,21 +568,29 @@ func (c *leaseCoordinator) Snapshot() leaseSnapshot {
 	}
 }
 
-func buildSanitizedProbeEnv() []string {
-	env := make([]string, 0, 4)
-	for _, key := range []string{"PATH", "HOME", "TMPDIR", "LANG"} {
+func buildSanitizedSubprocessEnv() []string {
+	env := make([]string, 0, 5)
+	hasPath := false
+	for _, key := range []string{"PATH", "HOME", "TMPDIR", "LANG", "TZ"} {
 		if val := os.Getenv(key); val != "" {
+			if key == "PATH" {
+				hasPath = true
+			}
 			env = append(env, key+"="+val)
 		}
 	}
-	if len(env) == 0 {
-		return []string{"PATH=/usr/local/bin:/usr/bin:/bin"}
+	if !hasPath {
+		env = append(env, "PATH=/usr/local/bin:/usr/bin:/bin")
 	}
 	return env
 }
 
+func buildSanitizedProbeEnv() []string {
+	return buildSanitizedSubprocessEnv()
+}
+
 func probeBinaryVersion(binary, flag string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), defaultBinaryProbeTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binary, flag)
 	cmd.Env = buildSanitizedProbeEnv()

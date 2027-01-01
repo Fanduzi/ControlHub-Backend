@@ -13,6 +13,7 @@ import (
 
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/openapi"
+	"github.com/fan/controlhub/internal/version"
 )
 
 func TestOpenAPIYAMLIsValid(t *testing.T) {
@@ -27,12 +28,15 @@ func TestOpenAPIYAMLIsValid(t *testing.T) {
 	}
 }
 
-func TestOpenAPIResourceLabelFilterContract(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("failed to parse openapi.yaml: %v", err)
+func TestOpenAPIInfoVersionMatchesReleaseVersion(t *testing.T) {
+	doc := loadSharedOpenAPIDoc(t)
+	if doc.Info == nil || doc.Info.Version != version.Bare() {
+		t.Fatalf("openapi info.version = %v, want %q", doc.Info, version.Bare())
 	}
+}
+
+func TestOpenAPIResourceLabelFilterContract(t *testing.T) {
+	doc := loadSharedOpenAPIDoc(t)
 
 	schema := findOperationParamSchema(t, doc, "/resources", "get", "label")
 	if schema.Items == nil || schema.Items.Value == nil {
@@ -48,11 +52,7 @@ func TestOpenAPIResourceLabelFilterContract(t *testing.T) {
 }
 
 func TestOpenAPIIngestionContract(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("failed to parse openapi.yaml: %v", err)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 	for path, required := range map[string][]string{
 		"/admin/ingestions/preview": {"format", "file"},
 		"/admin/ingestions/confirm": {"format", "file", "fingerprint"},
@@ -93,11 +93,7 @@ func TestOpenAPIIngestionContract(t *testing.T) {
 }
 
 func TestOpenAPIResourceHealthObservationContract(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("failed to parse openapi.yaml: %v", err)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 
 	path := doc.Paths.Value("/resources/{id}/health-observations")
 	if path == nil || path.Post == nil {
@@ -119,11 +115,7 @@ func TestOpenAPIResourceHealthObservationContract(t *testing.T) {
 }
 
 func TestOpenAPIBulkResourceMutationContract(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("failed to parse openapi.yaml: %v", err)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 
 	preview := doc.Paths.Value("/resources/bulk-mutations/preview")
 	confirm := doc.Paths.Value("/resources/bulk-mutations/confirm")
@@ -183,11 +175,7 @@ func TestOpenAPIBulkResourceMutationContract(t *testing.T) {
 }
 
 func TestOpenAPIResourceCompletenessContract(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("failed to parse openapi.yaml: %v", err)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 
 	resource := doc.Components.Schemas["Resource"].Value
 	completeness := resource.Properties["completeness"]
@@ -209,11 +197,7 @@ func TestOpenAPIResourceCompletenessContract(t *testing.T) {
 }
 
 func TestOpenAPICollectorPresenceContract(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("failed to parse openapi.yaml: %v", err)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 
 	resource := doc.Components.Schemas["Resource"].Value
 	presence := resource.Properties["collectorPresence"]
@@ -250,11 +234,7 @@ func TestOpenAPICollectorPresenceContract(t *testing.T) {
 // additionalProperties: false so the published contract cannot gain identity,
 // target, statement, value, credential, DSN, request, or raw error fields.
 func TestOpenAPIQueryEvidenceMetricsExactOneField(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("failed to parse openapi.yaml: %v", err)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 
 	operation := doc.Paths.Value("/ops/query-evidence-metrics").Get
 	if operation == nil {
@@ -281,11 +261,7 @@ func TestOpenAPIQueryEvidenceMetricsExactOneField(t *testing.T) {
 }
 
 func TestOpenAPINumericIDsUseInt64(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("failed to parse openapi.yaml: %v", err)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 
 	assertPathParamInt64(t, doc, "/resources/{id}", "get", "id")
 	assertPathParamInt64(t, doc, "/resources/{id}", "patch", "id")
@@ -350,11 +326,7 @@ func TestOpenAPITopologyPrimaryOmitsReplicationParentID(t *testing.T) {
 }
 
 func TestOpenAPIStringIdentifiersRemainStrings(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("failed to parse openapi.yaml: %v", err)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 
 	assertSchemaPropertyString(t, doc, "Resource", "externalId")
 	assertSchemaPropertyString(t, doc, "TopologyNode", "groupKey")
@@ -362,11 +334,7 @@ func TestOpenAPIStringIdentifiersRemainStrings(t *testing.T) {
 }
 
 func TestOpenAPIQueryTargetsListDocumentsPaginationContract(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("failed to parse openapi.yaml: %v", err)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 
 	assertQueryParamString(t, doc, "/query-targets", "get", "q")
 	assertQueryParamInt64(t, doc, "/query-targets", "get", "targetId")
@@ -380,11 +348,7 @@ func TestOpenAPIQueryTargetsListDocumentsPaginationContract(t *testing.T) {
 // WHY: the prior spec omitted `maximum: 500`, so out-of-range pageSize values
 // were not contractually rejected and the handler silently clamped them.
 func TestOpenAPIExecutionsPageSizeContract(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("failed to parse openapi.yaml: %v", err)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 
 	assertQueryParamIntegerBounds(t, doc, "/query-targets/{id}/executions", "get", "pageSize", 20, 1, 500)
 }
@@ -397,11 +361,7 @@ func TestOpenAPIExecutionsPageSizeContract(t *testing.T) {
 // server actually emits. Consumers decoding by the spec sample would hit a
 // version mismatch.
 func TestOpenAPIExecutionsCursorExampleIsVersion2(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("failed to parse openapi.yaml: %v", err)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 
 	pathItem := doc.Paths.Value("/query-targets/{id}/executions")
 	if pathItem == nil || pathItem.Get == nil {
@@ -469,11 +429,7 @@ func TestOpenAPIExecutionsCursorExampleIsVersion2(t *testing.T) {
 // handler error strings. WHY: this keeps the spec and handler in lockstep — a
 // future change to any validation message must update the spec and vice versa.
 func TestOpenAPIExecutions400DocumentsValidationExamples(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("failed to parse openapi.yaml: %v", err)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 
 	pathItem := doc.Paths.Value("/query-targets/{id}/executions")
 	if pathItem == nil || pathItem.Get == nil {
@@ -521,11 +477,7 @@ func TestOpenAPIExecutions400DocumentsValidationExamples(t *testing.T) {
 // null for actorUserId. Unauthenticated auth audit events (failed login,
 // rejected Bearer) persist with no actor; the schema must not require it.
 func TestOpenAPIAuditEventActorUserIdNullable(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("failed to parse openapi.yaml: %v", err)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 
 	schemaRef := doc.Components.Schemas["AuditEvent"]
 	if schemaRef == nil || schemaRef.Value == nil {
@@ -564,11 +516,7 @@ func TestOpenAPIAuditEventActorUserIdNullable(t *testing.T) {
 // TestOpenAPILoginResponseHasUserId proves the LoginResponse schema includes
 // the userId field (always returned by the handler) as required.
 func TestOpenAPILoginResponseHasUserId(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("failed to parse openapi.yaml: %v", err)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 
 	schemaRef := doc.Components.Schemas["LoginResponse"]
 	if schemaRef == nil || schemaRef.Value == nil {
@@ -608,11 +556,7 @@ func keys(m map[string]*openapi3.SchemaRef) []string {
 // code is an OpenAPI contract change. query_result_disclosure_blocked must be
 // present so execute-path disclosure is not published as an unconstrained string.
 func TestOpenAPIErrorResponseErrorIsClosedControlledErrorCodeEnum(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("failed to parse openapi.yaml: %v", err)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 
 	property := findSchemaProperty(t, doc, "ErrorResponse", "error")
 	if property.Type == nil || !property.Type.Is("string") {
@@ -860,11 +804,7 @@ func TestOpenAPIErrorResponseErrorIsClosedControlledErrorCodeEnum(t *testing.T) 
 }
 
 func TestOpenAPIQueryCredentialSecretContract(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("load openapi.yaml: %v", err)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 
 	// Secret summary schema must NEVER expose DSN, password, or ciphertext.
 	summary := doc.Components.Schemas["QueryCredentialSecretSummary"]
@@ -959,11 +899,7 @@ func TestOpenAPIQueryCredentialSecretContract(t *testing.T) {
 }
 
 func TestOpenAPIWebhookPayloadFormatDeliveriesAndReplayContract(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("load openapi.yaml: %v", err)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 
 	wantFormats := []any{"controlhub", "slack", "feishu", "dingtalk", "wecom"}
 	for _, schemaName := range []string{"GovernanceWebhook", "GovernanceWebhookCreateInput", "GovernanceWebhookUpdateInput", "GovernanceWebhookDelivery"} {

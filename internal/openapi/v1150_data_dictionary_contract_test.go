@@ -3,21 +3,10 @@ package openapi_test
 import (
 	"slices"
 	"testing"
-
-	"github.com/getkin/kin-openapi/openapi3"
-
-	"github.com/fan/controlhub/internal/openapi"
 )
 
 func TestOpenAPIV1150DataDictionaryContract(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("parse openapi.yaml: %v", err)
-	}
-	if doc.Info == nil || doc.Info.Version != "1.25.2" {
-		t.Fatalf("info.version = %v, want 1.25.2", doc.Info)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 
 	// Verify all 8 Data Dictionary routes are strictly human-operator-session-only.
 	routes := []struct {

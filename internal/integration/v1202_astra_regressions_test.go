@@ -20,6 +20,7 @@ import (
 	"github.com/fan/controlhub/internal/repository/mysql"
 	"github.com/fan/controlhub/internal/serverboot"
 	"github.com/fan/controlhub/internal/service"
+	"github.com/fan/controlhub/internal/version"
 	"github.com/fan/controlhub/internal/webhook"
 )
 
@@ -28,7 +29,7 @@ func setupV1202AstraTestServer(t *testing.T, dbPrefix string) (*sql.DB, http.Han
 	db := setupIsolatedV160DB(t, dbPrefix)
 	cfg := config.Config{
 		JWTSecret:      "v1202-astra-regression-jwt-secret-0123456789abcdef",
-		BuildVersion:   "1.25.2",
+		BuildVersion:   version.Bare(),
 		MetricsEnabled: false,
 		Scheduler:      config.SchedulerConfig{Enabled: false},
 	}

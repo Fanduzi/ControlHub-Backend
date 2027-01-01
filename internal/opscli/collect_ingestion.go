@@ -17,11 +17,13 @@ import (
 
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/service"
+	"github.com/fan/controlhub/internal/version"
 )
 
+var discoveryCollectorUserAgent = version.UserAgent("ControlHub-Discovery-Collector")
+
 const (
-	discoveryCollectorUserAgent = "ControlHub-Discovery-Collector/1.25.2"
-	maxIngestionResponseBody    = 8 << 20 // 8 MiB
+	maxIngestionResponseBody = 8 << 20 // 8 MiB
 )
 
 // DiscoverySubmitSummary captures the outcome of one collector discovery run

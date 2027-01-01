@@ -321,6 +321,33 @@ func fetchMySQLGrants(ctx context.Context, db *sql.DB) ([]string, error) {
 	return lines, rows.Err()
 }
 
+// enforceMySQLProductionLeastPrivilege verifies SHOW GRANTS on live
+// production MySQL/TiDB diagnostic connections and fails closed on
+// overprivileged or unverifiable grants, matching PGCollector.
+// Returns the fetched grant lines so callers (e.g. CollectOverview) can reuse
+// them without issuing a second SHOW GRANTS round-trip.
+func enforceMySQLProductionLeastPrivilege(
+	ctx context.Context,
+	db *sql.DB,
+	policy DSNPolicy,
+) ([]string, error) {
+	if !policy.IsProduction {
+		return nil, nil
+	}
+	grantLines, err := fetchMySQLGrants(ctx, db)
+	if ctx.Err() != nil || (err != nil && isMySQLTransportOrTimeoutError(err)) {
+		return nil, ErrTargetUnreachable
+	}
+	if err != nil || len(grantLines) == 0 {
+		return nil, ErrCredentialOverprivileged
+	}
+	overprivileged, _ := AnalyzeMySQLGrants(grantLines, model.DBDiagCredKindDiagnosticRO)
+	if overprivileged {
+		return nil, ErrCredentialOverprivileged
+	}
+	return grantLines, nil
+}
+
 func isPerformanceSchemaEnabled(ctx context.Context, db *sql.DB) (bool, error) {
 	var raw sql.NullString
 	if err := db.QueryRowContext(ctx, `SELECT @@performance_schema`).Scan(&raw); err != nil {

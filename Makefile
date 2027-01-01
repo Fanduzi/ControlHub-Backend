@@ -11,6 +11,7 @@ DELTASCOPE_PRESET ?= safety
 DELTASCOPE_FAIL_ON ?= blocker
 DELTASCOPE_FORMAT ?= markdown
 DELTASCOPE_GIT_DIFF ?= $(or $(GIT_DIFF),origin/main...HEAD)
+BUILD_VERSION ?= $(shell v=$$(sed -n 's/^var Version = "\([^"]*\)"/\1/p' internal/version/version.go); case "$$v" in v*) printf '%s' "$$v" ;; ?*) printf 'v%s' "$$v" ;; *) printf 'dev' ;; esac)
 
 # Load .env if present
 ifneq (,$(wildcard .env))
@@ -51,7 +52,7 @@ build-single-binary: ## Build a pure-Go single ControlHub binary embedding stati
 	@rm -rf internal/consoleassets/dist
 	@cp -R "$(CONSOLE_DIST)" internal/consoleassets/dist
 	@mkdir -p bin
-	@CGO_ENABLED=0 go build -tags console_embed -trimpath -ldflags="-s -w" -o bin/controlhub ./cmd/server && rm -rf internal/consoleassets/dist || (rm -rf internal/consoleassets/dist; exit 1)
+	@CGO_ENABLED=0 go build -tags console_embed -trimpath -ldflags="-s -w -X main.buildVersion=$(BUILD_VERSION) -X github.com/fan/controlhub/internal/version.Version=$(BUILD_VERSION)" -o bin/controlhub ./cmd/server && rm -rf internal/consoleassets/dist || (rm -rf internal/consoleassets/dist; exit 1)
 	@echo "Built single binary: bin/controlhub"
 
 docker-build-single-binary: ## Build a minimal scratch Docker image embedding static Console SPA assets (requires CONSOLE_DIST=/abs/path/to/dist, optional IMAGE=controlhub:local)
@@ -59,7 +60,7 @@ docker-build-single-binary: ## Build a minimal scratch Docker image embedding st
 	@test -f "$(CONSOLE_DIST)/index.html" || { echo "Error: $(CONSOLE_DIST)/index.html not found"; exit 1; }
 	@rm -rf internal/consoleassets/dist
 	@cp -R "$(CONSOLE_DIST)" internal/consoleassets/dist
-	@docker build --build-arg BUILD_TAGS=console_embed -t "$${IMAGE:-controlhub:local}" . && rm -rf internal/consoleassets/dist || (rm -rf internal/consoleassets/dist; exit 1)
+	@docker build --build-arg BUILD_TAGS=console_embed --build-arg VERSION="$(BUILD_VERSION)" -t "$${IMAGE:-controlhub:local}" . && rm -rf internal/consoleassets/dist || (rm -rf internal/consoleassets/dist; exit 1)
 	@echo "Built single-binary Docker image: $${IMAGE:-controlhub:local}"
 
 run-query-dev: ## Start the backend for local Query Workbench acceptance: ensure the Query E2E fixture, seed the Local MySQL Query Dev target (idempotent), then run the server on APP_PORT with an ephemeral JWT_SECRET (no DSNs/secrets printed)

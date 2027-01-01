@@ -17,12 +17,14 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/netprobe"
+	"github.com/fan/controlhub/internal/version"
 )
 
 const (
@@ -36,8 +38,9 @@ const (
 	aiProxyMaxTokensCap              = 32768
 	aiProxyDefaultAnthropicMaxTokens = 2048
 	aiProxyAnthropicVersion          = "2023-06-01"
-	aiProxyUserAgent                 = "ControlHub-AI-Proxy/1.25.2"
 )
+
+var aiProxyUserAgent = version.UserAgent("ControlHub-AI-Proxy")
 
 var (
 	// ErrAIProxySSRFBlocked indicates baseUrl or its resolved IP was blocked by SSRF policy.
@@ -189,10 +192,15 @@ func (e AIProxyAllowEntry) matches(scheme, host, effectivePort string) bool {
 
 // AIProxyService executes stateless, SSRF-guarded OpenAI and Anthropic chat
 // completion relays without logging or persisting credentials or messages.
+// WithTransport is a construction-time test hook and must not be mutated
+// concurrently with Chat or Close.
 type AIProxyService struct {
-	allowlist []AIProxyAllowEntry
-	timeout   time.Duration
-	transport http.RoundTripper
+	allowlist            []AIProxyAllowEntry
+	timeout              time.Duration
+	transport            http.RoundTripper
+	transportMu          sync.Mutex
+	standardTransport    *http.Transport
+	allowlistedTransport *http.Transport
 }
 
 // NewAIProxyService constructs an AIProxyService with optional allowlisted
@@ -206,8 +214,27 @@ func NewAIProxyService(allowlistRaw []string) *AIProxyService {
 		}
 	}
 	return &AIProxyService{
-		allowlist: entries,
-		timeout:   aiProxyDefaultTimeout,
+		allowlist:            entries,
+		timeout:              aiProxyDefaultTimeout,
+		standardTransport:    newAIProxyTransport(false, aiProxyDefaultTimeout),
+		allowlistedTransport: newAIProxyTransport(true, aiProxyDefaultTimeout),
+	}
+}
+
+// Close releases idle upstream HTTP connections held by the AI proxy transports.
+func (s *AIProxyService) Close() {
+	if s == nil {
+		return
+	}
+	s.transportMu.Lock()
+	std := s.standardTransport
+	allow := s.allowlistedTransport
+	s.transportMu.Unlock()
+	if std != nil {
+		std.CloseIdleConnections()
+	}
+	if allow != nil {
+		allow.CloseIdleConnections()
 	}
 }
 
@@ -398,32 +425,52 @@ func (s *AIProxyService) validateBaseURL(raw string) (*url.URL, bool, error) {
 	return u, false, nil
 }
 
-func (s *AIProxyService) buildHTTPClient(allowlisted bool) *http.Client {
-	var transport http.RoundTripper
-	if s != nil && s.transport != nil {
-		transport = s.transport
+func newAIProxyTransport(allowlisted bool, timeout time.Duration) *http.Transport {
+	var dialer *net.Dialer
+	if allowlisted {
+		dialer = &net.Dialer{
+			Timeout: aiProxyDialTimeout,
+			Control: allowlistedAIProxyDialControl,
+		}
 	} else {
-		var dialer *net.Dialer
-		if allowlisted {
-			dialer = &net.Dialer{
-				Timeout: aiProxyDialTimeout,
-				Control: allowlistedAIProxyDialControl,
-			}
-		} else {
-			dialer = (netprobe.SSRFPolicy{}).NewDialer(aiProxyDialTimeout)
-		}
-		transport = &http.Transport{
-			DialContext:           dialer.DialContext,
-			ForceAttemptHTTP2:     true,
-			MaxIdleConns:          4,
-			IdleConnTimeout:       30 * time.Second,
-			TLSHandshakeTimeout:   15 * time.Second,
-			ResponseHeaderTimeout: s.effectiveTimeout(),
-			Proxy:                 nil,
-		}
+		dialer = (netprobe.SSRFPolicy{}).NewDialer(aiProxyDialTimeout)
 	}
+	return &http.Transport{
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: timeout,
+		Proxy:                 nil,
+	}
+}
+
+func (s *AIProxyService) getTransport(allowlisted bool) http.RoundTripper {
+	if s == nil {
+		return newAIProxyTransport(allowlisted, aiProxyDefaultTimeout)
+	}
+	if s.transport != nil {
+		return s.transport
+	}
+	s.transportMu.Lock()
+	defer s.transportMu.Unlock()
+	if allowlisted {
+		if s.allowlistedTransport == nil {
+			s.allowlistedTransport = newAIProxyTransport(true, s.effectiveTimeout())
+		}
+		return s.allowlistedTransport
+	}
+	if s.standardTransport == nil {
+		s.standardTransport = newAIProxyTransport(false, s.effectiveTimeout())
+	}
+	return s.standardTransport
+}
+
+func (s *AIProxyService) buildHTTPClient(allowlisted bool) *http.Client {
 	return &http.Client{
-		Transport: transport,
+		Transport: s.getTransport(allowlisted),
 		Timeout:   s.effectiveTimeout(),
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse

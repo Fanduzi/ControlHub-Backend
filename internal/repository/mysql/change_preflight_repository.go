@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -579,31 +580,80 @@ func (r *ChangePreflightRepository) ListTableWorkloadSnapshots24h(
 	if resourceID == 0 || targetGen == 0 || len(tables) == 0 {
 		return nil, nil
 	}
-	wantTables := make(map[string]struct{}, len(tables))
-	tableNames := make([]string, 0, len(tables))
-	seenName := make(map[string]struct{}, len(tables))
+
+	defDBLower := strings.ToLower(strings.TrimSpace(defaultDB))
+	wantExact := make(map[string]struct{}, len(tables))
+	wantTableOnly := make(map[string]struct{}, len(tables))
+	hasExplicitSchema := make(map[string]struct{}, len(tables))
+	allowUnqualifiedFallback := make(map[string]struct{}, len(tables))
+	wantAnyDB := make(map[string]struct{}, len(tables))
+
+	sqlTableNames := make([]string, 0, len(tables))
+	seenSQLName := make(map[string]struct{}, len(tables))
+	addSQLTableName := func(name string) {
+		if name == "" {
+			return
+		}
+		if _, dup := seenSQLName[name]; dup {
+			return
+		}
+		seenSQLName[name] = struct{}{}
+		sqlTableNames = append(sqlTableNames, name)
+	}
+
+	for _, t := range tables {
+		tblTrim := strings.TrimSpace(t.Table)
+		if tblTrim == "" {
+			continue
+		}
+		tblLower := strings.ToLower(tblTrim)
+		wantTableOnly[tblLower] = struct{}{}
+		// db_table_workload_snapshots.table_name uses utf8mb4_0900_bin (case-sensitive),
+		// so bind exact trimmed case plus lowercase when distinct to preserve quoted
+		// PostgreSQL names while matching case-folded MySQL/TiDB identifiers.
+		addSQLTableName(tblTrim)
+		if tblLower != tblTrim {
+			addSQLTableName(tblLower)
+		}
+		if schLower := strings.ToLower(strings.TrimSpace(t.Schema)); schLower != "" {
+			hasExplicitSchema[tblLower] = struct{}{}
+			wantExact[schLower+"\x00"+tblLower] = struct{}{}
+		}
+	}
+	if len(sqlTableNames) == 0 {
+		return nil, nil
+	}
 	for _, t := range tables {
 		tblLower := strings.ToLower(strings.TrimSpace(t.Table))
 		if tblLower == "" {
 			continue
 		}
-		schLower := strings.ToLower(strings.TrimSpace(t.Schema))
-		if schLower == "" {
-			schLower = strings.ToLower(strings.TrimSpace(defaultDB))
+		if strings.TrimSpace(t.Schema) != "" {
+			continue
 		}
-		wantTables[schLower+"\x00"+tblLower] = struct{}{}
-		wantTables["\x00"+tblLower] = struct{}{}
-		if _, dup := seenName[tblLower]; !dup {
-			seenName[tblLower] = struct{}{}
-			tableNames = append(tableNames, t.Table)
+		if defDBLower != "" {
+			wantExact[defDBLower+"\x00"+tblLower] = struct{}{}
+			if _, explicit := hasExplicitSchema[tblLower]; !explicit {
+				// PostgreSQL persists schema names (e.g. "public") in database_name while
+				// defaultDB holds the database name (e.g. "shop_db"), so keep a fallback
+				// for unqualified refs when no snapshot row matches defaultDB directly.
+				allowUnqualifiedFallback[tblLower] = struct{}{}
+			}
+		} else if _, explicit := hasExplicitSchema[tblLower]; !explicit {
+			wantAnyDB[tblLower] = struct{}{}
 		}
-	}
-	if len(tableNames) == 0 {
-		return nil, nil
 	}
 
-	args := make([]any, 0, len(tableNames)+3)
+	args := make([]any, 0, len(sqlTableNames)+3)
 	args = append(args, resourceID, targetGen, since.UTC().Truncate(time.Microsecond))
+	for _, name := range sqlTableNames {
+		args = append(args, name)
+	}
+	// Omit database_name from SQL WHERE because PostgreSQL persists schema names
+	// (pg_stat_user_tables.schemaname) in database_name while defaultDB holds the
+	// database name, and unqualified digest rows may store database_name = ''.
+	// Query newest-first so the 2,000-row cap never drops recent write activity,
+	// then reverse back to chronological ASC order for callers.
 	rows, err := r.db.QueryContext(ctx, `
 		SELECT captured_at, interval_sec, database_name, table_name,
 		       delta_insert_rows, delta_update_rows, delta_delete_rows, delta_select_rows,
@@ -612,7 +662,8 @@ func (r *ChangePreflightRepository) ListTableWorkloadSnapshots24h(
 		WHERE resource_id = ?
 		  AND target_generation = ?
 		  AND captured_at >= ?
-		ORDER BY captured_at ASC, id ASC
+		  AND table_name IN (`+buildInClause(len(sqlTableNames))+`)
+		ORDER BY captured_at DESC, id DESC
 		LIMIT 2000
 	`, args...)
 	if err != nil {
@@ -620,7 +671,13 @@ func (r *ChangePreflightRepository) ListTableWorkloadSnapshots24h(
 	}
 	defer rows.Close()
 
-	out := make([]model.DBTableWorkloadSnapshotRow, 0)
+	type candidateRow struct {
+		row        model.DBTableWorkloadSnapshotRow
+		tblLower   string
+		keepAlways bool
+	}
+	candidates := make([]candidateRow, 0)
+	hasExactForTable := make(map[string]struct{}, len(wantTableOnly))
 	for rows.Next() {
 		var (
 			row                    model.DBTableWorkloadSnapshotRow
@@ -636,10 +693,18 @@ func (r *ChangePreflightRepository) ListTableWorkloadSnapshots24h(
 		}
 		dbLower := strings.ToLower(strings.TrimSpace(row.DatabaseName))
 		tblLower := strings.ToLower(strings.TrimSpace(row.TableName))
-		_, exactMatch := wantTables[dbLower+"\x00"+tblLower]
-		_, anyDBMatch := wantTables["\x00"+tblLower]
-		if !exactMatch && !anyDBMatch {
+		if _, ok := wantTableOnly[tblLower]; !ok {
 			continue
+		}
+		_, exactMatch := wantExact[dbLower+"\x00"+tblLower]
+		_, anyDBMatch := wantAnyDB[tblLower]
+		_, canFallback := allowUnqualifiedFallback[tblLower]
+		keepAlways := exactMatch || anyDBMatch || dbLower == ""
+		if !keepAlways && !canFallback {
+			continue
+		}
+		if dbLower != "" && exactMatch {
+			hasExactForTable[tblLower] = struct{}{}
 		}
 		row.CapturedAt = row.CapturedAt.UTC()
 		if intervalSec.Valid {
@@ -651,9 +716,28 @@ func (r *ChangePreflightRepository) ListTableWorkloadSnapshots24h(
 		row.DeltaDeleteRows = nullUint64ToPtr(dDel)
 		row.DeltaSelectRows = nullUint64ToPtr(dSel)
 		row.CounterResetDetected = resetInt != 0
-		out = append(out, row)
+		candidates = append(candidates, candidateRow{
+			row:        row,
+			tblLower:   tblLower,
+			keepAlways: keepAlways,
+		})
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	out := make([]model.DBTableWorkloadSnapshotRow, 0, len(candidates))
+	for _, c := range candidates {
+		if c.keepAlways {
+			out = append(out, c.row)
+			continue
+		}
+		if _, hasExact := hasExactForTable[c.tblLower]; !hasExact {
+			out = append(out, c.row)
+		}
+	}
+	slices.Reverse(out)
+	return out, nil
 }
 
 func (r *ChangePreflightRepository) ListTeamLeadDisplayNames(ctx context.Context, teamIDs []uint64) (map[uint64][]string, error) {

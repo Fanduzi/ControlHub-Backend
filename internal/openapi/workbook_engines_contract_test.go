@@ -5,19 +5,10 @@ import (
 	"testing"
 
 	"github.com/getkin/kin-openapi/openapi3"
-
-	"github.com/fan/controlhub/internal/openapi"
 )
 
 func TestOpenAPIWorkbookEnginesContractAndVersion(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("load OpenAPI: %v", err)
-	}
-	if doc.Info == nil || doc.Info.Version != "1.25.2" {
-		t.Fatalf("info.version = %q, want 1.25.2", doc.Info.Version)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 
 	op := operationAt(t, doc, "/ops/workbook-engines", "GET")
 	if op.Security == nil || !hasSecurity(*op.Security, "bearerAuth") {

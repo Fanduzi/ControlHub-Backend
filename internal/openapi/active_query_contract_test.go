@@ -5,18 +5,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
-
-	"github.com/getkin/kin-openapi/openapi3"
-
-	"github.com/fan/controlhub/internal/openapi"
 )
 
 func TestOpenAPIActiveQueryContract(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("load OpenAPI: %v", err)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 
 	// Both active query routes must be operator-session-only (never machineCredential).
 	for _, route := range []struct {

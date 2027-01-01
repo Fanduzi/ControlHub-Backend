@@ -40,6 +40,9 @@ func (c *TiDBCollector) CollectHealthProfile(
 	if info.Flavor != model.DBDiagFlavorTiDB {
 		return RawHealthProfileCollectResult{}, ErrUnsupportedEngine
 	}
+	if _, err := enforceMySQLProductionLeastPrivilege(ctx, db, policy); err != nil {
+		return RawHealthProfileCollectResult{}, err
+	}
 	return CollectTiDBHealthProfileFromDB(ctx, db, info, now)
 }
 
@@ -164,6 +167,9 @@ func (c *TiDBCollector) CollectSingleTableSnapshot(
 	}
 	if info.Flavor != model.DBDiagFlavorTiDB {
 		return SingleTableCaptureResult{}, ErrUnsupportedEngine
+	}
+	if _, err := enforceMySQLProductionLeastPrivilege(ctx, db, policy); err != nil {
+		return SingleTableCaptureResult{}, err
 	}
 	return collectMySQLOrTiDBSingleTable(ctx, db, now, databaseName, tableName, false)
 }

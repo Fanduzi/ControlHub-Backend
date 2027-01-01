@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/version"
 )
 
 const (
@@ -26,10 +27,11 @@ const (
 	DefaultWorkerCount   = 4
 	DefaultAttemptTime   = 5 * time.Second
 	DefaultDrainTimeout  = 3 * time.Second
-	webhookUserAgent     = "ControlHub-Webhook/1.25.2"
 	wecomBurstCapacity   = 20.0
 	wecomRefillPerSecond = 20.0 / 60.0 // 20 messages per minute per WeCom bot
 )
+
+var webhookUserAgent = version.UserAgent("ControlHub-Webhook")
 
 // DeliveryRecordInput carries the terminal outcome of one outbound webhook
 // delivery attempt (async dispatch, test ping, or manual replay).

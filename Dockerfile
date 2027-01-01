@@ -30,10 +30,14 @@ RUN mkdir -p /out/etc && \
     printf 'nonroot:x:65532:65532:nonroot:/:/sbin/nologin\n' > /out/etc/passwd && \
     printf 'nonroot:x:65532:\n' > /out/etc/group
 
-RUN CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+RUN VERSION_LDFLAGS=""; \
+    if [ -n "${VERSION}" ] && [ "${VERSION}" != "dev" ]; then \
+        VERSION_LDFLAGS="-X main.buildVersion=${VERSION} -X github.com/fan/controlhub/internal/version.Version=${VERSION}"; \
+    fi; \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
     go build -trimpath \
     ${BUILD_TAGS:+-tags "${BUILD_TAGS}"} \
-    -ldflags="-s -w -X main.buildVersion=${VERSION}" \
+    -ldflags="-s -w ${VERSION_LDFLAGS}" \
     -o /out/controlhub ./cmd/server
 
 FROM scratch

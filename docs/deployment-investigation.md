@@ -1,6 +1,6 @@
-# Deployment investigation in non-production
+# Deployment investigation
 
-Enable `CONTROLHUB_DEPLOYMENT_INVESTIGATION=on` on an instance with `CONTROLHUB_ENVIRONMENT=nonproduction`, and apply migrations through `00042`. This enables deployment receipts, database and service investigation views, and team-shared investigation runs.
+Enable `CONTROLHUB_DEPLOYMENT_INVESTIGATION=on` (graduated to production mode in `v1.1.0` per [ADR 2026-12-10](decisions/2026-12-10-company-ops-platform-architecture.md); leave `CONTROLHUB_ENVIRONMENT` unset or `production` on production instances, preserving strict Prometheus URL, HTTPS bearer-token, and metric-name validation), and apply migrations through `00042`. This enables deployment receipts, database and service investigation views, and team-shared investigation runs.
 
 ## Record a deployment receipt
 

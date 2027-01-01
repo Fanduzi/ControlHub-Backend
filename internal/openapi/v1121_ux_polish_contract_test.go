@@ -1,20 +1,11 @@
-package openapi
+package openapi_test
 
 import (
 	"testing"
-
-	"github.com/getkin/kin-openapi/openapi3"
 )
 
 func TestV1121UXPolishOpenAPIContract(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(YAML)
-	if err != nil {
-		t.Fatalf("parse openapi.yaml: %v", err)
-	}
-	if doc.Info == nil || doc.Info.Version != "1.25.2" {
-		t.Fatalf("info.version = %v, want 1.25.2", doc.Info)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 
 	// 1. Scoped non-secret GET /db-execution-credentials.
 	scopedPath := doc.Paths.Find("/db-execution-credentials")

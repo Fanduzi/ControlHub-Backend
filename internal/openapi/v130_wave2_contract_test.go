@@ -3,21 +3,10 @@ package openapi_test
 import (
 	"slices"
 	"testing"
-
-	"github.com/getkin/kin-openapi/openapi3"
-
-	"github.com/fan/controlhub/internal/openapi"
 )
 
 func TestOpenAPIV130Wave2DiscoveryAndSREContract(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("load openapi.yaml: %v", err)
-	}
-	if doc.Info == nil || doc.Info.Version != "1.25.2" {
-		t.Fatalf("info.version = %q, want 1.25.2", doc.Info.Version)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 
 	// Admin vault rewrap endpoints must remain strictly operator-session-only (never machineCredential).
 	for _, route := range []struct {

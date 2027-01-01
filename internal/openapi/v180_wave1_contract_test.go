@@ -5,21 +5,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/getkin/kin-openapi/openapi3"
-
 	"github.com/fan/controlhub/internal/openapi"
 )
 
 func TestOpenAPIV180Wave1DatabaseDiagnosticsContract(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("load openapi.yaml: %v", err)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 	// v1.9.0 Wave 4 advances OpenAPI info.version to 1.9.0.
-	if doc.Info == nil || doc.Info.Version != "1.25.2" {
-		t.Fatalf("info.version = %v, want 1.25.2", doc.Info)
-	}
 
 	expectedRoutes := []struct {
 		path   string

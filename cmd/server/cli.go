@@ -16,10 +16,12 @@ import (
 	"github.com/fan/controlhub/internal/consoleassets"
 	"github.com/fan/controlhub/internal/credvault"
 	"github.com/fan/controlhub/internal/opscli"
+	"github.com/fan/controlhub/internal/version"
 	"github.com/fan/controlhub/migrations"
 )
 
 // buildVersion is stamped at release build time via -ldflags "-X main.buildVersion=...".
+// When left at its default "dev", resolvedBuildVersion falls back to internal/version.Tag().
 var buildVersion = "dev"
 
 type cliRunners struct {
@@ -604,6 +606,13 @@ func executeDoctorCommand(ctx context.Context, getenv func(string) string, opts 
 	return report, nil
 }
 
+func resolvedBuildVersion() string {
+	if v := strings.TrimSpace(buildVersion); v != "" && v != "dev" {
+		return v
+	}
+	return version.Tag()
+}
+
 func formatVersionString() string {
 	rev := ""
 	if info, ok := debug.ReadBuildInfo(); ok {
@@ -614,10 +623,11 @@ func formatVersionString() string {
 			}
 		}
 	}
+	ver := resolvedBuildVersion()
 	if rev != "" {
-		return fmt.Sprintf("controlhub %s (%s)", buildVersion, rev)
+		return fmt.Sprintf("controlhub %s (%s)", ver, rev)
 	}
-	return fmt.Sprintf("controlhub %s", buildVersion)
+	return fmt.Sprintf("controlhub %s", ver)
 }
 
 func printUsage(w io.Writer) {

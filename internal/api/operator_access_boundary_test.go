@@ -17,6 +17,7 @@ import (
 
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/service"
+	"github.com/fan/controlhub/internal/testsupport/memoryuser"
 	"github.com/fan/controlhub/internal/testsupport/operatoraccess"
 )
 
@@ -30,7 +31,13 @@ import (
 func TestOperatorAccessBoundary(t *testing.T) {
 	server := NewTestServer()
 	deps := server.deps
-	deps.AuthService = newMiddlewareAuthService("test-secret")
+	deps.AuthService = service.NewAuthService(memoryuser.New(
+		model.UserCredential{ID: 1, Email: "admin@example.com", RoleName: "admin", IsActive: true, AuthorizationVersion: 1, PasswordHash: "fcf730b6d95236ecd3c9fc2d92d7b6b2bb061514961aec041d6c7a7192f592e4"},
+		model.UserCredential{ID: 7, RoleName: "editor", IsActive: true, AuthorizationVersion: 1},
+		model.UserCredential{ID: 8, RoleName: "editor", IsActive: true, AuthorizationVersion: 1},
+		model.UserCredential{ID: 42, RoleName: "admin", IsActive: true, AuthorizationVersion: 1},
+		model.UserCredential{ID: 43, RoleName: "viewer", IsActive: true, AuthorizationVersion: 1},
+	), "test-secret")
 	// Wire the real 38R saved-statement service over an in-memory store so the
 	// service-level scope/owner authorization is exercised through the router
 	// instead of a permissive fake. The query target fixture pins a complete
@@ -116,6 +123,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	router := NewRouter(deps)
 
 	editorToken := mintToken(t, "test-secret", 7, "editor", now)
+	editor2Token := mintToken(t, "test-secret", 8, "editor", now)
 	adminToken := mintToken(t, "test-secret", 1, "admin", now)
 	viewerToken := mintToken(t, "test-secret", 43, "viewer", now)
 
@@ -264,8 +272,11 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		if got, _ := doBoundaryRequest(t, router, http.MethodPut, listPath+"/2", update, editorToken); got != http.StatusForbidden {
 			t.Fatalf("editor update shared_template = %d, want 403", got)
 		}
-		if got, _ := doBoundaryRequest(t, router, http.MethodPut, listPath+"/1", update, viewerToken); got != http.StatusNotFound {
+		if got, _ := doBoundaryRequest(t, router, http.MethodPut, listPath+"/1", update, editor2Token); got != http.StatusNotFound {
 			t.Fatalf("non-owner update personal = %d, want 404", got)
+		}
+		if got, _ := doBoundaryRequest(t, router, http.MethodPut, listPath+"/1", update, viewerToken); got != http.StatusForbidden {
+			t.Fatalf("viewer update personal = %d, want 403", got)
 		}
 		if got, _ := doBoundaryRequest(t, router, http.MethodPut, listPath+"/1", update, adminToken); got != http.StatusNotFound {
 			t.Fatalf("admin update non-owner personal = %d, want 404 (personal is owner-only)", got)
@@ -288,8 +299,11 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		if got, _ := doBoundaryRequest(t, router, http.MethodPost, listPath, personal, editorToken); got != http.StatusCreated {
 			t.Fatalf("editor create second personal = %d, want 201", got)
 		}
-		if got, _ := doBoundaryRequest(t, router, http.MethodDelete, listPath+"/3", "", viewerToken); got != http.StatusNotFound {
+		if got, _ := doBoundaryRequest(t, router, http.MethodDelete, listPath+"/3", "", editor2Token); got != http.StatusNotFound {
 			t.Fatalf("non-owner delete personal = %d, want 404", got)
+		}
+		if got, _ := doBoundaryRequest(t, router, http.MethodDelete, listPath+"/3", "", viewerToken); got != http.StatusForbidden {
+			t.Fatalf("viewer delete personal = %d, want 403", got)
 		}
 		if got, _ := doBoundaryRequest(t, router, http.MethodDelete, listPath+"/3", "", editorToken); got != http.StatusNoContent {
 			t.Fatalf("editor delete own personal = %d, want 204", got)
@@ -572,6 +586,8 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 		{http.MethodPost, "/me/investigations/" + strconv.FormatUint(editorRunID, 10) + "/rerun", `{"conclusion":"viewer rerun"}`},
 		{http.MethodPost, "/investigations/" + strconv.FormatUint(sharedRunID, 10) + "/rerun", `{"conclusion":"viewer rerun"}`},
 		{http.MethodPost, "/query-targets/22/saved-statements", `{"name":"viewer-saved","statement":"select 1 as v","scope":"personal"}`},
+		{http.MethodPut, "/query-targets/22/saved-statements/1", `{"name":"viewer-updated","statement":"select 2 as v"}`},
+		{http.MethodDelete, "/query-targets/22/saved-statements/1", ""},
 		{http.MethodPost, "/alert-silences", `{"name":"viewer-silence","scopeEnvironmentId":1,"endsAt":"2026-06-23T08:00:00Z"}`},
 		{http.MethodDelete, "/alert-silences/1", ""},
 		{http.MethodPost, "/incidents", `{"title":"viewer incident","severity":"p2"}`},

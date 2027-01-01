@@ -781,20 +781,47 @@ func (e *Executor) executeGhostOrphanCleanupOnConn(
 			if hookErr := e.BeforeCommit(dropCtx, model.DBExecEngineMySQL, liveItem.TableName); hookErr != nil {
 				dropCancel()
 				if classifyCommitError(hookErr) == ExecOutcomeUnknown {
-					res := batchedUnknown(st, drainedRows, fmt.Sprintf("drop table outcome uncertain for %s.%s; manual reconciliation required", liveItem.DatabaseName, liveItem.TableName))
+					errMsg := fmt.Sprintf("drop table outcome uncertain for %s.%s; manual reconciliation required", liveItem.DatabaseName, liveItem.TableName)
+					stepResults = append(stepResults, StepExecResult{
+						StepOrdinal:  step.Ordinal,
+						Status:       model.SQLExecStepUnknown,
+						RowsAffected: drainedRows,
+						ErrorCode:    model.SQLExecErrCommitAmbiguous,
+						ErrorSummary: errMsg,
+					})
+					res := batchedUnknown(st, drainedRows, errMsg)
 					res.StepResults = stepResults
+					res.RecoveryCoords = enrichMySQLPostExecCoords(conn, ident, st.coords)
 					return res
 				}
-				res := batchedFailure(st, model.SQLExecErrTargetError, sanitizeDriverError(hookErr))
+				errMsg := sanitizeDriverError(hookErr)
+				stepResults = append(stepResults, StepExecResult{
+					StepOrdinal:  step.Ordinal,
+					Status:       model.SQLExecStepFailed,
+					RowsAffected: drainedRows,
+					ErrorCode:    model.SQLExecErrTargetError,
+					ErrorSummary: errMsg,
+				})
+				res := batchedFailure(st, model.SQLExecErrTargetError, errMsg)
 				res.StepResults = stepResults
+				res.RecoveryCoords = enrichMySQLPostExecCoords(conn, ident, st.coords)
 				return res
 			}
 		}
 		if _, err := conn.ExecContext(dropCtx, fmt.Sprintf("DROP TABLE IF EXISTS %s", qTbl)); err != nil {
 			dropCancel()
 			if classifyCommitError(err) == ExecOutcomeUnknown {
-				res := batchedUnknown(st, drainedRows, fmt.Sprintf("drop table outcome uncertain for %s.%s (%s); manual reconciliation required", liveItem.DatabaseName, liveItem.TableName, sanitizeDriverError(err)))
+				errMsg := fmt.Sprintf("drop table outcome uncertain for %s.%s (%s); manual reconciliation required", liveItem.DatabaseName, liveItem.TableName, sanitizeDriverError(err))
+				stepResults = append(stepResults, StepExecResult{
+					StepOrdinal:  step.Ordinal,
+					Status:       model.SQLExecStepUnknown,
+					RowsAffected: drainedRows,
+					ErrorCode:    model.SQLExecErrCommitAmbiguous,
+					ErrorSummary: errMsg,
+				})
+				res := batchedUnknown(st, drainedRows, errMsg)
 				res.StepResults = stepResults
+				res.RecoveryCoords = enrichMySQLPostExecCoords(conn, ident, st.coords)
 				return res
 			}
 			errMsg := "drop orphan table failed: " + sanitizeDriverError(err)

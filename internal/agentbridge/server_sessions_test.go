@@ -14,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/fan/controlhub/internal/version"
 )
 
 type fakeRuntime struct {
@@ -937,7 +939,7 @@ func TestServerHealthRescanSessionOptionsAndPersistentPairingHTTP(t *testing.T) 
 
 	srv1, ts1 := makeServer("CHB-RESCANPERSISTTEST12345")
 
-	// 1. GET /v1/health exposes v1.25.2, persistentPairing=true, and adapters metadata.
+	// 1. GET /v1/health exposes version.Tag(), persistentPairing=true, and adapters metadata.
 	hResp, err := http.Get(ts1.URL + "/v1/health")
 	if err != nil {
 		t.Fatal(err)
@@ -947,7 +949,7 @@ func TestServerHealthRescanSessionOptionsAndPersistentPairingHTTP(t *testing.T) 
 		t.Fatal(err)
 	}
 	hResp.Body.Close()
-	if !health.OK || health.BridgeVersion != "v1.25.2" || !health.PersistentPairing || len(health.Adapters) != 1 || health.Adapters[0].Available {
+	if !health.OK || health.BridgeVersion != version.Tag() || !health.PersistentPairing || len(health.Adapters) != 1 || health.Adapters[0].Available {
 		t.Fatalf("unexpected /v1/health response: %+v", health)
 	}
 

@@ -7,11 +7,12 @@ import (
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/version"
 )
 
 // DefaultOnboardingServerVersion is reported when no release ldflags version
 // (or a placeholder "dev" build string) is stamped on the server binary.
-const DefaultOnboardingServerVersion = "v1.25.2"
+var DefaultOnboardingServerVersion = version.Tag()
 
 // OnboardingSummaryStore provides read-only aggregate counts from the control
 // plane database without exposing secrets, DSNs, URLs, or hostnames.

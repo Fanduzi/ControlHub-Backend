@@ -224,6 +224,9 @@ func (r *SQLExecRepository) CancelScheduledExecutionWithAudit(
 	if err := service.RequireMFAForProductionTier(ctx, cur.EnvironmentTier); err != nil {
 		return model.ChangeRequest{}, err
 	}
+	if err := enforceCancelScheduledLiveTargetMFATx(ctx, tx, cur); err != nil {
+		return model.ChangeRequest{}, err
+	}
 	curStatus := model.ChangeScheduleStatusNone
 	if cur.ScheduledExecution != nil {
 		curStatus = cur.ScheduledExecution.Status
@@ -509,6 +512,25 @@ func (r *SQLExecRepository) EvaluateScheduledPreDispatchSafety(
 		OwnerID:       liveRes.OwnerID,
 		TeamID:        liveRes.OwningTeamID,
 		ResourceID:    &targetResID,
+	}
+	var scheduledByUserID uint64
+	if cur.ScheduledExecution != nil && cur.ScheduledExecution.ScheduledByUserID != nil {
+		scheduledByUserID = *cur.ScheduledExecution.ScheduledByUserID
+	} else if cand.ScheduledByUserID != nil {
+		scheduledByUserID = *cand.ScheduledByUserID
+	}
+	if invalidReason, err := verifyScheduledOperatorAuthorityTx(
+		unscopedCtx,
+		tx,
+		scheduledByUserID,
+		cur.Scope(),
+		targetScope,
+		cur.EnvironmentTier,
+		&liveRes.EnvironmentTier,
+	); err != nil {
+		return service.ScheduledChangePreDispatchCheck{}, err
+	} else if invalidReason != "" {
+		return service.ScheduledChangePreDispatchCheck{InvalidReason: invalidReason}, nil
 	}
 	if cand.ScheduledWindowID != nil {
 		if wErr := verifyMaintenanceWindowForScheduleTx(unscopedCtx, tx, *cand.ScheduledWindowID, dbNow, cur.Scope(), targetScope, false); wErr != nil {
@@ -839,6 +861,19 @@ func (r *SQLExecRepository) admitScheduledExecutionWithAuditOnce(
 		TeamID:        liveRes.OwningTeamID,
 		ResourceID:    &targetResID,
 	}
+	if invalidReason, err := verifyScheduledOperatorAuthorityTx(
+		unscopedCtx,
+		tx,
+		schedByID.V,
+		cur.Scope(),
+		targetScope,
+		cur.EnvironmentTier,
+		&liveRes.EnvironmentTier,
+	); err != nil {
+		return model.ChangeSQLExecution{}, err
+	} else if invalidReason != "" {
+		return model.ChangeSQLExecution{}, fmt.Errorf("%w (%s)", service.ErrScheduledOperatorRevoked, invalidReason)
+	}
 
 	// Re-validate bound maintenance window against fresh dbNow under FOR SHARE.
 	if cand.ScheduledWindowID != nil && (!schedWindowID.Valid || schedWindowID.V != *cand.ScheduledWindowID) {
@@ -1045,6 +1080,129 @@ func lockResourcesAscendingForUpdateTx(ctx context.Context, tx *sql.Tx, resource
 		}
 	}
 	return rows.Err()
+}
+
+func enforceCancelScheduledLiveTargetMFATx(ctx context.Context, tx *sql.Tx, cur model.ChangeRequest) error {
+	var (
+		liveTier sql.NullString
+		qErr     error
+	)
+	switch {
+	case cur.ResourceID != nil && *cur.ResourceID > 0:
+		qErr = tx.QueryRowContext(ctx, `
+			SELECT e.tier
+			FROM resources r
+			JOIN environments e ON e.id = r.environment_id
+			WHERE r.id = ?
+			FOR SHARE OF r
+		`, *cur.ResourceID).Scan(&liveTier)
+	case cur.ApprovedSQLExecutionPlanID != nil && *cur.ApprovedSQLExecutionPlanID > 0:
+		qErr = tx.QueryRowContext(ctx, `
+			SELECT e.tier
+			FROM change_sql_execution_plans p
+			JOIN resources r ON r.id = p.target_resource_id
+			JOIN environments e ON e.id = r.environment_id
+			WHERE p.id = ? AND p.change_request_id = ?
+			FOR SHARE OF r
+		`, *cur.ApprovedSQLExecutionPlanID, cur.ID).Scan(&liveTier)
+	default:
+		return nil
+	}
+	if qErr != nil {
+		if errors.Is(qErr, sql.ErrNoRows) {
+			return service.RequireMFAForProductionTier(ctx, nil)
+		}
+		return fmt.Errorf("read live target tier before cancel scheduled execution: %w", qErr)
+	}
+	var liveTierPtr *string
+	if liveTier.Valid {
+		if trimmed := strings.ToLower(strings.TrimSpace(liveTier.String)); trimmed != "" {
+			liveTierPtr = &trimmed
+		}
+	}
+	return service.RequireMFAForProductionTier(ctx, liveTierPtr)
+}
+
+func verifyScheduledOperatorAuthorityTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	userID uint64,
+	changeScope model.ScopeTuple,
+	targetScope model.ScopeTuple,
+	changeEnvTier *string,
+	liveTargetEnvTier *string,
+) (string, error) {
+	if userID == 0 {
+		return "scheduler_revoked", nil
+	}
+	var (
+		isActiveInt int
+		roleName    string
+		accessMode  string
+		mfaInt      int
+		reqAdmins   int
+		reqProd     int
+		reqAll      int
+	)
+	err := tx.QueryRowContext(ctx, `
+		SELECT u.is_active, r.name, u.access_mode,
+		       COALESCE(m.enabled, 0),
+		       COALESCE(sp.require_mfa_for_admins, 0),
+		       COALESCE(sp.require_mfa_for_production_access, 0),
+		       COALESCE(sp.require_mfa_for_all_users, 0)
+		FROM users u
+		JOIN roles r ON r.id = u.role_id
+		LEFT JOIN user_mfa_totp m ON m.user_id = u.id
+		LEFT JOIN security_policies sp ON sp.id = 1
+		WHERE u.id = ?
+		FOR SHARE OF u
+	`, userID).Scan(
+		&isActiveInt,
+		&roleName,
+		&accessMode,
+		&mfaInt,
+		&reqAdmins,
+		&reqProd,
+		&reqAll,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "scheduler_revoked", nil
+		}
+		return "", fmt.Errorf("read scheduled operator authority: %w", err)
+	}
+
+	roleName = strings.ToLower(strings.TrimSpace(roleName))
+	if isActiveInt == 0 || (roleName != "admin" && roleName != "editor") {
+		return "scheduler_revoked", nil
+	}
+
+	mfaEnabled := mfaInt != 0
+	if !mfaEnabled {
+		if reqAll != 0 || (reqAdmins != 0 && roleName == "admin") {
+			return "scheduler_mfa_required", nil
+		}
+		if reqProd != 0 && (isProdOrGlobalTier(changeEnvTier) || isProdOrGlobalTier(liveTargetEnvTier)) {
+			return "scheduler_mfa_required", nil
+		}
+	}
+
+	if roleName != "admin" && !strings.EqualFold(strings.TrimSpace(accessMode), model.AccessModeGlobal) {
+		scope, sErr := loadUserAccessScopeTx(ctx, tx, userID)
+		if sErr != nil {
+			return "", sErr
+		}
+		// Change requests authorize via denormalized (env, owner, owning_team),
+		// matching lockScopedChangeRequestTx; live target resources authorize
+		// strictly via ResourceSQLPredicate over (environment_id, owner_id)
+		// without granting access by owning team membership alone.
+		if !scope.AllowsDenormalizedScope(changeScope.EnvironmentID, changeScope.OwnerID, changeScope.TeamID) ||
+			!scope.AllowsDenormalizedScope(targetScope.EnvironmentID, targetScope.OwnerID, nil) {
+			return "scheduler_scope_revoked", nil
+		}
+	}
+
+	return "", nil
 }
 
 func unmarshalJSONStrictOrLoose(raw []byte, dst any) error {

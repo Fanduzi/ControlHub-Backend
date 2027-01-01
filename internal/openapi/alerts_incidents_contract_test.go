@@ -2,18 +2,10 @@ package openapi_test
 
 import (
 	"testing"
-
-	"github.com/getkin/kin-openapi/openapi3"
-
-	"github.com/fan/controlhub/internal/openapi"
 )
 
 func TestOpenAPIAlertsIncidentsAndTeamWebhooksContract(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("load openapi.yaml: %v", err)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 
 	// 1. Public alert intake route must declare empty security (no operator JWT).
 	ingestItem := doc.Paths.Find("/api/v1/alert-webhooks/{integrationKey}")

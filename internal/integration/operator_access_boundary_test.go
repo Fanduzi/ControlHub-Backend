@@ -18,6 +18,7 @@ import (
 	"github.com/fan/controlhub/internal/repository/mysql"
 	"github.com/fan/controlhub/internal/service"
 	"github.com/fan/controlhub/internal/testsupport/operatoraccess"
+	"github.com/fan/controlhub/internal/version"
 )
 
 // TestOperatorAccessBoundary proves the operator authorization matrix against
@@ -1137,7 +1138,7 @@ type boundaryOnboardingSummaryStub struct{}
 
 func (*boundaryOnboardingSummaryStub) GetSummary(context.Context) (model.OnboardingSummaryResponse, error) {
 	return model.OnboardingSummaryResponse{
-		ServerVersion:   "v1.25.2",
+		ServerVersion:   version.Tag(),
 		EnvironmentMode: model.EnvironmentModeProduction,
 	}, nil
 }

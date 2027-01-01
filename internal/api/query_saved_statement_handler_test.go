@@ -19,6 +19,11 @@ func ssAdminToken(t *testing.T) string {
 	return mintToken(t, "test-secret", 42, "admin", time.Date(2026, 6, 22, 8, 0, 0, 0, time.UTC))
 }
 
+func ssEditorToken(t *testing.T) string {
+	t.Helper()
+	return mintToken(t, "test-secret", 7, "editor", time.Date(2026, 6, 22, 8, 0, 0, 0, time.UTC))
+}
+
 func ssViewerToken(t *testing.T) string {
 	t.Helper()
 	return mintToken(t, "test-secret", 43, "viewer", time.Date(2026, 6, 22, 8, 0, 0, 0, time.UTC))
@@ -187,6 +192,7 @@ func (s ssStubReader) GetByID(context.Context, uint64, uint64) (model.QuerySaved
 type ssStubWriter struct {
 	createCalled bool
 	updateCalled bool
+	deleteCalled bool
 }
 
 func (w *ssStubWriter) CreateWithAudit(context.Context, uint64, uint64, model.QuerySavedStatementCreateRequest) (model.QuerySavedStatement, error) {
@@ -200,6 +206,7 @@ func (w *ssStubWriter) UpdateWithAudit(context.Context, uint64, uint64, uint64, 
 }
 
 func (w *ssStubWriter) DeleteWithAudit(context.Context, uint64, uint64, uint64, bool) error {
+	w.deleteCalled = true
 	return nil
 }
 
@@ -427,4 +434,120 @@ func TestSavedStatement_CreateMissingScope(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for missing scope, got %d: %s", rec.Code, rec.Body.String())
 	}
+}
+
+func TestSavedStatement_ViewerForbiddenOnUpdateAndDelete(t *testing.T) {
+	writer := &ssStubWriter{}
+	realSvc := service.NewQuerySavedStatementService(
+		ssStubReader{stmt: model.QuerySavedStatement{
+			ID:          1,
+			OwnerUserID: 43, // owned by viewer user 43 before demotion
+			Scope:       model.QuerySavedStatementPersonal,
+		}},
+		writer,
+		ssStubTargets{targets: []model.QueryTarget{{
+			ResourceID:        22,
+			ConnectionContext: model.QueryTargetConnectionContext{Engine: "mysql"},
+		}}},
+		ssStubGuard{},
+	)
+	srv := NewTestServer()
+	srv.deps.QuerySavedStatementService = realSvc
+	srv.Router = NewRouter(srv.deps)
+
+	t.Run("viewer PUT own personal statement returns 403 forbidden", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		srv.Router.ServeHTTP(rec, ssRequest(http.MethodPut, "/query-targets/22/saved-statements/1",
+			`{"name":"Updated","statement":"SELECT 2"}`, ssViewerToken(t)))
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("viewer PUT = %d, want 403; body=%s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"error":"forbidden"`) {
+			t.Fatalf("viewer PUT body = %s, want forbidden error", rec.Body.String())
+		}
+		if writer.updateCalled {
+			t.Fatal("viewer PUT must never reach repository writer")
+		}
+	})
+
+	t.Run("viewer DELETE own personal statement returns 403 forbidden", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		srv.Router.ServeHTTP(rec, ssRequest(http.MethodDelete, "/query-targets/22/saved-statements/1",
+			"", ssViewerToken(t)))
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("viewer DELETE = %d, want 403; body=%s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"error":"forbidden"`) {
+			t.Fatalf("viewer DELETE body = %s, want forbidden error", rec.Body.String())
+		}
+		if writer.deleteCalled {
+			t.Fatal("viewer DELETE must never reach repository writer")
+		}
+	})
+
+	t.Run("editor owner and admin still succeed on PUT and DELETE", func(t *testing.T) {
+		editorWriter := &ssStubWriter{}
+		editorSvc := service.NewQuerySavedStatementService(
+			ssStubReader{stmt: model.QuerySavedStatement{
+				ID:          2,
+				OwnerUserID: 7,
+				Scope:       model.QuerySavedStatementPersonal,
+			}},
+			editorWriter,
+			ssStubTargets{targets: []model.QueryTarget{{
+				ResourceID:        22,
+				ConnectionContext: model.QueryTargetConnectionContext{Engine: "mysql"},
+			}}},
+			ssStubGuard{},
+		)
+		srvEditor := NewTestServer()
+		srvEditor.deps.QuerySavedStatementService = editorSvc
+		srvEditor.Router = NewRouter(srvEditor.deps)
+
+		recPut := httptest.NewRecorder()
+		srvEditor.Router.ServeHTTP(recPut, ssRequest(http.MethodPut, "/query-targets/22/saved-statements/2",
+			`{"name":"Updated","statement":"SELECT 2"}`, ssEditorToken(t)))
+		if recPut.Code != http.StatusNoContent || !editorWriter.updateCalled {
+			t.Fatalf("editor owner PUT = %d (called=%v), want 204; body=%s", recPut.Code, editorWriter.updateCalled, recPut.Body.String())
+		}
+
+		recDel := httptest.NewRecorder()
+		srvEditor.Router.ServeHTTP(recDel, ssRequest(http.MethodDelete, "/query-targets/22/saved-statements/2",
+			"", ssEditorToken(t)))
+		if recDel.Code != http.StatusNoContent || !editorWriter.deleteCalled {
+			t.Fatalf("editor owner DELETE = %d (called=%v), want 204; body=%s", recDel.Code, editorWriter.deleteCalled, recDel.Body.String())
+		}
+
+		adminWriter := &ssStubWriter{}
+		adminSvc := service.NewQuerySavedStatementService(
+			ssStubReader{stmt: model.QuerySavedStatement{
+				ID:          3,
+				OwnerUserID: 7,
+				Scope:       model.QuerySavedStatementSharedTemplate,
+			}},
+			adminWriter,
+			ssStubTargets{targets: []model.QueryTarget{{
+				ResourceID:        22,
+				ConnectionContext: model.QueryTargetConnectionContext{Engine: "mysql"},
+			}}},
+			ssStubGuard{},
+		)
+		srvAdmin := NewTestServer()
+		srvAdmin.deps.QuerySavedStatementService = adminSvc
+		srvAdmin.Router = NewRouter(srvAdmin.deps)
+
+		recAdminPut := httptest.NewRecorder()
+		srvAdmin.Router.ServeHTTP(recAdminPut, ssRequest(http.MethodPut, "/query-targets/22/saved-statements/3",
+			`{"name":"Shared Updated","statement":"SELECT 3"}`, ssAdminToken(t)))
+		if recAdminPut.Code != http.StatusNoContent || !adminWriter.updateCalled {
+			t.Fatalf("admin shared PUT = %d (called=%v), want 204; body=%s", recAdminPut.Code, adminWriter.updateCalled, recAdminPut.Body.String())
+		}
+
+		recAdminDel := httptest.NewRecorder()
+		srvAdmin.Router.ServeHTTP(recAdminDel, ssRequest(http.MethodDelete, "/query-targets/22/saved-statements/3",
+			"", ssAdminToken(t)))
+		if recAdminDel.Code != http.StatusNoContent || !adminWriter.deleteCalled {
+			t.Fatalf("admin shared DELETE = %d (called=%v), want 204; body=%s", recAdminDel.Code, adminWriter.deleteCalled, recAdminDel.Body.String())
+		}
+	})
 }

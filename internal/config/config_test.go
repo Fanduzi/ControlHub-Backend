@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/fan/controlhub/internal/version"
 )
 
 func TestLoadDotEnvLoadsMissingValuesWithoutOverridingExistingEnv(t *testing.T) {
@@ -539,7 +541,7 @@ func TestLoadV1130AgentBridgeAndAIProxyConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("default Load: %v", err)
 	}
-	if cfg.AgentBridgeReleaseVersion != "v1.25.2" || cfg.AgentBridgeBinDir != "" || len(cfg.AIProxyAllowlist) != 0 {
+	if cfg.AgentBridgeReleaseVersion != version.Tag() || cfg.AgentBridgeBinDir != "" || len(cfg.AIProxyAllowlist) != 0 {
 		t.Fatalf("unexpected defaults: version=%q binDir=%q allowlist=%v", cfg.AgentBridgeReleaseVersion, cfg.AgentBridgeBinDir, cfg.AIProxyAllowlist)
 	}
 	if cfg.EnvironmentMode != "production" || cfg.OIDCConfigured {

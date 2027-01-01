@@ -5,21 +5,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/getkin/kin-openapi/openapi3"
-
-	"github.com/fan/controlhub/internal/openapi"
 	"github.com/fan/controlhub/internal/sqllint"
 )
 
 func TestOpenAPIV1140SQLAuditRuleEngineContract(t *testing.T) {
-	loader := openapi3.NewLoader()
-	doc, err := loader.LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("parse openapi.yaml: %v", err)
-	}
-	if doc.Info == nil || doc.Info.Version != "1.25.2" {
-		t.Fatalf("info.version = %v, want 1.25.2", doc.Info)
-	}
+	doc := loadSharedOpenAPIDoc(t)
 
 	// Verify all 3 new routes are strictly human-operator-session-only (bearerAuth only, no machineCredential).
 	for _, rt := range []struct {

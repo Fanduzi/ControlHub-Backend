@@ -56,8 +56,22 @@ func (r *IMApprovalRepository) ProcessIMChangeDecision(
 	if err != nil {
 		return "", err
 	}
+	effectiveTier := cur.EnvironmentTier
+	if cur.ResourceID != nil && *cur.ResourceID > 0 {
+		liveRes, err := lockLiveResourceScopeAndTierForShareTx(ctx, tx, *cur.ResourceID)
+		if err != nil {
+			return "", err
+		}
+		if !liveRes.Exists || liveRes.Archived || !liveRes.InScope {
+			return "", service.ErrChangeRequestNotFound
+		}
+		if !model.IsNonProductionEnvironmentTier(liveRes.EnvironmentTier) {
+			return "", service.ErrIMCallbackProductionForbidden
+		}
+		effectiveTier = conservativeEffectiveTier(cur.EnvironmentTier, liveRes.EnvironmentTier)
+	}
 	// ADR-7 HARD NON-PRODUCTION & LOW/MEDIUM RISK BOUNDARY:
-	if cur.ScopeEnvironmentID == nil || !model.IsNonProductionEnvironmentTier(cur.EnvironmentTier) {
+	if cur.ScopeEnvironmentID == nil || !model.IsNonProductionEnvironmentTier(effectiveTier) {
 		return "", service.ErrIMCallbackProductionForbidden
 	}
 	if cur.RiskLevel != model.ChangeRiskLow && cur.RiskLevel != model.ChangeRiskMedium {
@@ -160,8 +174,8 @@ func (r *IMApprovalRepository) ProcessIMChangeDecision(
 				return "", err
 			}
 			envTier := ""
-			if cur.EnvironmentTier != nil {
-				envTier = *cur.EnvironmentTier
+			if effectiveTier != nil {
+				envTier = *effectiveTier
 			}
 			actorID := actor.ID
 			payloadJSON, err := outbox.MarshalSanitizedGovernancePayload(outbox.GovernancePayloadInput{
@@ -180,7 +194,7 @@ func (r *IMApprovalRepository) ProcessIMChangeDecision(
 				Status:             model.ChangeStatusPendingApproval,
 				RiskLevel:          cur.RiskLevel,
 				EnvironmentTier:    envTier,
-				IMApprovalEligible: true,
+				IMApprovalEligible: model.IsNonProductionEnvironmentTier(effectiveTier),
 				ConsolePath:        fmt.Sprintf("/changes/%d", cur.ID),
 			})
 			if err != nil {
