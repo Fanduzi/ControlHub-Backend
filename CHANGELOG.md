@@ -4,6 +4,61 @@ All notable changes to ControlHub Backend are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.25.2] - 2026-12-28
+
+### Fixed
+- **Per-Leaf Redis Read-Only Command Authority (`internal/service/redis_key_search.go`, `internal/openapi/openapi.yaml`)** (#449): Added strictly authority-scoped optional `allowedCommands` and `defaultHashField` fields to `RedisKeyTreeLeaf` on `GET /query-targets/{id}/redis/keys?mode=tree`, derived solely from the caller's resolved Redis approval (preserving `additionalProperties: false` and never disclosing unapproved keys, commands, or hash fields), with unit, OpenAPI contract, and live Redis integration coverage.
+- **Zero-Migration Release Packaging (`1.25.2`)**: Zero new SQL migrations (`schemaVersion` remains `77`); updated OpenAPI (`1.25.2`, zero new error codes; `215` total), Helm chart, Compose, demo playground, systemd, docs, and runtime pins to `1.25.2` alongside ControlHub Frontend `v1.25.2` UX polish with zero new `go.mod` dependencies.
+
+## [1.25.1] - 2026-12-27
+
+### Fixed
+- **Demo Playground Redis Key Persistence (`deploy/demo/seed.sh`)** (#448): Persisted core demo Redis keys (`PERSIST`) while assigning a 30-day TTL (`EXPIRE ... 2592000`) to two dedicated TTL-showcase keys (`demo:order:102`, `demo:session:active`) so the Redis Prefix Tree stays populated across days during local evaluation.
+- **Zero-Migration Release Packaging (`1.25.1`)**: Zero new SQL migrations (`schemaVersion` remains `77`); updated OpenAPI (`1.25.1`, zero new error codes; `215` total), Helm chart, Compose, demo playground, systemd, docs, and runtime pins to `1.25.1` alongside ControlHub Frontend `v1.25.1` UX polish and DeltaScope migration audit CI action `v1.2.1`, with zero new `go.mod` dependencies.
+
+## [1.25.0] - 2026-12-26
+
+### Added
+- **Governed Streaming OOXML Excel (`.xlsx`) Data Exports (`migrations/00077_data_export_xlsx_format.sql`)** (#439):
+  - Added schema migration `00077_data_export_xlsx_format.sql` (`76 -> 77`, zero seed rows, guarded downgrade `guard_v125_down`) widening `data_export_requests.chk_data_exp_format` from `('csv', 'json')` to `('csv', 'json', 'xlsx')`.
+  - Implemented zero-dependency streaming OOXML `.xlsx` archive generation (`internal/service/data_export_xlsx.go`, `export.xlsx` + `manifest.json`) inside the deterministic 12 MiB Vault-sealed ZIP envelope with formula neutralization, XML 1.0 control-character stripping, SQL `NULL` cell omission, and lossless 64-bit integer preservation, paired with lazy pure-SVG result charting (`Table | Transposed | Chart`) in the Console workbench.
+- **Multi-Engine Governed Object Explorers (`Redis`, `MongoDB`, `ClickHouse`)** (#439):
+  - Extended `GET /query-targets/{id}/redis/keys` with `mode=tree` (`prefix`, `delimiter`, `cursor`, `maxKeys`) supporting scope-safe virtual roots, composite cursor pagination, and clean-socket pipelined `TYPE`/`TTL` metadata with `-NOPERM` graceful degradation (`internal/service/redis_key_search.go`).
+  - Added `GET /query-targets/{id}/mongo/collections` (`internal/service/mongo_collections.go`) returning approved collections and fields, ordered `bson.D` index metadata redacting any index referencing unapproved fields, and best-effort `collStats` with Code `13` permission degradation.
+  - Added `GET /query-targets/{id}/clickhouse/schema` and `GET /query-targets/{id}/clickhouse/partitions` (`internal/service/clickhouse_explorer.go`) returning UUID-verified MergeTree schema and `max_result_rows`-clamped active `system.parts` partition summaries with error code `497` graceful degradation.
+- **Release Packaging (`1.25.0`)**: Schema head advances `76 -> 77`; updated OpenAPI (`1.25.0`, zero new error codes; `215` total), bilingual README showcase, 6-engine demo seed refresh, Helm chart, Compose, systemd, docs, and runtime pins to `1.25.0` with zero new `go.mod` dependencies.
+
+### Fixed
+- **Redis Tree Integration Subtest Isolation** (#447): Isolated `TestRedisWorksheetHTTP/v1250_tree_browser_and_noperm` onto a dedicated test user so its per-user rate-limit bucket does not collide with the browser throttle check.
+
+## [1.24.0] - 2026-12-25
+
+### Added
+- **Cluster-Wide Maintenance Mutex & MCP Tool #42 (`migrations/00076_cluster_locks_archive_and_ghost_cleanup.sql`)** (#438):
+  - Added schema migration `00076_cluster_locks_archive_and_ghost_cleanup.sql` (`75 -> 76`, zero seed rows, guarded downgrade `guard_v124_down`) creating `db_cluster_maintenance_locks` (`ON DELETE RESTRICT` FKs, `active` / `unknown_held` lock states) and widening `execution_mode` `CHECK` constraints across `change_sql_execution_plans`, `change_sql_executions`, `sql_rollout_pipeline_stage_targets`, and `sql_rollout_run_targets` to 10 modes (`throttled_archive`, `ghost_orphan_cleanup`).
+  - Enforced deterministic bounded-BFS cluster/replication component locks across manual admission, scheduled auto-execution (`held_busy` + `change.schedule_held`), PostgreSQL rollback, and MySQL flashback apply—re-verifying connected components under ascending `resources` `FOR UPDATE` locks, retaining `unknown_held` on ambiguous commits or expired leases until administrator reconciliation, and safely reconciling stale proven-terminal lock rows during mixed-version rolling upgrades.
+  - Integrated cluster lock inspection into Change Pre-Flight check #6 (`cluster_conflicts`), added `GET /databases/{id}/maintenance-lock` (`ops:read` personal token + Operator Session, live `AccessScope` holder redaction `holderRestricted`), and added `controlhub-mcp` tool #42 `get_db_maintenance_status` (`41 -> 42` tools).
+- **Controlled AIMD Throttled Data Archiving (`throttled_archive`)** (#438):
+  - Added fresh non-viewer Operator Session `POST /databases/{id}/maintenance/archive-estimate` enforcing Vitess/`pg_query` AST tautology and unsafe-syntax rejection, live `EXPLAIN` full-scan refusal, PK/FK/trigger/target compatibility checks, and lossless column projection validation (separating MySQL `DEFAULT_GENERATED` defaults from generated columns).
+  - Implemented native in-process AIMD batched `copy_then_delete` (strict `INSERT INTO ... SELECT` with exact copied/deleted row-count verification and rollback-before-delete) and `purge` execution across MySQL, TiDB, and PostgreSQL with live non-sensitive AIMD throttle telemetry (`batchDurationMs`, `threadsRunning`, `maxThreadsRunning`, `aimdAction`, `rowsArchived`, `rowsDeleted`, `estimatedTotalRows`, `etaSeconds`, closed 13-value `SQLExecThrottleReason`) and zero PII/literal logging.
+- **`gh-ost` Orphan Shadow Table Discovery & Safe Cleanup (`ghost_orphan_cleanup`)** (#438):
+  - Added fresh Operator Session `GET /databases/{id}/maintenance/ghost-orphans` (MySQL-only 3-layer active-migration exclusion across ControlHub executions, live sessions/MDL, and `_ghc` heartbeats with fail-honest `activity_probe_failed`, mandatory `>= 24h` cooldown, case-sensitive shadow table identity verification, and pre-drain assessment).
+  - Added strictly bounded `^_(.+)_(gho|ghc|del)$` cleanup execution with explicit-transaction throttled pre-drain (classifying ambiguous commits as `unknown` while retaining `unknown_held`) followed by live pre-drop re-verification and `lock_wait_timeout`-bounded `DROP TABLE IF EXISTS`.
+- **Release Packaging (`1.24.0`)**: Schema head advances `75 -> 76`; linked archive and cleanup runs into table lifecycle timelines and health profile action hints, added DeltaScope v1.2.0 Goose migration audit CI, and updated OpenAPI (`1.24.0`, zero new error codes; `215` total), Helm chart, Compose, demo playground, systemd, docs, and runtime pins to `1.24.0` with zero new `go.mod` dependencies.
+
+## [1.23.0] - 2026-12-25
+
+### Added
+- **3-Second Change Pre-Flight Engine & MCP Tool #41 (`migrations/00075_preflight_approvals_and_scheduled_exec.sql`)** (#437):
+  - Added schema migration `00075_preflight_approvals_and_scheduled_exec.sql` (`74 -> 75`, zero seed rows, guarded downgrade `guard_v123_down`) creating `change_preflight_reports`, `approval_workflow_policies`, and `approval_workflow_steps`, plus scheduled execution columns (`scheduled_execute_at`, `scheduled_window_id`, `schedule_status`, `schedule_status_reason`, `scheduled_by_user_id`, `scheduled_step_up_proof_ref`, `scheduled_expected_plan_sha256`, `scheduled_lease_token`, `scheduled_lease_expires_at`) and `idx_cr_scheduled_due`/`idx_cr_scheduled_window` on `change_requests`.
+  - Added bounded 3-second concurrent 8-check `GET /changes/{id}/preflight` and `GET /changes/{id}/preflight/history` (`ops:read` personal token + Operator Session, strictly read-only, caller-scoped live projection, fail-honest `gray` on timeout/drift/missing telemetry, zero PII/email/raw SQL leakage), fresh human non-viewer `POST /changes/{id}/preflight` (`201`, immutable report + `change.preflight_checked` audit), fresh Operator Session `GET /sql-rollouts/{id}/stages/{stageOrdinal}/preflight`, and `controlhub-mcp` tool #41 `run_change_preflight` (`40 -> 41` tools).
+- **Configurable Multi-Stage Approval Workflows** (#437):
+  - Added fresh global-admin `/admin/approval-workflows` (`GET`/`POST`, `/{id}` `PUT`/`DELETE`) with 1–3 serial stages, DB-enforced non-production low-risk non-PII non-critical `autoApprove` safety bounds (`chk_awp_auto_approve_safe`), and 100% single-stage fallback when no policy matches.
+  - Wired multi-stage workflow execution (`expectedStageOrder`, `expectedWorkflowRound`, `canApproveCurrentStage`, precheck/plan author SoD on approve and reject, non-admin team approver routing, and `scope=approvable` keyset pagination) across Change Requests, Progressive SQL Rollouts, Data Export Tickets, Query Access Requests, and IM interactive cards (`stepOrder` anti-replay).
+- **Scheduled Maintenance Window Auto-Execution** (#437):
+  - Added fresh human non-viewer `POST /changes/{id}/execution/schedule` and `/cancel` (with single-use Step-Up TOTP on production/global targets and atomic manual admission supersession) backed by the HA `ScheduledChangeExecWorker` (`FOR UPDATE SKIP LOCKED`, `UTC_TIMESTAMP(6)` lease fencing, ascending-ID cluster peer locking, `held_freeze`/`held_lag`/`held_busy`/`dispatched` states, and `change.schedule_held` outbox alerts).
+- **Release Packaging (`1.23.0`)**: Schema head advances `74 -> 75`; updated OpenAPI (`1.23.0`, zero new error codes; `215` total), Helm chart, Compose, demo playground, systemd, docs, and runtime pins to `1.23.0` with zero new `go.mod` dependencies.
+
 ## [1.22.1] - 2026-12-25
 
 ### Fixed
@@ -11,6 +66,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Engine-Aware Canonical DDL Change Summary (`internal/service/db_table_lifecycle_service.go`)**: Passed `engine` into `buildTableSchemaVersionsAndEvents` so PostgreSQL changed-version timeline events report `"Normalized DDL changed (volatile table options excluded)."` instead of mentioning MySQL-specific `AUTO_INCREMENT`, while MySQL/TiDB/MariaDB/Percona keep `"Normalized DDL changed (volatile AUTO_INCREMENT excluded)."`.
 - **Realistic Non-Cliff Demo Size & Capacity Curves (`deploy/demo/seed.sh`)**: Measured real live storage from `demo-mysql` (`shop_demo.orders` + total non-system user storage) and `demo-postgres` (`public.orders` + total non-system user storage) and scaled seeded multi-day `db_table_size_snapshots` and `db_health_profile_snapshots` monotonically upward (`68% -> 76% -> 84% -> 91% -> 97%`) so subsequent 15-minute `db_diagnostics_sweep` runs continue smoothly upward at `100%` without cliff-dropping into negative daily growth.
 - **Zero-Migration Release Packaging (`1.22.1`)**: Zero new SQL migrations (`schemaVersion` remains `74`); updated OpenAPI (`1.22.1`, zero new error codes; `215` total), Helm chart, Compose, demo playground, systemd, docs, and runtime pins (`ddl-runner`, `agentbridge`, `api` installer, `config`, `netprobe`, `opscli`, `ai_proxy`, `onboarding_summary`, `scheduler`, `webhook`) to `1.22.1` with zero new `go.mod` dependencies.
+
+## [1.22.0] - 2026-12-24
+
+### Added
+- **Cross-Engine Database Health Profile, Configurable Scoring Governance & Capacity Forecasting (`migrations/00074_db_health_profile_and_table_lifecycle.sql`)** (#436, #442):
+  - Added schema migration `00074_db_health_profile_and_table_lifecycle.sql` (`73 -> 74`, zero seed rows, guarded downgrade `guard_v122_down`) creating `db_health_scoring_policies`, `db_health_profile_snapshots`, `db_table_size_snapshots`, and `db_table_schema_snapshots` (`ON DELETE RESTRICT` FKs).
+  - Added `GET /databases/health-summary` (single-query batched scoped fleet grade counts and scores), `GET /databases/{id}/health-profile` (`ops:read` personal token + Operator Session, human-only throttled `refresh=true`), and fresh global-admin operator-session-only `/admin/db-health-scoring-policies` (`GET`/`PUT`/`DELETE` with `weights` sum=100 validation and optimistic `expectedVersion`) across MySQL/Percona/MariaDB, TiDB, and PostgreSQL.
+  - Implemented 5-dimension deterministic 0–100 scoring (`schemaDesign`, `indexHygiene`, `storageBloat`, `capacityRunway`, `runtimeStability`), honest per-check availability matrix (`overallScore = null` / `grade = "unknown"` when zero checks succeed), zero-PII findings with safe parameterized internal `actionHint`s, linear-regression storage runway forecasting, 24h hot/cold & UTC diurnal workload profiling, and additive `healthProfileSummary`/`topScoreDrops`/`topCapacityRisks` in `DBHealthDigestSummary`.
+- **Single-Table Full Lifecycle Timeline & 40-Tool MCP** (#436, #442):
+  - Added `GET /databases/{id}/tables/lifecycle` (`ops:read` personal token + Operator Session, human-only throttled `refresh=true`) aggregating storage/row growth curves, noise-filtered canonical DDL versions (`db_table_schema_snapshots`) with adjacent unified diffs, chronologically sorted scoped SQL changes/rollouts/executions/disclosure audits, and `BlastRadiusService` upstream services with redacted stubs.
+  - Added read-only `controlhub-mcp` tools `get_db_health_profile` and `get_table_lifecycle_timeline` (`38 -> 40` tools).
+- **Release Packaging (`1.22.0`)**: Schema head advances `73 -> 74`; updated OpenAPI (`1.22.0`, zero new error codes; `215` total), Helm chart, Compose, demo playground, systemd, docs, and runtime pins to `1.22.0` with zero new `go.mod` dependencies.
+
+## [1.21.0] - 2026-12-24
+
+### Added
+- **Alert Auto-Forensics Black Box & Deterministic 9-Rule RCA (`migrations/00073_forensics_and_table_workload.sql`)** (#435, #441):
+  - Added schema migration `00073_forensics_and_table_workload.sql` (`72 -> 73`, zero seed rows, guarded downgrade `guard_v121_down`) creating `db_table_workload_snapshots`, `db_table_workload_status`, `incident_forensics_snapshots`, and `incident_forensics_capture_claims` (`ON DELETE RESTRICT` FKs).
+  - Automatically captures bounded read-only (`<= 5s`) database black-box forensics snapshots post-transaction after incident creation/escalation (`AlertIntakeService` and DB diagnostics auto-incidents) with cross-replica `incident_forensics_capture_claims` deduplication, 90s per-target storm cooldown (preserving `is_clone`/`source_captured_at` so clones never renew cooldown), deterministic 9-rule RCA (`0..100` confidence), and `forensics_captured` timeline events.
+  - Added `GET /incidents/{id}/forensics` (Operator Session + personal `ops:read` token, `resourceRestricted` full redaction, whole-instance session/blocker redaction) and operator-session-only `POST /incidents/{id}/forensics/capture` (`200` on cooldown reuse / `201` on fresh capture).
+- **Cross-Engine Table Workload Attribution & 38-Tool MCP** (#435, #441):
+  - Added `GET /databases/{id}/workload` (Operator Session + personal `ops:read` token reading persisted snapshots; operator-only `refresh=true` with 15s throttle) across MySQL/Percona/MariaDB, PostgreSQL 14–17, and TiDB using AST write-target attribution (`vitess/sqlparser` and WASM `go-pgquery`) that distinguishes write-target tables from read-only joined tables, exposing surge ratios, replication lag culprits, scoped timeline markers, BinlogServer non-secret hints, and whole-instance digest redaction.
+  - Added read-only `controlhub-mcp` tools `get_incident_forensics` and `get_db_workload_attribution` (`36 -> 38` tools).
+- **Release Packaging (`1.21.0`)**: Schema head advances `72 -> 73`; updated OpenAPI (`1.21.0`, zero new error codes; `215` total), Helm chart, Compose, demo playground, systemd, docs, and runtime pins to `1.21.0` with zero new `go.mod` dependencies.
 
 ## [1.20.2] - 2026-12-23
 
@@ -249,6 +328,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Expanded `controlhub-mcp` from 28 -> 36 tools (`controlhub-query-mcp` unchanged at 5 tools).
 - **Zero-DB-Scrape Observability, Console BFF Routes & `1.10.0` Packaging (Wave 4)** (#413):
   - Added `internal/metrics/metrics_v110.go` (5 closed-cardinality counters: `controlhub_schema_diff_total`, `controlhub_disclosure_discovery_total`, `controlhub_gitops_webhooks_total`, `controlhub_rollout_runs_total`, `controlhub_mcp_governed_actions_total`), Prometheus alert group `controlhub.gitops_rollout`, Grafana dashboard `version: 7` (Row 10, 39 panels), pure Console SPA routes (`/databases/schema-diff`, `/changes/rollouts`, `/changes/rollouts/{id}`), OpenAPI `1.10.0`, Helm chart `1.10.0`, and ADR `docs/decisions/2026-12-14-v110-schema-diff-gitops-rollouts-and-agent-mcp.md`.
+
+## [1.9.0] - 2026-12-14
+
+### Added
+- **Controlled SQL Change Execution Foundation, Vault Table #9 & Bounded `dml_single_tx` (Wave 1)** (#397, #404):
+  - Added schema migration `00063_sql_change_execution_engine.sql` (`62 -> 63`, zero seed rows, guarded downgrade `guard_v190_sql_exec_down`) creating 5 tables (`db_execution_credentials`, `change_sql_execution_plans`, `db_ddl_runners`, `change_sql_executions` with generated `active_lock_key` unique index `uk_cse_active_target_db` covering active + `unknown` states, and `change_sql_execution_steps`) and extending `change_requests` with `database_dml`, `execution_kind`, and `approved_sql_execution_plan_id`.
+  - Added fresh global-admin `/admin/db-execution-credentials*` (Vault-sealed secret table #9 isolated from Query Workbench and DB Diagnostics with AAD `db-exec-cred:<secret_ref>` and `policyVersion`), `GET/POST /changes/{id}/execution-plans` (closed-grammar AST compiler, live read-only table inspection, optional SSRF-guarded DeltaScope Server `POST /v1/audit` HTTP adapter, immutable `planSha256`), `GET/POST /changes/{id}/execution` (production Step-Up TOTP, `cap + 1` zero-write rollback, ambiguous commit -> `unknown`), and fresh admin `POST /changes/{id}/execution/reconcile`. Unconditionally blocked one-click IM approval for `managed_sql` changes. Added 12 controlled error codes (`167 -> 179`).
+- **Batched Throttled DML, Drift-Safe Rollback & Multi-Engine Native Online DDL (Wave 2)** (#398, #405):
+  - Added single-integer-PK `dml_batched` (ascending PK cursor sealed in Vault, replica-lag hold gate, operator `pause`/`resume`/`cancel`/`throttle_update` via `POST /changes/{id}/execution/control`, opt-in target-local PostgreSQL `_controlhub_rollback.rb_<key>` CAS CTE rollback via `POST /changes/{id}/execution/rollback`) and native online DDL modes (`mysql_instant`, `mysql_inplace`, `pg_safe_ddl`, `tidb_native_ddl`). Added 4 controlled error codes (`179 -> 183`).
+- **Pull-Mode `controlhub-ddl-runner` for `gh-ost v1.1.11` & `binlogviz flashback` (Wave 3)** (#399, #406):
+  - Added fresh global-admin `/admin/db-ddl-runners*` (`chdr_<64-hex>` rotating tokens with bounded grace overlap and optional `X-ControlHub-Runner-Image-Digest` pinning), dedicated `ddlRunnerAuth` pull-mode runner endpoints (`/ddl-runner/heartbeat`, `/claim`, `/executions/{id}/lease`, `/executions/{id}/complete`), writable-primary `--assume-master-host` `mysql_ghost` plans with Step-Up TOTP `POST /changes/{id}/execution/cut-over`, and exact session-GTID `POST /changes/{id}/execution/flashback-plan` + `binlogviz flashback` guarded rollback. Added 4 controlled error codes (`183 -> 187`).
+- **Zero-DB-Scrape Execution Observability, Companion Packaging & `1.9.0` Release Prep (Wave 4)** (#400, #407):
+  - Added 8 closed-cardinality Prometheus metrics (`internal/metrics/metrics_sqlexec.go`), Prometheus alert group `controlhub.sql_execution` (4 rules in both CRD and standalone formats), Grafana dashboard row 9 (`version: 6`, 35 panels), Helm chart `1.9.0` (`sqlExecution.deltascope.*`, optional non-root read-only `ddlRunner` Deployment), Zero-K8s Compose companion profiles (`--profile deltascope`, `--profile binlog-server`, `--profile ddl-runner`), OpenAPI `1.9.0` (`187` controlled error codes), and ADR `docs/decisions/2026-12-14-v190-sql-change-execution-engine.md` with zero new `go.mod` dependencies.
+
+### Fixed
+- **`Dockerfile.ddl-runner` Toolchain & Target Arch Alignment** (#408): Aligned `GO_VERSION=1.26` and BuildKit `TARGETARCH` in `Dockerfile.ddl-runner` for multi-arch `controlhub-ddl-runner` builds.
+
+## [1.8.0] - 2026-12-14
+
+### Added
+- **Multi-Engine Database Diagnostics Foundation & Vault Table #8 (Wave 1)** (#393, #401):
+  - Added schema migration `00062_db_diagnostics_and_remediation.sql` (`61 -> 62`, zero seed rows, guarded downgrade `guard_v180_db_diag_down`) creating 5 tables (`db_diagnostic_credentials`, `db_diagnostic_targets`, `db_diagnostic_target_generations`, `db_diagnostic_snapshots`, `db_remediation_actions`) and widening `ops_scheduled_jobs`/`ops_scheduled_job_runs` `CHECK` constraints to admit `db_diagnostics_sweep`.
+  - Extended Vault secret inventory, lock-free CAS rewrap, `controlhub doctor` Check #4, and compliance sanitization to 8 secret tables covering `db_diagnostic_credentials` (AAD `db-diag-cred:<credential_kind>:<secret_ref>`).
+  - Added fresh global-admin `/admin/db-diagnostic-credentials*` (least-privilege `/test` probe rejecting overprivileged `diagnostic_ro` in production with `422 db_diag_credential_overprivileged`) and `/admin/db-diagnostic-targets*` (host/port-pinned CMDB bindings with monotonic `targetGeneration`), plus fresh operator-session-only `GET /databases/{id}/diagnostics/overview` & `/history` with MySQL/Percona/MariaDB safe-by-construction collectors (zero raw SQL or `LOCK_DATA` exposure, live `AccessScope` whole-instance redaction, and `409 db_diag_target_drift` checks). Added 9 controlled error codes (`153 -> 162`).
+- **PostgreSQL/TiDB Collectors, Optional BinlogServer/TiCDC, HA Sweep & Controlled Session Remediation (Wave 2)** (#394, #402):
+  - Added PostgreSQL 14–17 and TiDB v7.5+/v8.5+ safe-by-construction diagnostic collectors plus optional SSRF-guarded `BinlogServer` and `TiCDC` HTTP v2 read-only integrations.
+  - Added HA `db_diagnostics_sweep` scheduled job execution with keyset-cursor anti-starvation target selection, scoped snapshot retention pruning, and deduplicated critical auto-incidents (`open_internal_group_key`).
+  - Added two-phase controlled session remediation (`GET/POST /databases/{id}/remediations`) enforcing Vault-sealed single-use `observationHandle`s (120s TTL), single-use Step-Up TOTP on production/MFA-enabled operators, live session identity verification, fail-closed admin-only hard terminate (`CONTROLHUB_DB_DIAG_ALLOW_HARD_TERMINATE=on`), and sanitized `db.remediation.executed` outbox/webhook events. Added 5 controlled error codes (`162 -> 167`).
+  - Added zero-DB-scrape diagnostic Prometheus metrics (`internal/metrics/metrics_dbdiag.go`), alert rules, Grafana dashboard row, OpenAPI `1.8.0` (`167` controlled error codes), Helm/Compose/systemd `1.8.0` pins, and ADR `docs/decisions/2026-12-13-v180-db-diagnostics-and-remediation.md` with zero new `go.mod` dependencies.
+
+### Fixed
+- **Console BFF Step-Up MFA Session Preservation** (#403): Preserved the operator BFF session cookie when an upstream step-up action returns `401 invalid_mfa_code` instead of clearing the signed-in session.
 
 ## [1.7.0] - 2026-12-12
 
