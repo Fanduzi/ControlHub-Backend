@@ -23,7 +23,7 @@ func TestBuild_DefaultClosedProductionGates(t *testing.T) {
 	if deps.ResourceService == nil || deps.AuthService == nil || deps.QueryExecutionService == nil || deps.QueryDisclosureService == nil || deps.QueryAccessRequestService == nil {
 		t.Fatal("expected core production services to be wired")
 	}
-	if deps.PresenceService == nil || deps.AIProxyService == nil {
+	if deps.PresenceService == nil || deps.AIProxyService == nil || parts.AIProxyService == nil {
 		t.Fatal("expected v1.13.0 PresenceService and AIProxyService to be wired")
 	}
 	if parts.QueryExecutionService == nil || parts.QueryTargetService == nil || parts.MachinePrincipals == nil {
@@ -230,6 +230,8 @@ func TestBuild_SQLSubsystemsAndOpsWiringWithStubDB(t *testing.T) {
 		{"deps.MetricsRegistry", deps.MetricsRegistry},
 		{"deps.ReadinessChecker", deps.ReadinessChecker},
 		{"parts.ScheduledChangeExecWorker", parts.ScheduledChangeExecWorker},
+		{"deps.AIProxyService", deps.AIProxyService},
+		{"parts.AIProxyService", parts.AIProxyService},
 		{"parts.VaultKeyring", parts.VaultKeyring},
 	}
 	for _, tc := range nonNilChecks {

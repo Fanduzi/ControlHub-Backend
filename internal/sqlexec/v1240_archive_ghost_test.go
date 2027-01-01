@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	mysqldriver "github.com/go-sql-driver/mysql"
 
 	"github.com/fan/controlhub/internal/model"
 )
@@ -842,6 +843,210 @@ func TestP106_GhostPreDrainExplicitTx_AmbiguousCommitVsProvenRollback(t *testing
 		}
 		if len(res.StepResults) != 1 || res.StepResults[0].Status != model.SQLExecStepFailed {
 			t.Fatalf("expected step status failed, got %+v", res.StepResults)
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Fatalf("sqlmock expectations unmet: %v", err)
+		}
+	})
+}
+
+func TestGhostOrphanCleanup_DropTableAmbiguousOutcomeRecordsStepAndCoords(t *testing.T) {
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	oldTime := now.Add(-48 * time.Hour)
+
+	steps := []model.SQLExecPlanStep{
+		{
+			Ordinal:          1,
+			Kind:             model.SQLExecModeGhostOrphanCleanup,
+			DatabaseName:     "shop",
+			TableName:        "_orders_del",
+			BaseTableName:    "orders",
+			OrphanSuffix:     model.GhostOrphanSuffixDEL,
+			RequiresPreDrain: false,
+			RenderedSQL:      "DROP TABLE IF EXISTS `shop`.`_orders_del`",
+		},
+		{
+			Ordinal:          2,
+			Kind:             model.SQLExecModeGhostOrphanCleanup,
+			DatabaseName:     "shop",
+			TableName:        "_orders_gho",
+			BaseTableName:    "orders",
+			OrphanSuffix:     model.GhostOrphanSuffixGHO,
+			RequiresPreDrain: false,
+			RenderedSQL:      "DROP TABLE IF EXISTS `shop`.`_orders_gho`",
+		},
+	}
+	bounds := model.SQLExecPlanBounds{
+		LagCheckMode: model.SQLExecLagCheckOff,
+		GhostOrphanCleanupOptions: &model.SQLExecGhostOrphanCleanupBounds{
+			MinCooldownHours: 24,
+			DrainLargeTables: false,
+		},
+	}
+
+	setupStep1AndStep2PreDrop := func(mock sqlmock.Sqlmock) {
+		mock.ExpectQuery(`SELECT VERSION\(\)`).WillReturnRows(sqlmock.NewRows([]string{"v"}).AddRow("8.0.40"))
+		mock.ExpectQuery(`SELECT @@version_comment`).WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow("MySQL Community Server"))
+		mock.ExpectQuery(`SHOW CREATE TABLE`).WillReturnRows(sqlmock.NewRows([]string{"Table", "Create Table"}).AddRow("_orders_del", "CREATE TABLE _orders_del (id BIGINT PRIMARY KEY)"))
+		mock.ExpectQuery(`SELECT @@global\.binlog_format, @@global\.binlog_row_image`).WillReturnRows(sqlmock.NewRows([]string{"bf", "bri"}).AddRow("ROW", "FULL"))
+		mock.ExpectQuery(`SELECT @@global\.gtid_executed`).WillReturnRows(sqlmock.NewRows([]string{"g"}).AddRow("uuid:1"))
+		mock.ExpectQuery(`SHOW MASTER STATUS`).WillReturnRows(sqlmock.NewRows([]string{"File", "Position", "Binlog_Do_DB", "Binlog_Ignore_DB", "Executed_Gtid_Set"}).AddRow("bin.000001", "120", "", "", "uuid:1"))
+
+		// Step 1: scan and successfully drop _orders_del.
+		mock.ExpectQuery(`FROM information_schema\.TABLES`).WillReturnRows(
+			sqlmock.NewRows([]string{"TABLE_SCHEMA", "TABLE_NAME", "rows", "sz", "CREATE_TIME", "UPDATE_TIME"}).
+				AddRow("shop", "_orders_del", 10, 16384, oldTime, oldTime).
+				AddRow("shop", "_orders_gho", 10, 16384, oldTime, oldTime),
+		)
+		mock.ExpectQuery(`FROM information_schema\.PROCESSLIST`).WillReturnRows(sqlmock.NewRows([]string{"DB", "STATE", "INFO"}))
+		mock.ExpectQuery(`FROM performance_schema\.metadata_locks`).WillReturnRows(sqlmock.NewRows([]string{"OBJECT_SCHEMA", "OBJECT_NAME"}))
+		mock.ExpectExec(`SET SESSION lock_wait_timeout = 10`).WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("DROP TABLE IF EXISTS `shop`\\.`_orders_del`").WillReturnResult(sqlmock.NewResult(0, 0))
+
+		// Step 2: scan and prepare to drop _orders_gho.
+		mock.ExpectQuery(`FROM information_schema\.TABLES`).WillReturnRows(
+			sqlmock.NewRows([]string{"TABLE_SCHEMA", "TABLE_NAME", "rows", "sz", "CREATE_TIME", "UPDATE_TIME"}).
+				AddRow("shop", "_orders_gho", 10, 16384, oldTime, oldTime),
+		)
+		mock.ExpectQuery(`FROM information_schema\.PROCESSLIST`).WillReturnRows(sqlmock.NewRows([]string{"DB", "STATE", "INFO"}))
+		mock.ExpectQuery(`FROM performance_schema\.metadata_locks`).WillReturnRows(sqlmock.NewRows([]string{"OBJECT_SCHEMA", "OBJECT_NAME"}))
+		mock.ExpectExec(`SET SESSION lock_wait_timeout = 10`).WillReturnResult(sqlmock.NewResult(0, 0))
+	}
+
+	t.Run("drop_table_eof_records_unknown_step_and_coords", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		conn, err := db.Conn(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+
+		setupStep1AndStep2PreDrop(mock)
+		mock.ExpectExec("DROP TABLE IF EXISTS `shop`\\.`_orders_gho`").WillReturnError(io.EOF)
+		mock.ExpectQuery(`SELECT @@global\.gtid_executed`).WillReturnError(errors.New("closed"))
+		mock.ExpectQuery(`SHOW MASTER STATUS`).WillReturnError(errors.New("closed"))
+		mock.ExpectQuery(`SHOW BINARY LOG STATUS`).WillReturnError(errors.New("closed"))
+
+		exec := NewExecutor()
+		st := &batchedRuntimeState{curBatchSize: 100}
+		res := exec.executeGhostOrphanCleanupOnConn(context.Background(), conn, steps, bounds, nil, now, BatchedExecCallbacks{}, st, 24, 100, 0, 5*time.Second, 50)
+		if res.Outcome != ExecOutcomeUnknown || res.ErrorCode != model.SQLExecErrCommitAmbiguous {
+			t.Fatalf("drop EOF = (outcome=%q, code=%q, summary=%q), want (unknown, %q)", res.Outcome, res.ErrorCode, res.ErrorSummary, model.SQLExecErrCommitAmbiguous)
+		}
+		if len(res.StepResults) != 2 {
+			t.Fatalf("expected 2 step results, got %d: %+v", len(res.StepResults), res.StepResults)
+		}
+		if res.StepResults[0].StepOrdinal != 1 || res.StepResults[0].Status != model.SQLExecStepSucceeded {
+			t.Fatalf("unexpected step 1 result: %+v", res.StepResults[0])
+		}
+		if res.StepResults[1].StepOrdinal != 2 ||
+			res.StepResults[1].Status != model.SQLExecStepUnknown ||
+			res.StepResults[1].ErrorCode != model.SQLExecErrCommitAmbiguous ||
+			!strings.Contains(res.StepResults[1].ErrorSummary, "drop table outcome uncertain") {
+			t.Fatalf("unexpected step 2 result: %+v", res.StepResults[1])
+		}
+		if res.RecoveryCoords == nil {
+			t.Fatal("expected non-nil RecoveryCoords after DROP TABLE EOF")
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Fatalf("sqlmock expectations unmet: %v", err)
+		}
+	})
+
+	t.Run("before_commit_eof_records_unknown_step_and_coords", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		conn, err := db.Conn(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+
+		setupStep1AndStep2PreDrop(mock)
+		mock.ExpectQuery(`SELECT @@global\.gtid_executed`).WillReturnRows(sqlmock.NewRows([]string{"g"}).AddRow("uuid:1-2"))
+		mock.ExpectQuery(`SHOW MASTER STATUS`).WillReturnRows(sqlmock.NewRows([]string{"File", "Position", "Binlog_Do_DB", "Binlog_Ignore_DB", "Executed_Gtid_Set"}).AddRow("bin.000001", "240", "", "", "uuid:1-2"))
+
+		exec := NewExecutor()
+		exec.BeforeCommit = func(_ context.Context, _ string, table string) error {
+			if table == "_orders_gho" {
+				return io.EOF
+			}
+			return nil
+		}
+		st := &batchedRuntimeState{curBatchSize: 100}
+		res := exec.executeGhostOrphanCleanupOnConn(context.Background(), conn, steps, bounds, nil, now, BatchedExecCallbacks{}, st, 24, 100, 0, 5*time.Second, 50)
+		if res.Outcome != ExecOutcomeUnknown || res.ErrorCode != model.SQLExecErrCommitAmbiguous {
+			t.Fatalf("BeforeCommit EOF = (outcome=%q, code=%q, summary=%q), want (unknown, %q)", res.Outcome, res.ErrorCode, res.ErrorSummary, model.SQLExecErrCommitAmbiguous)
+		}
+		if len(res.StepResults) != 2 {
+			t.Fatalf("expected 2 step results, got %d: %+v", len(res.StepResults), res.StepResults)
+		}
+		if res.StepResults[0].StepOrdinal != 1 || res.StepResults[0].Status != model.SQLExecStepSucceeded {
+			t.Fatalf("unexpected step 1 result: %+v", res.StepResults[0])
+		}
+		if res.StepResults[1].StepOrdinal != 2 ||
+			res.StepResults[1].Status != model.SQLExecStepUnknown ||
+			res.StepResults[1].ErrorCode != model.SQLExecErrCommitAmbiguous ||
+			!strings.Contains(res.StepResults[1].ErrorSummary, "drop table outcome uncertain") {
+			t.Fatalf("unexpected step 2 result: %+v", res.StepResults[1])
+		}
+		if res.RecoveryCoords == nil || res.RecoveryCoords.MySQLGTID != "uuid:1-2" || res.RecoveryCoords.BinlogPos != 240 {
+			t.Fatalf("expected post-exec RecoveryCoords (gtid=uuid:1-2, pos=240), got %+v", res.RecoveryCoords)
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Fatalf("sqlmock expectations unmet: %v", err)
+		}
+	})
+
+	t.Run("before_commit_non_unknown_error_records_failed_step_and_coords", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		conn, err := db.Conn(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+
+		setupStep1AndStep2PreDrop(mock)
+		mock.ExpectQuery(`SELECT @@global\.gtid_executed`).WillReturnRows(sqlmock.NewRows([]string{"g"}).AddRow("uuid:1-2"))
+		mock.ExpectQuery(`SHOW MASTER STATUS`).WillReturnRows(sqlmock.NewRows([]string{"File", "Position", "Binlog_Do_DB", "Binlog_Ignore_DB", "Executed_Gtid_Set"}).AddRow("bin.000001", "240", "", "", "uuid:1-2"))
+
+		exec := NewExecutor()
+		exec.BeforeCommit = func(_ context.Context, _ string, table string) error {
+			if table == "_orders_gho" {
+				return &mysqldriver.MySQLError{Number: 1205, Message: "Lock wait timeout exceeded; try restarting transaction"}
+			}
+			return nil
+		}
+		st := &batchedRuntimeState{curBatchSize: 100}
+		res := exec.executeGhostOrphanCleanupOnConn(context.Background(), conn, steps, bounds, nil, now, BatchedExecCallbacks{}, st, 24, 100, 0, 5*time.Second, 50)
+		if res.Outcome != ExecOutcomeFailed || res.ErrorCode != model.SQLExecErrTargetError {
+			t.Fatalf("BeforeCommit error = (outcome=%q, code=%q, summary=%q), want (failed, %q)", res.Outcome, res.ErrorCode, res.ErrorSummary, model.SQLExecErrTargetError)
+		}
+		if len(res.StepResults) != 2 {
+			t.Fatalf("expected 2 step results, got %d: %+v", len(res.StepResults), res.StepResults)
+		}
+		if res.StepResults[0].StepOrdinal != 1 || res.StepResults[0].Status != model.SQLExecStepSucceeded {
+			t.Fatalf("unexpected step 1 result: %+v", res.StepResults[0])
+		}
+		if res.StepResults[1].StepOrdinal != 2 ||
+			res.StepResults[1].Status != model.SQLExecStepFailed ||
+			res.StepResults[1].ErrorCode != model.SQLExecErrTargetError ||
+			!strings.Contains(res.StepResults[1].ErrorSummary, "lock wait timeout exceeded") {
+			t.Fatalf("unexpected step 2 result: %+v", res.StepResults[1])
+		}
+		if res.RecoveryCoords == nil || res.RecoveryCoords.MySQLGTID != "uuid:1-2" || res.RecoveryCoords.BinlogPos != 240 {
+			t.Fatalf("expected post-exec RecoveryCoords (gtid=uuid:1-2, pos=240), got %+v", res.RecoveryCoords)
 		}
 		if err := mock.ExpectationsWereMet(); err != nil {
 			t.Fatalf("sqlmock expectations unmet: %v", err)

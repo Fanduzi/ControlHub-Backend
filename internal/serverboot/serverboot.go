@@ -102,6 +102,9 @@ type Parts struct {
 	// CHPreview tracks active ClickHouse lease locks across single or multi-target
 	// directories; released cleanly by Close().
 	CHPreview *service.CHPreview
+	// AIProxyService owns the shared SSRF-isolated upstream HTTP transports;
+	// Close() releases idle upstream connections on shutdown.
+	AIProxyService *service.AIProxyService
 	// VaultKeyring holds the unified AES-256-GCM / external KMS keyring; Close()
 	// scrubs any cached unwrapped DEKs and closes idle KMS HTTP connections.
 	VaultKeyring *credvault.Keyring
@@ -154,6 +157,9 @@ func (p Parts) Close() {
 	}
 	if p.TargetPools != nil {
 		p.TargetPools.Close()
+	}
+	if p.AIProxyService != nil {
+		p.AIProxyService.Close()
 	}
 	if p.VaultKeyring != nil {
 		p.VaultKeyring.Close()
@@ -691,6 +697,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			SQLExecWorker:             sqlExec.worker,
 			DataExportWorker:          dataExportWorker,
 			CHPreview:                 preview,
+			AIProxyService:            aiProxySvc,
 			VaultKeyring:              credKeyring,
 		}
 }
