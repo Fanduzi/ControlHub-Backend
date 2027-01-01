@@ -18,6 +18,7 @@ import (
 )
 
 func TestClientSecurityConstraints(t *testing.T) {
+	t.Parallel()
 	validToken := "chdr_" + strings.Repeat("a", 64)
 
 	// Plain HTTP must be rejected unless AllowInsecureLocalDev is explicitly true.
@@ -89,6 +90,7 @@ func TestClientSecurityConstraints(t *testing.T) {
 }
 
 func TestWriteMyCNFZeroSixHundredAndQuoting(t *testing.T) {
+	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "priv")
 	path, err := WriteMyCNF(dir, "ddl_user", `p#ss"w\ord 1`)
 	if err != nil {
@@ -124,6 +126,7 @@ func TestWriteMyCNFZeroSixHundredAndQuoting(t *testing.T) {
 }
 
 func TestBuildGhostArgsClosedAndNoSecrets(t *testing.T) {
+	t.Parallel()
 	args, err := BuildGhostArgs(GhostArgvInput{
 		Host:             "10.0.0.5",
 		Port:             3306,
@@ -219,6 +222,7 @@ func TestBuildGhostArgsClosedAndNoSecrets(t *testing.T) {
 }
 
 func TestGhostSocketClientRealUnixSocket(t *testing.T) {
+	t.Parallel()
 	// P2 #16: Use short /tmp dir so macOS 104-byte sun_path limit never overflows under default TMPDIR.
 	sockDir, err := os.MkdirTemp("/tmp", "ch-ghost-*")
 	if err != nil {
@@ -418,9 +422,12 @@ func baseGhostClaimedJob(execKey string) model.DDLRunnerClaimedJob {
 }
 
 func TestRunGhostJobPostponeFlagInvariants(t *testing.T) {
+	t.Parallel()
 	noopPrecheck := func(context.Context, model.DDLRunnerClaimedJob) error { return nil }
+	normalGhostBin := makeFakeGhostWrapperScript(t, "normal")
 
 	t.Run("freeze blocks cutover until freeze clears then succeeds", func(t *testing.T) {
+		t.Parallel()
 		workDir := t.TempDir()
 		lease := newLeaseCoordinator(time.Now().UTC().Add(2*time.Minute), 0, "")
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -429,9 +436,10 @@ func TestRunGhostJobPostponeFlagInvariants(t *testing.T) {
 		doneCh := make(chan GhostRunResult, 1)
 		go func() {
 			doneCh <- RunGhostJob(ctx, baseGhostClaimedJob("exec_freeze"), GhostRunOptions{
-				GhOstBinary:        makeFakeGhostWrapperScript(t, "normal"),
+				GhOstBinary:        normalGhostBin,
 				WorkDir:            workDir,
 				SocketPollInterval: 40 * time.Millisecond,
+				KillGrace:          150 * time.Millisecond,
 				Precheck:           noopPrecheck,
 				LeaseState:         lease,
 			})
@@ -481,6 +489,7 @@ func TestRunGhostJobPostponeFlagInvariants(t *testing.T) {
 	})
 
 	t.Run("lease loss preserves postpone flag and returns unknown with orphan guidance", func(t *testing.T) {
+		t.Parallel()
 		workDir := t.TempDir()
 		lease := newLeaseCoordinator(time.Now().UTC().Add(2*time.Minute), 0, "")
 		ctx, cancel := context.WithCancel(context.Background())
@@ -489,9 +498,10 @@ func TestRunGhostJobPostponeFlagInvariants(t *testing.T) {
 		doneCh := make(chan GhostRunResult, 1)
 		go func() {
 			doneCh <- RunGhostJob(ctx, baseGhostClaimedJob("exec_leaseloss"), GhostRunOptions{
-				GhOstBinary:        makeFakeGhostWrapperScript(t, "normal"),
+				GhOstBinary:        normalGhostBin,
 				WorkDir:            workDir,
 				SocketPollInterval: 40 * time.Millisecond,
+				KillGrace:          150 * time.Millisecond,
 				Precheck:           noopPrecheck,
 				LeaseState:         lease,
 			})
@@ -528,6 +538,7 @@ func TestRunGhostJobPostponeFlagInvariants(t *testing.T) {
 	})
 
 	t.Run("cancel preserves postpone flag and returns cancelled", func(t *testing.T) {
+		t.Parallel()
 		workDir := t.TempDir()
 		lease := newLeaseCoordinator(time.Now().UTC().Add(2*time.Minute), 0, "")
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -536,9 +547,10 @@ func TestRunGhostJobPostponeFlagInvariants(t *testing.T) {
 		doneCh := make(chan GhostRunResult, 1)
 		go func() {
 			doneCh <- RunGhostJob(ctx, baseGhostClaimedJob("exec_cancel"), GhostRunOptions{
-				GhOstBinary:        makeFakeGhostWrapperScript(t, "normal"),
+				GhOstBinary:        normalGhostBin,
 				WorkDir:            workDir,
 				SocketPollInterval: 40 * time.Millisecond,
+				KillGrace:          150 * time.Millisecond,
 				Precheck:           noopPrecheck,
 				LeaseState:         lease,
 			})
@@ -569,6 +581,7 @@ func TestRunGhostJobPostponeFlagInvariants(t *testing.T) {
 	})
 
 	t.Run("crash before cutover preserves postpone flag and returns failed with orphan guidance", func(t *testing.T) {
+		t.Parallel()
 		workDir := t.TempDir()
 		lease := newLeaseCoordinator(time.Now().UTC().Add(2*time.Minute), 0, "")
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -578,6 +591,7 @@ func TestRunGhostJobPostponeFlagInvariants(t *testing.T) {
 			GhOstBinary:        makeFakeGhostWrapperScript(t, "crash_before_cutover"),
 			WorkDir:            workDir,
 			SocketPollInterval: 40 * time.Millisecond,
+			KillGrace:          150 * time.Millisecond,
 			Precheck:           noopPrecheck,
 			LeaseState:         lease,
 		})
@@ -631,6 +645,7 @@ func (c *hangingRenewClient) Complete(_ context.Context, execID uint64, req mode
 }
 
 func TestRunnerLeaseWatchdogCancelsEvenWhenRenewHangs(t *testing.T) {
+	t.Parallel()
 	workDir := t.TempDir()
 	exp := time.Now().UTC().Add(500 * time.Millisecond)
 	job := baseGhostClaimedJob("exec_hang")

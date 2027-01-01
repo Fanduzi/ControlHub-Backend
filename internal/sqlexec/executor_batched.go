@@ -175,6 +175,19 @@ func (e *Executor) executeMySQLBatched(
 	}
 	defer conn.Close()
 
+	return e.executeMySQLBatchedOnConn(ctx, conn, engine, step, bounds, st, perBatchTimeout, cb)
+}
+
+func (e *Executor) executeMySQLBatchedOnConn(
+	ctx context.Context,
+	conn *sql.Conn,
+	engine string,
+	step model.SQLExecPlanStep,
+	bounds model.SQLExecPlanBounds,
+	st *batchedRuntimeState,
+	perBatchTimeout time.Duration,
+	cb BatchedExecCallbacks,
+) ExecResult {
 	lockWaitSec := clampLockWaitSec(perBatchTimeout, 30)
 	if !strings.EqualFold(engine, model.DBExecEngineTiDB) {
 		_, _ = conn.ExecContext(ctx, fmt.Sprintf("SET SESSION innodb_lock_wait_timeout = %d", lockWaitSec))

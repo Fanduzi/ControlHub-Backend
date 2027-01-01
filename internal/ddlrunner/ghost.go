@@ -200,6 +200,7 @@ type GhostRunOptions struct {
 	GhOstBinary           string
 	WorkDir               string
 	SocketPollInterval    time.Duration
+	KillGrace             time.Duration
 	AllowInsecureLocalDev bool
 	Precheck              GhostPrecheckFunc
 	LeaseState            *leaseCoordinator
@@ -397,6 +398,10 @@ func RunGhostJob(ctx context.Context, job model.DDLRunnerClaimedJob, opts GhostR
 	if pollInterval <= 0 {
 		pollInterval = defaultGhostSocketPollInterval
 	}
+	killGrace := opts.KillGrace
+	if killGrace <= 0 {
+		killGrace = defaultProcessKillGrace
+	}
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
@@ -536,10 +541,10 @@ func RunGhostJob(ctx context.Context, job model.DDLRunnerClaimedJob, opts GhostR
 		case <-ctx.Done():
 			// NEVER delete postponeFlagPath on SIGTERM/cancel/lease-loss!
 			terminatedByContext = true
-			terminateProcessGroup(cmd, defaultProcessKillGrace)
+			terminateProcessGroup(cmd, killGrace)
 			select {
 			case waitErr = <-waitCh:
-			case <-time.After(defaultProcessKillGrace + time.Second):
+			case <-time.After(killGrace + time.Second):
 			}
 			goto done
 		case <-ticker.C:

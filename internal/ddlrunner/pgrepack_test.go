@@ -19,6 +19,7 @@ import (
 )
 
 func TestWritePGPassFilePermissionsAndEscaping(t *testing.T) {
+	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "pgpass-priv")
 	rawPass := `s3cr:et\pass:word\end`
 	path, err := WritePGPassFile(dir, "10.0.0.15", 5432, "app:db", `repack\user`, rawPass)
@@ -56,6 +57,7 @@ func TestWritePGPassFilePermissionsAndEscaping(t *testing.T) {
 }
 
 func TestBuildPGRepackArgsClosedAndNoSecrets(t *testing.T) {
+	t.Parallel()
 	args, err := BuildPGRepackArgs(PGRepackArgvInput{
 		Host:           "10.0.0.22",
 		Port:           5432,
@@ -159,6 +161,7 @@ func baseClaimedPGRepackJob() model.DDLRunnerClaimedJob {
 }
 
 func TestRunPGRepackJob_HappyPathPGPassCleanupArgvAndProgress(t *testing.T) {
+	t.Parallel()
 	probeFile := filepath.Join(t.TempDir(), "probe.txt")
 	pgpassPathRecord := filepath.Join(t.TempDir(), "pgpass-path.txt")
 
@@ -234,6 +237,7 @@ exit 0
 }
 
 func TestRunPGRepackJob_CancelEscalatesSIGTERMToSIGKILL(t *testing.T) {
+	t.Parallel()
 	pgpassRecord := filepath.Join(t.TempDir(), "pgpass-cancel.txt")
 	// Script traps SIGTERM and refuses to exit so runner MUST escalate to SIGKILL.
 	script := writeFakePGRepackScript(t, `
@@ -279,7 +283,9 @@ while true; do sleep 1; done
 }
 
 func TestRunPGRepackJob_FreezeActiveLeaseLostScrubbingAndAntiDrift(t *testing.T) {
+	t.Parallel()
 	t.Run("freezeActive aborts with change_freeze_active", func(t *testing.T) {
+		t.Parallel()
 		script := writeFakePGRepackScript(t, `echo "INFO: Copying data 20%"; sleep 30`)
 		lease := newLeaseCoordinator(time.Now().UTC().Add(time.Minute), 0, "")
 		go func() {
@@ -305,6 +311,7 @@ func TestRunPGRepackJob_FreezeActiveLeaseLostScrubbingAndAntiDrift(t *testing.T)
 	})
 
 	t.Run("leaseLost aborts with unknown + sql_exec_lease_lost", func(t *testing.T) {
+		t.Parallel()
 		script := writeFakePGRepackScript(t, `echo "INFO: Copying data 30%"; sleep 30`)
 		lease := newLeaseCoordinator(time.Now().UTC().Add(time.Minute), 0, "")
 		go func() {
@@ -327,6 +334,7 @@ func TestRunPGRepackJob_FreezeActiveLeaseLostScrubbingAndAntiDrift(t *testing.T)
 	})
 
 	t.Run("stderr credential scrubbing on failure", func(t *testing.T) {
+		t.Parallel()
 		script := writeFakePGRepackScript(t, `
 printf '%s\n' 'ERROR: failed connecting to postgres://repack_svc:Sup3r%3ASec%5Cret%21@127.0.0.1:5432/orders_pg' >&2
 printf '%s\n' 'ERROR: bad pgpass 127.0.0.1:5432:orders_pg:repack_svc:Sup3r\:Sec\\ret!' >&2
@@ -350,6 +358,7 @@ exit 1
 	})
 
 	t.Run("CMDB endpoint anti-drift rejects mismatched DSN host", func(t *testing.T) {
+		t.Parallel()
 		job := baseClaimedPGRepackJob()
 		job.TargetHost = "10.0.0.99" // mismatches DSN host 127.0.0.1
 		res := RunPGRepackJob(context.Background(), job, PGRepackRunOptions{
@@ -412,6 +421,7 @@ exit 1
 }
 
 func TestRunPGRepackJob_PreservesQuotedTrailingSpaceRelationsSideBySide(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name       string
 		schema     string
@@ -425,6 +435,7 @@ func TestRunPGRepackJob_PreservesQuotedTrailingSpaceRelationsSideBySide(t *testi
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			argvFile := filepath.Join(t.TempDir(), "argv.txt")
 			script := writeFakePGRepackScript(t, `
 for arg in "$@"; do
@@ -501,7 +512,9 @@ exit 0
 }
 
 func TestRunPGRepackJob_ZeroExitSkipIndexFailureAndUnconfirmedOutput(t *testing.T) {
+	t.Parallel()
 	t.Run("real pg_repack 1.5.3 lock-timeout skip exiting 0 fails instead of succeeding", func(t *testing.T) {
+		t.Parallel()
 		script := writeFakePGRepackScript(t, `
 echo 'INFO: repacking table "public"."orders"' >&2
 echo 'WARNING: timed out, do not cancel conflicting backends' >&2
@@ -523,6 +536,7 @@ exit 0
 	})
 
 	t.Run("index mode failure exiting 0 fails instead of succeeding", func(t *testing.T) {
+		t.Parallel()
 		script := writeFakePGRepackScript(t, `
 echo 'INFO: repacking indexes of "public"."orders"' >&2
 echo 'WARNING: Error with create index: ERROR: could not create unique index "idx_orders_code"' >&2
@@ -542,6 +556,7 @@ exit 0
 	})
 
 	t.Run("skip marker before >24KiB of benign trailing logs is still detected independently of tail buffer", func(t *testing.T) {
+		t.Parallel()
 		script := writeFakePGRepackScript(t, `
 echo 'WARNING: timed out, do not cancel conflicting backends' >&2
 echo 'INFO: Skipping repack public.orders due to timeout' >&2
@@ -564,6 +579,7 @@ exit 0
 	})
 
 	t.Run("exit 0 without positive repack work evidence returns unknown", func(t *testing.T) {
+		t.Parallel()
 		script := writeFakePGRepackScript(t, `exit 0`)
 		res := RunPGRepackJob(context.Background(), baseClaimedPGRepackJob(), PGRepackRunOptions{
 			PGRepackBinary:        script,
@@ -577,6 +593,7 @@ exit 0
 	})
 
 	t.Run("post-swap error exiting 0 returns unknown for reconciliation", func(t *testing.T) {
+		t.Parallel()
 		script := writeFakePGRepackScript(t, `
 echo 'INFO: repacking table "public"."orders"' >&2
 echo 'INFO: Swapping tables' >&2
@@ -596,7 +613,9 @@ exit 0
 }
 
 func TestRunPGRepackJob_PreLaunchLeaseGatePreventsExecution(t *testing.T) {
+	t.Parallel()
 	t.Run("direct LeaseState freezeActive blocks launch without invoking binary", func(t *testing.T) {
+		t.Parallel()
 		marker := filepath.Join(t.TempDir(), "invoked")
 		script := writeFakePGRepackScript(t, `touch "`+marker+`"; echo 'INFO: repacking table "public"."orders"'`)
 		lease := newLeaseCoordinator(time.Now().UTC().Add(time.Minute), 0, "")
@@ -620,6 +639,7 @@ func TestRunPGRepackJob_PreLaunchLeaseGatePreventsExecution(t *testing.T) {
 	})
 
 	t.Run("direct LeaseState cancel blocks launch and acknowledges signalSeq cleanly", func(t *testing.T) {
+		t.Parallel()
 		marker := filepath.Join(t.TempDir(), "invoked")
 		script := writeFakePGRepackScript(t, `touch "`+marker+`"; echo 'INFO: repacking table "public"."orders"'`)
 		lease := newLeaseCoordinator(time.Now().UTC().Add(time.Minute), 0, "")
@@ -644,6 +664,7 @@ func TestRunPGRepackJob_PreLaunchLeaseGatePreventsExecution(t *testing.T) {
 	})
 
 	t.Run("Runner.RunOnce renews lease immediately after precheck before launch", func(t *testing.T) {
+		t.Parallel()
 		for _, tc := range []struct {
 			name            string
 			leaseResp       model.DDLRunnerLeaseResponse
@@ -678,6 +699,7 @@ func TestRunPGRepackJob_PreLaunchLeaseGatePreventsExecution(t *testing.T) {
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
 				marker := filepath.Join(t.TempDir(), "invoked")
 				script := writeFakePGRepackScript(t, `
 if [ "$1" = "--version" ]; then
@@ -758,6 +780,7 @@ echo 'INFO: repacking table "public"."orders"'
 }
 
 func TestRunPGRepackJob_PostSwapInterruptionReturnsUnknown(t *testing.T) {
+	t.Parallel()
 	swapReady := filepath.Join(t.TempDir(), "swap-done")
 	script := writeFakePGRepackScript(t, `
 echo 'INFO: repacking table "public"."orders"'
@@ -797,6 +820,7 @@ sleep 30
 }
 
 func TestRunPGRepackJob_ContextExpirySingleGroupSIGTERMThenSIGKILLWithDescendant(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	leaderTermFile := filepath.Join(tmp, "leader-term")
 	childTermFile := filepath.Join(tmp, "child-term")
@@ -887,7 +911,9 @@ while true; do sleep 10 & wait; done
 }
 
 func TestRunPGRepackJob_DrainsTwoMegabyteSingleLineWithoutBlocking(t *testing.T) {
+	t.Parallel()
 	t.Run("2MB line followed by normal repack output succeeds swiftly", func(t *testing.T) {
+		t.Parallel()
 		script := writeFakePGRepackScript(t, `
 head -c 2000000 /dev/zero | tr '\000' 'A' >&2
 printf '\nINFO: repacking table "public"."orders"\n' >&2
@@ -914,6 +940,7 @@ exit 0
 	})
 
 	t.Run("2MB line followed by timeout skip fails cleanly without blocking", func(t *testing.T) {
+		t.Parallel()
 		script := writeFakePGRepackScript(t, `
 head -c 2000000 /dev/zero | tr '\000' 'B' >&2
 printf '\nWARNING: timed out, do not cancel conflicting backends\nINFO: Skipping repack public.orders due to timeout\n' >&2

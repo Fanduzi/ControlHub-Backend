@@ -2,7 +2,11 @@ package ddlrunner
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -399,4 +403,324 @@ func TestFetchBinlogServerSegments(t *testing.T) {
 	}, "", filepath.Join(t.TempDir(), "many"), true); err == nil {
 		t.Fatal("expected >32 BinlogServer segments to fail closed instead of silently truncating")
 	}
+}
+
+func writeFakeBinlogvizScript(t *testing.T, planJSON, undoSQL, markerPath string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "fake-binlogviz.sh")
+	var b strings.Builder
+	b.WriteString("#!/bin/sh\n")
+	if markerPath != "" {
+		b.WriteString(fmt.Sprintf("printf '%%s\\n' \"$*\" >> %q\n", markerPath))
+	}
+	b.WriteString(`if [ "$1" = "flashback" ] && [ "$2" = "verify" ]; then
+  for a in "$@"; do
+    if [ "$a" = "json" ]; then
+      printf '%s\n' '{"schema_version":1,"command":"flashback verify","ok":true,"statements":5,"digest":"deadbeef"}'
+      exit 0
+    fi
+  done
+  cat "$3"
+  exit 0
+fi
+for a in "$@"; do
+  if [ "$a" = "--plan" ]; then
+    cat <<'EOF_PLAN'
+`)
+	b.WriteString(strings.TrimSuffix(planJSON, "\n"))
+	b.WriteString("\nEOF_PLAN\n    exit 0\n  fi\ndone\n")
+	b.WriteString("cat <<'EOF_UNDO'\n")
+	b.WriteString(strings.TrimSuffix(undoSQL, "\n"))
+	b.WriteString("\nEOF_UNDO\nexit 0\n")
+	if err := os.WriteFile(p, []byte(b.String()), 0o700); err != nil {
+		t.Fatalf("write fake binlogviz script: %v", err)
+	}
+	return p
+}
+
+func writeFakeMySQLApplyScript(t *testing.T, body string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "fake-mysql.sh")
+	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body), 0o700); err != nil {
+		t.Fatalf("write fake mysql script: %v", err)
+	}
+	return p
+}
+
+func baseFlashbackApplyJob(execKey, expectedSHA string) model.DDLRunnerClaimedJob {
+	return model.DDLRunnerClaimedJob{
+		Claimed:                     true,
+		JobKind:                     model.DDLRunnerJobKindFlashbackApply,
+		ExecutionID:                 701,
+		ExecutionKey:                execKey,
+		TargetEnvironmentTier:       "staging",
+		Engine:                      model.DBExecEngineMySQL,
+		DatabaseName:                "appdb",
+		TableName:                   "orders",
+		TargetHost:                  "127.0.0.1",
+		TargetPort:                  3306,
+		TargetDSN:                   "fbuser:fbpass@tcp(127.0.0.1:3306)/appdb",
+		ExpectedFlashbackPlanSHA256: expectedSHA,
+		RecoveryCoords: &model.SQLExecRecoveryCoords{
+			Engine:         model.DBExecEngineMySQL,
+			GTIDScope:      model.GTIDScopeSessionExact,
+			CommittedGTIDs: []string{"11111111-1111-1111-1111-111111111111:5"},
+			PreBinlogFile:  "mysql-bin.000001",
+			PreBinlogPos:   154,
+		},
+	}
+}
+
+func computeExpectedFlashbackPlanSHA(t *testing.T, planJSON, undoSQL string, job model.DDLRunnerClaimedJob) string {
+	t.Helper()
+	summary, err := SanitizeFlashbackPlanJSON([]byte(planJSON), model.FlashbackSourceLiveBinlog)
+	if err != nil {
+		t.Fatalf("SanitizeFlashbackPlanJSON: %v", err)
+	}
+	// Match the exact newline-terminated bytes emitted by the heredoc in writeFakeBinlogvizScript.
+	undoBytes := []byte(strings.TrimSuffix(undoSQL, "\n") + "\n")
+	sum := sha256.Sum256(undoBytes)
+	summary.ArtifactSHA256 = hex.EncodeToString(sum[:])
+	summary.DatabaseName = job.DatabaseName
+	summary.TableName = job.TableName
+	summary.CommittedGTIDs = append([]string(nil), job.RecoveryCoords.CommittedGTIDs...)
+	return model.ComputeFlashbackPlanSHA256(summary)
+}
+
+func TestRunFlashbackApply(t *testing.T) {
+	t.Parallel()
+
+	const validPlanJSON = `{
+  "plan_version": 2,
+  "experimental": true,
+  "transactions": 1,
+  "rows": 5,
+  "tables": [
+    {"table": "appdb.orders", "insert": 0, "update": 5, "delete": 0}
+  ],
+  "conflict_policy": "guard",
+  "conflicts": {"count": 1},
+  "guarded_statements": 5,
+  "would_refuse": false,
+  "refusal": null,
+  "warnings": []
+}`
+	const refusedPlanJSON = `{
+  "plan_version": 2,
+  "experimental": true,
+  "transactions": 1,
+  "rows": 2,
+  "tables": [],
+  "conflict_policy": "refuse",
+  "conflicts": {"count": 1},
+  "would_refuse": true,
+  "refusal": {"kind": "conflict", "reason": "later_write"},
+  "warnings": []
+}`
+	const undoSQL = "START TRANSACTION;\nUPDATE `appdb`.`orders` SET `status`='old' WHERE `id`=1;\nCOMMIT;"
+
+	// Reuse one immutable fake binlogviz script for subtests sharing validPlanJSON + undoSQL
+	// to avoid redundant per-file OS executable scanning under parallel test runs.
+	sharedValidFakeBV := writeFakeBinlogvizScript(t, validPlanJSON, undoSQL, "")
+
+	t.Run("invalid_or_missing_expected_sha256", func(t *testing.T) {
+		t.Parallel()
+		bvMarker := filepath.Join(t.TempDir(), "binlogviz.called")
+		mysqlMarker := filepath.Join(t.TempDir(), "mysql.called")
+		fakeBV := writeFakeBinlogvizScript(t, validPlanJSON, undoSQL, bvMarker)
+		fakeMySQL := writeFakeMySQLApplyScript(t, fmt.Sprintf("touch %q\nexit 0\n", mysqlMarker))
+
+		for _, badSHA := range []string{"", "not-a-hex-digest", strings.Repeat("g", 64), strings.Repeat("a", 63)} {
+			res := RunFlashbackApply(context.Background(), baseFlashbackApplyJob("exec_fb_badsha", badSHA), BinlogvizRunOptions{
+				BinlogvizBinary:       fakeBV,
+				MySQLBinary:           fakeMySQL,
+				WorkDir:               t.TempDir(),
+				AllowInsecureLocalDev: true,
+			})
+			if res.Outcome != model.SQLExecStatusFailed || res.ErrorCode != "validation_failed" {
+				t.Fatalf("badSHA=%q: got %+v, want outcome=failed errorCode=validation_failed", badSHA, res)
+			}
+		}
+		if _, err := os.Stat(bvMarker); !os.IsNotExist(err) {
+			t.Fatalf("binlogviz must never be invoked when expectedFlashbackPlanSha256 is invalid (stat err=%v)", err)
+		}
+		if _, err := os.Stat(mysqlMarker); !os.IsNotExist(err) {
+			t.Fatalf("mysql must never be invoked when expectedFlashbackPlanSha256 is invalid (stat err=%v)", err)
+		}
+	})
+
+	t.Run("plan_would_refuse", func(t *testing.T) {
+		t.Parallel()
+		mysqlMarker := filepath.Join(t.TempDir(), "mysql.called")
+		fakeBV := writeFakeBinlogvizScript(t, refusedPlanJSON, undoSQL, "")
+		fakeMySQL := writeFakeMySQLApplyScript(t, fmt.Sprintf("touch %q\nexit 0\n", mysqlMarker))
+
+		job := baseFlashbackApplyJob("exec_fb_refuse", strings.Repeat("a", 64))
+		res := RunFlashbackApply(context.Background(), job, BinlogvizRunOptions{
+			BinlogvizBinary:       fakeBV,
+			MySQLBinary:           fakeMySQL,
+			WorkDir:               t.TempDir(),
+			AllowInsecureLocalDev: true,
+		})
+		if res.Outcome != model.SQLExecStatusFailed || res.ErrorCode != "sql_exec_precheck_failed" {
+			t.Fatalf("got %+v, want outcome=failed errorCode=sql_exec_precheck_failed", res)
+		}
+		if _, err := os.Stat(mysqlMarker); !os.IsNotExist(err) {
+			t.Fatalf("mysql must never be invoked when plan.WouldRefuse is true (stat err=%v)", err)
+		}
+	})
+
+	t.Run("anti_toctou_sha256_mismatch", func(t *testing.T) {
+		t.Parallel()
+		mysqlMarker := filepath.Join(t.TempDir(), "mysql.called")
+		job := baseFlashbackApplyJob("exec_fb_mismatch", "")
+		// Compute expected digest for the originally previewed undo SQL, then serve mutated undo SQL at apply time.
+		job.ExpectedFlashbackPlanSHA256 = computeExpectedFlashbackPlanSHA(t, validPlanJSON, undoSQL, job)
+
+		driftedUndoSQL := undoSQL + "\n-- mutated between preview and apply"
+		fakeBV := writeFakeBinlogvizScript(t, validPlanJSON, driftedUndoSQL, "")
+		fakeMySQL := writeFakeMySQLApplyScript(t, fmt.Sprintf("touch %q\nexit 0\n", mysqlMarker))
+
+		res := RunFlashbackApply(context.Background(), job, BinlogvizRunOptions{
+			BinlogvizBinary:       fakeBV,
+			MySQLBinary:           fakeMySQL,
+			WorkDir:               t.TempDir(),
+			AllowInsecureLocalDev: true,
+		})
+		if res.Outcome != model.SQLExecStatusFailed || res.ErrorCode != model.SQLExecErrPlanMismatch {
+			t.Fatalf("got %+v, want outcome=failed errorCode=%s", res, model.SQLExecErrPlanMismatch)
+		}
+		if _, err := os.Stat(mysqlMarker); !os.IsNotExist(err) {
+			t.Fatalf("mysql must never be invoked on anti-TOCTOU SHA-256 mismatch (stat err=%v)", err)
+		}
+	})
+
+	t.Run("fresh_pre_apply_check_freeze_and_lease_abort", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name        string
+			checkErr    error
+			wantErrCode string
+		}{
+			{
+				name:        "active freeze blocks apply",
+				checkErr:    errors.New("active change freeze blocked flashback apply"),
+				wantErrCode: model.SQLExecErrFreezeActive,
+			},
+			{
+				name:        "lease lost API error blocks apply",
+				checkErr:    &APIError{StatusCode: http.StatusConflict, Code: "sql_exec_lease_lost", Message: "lease superseded"},
+				wantErrCode: model.SQLExecErrLeaseExpired,
+			},
+			{
+				name:        "context canceled blocks apply",
+				checkErr:    context.Canceled,
+				wantErrCode: model.SQLExecErrLeaseExpired,
+			},
+		}
+
+		for _, tc := range cases {
+			mysqlMarker := filepath.Join(t.TempDir(), "mysql.called")
+			job := baseFlashbackApplyJob("exec_fb_preapply", "")
+			job.ExpectedFlashbackPlanSHA256 = computeExpectedFlashbackPlanSHA(t, validPlanJSON, undoSQL, job)
+
+			fakeMySQL := writeFakeMySQLApplyScript(t, fmt.Sprintf("touch %q\nexit 0\n", mysqlMarker))
+
+			checkCalled := false
+			res := RunFlashbackApply(context.Background(), job, BinlogvizRunOptions{
+				BinlogvizBinary:       sharedValidFakeBV,
+				MySQLBinary:           fakeMySQL,
+				WorkDir:               t.TempDir(),
+				AllowInsecureLocalDev: true,
+				PreApplyCheck: func(context.Context) error {
+					checkCalled = true
+					return tc.checkErr
+				},
+			})
+			if !checkCalled {
+				t.Fatalf("%s: expected PreApplyCheck to be invoked after flashback verify", tc.name)
+			}
+			if res.Outcome != model.SQLExecStatusFailed || res.ErrorCode != tc.wantErrCode {
+				t.Fatalf("%s: got %+v, want outcome=failed errorCode=%s", tc.name, res, tc.wantErrCode)
+			}
+			if _, err := os.Stat(mysqlMarker); !os.IsNotExist(err) {
+				t.Fatalf("%s: mysql must never be invoked when PreApplyCheck fails (stat err=%v)", tc.name, err)
+			}
+		}
+	})
+
+	t.Run("clean_commit_with_drifted_rows_skipped", func(t *testing.T) {
+		t.Parallel()
+		job := baseFlashbackApplyJob("exec_fb_ok", "")
+		job.ExpectedFlashbackPlanSHA256 = computeExpectedFlashbackPlanSHA(t, validPlanJSON, undoSQL, job)
+
+		fakeMySQL := writeFakeMySQLApplyScript(t, `cat >/dev/null
+printf '%s\n' 'binlogviz: undo committed with skips, 4 applied, 1 skipped'
+printf '%s\n' 'binlogviz: undo skipped, 1 rows'
+exit 0
+`)
+
+		res := RunFlashbackApply(context.Background(), job, BinlogvizRunOptions{
+			BinlogvizBinary:       sharedValidFakeBV,
+			MySQLBinary:           fakeMySQL,
+			WorkDir:               t.TempDir(),
+			AllowInsecureLocalDev: true,
+			PreApplyCheck:         func(context.Context) error { return nil },
+		})
+		if res.Outcome != model.SQLExecStatusSucceeded {
+			t.Fatalf("got %+v, want outcome=succeeded", res)
+		}
+		if res.Telemetry == nil {
+			t.Fatal("expected populated RollbackTelemetry on succeeded apply")
+		}
+		if res.Telemetry.RestoredRows != 4 || res.Telemetry.SkippedDriftedRows != 1 || !res.Telemetry.Verified {
+			t.Fatalf("unexpected telemetry counts/verified: %+v", res.Telemetry)
+		}
+		if res.Telemetry.FlashbackPlanSHA256 != job.ExpectedFlashbackPlanSHA256 {
+			t.Fatalf("telemetry plan SHA = %q, want %q", res.Telemetry.FlashbackPlanSHA256, job.ExpectedFlashbackPlanSHA256)
+		}
+		if res.Telemetry.SourceType != model.FlashbackSourceLiveBinlog {
+			t.Fatalf("telemetry SourceType = %q, want %q", res.Telemetry.SourceType, model.FlashbackSourceLiveBinlog)
+		}
+	})
+
+	t.Run("ambiguous_commit_on_nonzero_exit_without_failed_marker", func(t *testing.T) {
+		t.Parallel()
+		job := baseFlashbackApplyJob("exec_fb_ambig", "")
+		job.ExpectedFlashbackPlanSHA256 = computeExpectedFlashbackPlanSHA(t, validPlanJSON, undoSQL, job)
+
+		fakeMySQL := writeFakeMySQLApplyScript(t, `printf '%s\n' 'partial output before connection reset'
+exit 1
+`)
+
+		res := RunFlashbackApply(context.Background(), job, BinlogvizRunOptions{
+			BinlogvizBinary:       sharedValidFakeBV,
+			MySQLBinary:           fakeMySQL,
+			WorkDir:               t.TempDir(),
+			AllowInsecureLocalDev: true,
+			PreApplyCheck:         func(context.Context) error { return nil },
+		})
+		if res.Outcome != model.SQLExecStatusUnknown || res.ErrorCode != model.SQLExecErrCommitAmbiguous {
+			t.Fatalf("got %+v, want outcome=%s errorCode=%s", res, model.SQLExecStatusUnknown, model.SQLExecErrCommitAmbiguous)
+		}
+	})
+
+	t.Run("startup_failure_when_mysql_binary_missing", func(t *testing.T) {
+		t.Parallel()
+		job := baseFlashbackApplyJob("exec_fb_nomysql", "")
+		job.ExpectedFlashbackPlanSHA256 = computeExpectedFlashbackPlanSHA(t, validPlanJSON, undoSQL, job)
+
+		missingMySQL := filepath.Join(t.TempDir(), "nonexistent-mysql-binary")
+
+		res := RunFlashbackApply(context.Background(), job, BinlogvizRunOptions{
+			BinlogvizBinary:       sharedValidFakeBV,
+			MySQLBinary:           missingMySQL,
+			WorkDir:               t.TempDir(),
+			AllowInsecureLocalDev: true,
+			PreApplyCheck:         func(context.Context) error { return nil },
+		})
+		if res.Outcome != model.SQLExecStatusFailed || res.ErrorCode != "sql_exec_failed" {
+			t.Fatalf("got %+v, want outcome=%s errorCode=sql_exec_failed (NOT unknown)", res, model.SQLExecStatusFailed)
+		}
+	})
 }
