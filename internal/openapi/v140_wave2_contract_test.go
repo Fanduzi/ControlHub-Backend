@@ -7,9 +7,6 @@ import (
 
 func TestOpenAPIV140Wave2IMCallbacksCIWebhooksAndCloudDiscoveryContract(t *testing.T) {
 	doc := loadSharedOpenAPIDoc(t)
-	if doc.Info == nil || doc.Info.Version != "1.25.2" {
-		t.Fatalf("info.version = %v, want 1.25.2", doc.Info)
-	}
 
 	// 1. Public intake endpoints must explicitly declare security: [].
 	for _, p := range []string{"/api/v1/im-callbacks/{callbackKey}", "/api/v1/ci-webhooks/{integrationKey}"} {

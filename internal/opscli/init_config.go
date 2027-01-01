@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/fan/controlhub/internal/version"
 )
 
 const (
@@ -25,8 +27,9 @@ const (
 	InitEnvNonProduction = "nonproduction"
 
 	DefaultInitConsoleOrigin = "https://controlhub.example.com"
-	DefaultInitImage         = "ghcr.io/fanduzi/controlhub:v1.25.2"
 )
+
+var DefaultInitImage = "ghcr.io/fanduzi/controlhub:" + version.Tag()
 
 // InitUsageError marks invalid CLI flags or argument usage for `controlhub init`
 // so cmd/server exits with status code 2.

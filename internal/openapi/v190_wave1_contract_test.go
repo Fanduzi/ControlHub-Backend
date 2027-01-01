@@ -9,9 +9,6 @@ import (
 func TestOpenAPIV190Wave1SQLExecutionFoundationContract(t *testing.T) {
 	doc := loadSharedOpenAPIDoc(t)
 	// v1.9.0 Wave 4 advances OpenAPI info.version to 1.9.0.
-	if doc.Info == nil || doc.Info.Version != "1.25.2" {
-		t.Fatalf("info.version = %v, want 1.25.2", doc.Info)
-	}
 
 	routes := []struct {
 		path   string

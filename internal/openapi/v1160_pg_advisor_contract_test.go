@@ -7,9 +7,6 @@ import (
 
 func TestOpenAPIV1160PGMaintenanceAdvisorContract(t *testing.T) {
 	doc := loadSharedOpenAPIDoc(t)
-	if doc.Info == nil || doc.Info.Version != "1.25.2" {
-		t.Fatalf("info.version = %v, want 1.25.2", doc.Info)
-	}
 
 	pi := doc.Paths.Find("/databases/{id}/pg-maintenance-advisor")
 	if pi == nil || pi.Get == nil {

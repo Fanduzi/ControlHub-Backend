@@ -19,6 +19,7 @@ import (
 	"github.com/oasdiff/yaml"
 
 	"github.com/fan/controlhub/internal/metrics"
+	"github.com/fan/controlhub/internal/version"
 )
 
 type stubDeployDBStats struct{}
@@ -72,7 +73,7 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 	root := repoRootDir(t)
 	chartDir := filepath.Join(root, "charts", "controlhub")
 
-	// 1. Chart.yaml must be valid YAML v2 matching version 1.25.2.
+	// 1. Chart.yaml must be valid YAML v2 matching internal/version.
 	chartBytes, err := os.ReadFile(filepath.Join(chartDir, "Chart.yaml"))
 	if err != nil {
 		t.Fatalf("read Chart.yaml: %v", err)
@@ -88,8 +89,8 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 		t.Fatalf("parse Chart.yaml: %v", err)
 	}
 	if chartMeta.APIVersion != "v2" || chartMeta.Name != "controlhub" || chartMeta.Type != "application" ||
-		chartMeta.Version != "1.25.2" || chartMeta.AppVersion != "1.25.2" {
-		t.Fatalf("unexpected Chart.yaml metadata: %+v", chartMeta)
+		chartMeta.Version != version.Bare() || chartMeta.AppVersion != version.Bare() {
+		t.Fatalf("unexpected Chart.yaml metadata: %+v (want version/appVersion %q)", chartMeta, version.Bare())
 	}
 
 	// 2. values.yaml must parse cleanly and encode secure defaults.

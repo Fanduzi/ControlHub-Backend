@@ -10,9 +10,6 @@ import (
 
 func TestOpenAPIV1140SQLAuditRuleEngineContract(t *testing.T) {
 	doc := loadSharedOpenAPIDoc(t)
-	if doc.Info == nil || doc.Info.Version != "1.25.2" {
-		t.Fatalf("info.version = %v, want 1.25.2", doc.Info)
-	}
 
 	// Verify all 3 new routes are strictly human-operator-session-only (bearerAuth only, no machineCredential).
 	for _, rt := range []struct {

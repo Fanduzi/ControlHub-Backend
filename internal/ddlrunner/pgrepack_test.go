@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/version"
 )
 
 func TestWritePGPassFilePermissionsAndEscaping(t *testing.T) {
@@ -461,8 +462,8 @@ exit 1
 	if received.PgRepackVersion != "pg_repack 1.5.0" {
 		t.Fatalf("received.PgRepackVersion = %q, want %q", received.PgRepackVersion, "pg_repack 1.5.0")
 	}
-	if received.RunnerVersion != "v1.25.2" {
-		t.Fatalf("received.RunnerVersion = %q, want v1.25.2", received.RunnerVersion)
+	if received.RunnerVersion != version.Tag() {
+		t.Fatalf("received.RunnerVersion = %q, want %q", received.RunnerVersion, version.Tag())
 	}
 }
 

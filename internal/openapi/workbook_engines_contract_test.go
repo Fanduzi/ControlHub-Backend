@@ -9,9 +9,6 @@ import (
 
 func TestOpenAPIWorkbookEnginesContractAndVersion(t *testing.T) {
 	doc := loadSharedOpenAPIDoc(t)
-	if doc.Info == nil || doc.Info.Version != "1.25.2" {
-		t.Fatalf("info.version = %q, want 1.25.2", doc.Info.Version)
-	}
 
 	op := operationAt(t, doc, "/ops/workbook-engines", "GET")
 	if op.Security == nil || !hasSecurity(*op.Security, "bearerAuth") {

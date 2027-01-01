@@ -10,7 +10,7 @@ This operator runbook governs human-gated enablement of the PostgreSQL read-only
   - `on`: atomically enables all three PostgreSQL surfaces (`WithPGHTTPEntries`, `WithPGExplain`, `WithConnectionLister`) and runs one-time startup WASM warm-up (`pgsql.Prewarm(4)`) so governed statements never spend their execution budget on cold compilation.
   - any other value (`true`, `1`, `ON`, whitespace): startup fails closed with `ErrInvalidPGHTTPEntries` before binding any listener.
 - Opening the gate **grants no target access by itself**. Every PostgreSQL connection still requires explicit metadata (`enabled: true`, `environmentPolicy`, `defaultSchema`), a bound DSN whose host/port matches the CI profile, read-only AST guarding, and column disclosure policy enforcement.
-- Keep `CONTROLHUB_PG_LOCK_EVIDENCE` unset/`off` in production (it is strictly non-production only and rejected when `CONTROLHUB_ENVIRONMENT` is production).
+- `CONTROLHUB_PG_LOCK_EVIDENCE=on` is permitted in production mode when `CONTROLHUB_PG_HTTP_ENTRIES=on` ([ADR 2026-12-10](decisions/2026-12-10-company-ops-platform-architecture.md)), while runtime guards restrict lock-wait sampling exclusively to eligible non-production (`dev`/`staging`) targets; operators running strictly production-only fleets may keep it unset/`off`.
 
 ## 2. Pre-Flight Prerequisites
 

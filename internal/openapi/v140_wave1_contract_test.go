@@ -7,9 +7,6 @@ import (
 
 func TestOpenAPIV140Wave1SREMCPAndServiceSLOContract(t *testing.T) {
 	doc := loadSharedOpenAPIDoc(t)
-	if doc.Info == nil || doc.Info.Version != "1.25.2" {
-		t.Fatalf("info.version = %q, want 1.25.2", doc.Info.Version)
-	}
 
 	// Verify strictly human-only operations never declare machineCredential or x-machine-scope.
 	for _, route := range []struct {

@@ -7,9 +7,6 @@ import (
 
 func TestOpenAPIContractV111Wave2SlowQueries(t *testing.T) {
 	doc := loadSharedOpenAPIDoc(t)
-	if doc.Info == nil || doc.Info.Version != "1.25.2" {
-		t.Fatalf("info.version = %v, want 1.25.2", doc.Info)
-	}
 
 	requiredOps := []struct {
 		method, path string

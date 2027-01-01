@@ -7,9 +7,6 @@ import (
 
 func TestOpenAPIV160Wave2StatusPageAndReleaseContract(t *testing.T) {
 	doc := loadSharedOpenAPIDoc(t)
-	if doc.Info == nil || doc.Info.Version != "1.25.2" {
-		t.Fatalf("info.version = %v, want 1.25.2", doc.Info)
-	}
 
 	// All 8 Wave 2 routes must exist and require strictly bearerAuth (operator session only).
 	expectedRoutes := []struct {

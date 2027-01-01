@@ -7,9 +7,6 @@ import (
 
 func TestOpenAPIV1170WorkbenchProductivityContract(t *testing.T) {
 	doc := loadSharedOpenAPIDoc(t)
-	if doc.Info == nil || doc.Info.Version != "1.25.2" {
-		t.Fatalf("info.version = %v, want 1.25.2", doc.Info)
-	}
 
 	// 1. Verify QueryAccessRequestKind includes disclosure_reveal and duration enums include 15 and 30 minutes.
 	kindEnum := doc.Components.Schemas["QueryAccessRequestKind"].Value.Enum

@@ -8,9 +8,6 @@ import (
 
 func TestOpenAPIV180Wave2RemediationAndMultiEngineContract(t *testing.T) {
 	doc := loadSharedOpenAPIDoc(t)
-	if doc.Info == nil || doc.Info.Version != "1.25.2" {
-		t.Fatalf("info.version = %v, want 1.25.2", doc.Info)
-	}
 
 	// Verify /databases/{id}/remediations GET and POST require single bearerAuth only.
 	pi := doc.Paths.Find("/databases/{id}/remediations")

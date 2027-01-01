@@ -7,9 +7,6 @@ import (
 
 func TestOpenAPIV1180IMDigestAndPIIDiscoveryContract(t *testing.T) {
 	doc := loadSharedOpenAPIDoc(t)
-	if doc.Info == nil || doc.Info.Version != "1.25.2" {
-		t.Fatalf("info.version = %v, want 1.25.2", doc.Info)
-	}
 
 	// 1. GET /ops/db-health-digest/preview must exist and be strictly operator-session-only.
 	previewOp := operationAt(t, doc, "/ops/db-health-digest/preview", "GET")

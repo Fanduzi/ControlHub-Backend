@@ -24,6 +24,7 @@ import (
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/repository/mysql"
 	"github.com/fan/controlhub/internal/service"
+	"github.com/fan/controlhub/internal/version"
 	"github.com/fan/controlhub/internal/webhook"
 	"github.com/fan/controlhub/migrations"
 )
@@ -333,7 +334,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 		OnboardingSummaryService: service.NewOnboardingSummaryService(
 			mysql.NewOnboardingSummaryRepository(db),
 			service.OnboardingSummaryConfig{
-				ServerVersion:   "v1.25.2",
+				ServerVersion:   version.Tag(),
 				EnvironmentMode: model.EnvironmentModeNonProduction,
 			},
 			wallClock{},

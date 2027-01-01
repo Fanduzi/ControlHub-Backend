@@ -7,9 +7,6 @@ import (
 
 func TestOpenAPIV1150DataDictionaryContract(t *testing.T) {
 	doc := loadSharedOpenAPIDoc(t)
-	if doc.Info == nil || doc.Info.Version != "1.25.2" {
-		t.Fatalf("info.version = %v, want 1.25.2", doc.Info)
-	}
 
 	// Verify all 8 Data Dictionary routes are strictly human-operator-session-only.
 	routes := []struct {

@@ -8,9 +8,6 @@ import (
 
 func TestOpenAPIV170Wave1SQLPrecheckAndTeamSnippetsContract(t *testing.T) {
 	doc := loadSharedOpenAPIDoc(t)
-	if doc.Info == nil || doc.Info.Version != "1.25.2" {
-		t.Fatalf("info.version = %v, want 1.25.2", doc.Info)
-	}
 
 	// v1.10.0 Wave 3: POST /changes/sql-lint and POST /changes/{id}/sql-prechecks admit bearerAuth
 	// and personal machineCredential (sql_change:draft); GET prechecks & team snippets stay strictly human-only.

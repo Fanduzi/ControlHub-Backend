@@ -2,11 +2,11 @@
 
 ControlHub Backend's committed [service declaration](../.controlhub/service-catalog.json) describes its Staging service and one or more Staging dependencies (either the single `database` field or a `dependencies` list of 1–16 unique external CI identifiers pointing to Staging databases, clusters, proxies, or services). The declaration contains a responsibility-team label and exact external CI identifiers. Keep all values suitable for inventory readers.
 
-## Configure the non-production instance
+## Configure the instance
 
 1. Apply migrations through `00041` with `make migrate-up`. Register each declared dependency in Staging with its matching external identifier (for example `controlhub-staging` / `metadata-mysql`).
 2. As an administrator, create a dedicated Machine Principal with `POST /admin/machine-principals` and `{"name":"controlhub-staging-catalog","scopes":["inventory:catalog-sync"]}`. Save the one-time secret in the scheduler's credential store. Keep this principal dedicated to the Git source. Rotate its credential under the same principal ID.
-3. Start the service with `CONTROLHUB_ENVIRONMENT=nonproduction` and `CONTROLHUB_CATALOG_COLLECTOR_ID` set to that principal ID. The scan route is disabled when the ID is unset. Configure the collector process with `CONTROLHUB_CATALOG_URL` set to the instance's HTTPS origin and `CONTROLHUB_CATALOG_TOKEN` set from the credential store.
+3. Start the service with `CONTROLHUB_CATALOG_COLLECTOR_ID` set to that positive principal ID (graduated to production mode in `v1.1.0` per [ADR 2026-12-10](decisions/2026-12-10-company-ops-platform-architecture.md); leave `CONTROLHUB_ENVIRONMENT` unset or `production` on production instances). The scan route is disabled when the ID is unset, and exclusive `inventory:catalog-sync` scope checks remain enforced. Configure the collector process with `CONTROLHUB_CATALOG_URL` set to the instance's HTTPS origin and `CONTROLHUB_CATALOG_TOKEN` set from the credential store.
 
 An existing staging `service` with external identifier `controlhub-git` / `fanduzi/controlhub-backend/staging` is reused. The first successful scan creates the service if that identity is unregistered. The source declaration never assigns the effective inventory owner. A pre-existing manual edge to the declared database keeps its ID. Only the edge created by the collector can be retracted when the declaration points to a different database.
 

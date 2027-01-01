@@ -20,14 +20,16 @@ import (
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/version"
 )
 
 const (
 	MaxProbeBodyBytes       = 4 << 10 // 4 KiB cap, discarded without reporting
 	TLSWarningExpiryWindow  = 14 * 24 * time.Hour
 	TLSCriticalExpiryWindow = 3 * 24 * time.Hour
-	DefaultUserAgent        = "ControlHub-Health-Probe/1.25.2"
 )
+
+var DefaultUserAgent = version.UserAgent("ControlHub-Health-Probe")
 
 // ResolvedTarget is a validated read-only health probe target derived strictly
 // from a CMDB resource's typed profile or admin-governed target_host.

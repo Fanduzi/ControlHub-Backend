@@ -16,6 +16,7 @@ import (
 
 	"github.com/fan/controlhub/internal/credvault"
 	"github.com/fan/controlhub/internal/oidc"
+	"github.com/fan/controlhub/internal/version"
 )
 
 var metricNamePattern = regexp.MustCompile(`^[a-zA-Z_:][a-zA-Z0-9_:]*$`)
@@ -245,7 +246,7 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 	}
 	agentBridgeVersion := strings.TrimSpace(getenv("CONTROLHUB_AGENT_BRIDGE_RELEASE_VERSION"))
 	if agentBridgeVersion == "" {
-		agentBridgeVersion = "v1.25.2"
+		agentBridgeVersion = version.Tag()
 	} else if !isValidReleaseVersion(agentBridgeVersion) {
 		return Config{}, errors.New("CONTROLHUB_AGENT_BRIDGE_RELEASE_VERSION must match ^[A-Za-z0-9._-]{1,64}$")
 	}

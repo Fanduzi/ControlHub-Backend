@@ -13,6 +13,7 @@ import (
 
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/openapi"
+	"github.com/fan/controlhub/internal/version"
 )
 
 func TestOpenAPIYAMLIsValid(t *testing.T) {
@@ -24,6 +25,13 @@ func TestOpenAPIYAMLIsValid(t *testing.T) {
 
 	if err := doc.Validate(context.Background()); err != nil {
 		t.Fatalf("openapi.yaml validation failed: %v", err)
+	}
+}
+
+func TestOpenAPIInfoVersionMatchesReleaseVersion(t *testing.T) {
+	doc := loadSharedOpenAPIDoc(t)
+	if doc.Info == nil || doc.Info.Version != version.Bare() {
+		t.Fatalf("openapi info.version = %v, want %q", doc.Info, version.Bare())
 	}
 }
 

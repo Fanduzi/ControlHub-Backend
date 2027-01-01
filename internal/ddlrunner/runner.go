@@ -12,10 +12,12 @@ import (
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/version"
 )
 
+var defaultRunnerVersion = version.Tag()
+
 const (
-	defaultRunnerVersion      = "v1.25.2"
 	defaultPollInterval       = 3 * time.Second
 	defaultHeartbeatInterval  = 25 * time.Second
 	defaultLeaseRenewInterval = 20 * time.Second

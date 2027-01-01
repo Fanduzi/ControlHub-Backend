@@ -13,9 +13,10 @@ import (
 	"time"
 
 	"github.com/fan/controlhub/internal/ddlrunner"
+	"github.com/fan/controlhub/internal/version"
 )
 
-var runnerVersion = "v1.25.2"
+var runnerVersion = version.Tag()
 
 func main() {
 	var (

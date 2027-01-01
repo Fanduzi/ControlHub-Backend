@@ -11,9 +11,6 @@ import (
 
 func TestV1130OpenAPIContract(t *testing.T) {
 	doc := loadSharedOpenAPIDoc(t)
-	if doc.Info == nil || doc.Info.Version != "1.25.2" {
-		t.Fatalf("info.version = %v, want 1.25.2", doc.Info)
-	}
 
 	// Protected human-operator-session-only endpoints (no machineCredential).
 	protectedPaths := map[string][]string{

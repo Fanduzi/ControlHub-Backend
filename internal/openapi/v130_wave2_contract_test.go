@@ -7,9 +7,6 @@ import (
 
 func TestOpenAPIV130Wave2DiscoveryAndSREContract(t *testing.T) {
 	doc := loadSharedOpenAPIDoc(t)
-	if doc.Info == nil || doc.Info.Version != "1.25.2" {
-		t.Fatalf("info.version = %q, want 1.25.2", doc.Info.Version)
-	}
 
 	// Admin vault rewrap endpoints must remain strictly operator-session-only (never machineCredential).
 	for _, route := range []struct {

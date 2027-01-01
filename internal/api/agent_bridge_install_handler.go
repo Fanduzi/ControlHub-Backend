@@ -16,10 +16,12 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/version"
 )
 
+var defaultAgentBridgeVersion = version.Tag()
+
 const (
-	defaultAgentBridgeVersion          = "v1.25.2"
 	defaultAgentBridgeListenAddr       = "127.0.0.1:4318"
 	defaultAgentBridgeReleaseBase      = "https://github.com/Fanduzi/ControlHub-Backend/releases/download"
 	agentBridgeInstallScriptPath       = "/agent-bridge/install.sh"

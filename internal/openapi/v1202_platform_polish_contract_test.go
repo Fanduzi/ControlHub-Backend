@@ -7,9 +7,6 @@ import (
 
 func TestOpenAPIV1202PlatformReviewPolishContract(t *testing.T) {
 	doc := loadSharedOpenAPIDoc(t)
-	if doc.Info == nil || doc.Info.Version != "1.25.2" {
-		t.Fatalf("info.version = %v, want 1.25.2", doc.Info)
-	}
 
 	// 1. Controlled error codes = 215 including change_sql_precheck_required.
 	errEnum := doc.Components.Schemas["ErrorResponse"].Value.Properties["error"].Value.Enum

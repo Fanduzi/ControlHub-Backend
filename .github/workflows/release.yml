@@ -154,13 +154,13 @@ jobs:
             echo "Building controlhub suite for ${goos}/${goarch}..."
             CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" \
               go build -tags console_embed -trimpath \
-              -ldflags="-s -w -X main.buildVersion=${tag}" \
+              -ldflags="-s -w -X main.buildVersion=${tag} -X github.com/fan/controlhub/internal/version.Version=${tag}" \
               -o "${stage}/controlhub" ./cmd/server
             CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" \
-              go build -trimpath -ldflags="-s -w" \
+              go build -trimpath -ldflags="-s -w -X github.com/fan/controlhub/internal/version.Version=${tag}" \
               -o "${stage}/controlhub-mcp" ./cmd/controlhub-mcp
             CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" \
-              go build -trimpath -ldflags="-s -w" \
+              go build -trimpath -ldflags="-s -w -X github.com/fan/controlhub/internal/version.Version=${tag}" \
               -o "${stage}/controlhub-agent-bridge" ./cmd/controlhub-agent-bridge
             cp LICENSE README.md "${stage}/"
             archive="dist-release/controlhub_${tag}_${goos}_${goarch}.tar.gz"
@@ -176,10 +176,10 @@ jobs:
             stage="$(mktemp -d)"
             echo "Building controlhub-agent-bridge and controlhub-mcp for windows/${goarch}..."
             CGO_ENABLED=0 GOOS=windows GOARCH="${goarch}" \
-              go build -trimpath -ldflags="-s -w" \
+              go build -trimpath -ldflags="-s -w -X github.com/fan/controlhub/internal/version.Version=${tag}" \
               -o "${stage}/controlhub-agent-bridge.exe" ./cmd/controlhub-agent-bridge
             CGO_ENABLED=0 GOOS=windows GOARCH="${goarch}" \
-              go build -trimpath -ldflags="-s -w" \
+              go build -trimpath -ldflags="-s -w -X github.com/fan/controlhub/internal/version.Version=${tag}" \
               -o "${stage}/controlhub-mcp.exe" ./cmd/controlhub-mcp
             cp LICENSE README.md "${stage}/"
             archive="dist-release/controlhub-agent-bridge_${tag}_windows_${goarch}.zip"
@@ -287,6 +287,8 @@ jobs:
           file: Dockerfile.ddl-runner
           platforms: linux/amd64,linux/arm64
           push: true
+          build-args: |
+            VERSION=${{ steps.meta.outputs.tag }}
           tags: |
             ${{ steps.meta.outputs.ddl_runner_image }}:${{ steps.meta.outputs.tag }}
             ${{ steps.meta.outputs.ddl_runner_image }}:latest

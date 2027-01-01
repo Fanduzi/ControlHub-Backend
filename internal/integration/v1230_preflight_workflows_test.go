@@ -28,6 +28,7 @@ import (
 	"github.com/fan/controlhub/internal/repository/mysql"
 	"github.com/fan/controlhub/internal/serverboot"
 	"github.com/fan/controlhub/internal/service"
+	"github.com/fan/controlhub/internal/version"
 	"github.com/fan/controlhub/migrations"
 )
 
@@ -37,7 +38,7 @@ func setupV1230TestServer(t *testing.T, dbPrefix string) (*sql.DB, http.Handler,
 	keyRaw := bytes.Repeat([]byte{0x4b, 0x19}, 16)
 	cfg := config.Config{
 		JWTSecret:                 "v1230-integration-jwt-secret-0123456789abcdef",
-		BuildVersion:              "1.25.2",
+		BuildVersion:              version.Bare(),
 		CredentialEncryptionKey:   keyRaw,
 		CredentialEncryptionKeyID: "k1",
 		PersonalQueryTokens:       true,

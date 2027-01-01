@@ -13,9 +13,6 @@ import (
 
 func TestOpenAPIV1240ClusterLockArchiveAndGhostCleanupContract(t *testing.T) {
 	doc := loadSharedOpenAPIDoc(t)
-	if doc.Info == nil || doc.Info.Version != "1.25.2" {
-		t.Fatalf("info.version = %v, want 1.25.2", doc.Info)
-	}
 
 	// 1. Controlled error code count remains closed at exactly 215 (0 new error codes).
 	errEnum := doc.Components.Schemas["ErrorResponse"].Value.Properties["error"].Value.Enum

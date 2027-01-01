@@ -24,6 +24,7 @@ import (
 
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/netprobe"
+	"github.com/fan/controlhub/internal/version"
 )
 
 const (
@@ -37,8 +38,9 @@ const (
 	aiProxyMaxTokensCap              = 32768
 	aiProxyDefaultAnthropicMaxTokens = 2048
 	aiProxyAnthropicVersion          = "2023-06-01"
-	aiProxyUserAgent                 = "ControlHub-AI-Proxy/1.25.2"
 )
+
+var aiProxyUserAgent = version.UserAgent("ControlHub-AI-Proxy")
 
 var (
 	// ErrAIProxySSRFBlocked indicates baseUrl or its resolved IP was blocked by SSRF policy.

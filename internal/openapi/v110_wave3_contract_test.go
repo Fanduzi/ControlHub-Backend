@@ -7,9 +7,6 @@ import (
 
 func TestOpenAPIContractV110Wave3AgentMCP(t *testing.T) {
 	doc := loadSharedOpenAPIDoc(t)
-	if doc.Info == nil || doc.Info.Version != "1.25.2" {
-		t.Fatalf("info.version = %v, want 1.25.2", doc.Info)
-	}
 
 	// 1. New Wave 3 endpoints must exist with bearerAuth + machineCredential + 429 Retry-After + 502.
 	for _, rt := range []struct {

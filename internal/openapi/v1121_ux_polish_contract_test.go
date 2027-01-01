@@ -6,9 +6,6 @@ import (
 
 func TestV1121UXPolishOpenAPIContract(t *testing.T) {
 	doc := loadSharedOpenAPIDoc(t)
-	if doc.Info == nil || doc.Info.Version != "1.25.2" {
-		t.Fatalf("info.version = %v, want 1.25.2", doc.Info)
-	}
 
 	// 1. Scoped non-secret GET /db-execution-credentials.
 	scopedPath := doc.Paths.Find("/db-execution-credentials")
