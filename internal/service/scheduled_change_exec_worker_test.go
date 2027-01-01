@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -126,6 +127,73 @@ func TestScheduledChangeExecWorker_ProcessOnceTransitions(t *testing.T) {
 		}
 		if repo.admitted || repo.heldStatus != "" {
 			t.Fatalf("expired lease must neither dispatch nor cancel: admitted=%v heldStatus=%q", repo.admitted, repo.heldStatus)
+		}
+	})
+
+	for _, reason := range []string{"scheduler_revoked", "scheduler_mfa_required", "scheduler_scope_revoked"} {
+		t.Run("pre-dispatch "+reason+" cancels with exact reason", func(t *testing.T) {
+			repo := &fakeScheduledExecRepo{
+				cand:   baseCand,
+				safety: ScheduledChangePreDispatchCheck{InvalidReason: reason},
+			}
+			w := NewScheduledChangeExecWorker(repo, fixedPreflightClock{now: now}, ScheduledChangeExecWorkerOptions{})
+			if _, err := w.ProcessOnce(context.Background()); err != nil {
+				t.Fatalf("ProcessOnce: %v", err)
+			}
+			if repo.admitted {
+				t.Fatal("revoked scheduler must never dispatch")
+			}
+			if repo.heldStatus != model.ChangeScheduleStatusCancelled || repo.heldReason != reason {
+				t.Fatalf("got status=%q reason=%q, want cancelled/%q", repo.heldStatus, repo.heldReason, reason)
+			}
+		})
+	}
+
+	t.Run("admission ErrScheduledOperatorRevoked cancels cleanly", func(t *testing.T) {
+		repo := &fakeScheduledExecRepo{
+			cand:     baseCand,
+			admitErr: fmt.Errorf("%w (scheduler_revoked)", ErrScheduledOperatorRevoked),
+		}
+		w := NewScheduledChangeExecWorker(repo, fixedPreflightClock{now: now}, ScheduledChangeExecWorkerOptions{})
+		if _, err := w.ProcessOnce(context.Background()); err != nil {
+			t.Fatalf("ProcessOnce: %v", err)
+		}
+		if repo.admitted {
+			t.Fatal("revoked operator at admission must never dispatch")
+		}
+		if repo.heldStatus != model.ChangeScheduleStatusCancelled {
+			t.Fatalf("heldStatus = %q, want %q", repo.heldStatus, model.ChangeScheduleStatusCancelled)
+		}
+		if !strings.Contains(repo.heldReason, "scheduler_revoked") {
+			t.Fatalf("heldReason = %q, want detail containing scheduler_revoked", repo.heldReason)
+		}
+	})
+
+	t.Run("transient DB error during pre-dispatch leaves schedule armed for retry", func(t *testing.T) {
+		repo := &fakeScheduledExecRepo{
+			cand:      baseCand,
+			safetyErr: errors.New("driver: bad connection"),
+		}
+		w := NewScheduledChangeExecWorker(repo, fixedPreflightClock{now: now}, ScheduledChangeExecWorkerOptions{})
+		if _, err := w.ProcessOnce(context.Background()); err != nil {
+			t.Fatalf("ProcessOnce: %v", err)
+		}
+		if repo.admitted || repo.heldStatus != "" {
+			t.Fatalf("transient pre-dispatch DB error must not dispatch or cancel: admitted=%v heldStatus=%q reason=%q", repo.admitted, repo.heldStatus, repo.heldReason)
+		}
+	})
+
+	t.Run("transient DB error during admission leaves schedule armed for retry", func(t *testing.T) {
+		repo := &fakeScheduledExecRepo{
+			cand:     baseCand,
+			admitErr: errors.New("driver: bad connection"),
+		}
+		w := NewScheduledChangeExecWorker(repo, fixedPreflightClock{now: now}, ScheduledChangeExecWorkerOptions{})
+		if _, err := w.ProcessOnce(context.Background()); err != nil {
+			t.Fatalf("ProcessOnce: %v", err)
+		}
+		if repo.admitted || repo.heldStatus != "" {
+			t.Fatalf("transient admission DB error must not dispatch or cancel: admitted=%v heldStatus=%q reason=%q", repo.admitted, repo.heldStatus, repo.heldReason)
 		}
 	})
 }

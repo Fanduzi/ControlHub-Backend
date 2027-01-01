@@ -164,6 +164,9 @@ func (s *QuerySavedStatementService) Create(ctx context.Context, actor Authentic
 // Update updates a saved statement. Scope is immutable.
 // Personal statements: owner only. Shared templates: admin only.
 func (s *QuerySavedStatementService) Update(ctx context.Context, actor AuthenticatedUser, targetResourceID, statementID uint64, req model.QuerySavedStatementUpdateRequest) error {
+	if actor.Role == "viewer" {
+		return ErrQueryForbidden
+	}
 	if err := req.Validate(); err != nil {
 		return fmt.Errorf("%w: %v", ErrQueryValidationFailed, err)
 	}
@@ -208,6 +211,9 @@ func (s *QuerySavedStatementService) Update(ctx context.Context, actor Authentic
 // Delete deletes a saved statement.
 // Personal statements: owner only. Shared templates: admin only.
 func (s *QuerySavedStatementService) Delete(ctx context.Context, actor AuthenticatedUser, targetResourceID, statementID uint64) error {
+	if actor.Role == "viewer" {
+		return ErrQueryForbidden
+	}
 	if _, err := s.lookupTarget(ctx, targetResourceID); err != nil {
 		return err
 	}

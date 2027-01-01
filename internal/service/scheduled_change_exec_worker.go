@@ -76,6 +76,11 @@ const (
 // cancelled, expired, or out of scope before final scheduled admission.
 var ErrScheduledWindowInvalid = errors.New("bound maintenance window is cancelled, expired, or out of scope")
 
+// ErrScheduledOperatorRevoked indicates the operator who armed a scheduled
+// execution is no longer active, authorized, MFA-compliant, or in scope at
+// dispatch time.
+var ErrScheduledOperatorRevoked = errors.New("scheduling operator is no longer active or authorized for this target")
+
 // ScheduledChangeExecWorkerOptions tunes the HA scheduled change execution worker.
 type ScheduledChangeExecWorkerOptions struct {
 	PollInterval time.Duration
@@ -264,7 +269,7 @@ func (w *ScheduledChangeExecWorker) processCandidate(ctx context.Context, cand S
 			return w.repo.MarkScheduledChangeHeldOrCancelledWithAudit(ctx, cand, model.ChangeScheduleStatusHeldBusy, "Another active or unreconciled SQL execution is running on target or cluster", now)
 		case errors.Is(err, ErrScheduledWindowInvalid):
 			return w.repo.MarkScheduledChangeHeldOrCancelledWithAudit(ctx, cand, model.ChangeScheduleStatusCancelled, "Scheduled execution cancelled: bound maintenance window is cancelled, expired, or no longer covers the change scope", now)
-		case errors.Is(err, ErrChangeApprovalExpired), errors.Is(err, ErrChangeSpecChanged), errors.Is(err, ErrSQLExecPlanMismatch), errors.Is(err, ErrSQLExecPlanRejected), errors.Is(err, ErrSQLExecStepUpRequired):
+		case errors.Is(err, ErrChangeApprovalExpired), errors.Is(err, ErrChangeSpecChanged), errors.Is(err, ErrSQLExecPlanMismatch), errors.Is(err, ErrSQLExecPlanRejected), errors.Is(err, ErrSQLExecStepUpRequired), errors.Is(err, ErrScheduledOperatorRevoked):
 			return w.repo.MarkScheduledChangeHeldOrCancelledWithAudit(ctx, cand, model.ChangeScheduleStatusCancelled, fmt.Sprintf("Scheduled execution cancelled: %v", err), now)
 		default:
 			return err
