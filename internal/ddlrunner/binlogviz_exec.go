@@ -207,6 +207,7 @@ func FetchBinlogServerSegments(ctx context.Context, cfg model.DDLRunnerBinlogSer
 // stdout while discarding stderr (P1 #11: raw stderr never leaks to error_summary).
 func runCommandCaptureStdout(ctx context.Context, binary string, args []string) ([]byte, error) {
 	cmd := exec.Command(binary, args...)
+	cmd.Env = buildSanitizedSubprocessEnv()
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
@@ -232,6 +233,7 @@ func runCommandCaptureStdout(ctx context.Context, binary string, args []string) 
 // ever persisting raw undo SQL to disk or ControlHub (P1 #3).
 func hashBinlogvizOutput(ctx context.Context, binary string, args []string) (string, error) {
 	cmd := exec.Command(binary, args...)
+	cmd.Env = buildSanitizedSubprocessEnv()
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	hasher := sha256.New()
 	cmd.Stdout = hasher
@@ -272,6 +274,7 @@ func runBinlogvizToFileAndHash(ctx context.Context, binary string, args []string
 
 	hasher := sha256.New()
 	cmd := exec.Command(binary, args...)
+	cmd.Env = buildSanitizedSubprocessEnv()
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Stdout = io.MultiWriter(f, hasher)
 	cmd.Stderr = io.Discard
@@ -349,6 +352,7 @@ func applyVerifiedFileWithMySQL(
 
 	mysqlArgs := BuildMySQLApplyArgs(myCNFPath, target, mysqlSSLMode, sslCAFile)
 	mysqlCmd := exec.Command(mysqlBinary, mysqlArgs...)
+	mysqlCmd.Env = buildSanitizedSubprocessEnv()
 	mysqlCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	mysqlCmd.Stdin = inFile
 	var mysqlStdout bytes.Buffer

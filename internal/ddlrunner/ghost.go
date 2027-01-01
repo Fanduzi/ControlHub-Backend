@@ -41,6 +41,7 @@ type GhostArgvInput struct {
 	MaxLagMillis     int
 	CriticalLoad     string
 	TLSConfig        string
+	SSLCAFile        string
 }
 
 // BuildGhostArgs constructs a strictly closed argv slice for gh-ost v1.1.11.
@@ -68,6 +69,9 @@ func BuildGhostArgs(in GhostArgvInput) ([]string, error) {
 	}
 	if in.CutoverRequired && strings.TrimSpace(in.PostponeFlagPath) == "" {
 		return nil, fmt.Errorf("postpone-cut-over flag file path is required when cutoverRequired is true")
+	}
+	if strings.ContainsAny(in.SSLCAFile, "\r\n\x00") {
+		return nil, fmt.Errorf("invalid gh-ost ssl-ca path")
 	}
 	chunkSize := in.ChunkSize
 	if chunkSize <= 0 {
@@ -113,6 +117,9 @@ func BuildGhostArgs(in GhostArgvInput) ([]string, error) {
 	switch strings.ToLower(strings.TrimSpace(in.TLSConfig)) {
 	case "true", "verify_identity", "verify-identity", "verify_ca", "verify-ca", "preferred":
 		args = append(args, "--ssl")
+		if ca := strings.TrimSpace(in.SSLCAFile); ca != "" {
+			args = append(args, "--ssl-ca="+ca)
+		}
 	case "skip-verify":
 		args = append(args, "--ssl", "--ssl-allow-insecure")
 	}
@@ -199,6 +206,7 @@ func DefaultGhostPrecheck(ctx context.Context, job model.DDLRunnerClaimedJob, al
 type GhostRunOptions struct {
 	GhOstBinary           string
 	WorkDir               string
+	SSLCAFile             string
 	SocketPollInterval    time.Duration
 	KillGrace             time.Duration
 	AllowInsecureLocalDev bool
@@ -357,6 +365,7 @@ func RunGhostJob(ctx context.Context, job model.DDLRunnerClaimedJob, opts GhostR
 		MaxLagMillis:     int(bounds.MaxLagMs),
 		CriticalLoad:     bounds.CriticalLoad,
 		TLSConfig:        targetCfg.TLSConfig,
+		SSLCAFile:        opts.SSLCAFile,
 	})
 	if err != nil {
 		res.ErrorCode = "validation_failed"
@@ -370,6 +379,7 @@ func RunGhostJob(ctx context.Context, job model.DDLRunnerClaimedJob, opts GhostR
 	}
 
 	cmd := exec.Command(binary, args...)
+	cmd.Env = buildSanitizedSubprocessEnv()
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var tailBuf cappedTailBuffer
 	tailBuf.limit = maxProcessLogTailBytes

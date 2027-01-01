@@ -72,9 +72,20 @@ func (c *MySQLCollector) CollectOverview(
 		return OverviewResult{}, ErrUnsupportedEngine
 	}
 
-	grantLines, grantsErr := fetchMySQLGrants(ctx, db)
-	if ctx.Err() != nil || (grantsErr != nil && isMySQLTransportOrTimeoutError(grantsErr)) {
-		return OverviewResult{}, ErrTargetUnreachable
+	var (
+		grantLines []string
+		grantsErr  error
+	)
+	if policy.IsProduction {
+		grantLines, err = enforceMySQLProductionLeastPrivilege(ctx, db, policy)
+		if err != nil {
+			return OverviewResult{}, err
+		}
+	} else {
+		grantLines, grantsErr = fetchMySQLGrants(ctx, db)
+		if ctx.Err() != nil || (grantsErr != nil && isMySQLTransportOrTimeoutError(grantsErr)) {
+			return OverviewResult{}, ErrTargetUnreachable
+		}
 	}
 	hasProcess := grantsErr == nil && HasProcessPrivilege(grantLines)
 

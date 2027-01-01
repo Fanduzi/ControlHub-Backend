@@ -724,3 +724,137 @@ exit 1
 		}
 	})
 }
+
+func TestBinlogvizAndMySQLSubprocesses_StripRunnerToken(t *testing.T) {
+	syntheticToken := "chdr_" + strings.Repeat("9", 64)
+	t.Setenv("CONTROLHUB_DDL_RUNNER_TOKEN", syntheticToken)
+	t.Setenv("MYSQL_PWD", "synthetic-mysql-pwd")
+	t.Setenv("PGPASSWORD", "synthetic-pg-pwd")
+
+	const validPlanJSON = `{
+  "plan_version": 2,
+  "experimental": true,
+  "transactions": 1,
+  "rows": 5,
+  "tables": [
+    {"table": "appdb.orders", "insert": 0, "update": 5, "delete": 0}
+  ],
+  "conflict_policy": "guard",
+  "conflicts": {"count": 0},
+  "guarded_statements": 5,
+  "would_refuse": false,
+  "refusal": null,
+  "warnings": []
+}`
+	const undoSQL = "START TRANSACTION;\nUPDATE `appdb`.`orders` SET `status`='old' WHERE `id`=1;\nCOMMIT;"
+
+	tmpDir := t.TempDir()
+	leakFile := filepath.Join(tmpDir, "secret.leaked")
+	bvCallsFile := filepath.Join(tmpDir, "bv.calls")
+	bvEnvFile := filepath.Join(tmpDir, "bv.env")
+	mysqlCallsFile := filepath.Join(tmpDir, "mysql.calls")
+	mysqlEnvFile := filepath.Join(tmpDir, "mysql.env")
+
+	fakeBV := filepath.Join(tmpDir, "fake-binlogviz-env.sh")
+	var bvBody strings.Builder
+	bvBody.WriteString("#!/bin/sh\n")
+	bvBody.WriteString(fmt.Sprintf("if [ -n \"${CONTROLHUB_DDL_RUNNER_TOKEN:-}\" ] || [ -n \"${MYSQL_PWD:-}\" ] || [ -n \"${PGPASSWORD:-}\" ]; then printf 'LEAK\\n' >> %q; exit 99; fi\n", leakFile))
+	bvBody.WriteString(fmt.Sprintf("env >> %q\n", bvEnvFile))
+	bvBody.WriteString(fmt.Sprintf("printf 'call\\n' >> %q\n", bvCallsFile))
+	bvBody.WriteString(`if [ "$1" = "flashback" ] && [ "$2" = "verify" ]; then
+  for a in "$@"; do
+    if [ "$a" = "json" ]; then
+      printf '%s\n' '{"schema_version":1,"command":"flashback verify","ok":true,"statements":5,"digest":"deadbeef"}'
+      exit 0
+    fi
+  done
+  cat "$3"
+  exit 0
+fi
+for a in "$@"; do
+  if [ "$a" = "--plan" ]; then
+    cat <<'EOF_PLAN'
+`)
+	bvBody.WriteString(validPlanJSON)
+	bvBody.WriteString("\nEOF_PLAN\n    exit 0\n  fi\ndone\ncat <<'EOF_UNDO'\n")
+	bvBody.WriteString(undoSQL)
+	bvBody.WriteString("\nEOF_UNDO\nexit 0\n")
+	if err := os.WriteFile(fakeBV, []byte(bvBody.String()), 0o700); err != nil {
+		t.Fatalf("write fake binlogviz script: %v", err)
+	}
+
+	fakeMySQL := writeFakeMySQLApplyScript(t, fmt.Sprintf(`if [ -n "${CONTROLHUB_DDL_RUNNER_TOKEN:-}" ] || [ -n "${MYSQL_PWD:-}" ] || [ -n "${PGPASSWORD:-}" ]; then
+  printf 'LEAK\n' >> %q
+  exit 99
+fi
+env >> %q
+printf 'call\n' >> %q
+cat >/dev/null
+printf '%%s\n' 'binlogviz: undo committed, 5 statements'
+exit 0
+`, leakFile, mysqlEnvFile, mysqlCallsFile))
+
+	planJob := baseFlashbackApplyJob("exec_fb_env_plan", "")
+	planJob.JobKind = model.DDLRunnerJobKindFlashbackPlan
+	planRes := RunFlashbackPlan(context.Background(), planJob, BinlogvizRunOptions{
+		BinlogvizBinary:       fakeBV,
+		MySQLBinary:           fakeMySQL,
+		WorkDir:               tmpDir,
+		AllowInsecureLocalDev: true,
+	})
+	if planRes.Outcome != model.SQLExecStatusSucceeded || planRes.Plan == nil {
+		t.Fatalf("RunFlashbackPlan failed: %+v", planRes)
+	}
+
+	applyJob := baseFlashbackApplyJob("exec_fb_env_apply", planRes.Plan.PlanSHA256)
+	applyRes := RunFlashbackApply(context.Background(), applyJob, BinlogvizRunOptions{
+		BinlogvizBinary:       fakeBV,
+		MySQLBinary:           fakeMySQL,
+		WorkDir:               tmpDir,
+		AllowInsecureLocalDev: true,
+		PreApplyCheck:         func(context.Context) error { return nil },
+	})
+	if applyRes.Outcome != model.SQLExecStatusSucceeded || applyRes.Telemetry == nil || !applyRes.Telemetry.Verified {
+		t.Fatalf("RunFlashbackApply failed: %+v", applyRes)
+	}
+
+	if _, err := os.Stat(leakFile); !os.IsNotExist(err) {
+		t.Fatalf("SECURITY VIOLATION: secret env leaked to binlogviz or mysql subprocess (stat err=%v)", err)
+	}
+
+	// Verify every expected subprocess invocation actually ran (2 in plan + 4 in apply = 6 binlogviz, 1 mysql).
+	bvCallsBytes, err := os.ReadFile(bvCallsFile)
+	if err != nil {
+		t.Fatalf("read bv calls: %v", err)
+	}
+	if got := len(strings.Split(strings.TrimSpace(string(bvCallsBytes)), "\n")); got != 6 {
+		t.Fatalf("expected 6 binlogviz subprocess invocations across plan+apply, got %d", got)
+	}
+	mysqlCallsBytes, err := os.ReadFile(mysqlCallsFile)
+	if err != nil {
+		t.Fatalf("read mysql calls: %v", err)
+	}
+	if got := len(strings.Split(strings.TrimSpace(string(mysqlCallsBytes)), "\n")); got != 1 {
+		t.Fatalf("expected 1 mysql subprocess invocation during apply, got %d", got)
+	}
+
+	for name, p := range map[string]string{"binlogviz": bvEnvFile, "mysql": mysqlEnvFile} {
+		raw, rErr := os.ReadFile(p)
+		if rErr != nil {
+			t.Fatalf("read %s env: %v", name, rErr)
+		}
+		text := string(raw)
+		for _, forbidden := range []string{
+			"CONTROLHUB_DDL_RUNNER_TOKEN",
+			syntheticToken,
+			"MYSQL_PWD",
+			"synthetic-mysql-pwd",
+			"PGPASSWORD",
+			"synthetic-pg-pwd",
+		} {
+			if strings.Contains(text, forbidden) {
+				t.Fatalf("SECURITY VIOLATION: %s child env leaked %q:\n%s", name, forbidden, text)
+			}
+		}
+	}
+}

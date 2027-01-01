@@ -83,6 +83,18 @@ func (c *TiDBCollector) CollectOverview(
 	if info.Flavor != model.DBDiagFlavorTiDB {
 		return OverviewResult{}, ErrUnsupportedEngine
 	}
+
+	var (
+		grantLines []string
+		grantsErr  error
+	)
+	if policy.IsProduction {
+		grantLines, err = enforceMySQLProductionLeastPrivilege(ctx, db, policy)
+		if err != nil {
+			return OverviewResult{}, err
+		}
+	}
+
 	cfgInfo, gkErr := InspectTiDBConfig(ctx, db)
 	if gkErr != nil || ctx.Err() != nil {
 		return OverviewResult{}, ErrTargetUnreachable
@@ -90,9 +102,11 @@ func (c *TiDBCollector) CollectOverview(
 	globalKill := cfgInfo.GlobalKill
 	info.GlobalKill = globalKill
 
-	grantLines, grantsErr := fetchMySQLGrants(ctx, db)
-	if ctx.Err() != nil || (grantsErr != nil && isMySQLTransportOrTimeoutError(grantsErr)) {
-		return OverviewResult{}, ErrTargetUnreachable
+	if !policy.IsProduction {
+		grantLines, grantsErr = fetchMySQLGrants(ctx, db)
+		if ctx.Err() != nil || (grantsErr != nil && isMySQLTransportOrTimeoutError(grantsErr)) {
+			return OverviewResult{}, ErrTargetUnreachable
+		}
 	}
 	hasProcess := grantsErr == nil && HasProcessPrivilege(grantLines)
 

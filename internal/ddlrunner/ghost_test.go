@@ -694,3 +694,177 @@ func TestRunnerLeaseWatchdogCancelsEvenWhenRenewHangs(t *testing.T) {
 		t.Fatalf("expected postpone-cutover.flag preserved after watchdog lease loss, got %v", matches)
 	}
 }
+
+func TestBuildGhostArgs_SSLCAFile(t *testing.T) {
+	t.Parallel()
+	base := func(tlsCfg, sslCA string) GhostArgvInput {
+		return GhostArgvInput{
+			Host:            "10.0.0.5",
+			Port:            3306,
+			Database:        "appdb",
+			Table:           "orders",
+			AlterClause:     "ADD COLUMN note VARCHAR(64)",
+			MyCNFPath:       "/tmp/run/.my.cnf",
+			SocketPath:      "/tmp/run/gh-ost.sock",
+			PanicFlagPath:   "/tmp/run/panic.flag",
+			CutoverRequired: false,
+			TLSConfig:       tlsCfg,
+			SSLCAFile:       sslCA,
+		}
+	}
+
+	const caPath = "/etc/ssl/custom-ca.pem"
+	for _, mode := range []string{"true", "verify-ca", "verify_ca", "verify-identity", "verify_identity", "preferred"} {
+		args, err := BuildGhostArgs(base(mode, caPath))
+		if err != nil {
+			t.Fatalf("BuildGhostArgs(tls=%q, sslCA) failed: %v", mode, err)
+		}
+		if !slices.Contains(args, "--ssl") || !slices.Contains(args, "--ssl-ca="+caPath) {
+			t.Fatalf("tls=%q: expected --ssl and --ssl-ca=%s in %v", mode, caPath, args)
+		}
+	}
+
+	// Verified TLS with empty SSLCAFile must emit --ssl without --ssl-ca.
+	argsNoCA, err := BuildGhostArgs(base("true", ""))
+	if err != nil {
+		t.Fatalf("BuildGhostArgs(tls=true, empty ca) failed: %v", err)
+	}
+	if !slices.Contains(argsNoCA, "--ssl") {
+		t.Fatalf("expected --ssl in %v", argsNoCA)
+	}
+	for _, a := range argsNoCA {
+		if strings.HasPrefix(a, "--ssl-ca=") {
+			t.Fatalf("unexpected --ssl-ca flag when SSLCAFile is empty: %q", a)
+		}
+	}
+
+	// Disabled or skip-verify TLS modes must NOT append --ssl-ca.
+	for _, mode := range []string{"", "false", "skip-verify"} {
+		args, err := BuildGhostArgs(base(mode, caPath))
+		if err != nil {
+			t.Fatalf("BuildGhostArgs(tls=%q, sslCA) failed: %v", mode, err)
+		}
+		for _, a := range args {
+			if strings.HasPrefix(a, "--ssl-ca=") {
+				t.Fatalf("tls=%q: must not emit --ssl-ca, got %v", mode, args)
+			}
+		}
+		if mode == "skip-verify" && (!slices.Contains(args, "--ssl") || !slices.Contains(args, "--ssl-allow-insecure")) {
+			t.Fatalf("tls=skip-verify: expected --ssl and --ssl-allow-insecure, got %v", args)
+		}
+	}
+
+	// Control characters in SSLCAFile must fail closed.
+	for _, badCA := range []string{
+		"/etc/ssl/custom-ca.pem\n--evil",
+		"/etc/ssl/custom-ca.pem\r--evil",
+		"/etc/ssl/custom-ca.pem\x00",
+	} {
+		if _, err := BuildGhostArgs(base("true", badCA)); err == nil {
+			t.Fatalf("expected control char SSLCAFile %q to be rejected", badCA)
+		}
+	}
+}
+
+func TestRunGhostJob_SubprocessEnvStripsRunnerToken(t *testing.T) {
+	syntheticToken := "chdr_" + strings.Repeat("9", 64)
+	t.Setenv("CONTROLHUB_DDL_RUNNER_TOKEN", syntheticToken)
+	t.Setenv("MYSQL_PWD", "synthetic-mysql-pwd")
+	t.Setenv("PGPASSWORD", "synthetic-pg-pwd")
+
+	tmpDir := t.TempDir()
+	envFile := filepath.Join(tmpDir, "ghost.env")
+	argsFile := filepath.Join(tmpDir, "ghost.args")
+	fakeBin := filepath.Join(tmpDir, "fake-gh-ost-env")
+	script := fmt.Sprintf("#!/bin/sh\nenv > %q\nprintf '%%s\\n' \"$@\" > %q\nexit 0\n", envFile, argsFile)
+	if err := os.WriteFile(fakeBin, []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake gh-ost script: %v", err)
+	}
+
+	job := baseGhostClaimedJob("exec_env_strip")
+	job.TargetEnvironmentTier = "staging"
+	job.TargetDSN = "ddluser:secretpass@tcp(127.0.0.1:3306)/appdb?tls=true"
+	job.Bounds.CutoverRequired = false
+
+	const caPath = "/etc/ssl/custom-ca.pem"
+	res := RunGhostJob(context.Background(), job, GhostRunOptions{
+		GhOstBinary:           fakeBin,
+		WorkDir:               tmpDir,
+		SSLCAFile:             caPath,
+		AllowInsecureLocalDev: true,
+		Precheck:              func(context.Context, model.DDLRunnerClaimedJob) error { return nil },
+	})
+	if res.Outcome != model.SQLExecStatusSucceeded {
+		t.Fatalf("RunGhostJob outcome = %q (err=%s: %s), want succeeded", res.Outcome, res.ErrorCode, res.ErrorSummary)
+	}
+
+	envBytes, err := os.ReadFile(envFile)
+	if err != nil {
+		t.Fatalf("read captured child env: %v", err)
+	}
+	envText := string(envBytes)
+	for _, forbidden := range []string{
+		"CONTROLHUB_DDL_RUNNER_TOKEN",
+		syntheticToken,
+		"MYSQL_PWD",
+		"synthetic-mysql-pwd",
+		"PGPASSWORD",
+		"synthetic-pg-pwd",
+	} {
+		if strings.Contains(envText, forbidden) {
+			t.Fatalf("SECURITY VIOLATION: gh-ost child env leaked %q:\n%s", forbidden, envText)
+		}
+	}
+
+	argsBytes, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("read captured child args: %v", err)
+	}
+	if !strings.Contains(string(argsBytes), "--ssl-ca="+caPath) {
+		t.Fatalf("expected --ssl-ca=%s in gh-ost argv, got:\n%s", caPath, string(argsBytes))
+	}
+
+	// Also verify Runner.RunOnce threads RunnerConfig.SSLCAFile into RunGhostJob.
+	runnerArgsFile := filepath.Join(tmpDir, "runner-ghost.args")
+	runnerFakeBin := filepath.Join(tmpDir, "fake-gh-ost-runner")
+	runnerScript := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '1.1.11'; exit 0; fi\nprintf '%%s\\n' \"$@\" > %q\nexit 0\n", runnerArgsFile)
+	if err := os.WriteFile(runnerFakeBin, []byte(runnerScript), 0o700); err != nil {
+		t.Fatalf("write runner fake gh-ost script: %v", err)
+	}
+	runnerJob := baseGhostClaimedJob("exec_runner_sslca")
+	runnerJob.TargetEnvironmentTier = "staging"
+	runnerJob.TargetDSN = "ddluser:secretpass@tcp(127.0.0.1:3306)/appdb?tls=true"
+	runnerJob.Bounds.CutoverRequired = false
+	runnerJob.LeaseToken = "tok-sslca"
+	runnerJob.AttemptEpoch = 1
+	exp := time.Now().UTC().Add(2 * time.Minute)
+	runnerJob.LeaseExpiresAt = &exp
+
+	client := &hangingRenewClient{job: runnerJob, blockCh: make(chan struct{})}
+	defer close(client.blockCh)
+	r := NewRunner(client, RunnerConfig{
+		GhOstBinary:           runnerFakeBin,
+		BinlogvizBinary:       filepath.Join(tmpDir, "no-bv"),
+		MySQLBinary:           filepath.Join(tmpDir, "no-mysql"),
+		PGRepackBinary:        filepath.Join(tmpDir, "no-pgrepack"),
+		WorkDir:               tmpDir,
+		SSLCAFile:             caPath,
+		LeaseRenewInterval:    30 * time.Second,
+		AllowInsecureLocalDev: true,
+		GhostPrecheck:         func(context.Context, model.DDLRunnerClaimedJob) error { return nil },
+	})
+	claimed, err := r.RunOnce(context.Background())
+	if err != nil || !claimed {
+		t.Fatalf("Runner.RunOnce claimed=%v err=%v", claimed, err)
+	}
+	if !client.completed {
+		t.Fatal("expected Runner.RunOnce to report job completion")
+	}
+	runnerArgsBytes, err := os.ReadFile(runnerArgsFile)
+	if err != nil {
+		t.Fatalf("read runner gh-ost args: %v", err)
+	}
+	if !strings.Contains(string(runnerArgsBytes), "--ssl-ca="+caPath) {
+		t.Fatalf("Runner did not thread SSLCAFile into gh-ost argv:\n%s", string(runnerArgsBytes))
+	}
+}

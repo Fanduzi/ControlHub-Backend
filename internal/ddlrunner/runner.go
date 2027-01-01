@@ -195,6 +195,7 @@ func (r *Runner) executeClaimedJob(ctx context.Context, job model.DDLRunnerClaim
 		res := RunGhostJob(runCtx, job, GhostRunOptions{
 			GhOstBinary:           r.cfg.GhOstBinary,
 			WorkDir:               r.cfg.WorkDir,
+			SSLCAFile:             r.cfg.SSLCAFile,
 			SocketPollInterval:    r.cfg.SocketPollInterval,
 			AllowInsecureLocalDev: r.cfg.AllowInsecureLocalDev,
 			Precheck:              r.cfg.GhostPrecheck,
@@ -565,17 +566,25 @@ func (c *leaseCoordinator) Snapshot() leaseSnapshot {
 	}
 }
 
-func buildSanitizedProbeEnv() []string {
-	env := make([]string, 0, 4)
-	for _, key := range []string{"PATH", "HOME", "TMPDIR", "LANG"} {
+func buildSanitizedSubprocessEnv() []string {
+	env := make([]string, 0, 5)
+	hasPath := false
+	for _, key := range []string{"PATH", "HOME", "TMPDIR", "LANG", "TZ"} {
 		if val := os.Getenv(key); val != "" {
+			if key == "PATH" {
+				hasPath = true
+			}
 			env = append(env, key+"="+val)
 		}
 	}
-	if len(env) == 0 {
-		return []string{"PATH=/usr/local/bin:/usr/bin:/bin"}
+	if !hasPath {
+		env = append(env, "PATH=/usr/local/bin:/usr/bin:/bin")
 	}
 	return env
+}
+
+func buildSanitizedProbeEnv() []string {
+	return buildSanitizedSubprocessEnv()
 }
 
 func probeBinaryVersion(binary, flag string) string {
